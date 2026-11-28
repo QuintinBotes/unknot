@@ -1,5 +1,6 @@
 import { UnknotError } from '../../core/errors.mjs';
 import { DOTNET_RULES, RULESET_VERSION } from '../../graph/dotnet-upgrade-rules.mjs';
+import { LANGUAGE_IDS } from '../../graph/languages.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { output } from '../util.mjs';
 import { open } from './_shared.mjs';
@@ -48,7 +49,7 @@ function projectReport(graph, project) {
     name: project.name, manifest, style: data.style, style_line: data.style_line,
     frameworks: data.frameworks, packages: data.packages.map((p) => ({ ...p, compatibility: 'unknown' })),
     blocker_counts: { api: blockers.filter((b) => b.kind === 'api').length, 'project-format': Number(data.style === 'legacy') },
-    mapped_csharp_files: [...owned].filter((n) => n.attrs.language === 'csharp').length,
+    mapped_csharp_files: [...owned].filter((n) => n.attrs.language === LANGUAGE_IDS.CSHARP).length,
     blockers, review, truncated_files: truncatedFiles.sort(), compatibility: 'unknown',
   };
 }
