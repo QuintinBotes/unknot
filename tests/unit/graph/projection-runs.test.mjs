@@ -71,3 +71,26 @@ test('a re-map finds new and stale facts from the runs a change reached, and sto
   step('stamped again', (l) => l.map((f) => (f.id === 'module:m13.x' ? mod(13, { n: 130 }) : f)), 'runs');
   ctx.store.close();
 });
+
+test('each surviving fact retains the observation from its last change and unused observations are removed', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-observations-')), { create: true });
+  const first = { observedAt: '2026-01-01', commit: null };
+  const next = { observedAt: '2026-01-02', commit: 'abc' };
+  project(ctx, [mod(1), mod(2)], first);
+  project(ctx, [mod(1), mod(3)], next);
+  const observations = () => ctx.store.all('SELECT subject, generation, observed_at, commit_sha FROM facts ORDER BY subject').map((r) => ({ ...r }));
+  const retained = { subject: 'module:m1.x', generation: 1, observed_at: first.observedAt, commit_sha: null };
+  const added = { subject: 'module:m3.x', generation: 2, observed_at: next.observedAt, commit_sha: 'abc' };
+  assert.deepEqual(observations(), [retained, added]);
+  ctx.store.db.exec("CREATE TRIGGER stop_publish BEFORE INSERT ON fact_rows BEGIN SELECT RAISE(ABORT,'interrupted projection'); END;");
+  assert.throws(() => project(ctx, [mod(4)], { observedAt: 'aborted', commit: 'other' }), /interrupted projection/);
+  assert.deepEqual(observations(), [retained, added]);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 2);
+  ctx.store.db.exec('DROP TRIGGER stop_publish');
+  project(ctx, [mod(3)], { observedAt: 'unused', commit: 'def' });
+  assert.deepEqual(observations(), [added]);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 1);
+  project(ctx, [], next);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 0);
+  ctx.store.close();
+});
