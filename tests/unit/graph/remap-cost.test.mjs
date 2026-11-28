@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkTmp } from '../../helpers/tmp.mjs';
 import * as K from '../../helpers/kernel.mjs';
+import { encodeExtraction, readExtraction } from '../../../runtime/state/extraction-cache.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 
@@ -121,7 +122,8 @@ test('clone fingerprints serve the link and are not stored; a re-map after edits
   const count = (sql) => p.ctx.store.get(`SELECT COUNT(*) AS n FROM ${sql} LIKE '%"fingerprints"%'`).n;
   const clones = (ctx) => ctx.store.all("SELECT id FROM nodes WHERE attrs LIKE '%\"clones\"%' ORDER BY id").map((r) => r.id);
   assert.deepEqual(clones(p.ctx), ['module:src/invoices.js', 'module:src/orders.js']);
-  assert.ok(count("file_index WHERE adapter = 'quality' AND facts") > 0, 'the per-file cache keeps them for the next link');
+  const cached = p.ctx.store.all("SELECT facts FROM file_index WHERE adapter='quality'");
+  assert.ok(cached.some((r) => readExtraction(r.facts).some((f) => f.attrs?.fingerprints?.length)), 'the per-file cache keeps them for the next link');
   assert.equal(count('facts WHERE attrs') + count('nodes WHERE attrs'), 0, 'the graph does not');
 
   const final = { ...start, 'src/invoices.js': `${start['src/invoices.js']}\nexport function extra() { return 1; }\n`, 'src/c.js': "import { a } from './a.js';\nexport const c = a + 1;\n" };
@@ -236,7 +238,6 @@ test('with history on, an incremental map through a deepen and a new commit equa
 });
 
 test('a changed map reuses and packs legacy extraction JSON while verification can read both representations', async () => {
-  const { readExtraction } = await import('../../../runtime/state/extraction-cache.mjs');
   const { graphPair } = await import('../../../runtime/verify/checks.mjs');
   const p = K.makeProject({ files: { ...files, 'src/long.js': Array.from({ length: 25 }, (_, i) => `export function café${i}() { return '測試'; }`).join('\n') } });
   await map(p);
@@ -292,4 +293,14 @@ test('cache lookups batch ordinary rows, keep census order and fetch oversized p
   assert.deepEqual([...remaining[2][1].facts], [0, 31, 255]);
   assert.equal(batches, 3);
   assert.equal(singles, 2);
+});
+
+test('mid-size extraction results use the same lossless encoding as larger entries and older stores', async () => {
+  const { deflateSync } = await import('node:zlib');
+  const json = JSON.stringify([{ name: '名'.repeat(120) }]);
+  assert.ok(json.length < 256 && Buffer.byteLength(json) > 256);
+  const packed = encodeExtraction(json);
+  assert.ok(Buffer.isBuffer(packed) && packed.length < Buffer.byteLength(json));
+  for (const cached of [json, deflateSync(json, { level: 1 }), packed]) assert.deepEqual(readExtraction(cached), JSON.parse(json));
+  assert.equal(encodeExtraction('[]'), '[]');
 });
