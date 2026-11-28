@@ -226,6 +226,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   for (const { t, cand, fe } of work) {
     onProgress?.(done++, work.length, 'decompose candidates');
     const inf = inferredShare(graph, cand.modules);
+    const partialDependencies = cand.modules.some((id) => graph.node(id)?.attrs.external_dependencies_partial);
     const signals = { ...global, ...cand.metrics, 'boundary.robust': cand.robust ? 1 : 0, 'boundary.inferred_share': inf.share, ...(fe?.signals ?? {}) };
     if (cand.teams) signals['frontend.teams'] = cand.teams.length || signals['frontend.teams'];
     delete signals.gaps;
@@ -302,7 +303,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       contraindications_checked: sel.contraindications_checked,
       rejected_treatments: rejectedTreatments,
       readiness: readinessFor({ target: t, signals, thresholds: d.thresholds, treatments: [...rejectedTreatments.map((r) => r.treatment), 'T3', 'T2'], freshness }),
-      evidence_gaps: [...new Set([...(cand.metrics.gaps ?? []), ...seamGaps(cand, signals), ...(fe?.gaps ?? []), ...sel.evidence_gaps.map((g) => `${g} not measured`), ...(cap.capped ? [cap.reason] : []), ...(lowered ? [lowered] : []), ...(historyGap ? [historyGap] : [])])],
+      evidence_gaps: [...new Set([...(cand.metrics.gaps ?? []), ...(partialDependencies ? ['External dependency evidence is partial. Additional edges may cross this boundary.'] : []), ...seamGaps(cand, signals), ...(fe?.gaps ?? []), ...sel.evidence_gaps.map((g) => `${g} not measured`), ...(cap.capped ? [cap.reason] : []), ...(lowered ? [lowered] : []), ...(historyGap ? [historyGap] : [])])],
       confidence,
       ...(historyGap && { unmeasured: ['evolutionary'] }),
       ...(Object.keys(freshness).length ? { evidence_age: freshness } : {}),

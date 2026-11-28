@@ -11,7 +11,7 @@ import { graphFromDocument, loadWorkspaceGraph } from '../../enterprise/workspac
 import { output, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--workspace]|cycles [EDGE] [--max-cycles N|all] [scope...]|hubs [EDGE] [--type T,..] [--within] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)';
+export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [scope...]|hubs [EDGE] [--type T,..] [--within] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)';
 
 const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 
@@ -157,8 +157,21 @@ export async function run({ positional, flags }) {
     }
     const found = ctx.store.all(`SELECT type, src, dst, label FROM edges ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY src, dst, type LIMIT ?`, ...params, limit + 1);
     const rows = found.slice(0, limit);
+    if (flags.evidence) {
+      const facts = ctx.store.db.prepare(`SELECT source_type, source_ref, extractor, confidence, attrs
+        FROM facts WHERE kind = 'edge' AND subject = ? AND predicate = ? AND object = ? ORDER BY extractor, source_ref, id`);
+      for (const r of rows) r.evidence = facts.all(r.src, r.type, r.dst).map(({ attrs, ...provenance }) => {
+        if (!provenance.extractor.startsWith('dependencies/')) return provenance;
+        return { ...provenance, ...JSON.parse(attrs).external_dependency };
+      });
+    }
     const capped = found.length > limit ? `(first ${limit} edges shown, more match; raise --limit or narrow the selector)` : null;
     if (capped && flags.json) process.stderr.write(`unknot: ${capped}\n`);
+    if (flags.evidence && !flags.json) {
+      const lines = rows.flatMap((r) => [`${r.type} ${r.src} → ${r.dst}`, ...r.evidence.map((e) =>
+        `  ${e.extractor} ${e.source_ref ?? ''}${e.producer ? ' (' + e.evidence + ', revision ' + e.revision + ', manifest ' + e.manifest + ', SHA-256 ' + e.input_digest + ')' : ''}`)]);
+      return output([...lines, ...(capped ? [capped] : [])].join('\n'));
+    }
     return output(flags.json ? rows : `${table(rows, ['type', 'src', 'dst', 'label'])}${capped ? `\n${capped}` : ''}`, { json: flags.json });
   }
   if (sub === 'cycles') {

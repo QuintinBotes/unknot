@@ -19,10 +19,13 @@ function scopeModules(ctx, scope = {}) {
     .filter((m) => inc(m.path) && !exc(m.path));
 }
 
+const resolutionDescription = (lex) => lex.external ? 'source-level resolution is incomplete' : 'imports and calls are matched by name, not resolved';
+const evidenceDescription = (lex) => lex.external ? 'have only lexical or external dependency evidence' : 'were read lexically';
+
 function lexicalShare(modules) {
-  const lexical = modules.filter((m) => m.quality === 'lexical');
+  const lexical = modules.filter((m) => m.quality === 'lexical' || m.quality === 'external');
   const languages = [...new Set(lexical.map((m) => languageOf(m.path)).filter(Boolean))].sort();
-  return { lexical: lexical.length, modules: modules.length, languages };
+  return { lexical: lexical.length, modules: modules.length, languages, ...(lexical.some((m) => m.quality === 'external') && { external: true }) };
 }
 
 /**
@@ -49,7 +52,7 @@ export function sliceEvidence(ctx, body) {
   }
   const modules = scopeModules(ctx, body.scope);
   const lex = lexicalShare(modules);
-  if (lex.lexical) gaps.push(`${lex.lexical} of ${lex.modules} modules in scope were read lexically (${lex.languages.join(', ') || 'unknown language'}): imports and calls are matched by name, not resolved`);
+  if (lex.lexical) gaps.push(`${lex.lexical} of ${lex.modules} modules in scope ${evidenceDescription(lex)} (${lex.languages.join(', ') || 'unknown language'}): ${resolutionDescription(lex)}`);
   const languages = new Set(modules.map((m) => languageOf(m.path)));
   const holes = readAnalysisCoverage(ctx.store.meta('mapped_analysis_coverage')).filter((c) => languages.has(c.language));
   gaps.push(...analysisGapLines(holes).map((l) => `analysis coverage: ${l.trim()}`));
@@ -92,7 +95,7 @@ export function weakEvidence(ctx, slice, config) {
 /** One line for lane eligibility: why apply would refuse the slice on evidence, or ''. */
 export function weakEvidenceLine(ctx, slice, config) {
   const lex = ctx ? weakEvidence(ctx, slice, config) : null;
-  return lex ? `weak evidence: ${lex.lexical} of ${lex.modules} modules in scope were read lexically (${lex.languages.join(', ') || 'unknown language'}); evidence.allow_weak does not list ${slice.campaign_id ?? 'its campaign'}` : '';
+  return lex ? `weak evidence: ${lex.lexical} of ${lex.modules} modules in scope ${evidenceDescription(lex)} (${lex.languages.join(', ') || 'unknown language'}); evidence.allow_weak does not list ${slice.campaign_id ?? 'its campaign'}` : '';
 }
 
 /** Refuse to apply a non-test slice whose scope rests mostly on lexical reads. */
@@ -104,7 +107,7 @@ export function assertEvidence(ctx, slice, config) {
     `add semantic evidence: a SCIP index for ${langs} (adapters.scip in .unknot/config.yaml), then run unknot map again`,
     `or a person sets evidence.allow_weak: [${slice.campaign_id ?? '<campaign>'}] in .unknot/config.yaml and runs unknot config accept in a terminal`,
   ];
-  throw new UnknotError('UK_INSUFFICIENT_EVIDENCE', `slice ${slice.id} rests on weak evidence: ${lex.lexical} of ${lex.modules} modules in its scope were read lexically (${langs}), so their imports and calls are matched by name, not resolved. To lift this, ${ways.join('; ')}`, {
+  throw new UnknotError('UK_INSUFFICIENT_EVIDENCE', `slice ${slice.id} rests on weak evidence: ${lex.lexical} of ${lex.modules} modules in its scope ${evidenceDescription(lex)} (${langs}). ${resolutionDescription(lex)}. To lift this, ${ways.join('; ')}`, {
     slice_id: slice.id,
     details: { policy: 'evidence.allow_weak', lexical: lex.lexical, modules: lex.modules, languages: lex.languages, ways_forward: ways },
   });

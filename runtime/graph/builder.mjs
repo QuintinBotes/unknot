@@ -22,6 +22,7 @@ import { loadAdapters } from '../../adapters/registry.mjs';
 import { importFacts } from '../../adapters/runtime/imports.mjs';
 import { statsImportFacts } from '../../adapters/database/stats/imports.mjs';
 import { deliveryImportFacts } from '../../adapters/delivery/history/imports.mjs';
+import { dependencySnapshot, eligibleDependencyFile, projectDependencies } from './dependency-imports.mjs';
 import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-imports.mjs';
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
@@ -222,7 +223,7 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null }) {
   const t0 = Date.now();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
@@ -272,22 +273,32 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Nothing a map reads has changed since the last complete one (same commit, same bytes in every
   // file, same adapters, options, evidence and imports): its result stands. Only the checkout
   // notice, which depends on the branch now, is worked out again.
+  const dependencies = dependencySnapshot(ctx.store, dependencyImport);
+  if (dependencyImport) {
+    for (const path of dependencyImport.modules) {
+      if (!eligibleDependencyFile(filesByPath.get(path)) || resolveInside(ctx.root, path).rel !== path) throw new UnknotError('UK_SCHEMA_INVALID', 'dependency module is absent or excluded by the file census: ' + path);
+    }
+  }
+  const dirtyDependencies = new Set(dependencies.entries.length && commit
+    ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
   const fastKey = cen.files.every((f) => f.blob || !analysable(f)) ? digest({
     v: FAST_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
+    ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
     imports: [loadImports(ctx.store), loadStatsImports(ctx.store), loadDeliveryImports(ctx.store)],
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
-  if (last) {
+  if (last && !dependencyImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
       const checkout = checkoutState(ctx.root);
       const stale = checkoutNotice(checkout, { expected: branchOk });
       if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
       ctx.store.tx(() => {
+        dependencies.commit();
         ctx.store.meta('mapped_commit', commit ?? '');
         ctx.store.meta('mapped_at', observedAt);
       });
@@ -528,6 +539,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     fileFacts = fileFacts.map(rewrite);
     for (let i = 0; i < global.length; i++) global[i] = rewrite(global[i]);
   }
+  if (dependencies.entries.length) {
+    const native = new Set();
+    for (const batch of [fileFacts, global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
+    const external = projectDependencies(dependencies.entries, { files: filesByPath, native, commit, dirty: dirtyDependencies });
+    pushAll(global, external.facts);
+    stats.dependencies = external.reports;
+    for (const r of external.reports) notes.push(`Dependency evidence from ${r.producer}: ${r.status}, ${r.observations} observations mapped from ${r.declared_observations} supplied. Missing edges are unknown.`);
+  }
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
   const imports = loadImports(ctx.store);
   if (imports.length) {
@@ -630,7 +649,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stale = checkoutNotice(checkout, { expected: branchOk });
   if (stale) notes.push(stale);
   if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-  const projection = project(ctx, all, { commit, observedAt });
+  const projection = project(ctx, all, { commit, observedAt, commitEvidence: dependencies.commit });
   lap('projection_ms');
   ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
   // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
@@ -650,7 +669,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const summary = {
     commit,
     generation: projection.generation,
-    status: failures.length || unavailable.length ? 'partial' : 'complete',
+    status: failures.length || unavailable.length || stats.dependencies?.length ? 'partial' : 'complete',
     scope: { whole: scopes.record.whole, covered: scopes.record.scopes, kept: scopes.kept, dropped: scopes.dropped, missing: scopes.missing },
     files: stats.files,
     by_kind: stats.by_kind,
@@ -662,6 +681,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     coverage,
     analysis,
     ...(checkout && { checkout }),
+    ...(stats.dependencies && { dependencies: stats.dependencies }),
     ...(stats.scip && { scip: stats.scip }),
     ...(stats.build_graph && { build_graph: stats.build_graph }),
     // Linkers that re-linked incrementally: how much of their input they linked again (#88).
@@ -993,7 +1013,7 @@ function runDelta(store, runs, generation0) {
  * (spec §10.3): corroborated when independent source types agree, inferred when every source
  * is inference, contradicted when any fact declares a contradiction.
  */
-export function project(ctx, facts, { commit, observedAt }) {
+export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   const { store } = ctx;
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
@@ -1045,6 +1065,7 @@ export function project(ctx, facts, { commit, observedAt }) {
   const count = (generation) => ({ generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edges').n });
   if (!changed) {
     store.tx(() => {
+      commitEvidence?.();
       runs.rows();
       store.meta(KEYS_STAMP, `${PROJECTION_VERSION}:${generation0}`);
       if (!counts) store.meta(COUNTS, JSON.stringify((counts = count(generation0))));
@@ -1101,6 +1122,7 @@ export function project(ctx, facts, { commit, observedAt }) {
   let de = 0;
   const delta = { nodes: new Map(), edges: [] }; // rows written or deleted (node id → [before, after]), for derived facts
   store.tx(() => {
+    commitEvidence?.();
     const delFact = db.prepare('DELETE FROM facts WHERE id = ?');
     for (const id of staleIds) delFact.run(id);
     for (const i of fresh) {

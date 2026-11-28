@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
 import { UnknotError } from '../core/errors.mjs';
@@ -13,13 +14,14 @@ export function inputPath(ctx, file) {
   return { abs, rel };
 }
 
-export function readManifest(ctx, file) {
+export function readManifest(ctx, file, { withDigest = false } = {}) {
   const { abs, rel } = inputPath(ctx, file);
   const stat = statSync(abs);
   if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new UnknotError('UK_SCHEMA_INVALID', 'expected a regular JSON file of at most 16 MiB');
-  const text = readFileSync(abs, 'utf8');
+  const bytes = readFileSync(abs);
   try {
-    return JSON.parse(text);
+    const value = JSON.parse(bytes.toString('utf8'));
+    return withDigest ? { value, rel, digest: createHash('sha256').update(bytes).digest('hex') } : value;
   } catch {
     throw new UnknotError('UK_SCHEMA_INVALID', `${rel} contains invalid JSON`);
   }

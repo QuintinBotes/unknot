@@ -392,3 +392,25 @@ Each observation has three required fields.
 Declare exact output paths such as `/timestamp` in `ignore_output_paths` to exclude them from all comparisons. To check baseline stability, include additional observations from the same build under the baseline row's `repeats`. Missing rows, duplicate rows, disagreement among baseline repeats and revision mismatches produce an incomplete case. The denominator always comes from `expected`. Rows outside that inventory produce an error.
 
 The report shows both revisions, the exclusions, case counts, and differing field paths or effect indices. Printed results omit observed values. Both evidence commands read local JSON files up to 16 MiB inside the project and outside its state and credential paths. Parity comparison leaves proof obligations and approvals unchanged.
+
+## External module dependencies
+
+Run `unknot import dependencies deps.json` from an initialized project. The analyzer supplies a producer label, the full Git commit it analyzed, repository-relative module paths, and directed edges. For example, a compiler for a billing DSL can report a reference on line 12 of the invoice module.
+
+```json
+{
+  "version": 1,
+  "producer": "billing-compiler",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "modules": ["billing/invoice.dsl", "billing/ledger.dsl"],
+  "edges": [
+    {"from": "billing/invoice.dsl", "to": "billing/ledger.dsl", "line": 12, "evidence": "reference"}
+  ]
+}
+```
+
+Replace the example revision with the analyzed commit. Each endpoint must appear in `modules`. The line is one-based in `from`. Evidence is one of `import`, `reference` or `build`. Use the category your analyzer actually observed. Use slash-separated paths inside the repository and its configured scope. Generated, vendored, oversized, binary, credential and symlink entries are excluded by the census. The manifest accepts at most 16 MiB, 10,000 unique modules and 50,000 distinct edge observations per producer. Reusing the producer label replaces its previous export. Empty module and edge arrays withdraw that producer's facts.
+
+`unknot graph edges IMPORTS --from billing/invoice.dsl --evidence --json` lists the contributing observations, including source lines, producer, revision, manifest path and SHA-256 digest. Use `unknot graph cycles` and `unknot decompose` as usual. A scoped map includes only edges whose two endpoints are mapped.
+
+Dependency exports provide partial evidence. A missing edge remains unknown. After a revision change, or when a mapped declared file differs from the reported commit, remapping marks the export stale and omits its edges. Run the analyzer again and import a fresh export. The format accepts only module dependencies. It supplies no parser coverage, verification results or approvals.

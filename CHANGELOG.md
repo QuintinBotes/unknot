@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `import dependencies` accepts versioned module dependencies from external analyzers in any language. Inspect their provenance with `graph edges IMPORTS --evidence` (#269).
+
 - Compare a proposed file or build-unit move between saved groups with `decompose compare`, including the imports, shared tables and affinity weights behind each change (#270).
 - `status <campaign> --estimate` reports a reviewer-hour range calibrated from local apply-to-accept history when five other settled slices have usable evidence. `explain` shows a yearly review-effort range from file size and measured churn (#238).
 
