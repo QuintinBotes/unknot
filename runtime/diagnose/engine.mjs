@@ -247,7 +247,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
-      const out = d.detect({ graph: g, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
+      const out = d.detect({ graph: g, store: ctx.store, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
       for (const draft of out) drafts.push({ draft, detector: d });
     } catch (err) {
       errors.push({ detector: d.id, error: String(err?.message ?? err) });

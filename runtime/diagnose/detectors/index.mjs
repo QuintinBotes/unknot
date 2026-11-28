@@ -2,6 +2,7 @@
 // (runtime/diagnose/README.md). Missing modules are reported by the engine, not fatal.
 
 export const DETECTORS = Object.freeze([
+  { id: 'architecture', module: './architecture.mjs' },
   { id: 'local', module: './local.mjs' },
   { id: 'module', module: './module.mjs' },
   { id: 'service', module: './service.mjs' },

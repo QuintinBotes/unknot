@@ -2,13 +2,15 @@
 // organization-managed policy"). Each key has one rule; a key without a rule cannot be
 // set by a repository at all once the organization sets it.
 
+import { UnknotError } from '../core/errors.mjs';
+import { validateArtifact } from '../core/schema.mjs';
 import { parseDuration } from '../core/clock.mjs';
 import { LADDERS, MODES, modeRank } from './defaults.mjs';
 
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
 // Top-level keys with an explicit tighten-only rule below (or org-only metadata).
-const HANDLED = new Set(['max_mode', 'mode', 'scope', 'protected_paths', 'generated_paths', 'limits', 'repository', 'quality', 'security', 'database', 'infrastructure', 'approvals', 'approvers', 'approvers_locked', 'mcp', 'network', 'telemetry', 'retention', 'forbid_executables', 'version', 'require_signed', 'evidence', 'apply']);
+const HANDLED = new Set(['architecture', 'max_mode', 'mode', 'scope', 'protected_paths', 'generated_paths', 'limits', 'repository', 'quality', 'security', 'database', 'infrastructure', 'approvals', 'approvers', 'approvers_locked', 'mcp', 'network', 'telemetry', 'retention', 'forbid_executables', 'version', 'require_signed', 'evidence', 'apply']);
 
 /** Deep-merge `over` onto `base` (plain override). Used for repo-over-defaults. */
 export function overlay(base, over) {
@@ -69,6 +71,16 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
   else if (org.limits?.pricing && c.limits.pricing) {
     const keys = new Set([...Object.keys(c.limits.pricing), ...Object.keys(org.limits.pricing)]);
     set('limits.pricing', Object.fromEntries([...keys].map((k) => [k, Math.max(c.limits.pricing[k] ?? 0, org.limits.pricing[k] ?? 0)])));
+  }
+  if (org.architecture !== undefined) {
+    const validation = validateArtifact('config', { version: 1, architecture: org.architecture });
+    if (!validation.valid) throw new UnknotError('UK_CONFIG_INVALID', 'Invalid architecture rules: ' + validation.errors[0].message);
+  }
+  if (org.architecture?.rules) {
+    // Each id adds a constraint. Only an accepted edit can replace an existing definition.
+    const current = c.architecture?.rules ?? {};
+    const incoming = org.architecture.rules;
+    set('architecture.rules', unruledKeys === 'ignore' ? { ...incoming, ...current } : { ...current, ...incoming });
   }
   if (org.repository?.publishes_api === true) set('repository.publishes_api', true);
   if (org.quality?.forbid_new_cycles) set('quality.forbid_new_cycles', true);
