@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- .NET upgrade assessments cite generated C# files declared by literal compile items, including linked designer files (#228).
+
 - `upgrade assess --package-metadata <file>` checks direct package versions against local managed asset framework lists and cites the evidence for package blockers. The assessment includes shared build declarations and can resolve unconditional centrally managed versions (#228).
 
 - `unknot upgrade assess --target net8.0` inventories mapped C# projects and reports line-level evidence of classic .NET Framework API use. Text and versioned JSON include project style, declared frameworks and direct package references (#228).
