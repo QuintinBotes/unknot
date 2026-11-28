@@ -5,7 +5,7 @@
 //
 // Usage: node scripts/accuracy.mjs [--corpus FILE] [--work DIR] [--out DIR] [--labels DIR]
 //          [--only name,name] [--quick] [--include-large] [--sample N] [--seed S] [--no-recall]
-//          [--map-only]
+//          [--map-only] [--tier lexical|semantic] [--prepare-seeds]
 // --map-only fetches and maps the selected repositories and scores nothing (the release
 // consistency gate maps with it, then runs scripts/consistency.mjs --work over the same DIR).
 
@@ -37,6 +37,12 @@ const quick = bool('quick');
 const includeLarge = bool('include-large');
 const noRecall = bool('no-recall');
 const mapOnly = bool('map-only');
+const tier = flag('tier', null);
+const prepare = bool('prepare-seeds');
+if ((tier !== null && !['lexical', 'semantic'].includes(tier)) || (prepare && (!tier || mapOnly || noRecall))) {
+  process.stderr.write('use --tier lexical or --tier semantic; --prepare-seeds requires a tier and recall enabled\n');
+  process.exit(2);
+}
 const corpusFile = resolve(flag('corpus', join(HERE, 'corpus.json')));
 const work = resolve(flag('work', join(tmpdir(), 'unknot-corpus')));
 const out = resolve(flag('out', join(tmpdir(), `unknot-accuracy-${new Date().toISOString().replace(/[:.]/g, '-')}`)));
@@ -74,10 +80,17 @@ const { loadConfig, recordAcceptedConfig } = await import('../runtime/policy/con
 const { detect } = await import('../runtime/cli/commands/init.mjs');
 const { stringifyYAML } = await import('../runtime/core/yaml.mjs');
 const { mapRepository } = await import('../runtime/graph/builder.mjs');
+const { git: offlineGit } = await import('../runtime/apply/git.mjs');
+const { resolveInside } = await import('../runtime/core/paths.mjs');
+const { INDEXERS, executableOnPath } = await import('../adapters/semantic/scip/indexers.mjs');
 const { diagnose } = await import('../runtime/diagnose/engine.mjs');
 const { startRun, endRun } = await import('../runtime/state/runs.mjs');
 
-const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=accuracy@example.invalid', '-c', 'user.name=accuracy', '-c', 'commit.gpgsign=false', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
+function git(cwd, ...args) {
+  const identity = ['-c', 'user.email=accuracy@example.invalid', '-c', 'user.name=accuracy', '-c', 'commit.gpgsign=false'];
+  if (tier) return offlineGit(cwd, [...identity, ...args]).stdout;
+  return execFileSync('git', [...identity, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
+}
 
 const EXT = {
   '.cs': 'csharp', '.java': 'java', '.kt': 'kotlin', '.scala': 'scala', '.py': 'python', '.rb': 'ruby', '.php': 'php', '.go': 'go', '.rs': 'rust',
@@ -90,6 +103,14 @@ const languageOf = (finding) => {
 };
 const hash = (s) => createHash('sha256').update(`${seed}:${s}`).digest('hex');
 
+class TierUnavailable extends Error {}
+
+function assertCleanSources(src) {
+  const dirty = git(src, 'diff', '--name-only', '-z', 'HEAD').split('\0').filter(Boolean);
+  const extra = git(src, 'ls-files', '--others', '--exclude-standard', '-z').split('\0').filter((f) => f && f !== 'index.scip' && !f.startsWith('.unknot/'));
+  if (dirty.length || extra.length) throw new TierUnavailable('The benchmark checkout has local changes: ' + [...dirty, ...extra].slice(0, 5).join(', '));
+}
+
 /** Shallow, pinned fetch into work/<name>/src; reuses an existing fetch of the same SHA. */
 function fetchRepo(r) {
   const dir = join(work, `${r.name}@${r.sha.slice(0, 12)}`);
@@ -98,6 +119,11 @@ function fetchRepo(r) {
     try {
       if (git(src, 'rev-parse', 'HEAD').trim() === r.sha) return src;
     } catch { /* refetch */ }
+  }
+  if (tier) {
+    const row = INDEXERS.find((v) => v.languages.includes(r.language));
+    const tool = tier === 'semantic' && row && !executableOnPath(row.executable) ? row.executable + ' is not installed on PATH. ' : '';
+    throw new TierUnavailable(tool + 'Prepare the pinned checkout at ' + src + ' before an offline tier run.');
   }
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(src, { recursive: true });
@@ -108,12 +134,14 @@ function fetchRepo(r) {
   return src;
 }
 
-async function analyse(dir, { diagnoseToo = true } = {}) {
+async function analyse(dir, { diagnoseToo = true, language, seedFiles = [] } = {}) {
   rmSync(join(dir, '.unknot'), { recursive: true, force: true }); // state from an earlier or interrupted run
   const ctx = openProject(dir, { create: true });
   const d = detect(dir);
   // The default read budget (50000 files) stops a map of a very large monorepo, so raise it here.
-  const configText = stringifyYAML({ version: 1, mode: 'plan', commands: d.commands, limits: { max_files_read: 500000 } });
+  const scip = tier === 'lexical' ? { enabled: false } : { run: true, languages: [language] };
+  const configText = stringifyYAML({ version: 1, mode: 'plan', commands: d.commands,
+    limits: { max_files_read: 500000, max_network_requests: 0 }, ...(tier && { adapters: { scip } }) });
   writeFileSync(join(dir, '.unknot/config.yaml'), configText);
   recordAcceptedConfig(ctx, configText, 'human:accuracy');
   const cfg = loadConfig(ctx);
@@ -121,6 +149,20 @@ async function analyse(dir, { diagnoseToo = true } = {}) {
   const t0 = Date.now();
   const map = await mapRepository(ctx, { config: cfg.config, configDigest: cfg.digest, run });
   const mapMs = Date.now() - t0;
+  if (tier === 'semantic') {
+    const coverage = map.coverage.find((c) => c.language === language);
+    let reason = '';
+    if (map.failure_count) reason = map.failures?.[0]?.error ?? 'map extraction or linking failed';
+    else if (!coverage?.qualities?.semantic) reason = map.notices.find((n) => n.startsWith('SCIP index not used:')) ?? map.scip?.coverage?.[language]?.reason ?? 'no indexed files matched the mapped ' + language + ' source';
+    else {
+      const missing = seedFiles.filter((path) => ctx.store.get("SELECT json_extract(attrs, '$.parse_quality') AS quality FROM nodes WHERE type='module' AND path=?", path)?.quality !== 'semantic');
+      if (missing.length) reason = 'The seeded index does not cover ' + missing.join(', ');
+    }
+    if (reason) {
+      endRun(ctx, run.id);
+      throw new TierUnavailable(reason);
+    }
+  }
   let findings = [];
   let diagMs = 0;
   let detectorErrors = 0;
@@ -183,28 +225,58 @@ const rate = (t) => {
   return { labelled: n, unlabelled: t.unlabelled, true: t.true, false: t.false, 'not-worth': t['not-worth'], precision: n ? t.true / n : null, factual: n ? (t.true + t['not-worth']) / n : null };
 };
 
-async function recall(r, src, base, language) {
+function seedCheckout(r, src, language) {
   const spec = seedsFor(language, src);
-  if (!spec) return { language, skipped: `no seed set for ${language}` };
-  const copy = join(work, `${r.name}@${r.sha.slice(0, 12)}`, 'seeded');
-  rmSync(copy, { recursive: true, force: true });
-  cpSync(src, copy, { recursive: true, mode: constants.COPYFILE_FICLONE });
-  for (const [p, text] of Object.entries(spec.files)) {
-    mkdirSync(dirname(join(copy, p)), { recursive: true });
-    writeFileSync(join(copy, p), text);
+  if (!spec) return null;
+  if (tier && r.seed_root && r.language === language) {
+    const prefix = resolveInside(src, r.seed_root).rel + '/';
+    spec.files = Object.fromEntries(Object.entries(spec.files).map(([path, value]) => [prefix + path, value]));
+    for (const e of spec.expect) e.paths = e.paths.map((path) => prefix + path);
+  }
+  const copy = join(work, `${r.name}@${r.sha.slice(0, 12)}`, tier ? 'seeded-' + language : 'seeded');
+  if (tier && existsSync(copy)) {
+    assertCleanSources(copy);
+    const paths = Object.keys(spec.files).sort();
+    const changed = git(copy, 'diff', '--name-only', '-z', r.sha, 'HEAD').split('\0').filter(Boolean).sort();
+    if (git(copy, 'rev-parse', 'HEAD^').trim() !== r.sha || JSON.stringify(paths) !== JSON.stringify(changed)
+        || paths.some((p) => readFileSync(join(copy, p), 'utf8') !== spec.files[p])) {
+      throw new TierUnavailable('The prepared seeds in ' + copy + ' do not match the pinned commit and current seed definitions.');
+    }
+    return { spec, copy };
+  }
+  if (tier) {
+    // Use an independent local clone, including when the base directory is a linked worktree.
+    // A base index cannot describe the planted files. Produce a separate index in this clone.
+    git(work, '-c', 'protocol.file.allow=always', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.required=false', 'clone', '--quiet', '--no-hardlinks', '--no-recurse-submodules', src, copy);
+  } else {
+    rmSync(copy, { recursive: true, force: true });
+    cpSync(src, copy, { recursive: true, mode: constants.COPYFILE_FICLONE });
+  }
+  for (const [p, value] of Object.entries(spec.files)) {
+    const { abs } = resolveInside(copy, p);
+    if (existsSync(abs)) throw new Error('seed path already exists: ' + p);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, value);
   }
   git(copy, 'add', '-A', '--', ...Object.keys(spec.files));
   git(copy, 'commit', '-qm', 'seed');
-  const res = await analyse(copy);
+  return { spec, copy };
+}
+
+async function recall(r, src, language) {
+  const seeds = seedCheckout(r, src, language);
+  if (!seeds) return { language, skipped: `no seed set for ${language}` };
+  const { spec, copy } = seeds;
+  const res = await analyse(copy, { language, seedFiles: [...new Set(spec.expect.flatMap((e) => e.paths))] });
   const results = spec.expect.map((e) => {
     const hit = res.findings.find((f) => f.kind === e.kind && f.scope.some((p) => e.paths.includes(p)));
     return { seed: e.seed, kind: e.kind, found: Boolean(hit), finding: hit?.fingerprint ?? null };
   });
-  rmSync(copy, { recursive: true, force: true });
+  if (!tier) rmSync(copy, { recursive: true, force: true });
   return { language, results };
 }
 
-const report = { generated: new Date().toISOString(), unknot: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version, seed, sample: sampleSize, quick, repositories: [] };
+const report = { generated: new Date().toISOString(), unknot: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version, seed, sample: sampleSize, quick, ...(tier && { tier }), repositories: [] };
 const byKind = {};
 const byLanguage = {};
 const overall = tally();
@@ -217,8 +289,17 @@ for (const r of repos) {
   try {
     const t0 = Date.now();
     const src = fetchRepo(r);
+    if (tier) assertCleanSources(src);
+    const languages = r.seed_languages ?? [r.language];
+    if (prepare) {
+      for (const language of languages) {
+        const seeds = seedCheckout(r, src, language);
+        if (seeds) process.stdout.write(r.name + ': prepared ' + seeds.copy + '\n');
+      }
+      continue;
+    }
     entry.fetch_ms = Date.now() - t0;
-    const a = await analyse(src, { diagnoseToo: !mapOnly });
+    const a = await analyse(src, { diagnoseToo: !mapOnly, language: r.language });
     entry.map_ms = a.mapMs;
     if (mapOnly) {
       entry.files = a.map.files;
@@ -245,50 +326,59 @@ for (const r of repos) {
     for (const f of picked) {
       const label = labels[f.fingerprint];
       t[label ?? 'unlabelled']++;
-      add(byKind, f.kind, label);
-      add(byLanguage, languageOf(f), label);
-      overall[label ?? 'unlabelled']++;
       sampleRows.push({ fingerprint: f.fingerprint, kind: f.kind, language: languageOf(f), label: label ?? null, title: f.title, scope: f.scope.slice(0, 4), evidence: f.evidence.slice(0, 3).map((e) => `${e.summary}${e.source_ref ? ` [${e.source_ref}]` : ''}`), measurements: f.measurements });
     }
-    entry.precision = rate(t);
     writeFileSync(join(out, 'samples', `${r.name}@${r.sha}.json`), `${JSON.stringify(sampleRows, null, 2)}\n`);
+    if (tier === 'semantic' && t.unlabelled) throw new TierUnavailable('Label the ' + t.unlabelled + ' sampled findings in ' + join(out, 'samples') + ' before publishing semantic scores.');
     if (!noRecall) {
-      const languages = r.seed_languages ?? [r.language];
-      entry.recall = [];
-      for (const language of languages) {
-        const rec = await recall(r, src, a, language);
-        entry.recall.push(rec);
-        for (const x of rec.results ?? []) {
-          for (const bucket of [recallBy[x.kind] ??= { found: 0, total: 0 }, recallByLang[language] ??= { found: 0, total: 0 }]) {
-            bucket.total++;
-            if (x.found) bucket.found++;
-          }
+      const measured = [];
+      for (const language of languages) measured.push(await recall(r, src, language));
+      entry.recall = measured;
+      for (const rec of entry.recall) for (const x of rec.results ?? []) {
+        for (const bucket of [recallBy[x.kind] ??= { found: 0, total: 0 }, recallByLang[rec.language] ??= { found: 0, total: 0 }]) {
+          bucket.total++;
+          if (x.found) bucket.found++;
         }
       }
     }
+    entry.precision = rate(t);
+    for (const f of sampleRows) {
+      add(byKind, f.kind, f.label);
+      add(byLanguage, f.language, f.label);
+      overall[f.label ?? 'unlabelled']++;
+    }
     process.stdout.write(`${r.name}: ${entry.files} files, ${entry.findings} findings, map ${(a.mapMs / 1000).toFixed(1)}s, sample ${picked.length} (${t.unlabelled} unlabelled)\n`);
   } catch (err) {
+    if (err instanceof TierUnavailable) {
+      entry.skipped = err.message;
+      process.stdout.write(r.name + ': skipped: ' + err.message + '\n');
+      continue;
+    }
     entry.error = `${err.code ?? 'Error'}: ${String(err.message).slice(0, 300)}`;
     process.stdout.write(`${r.name}: FAILED ${entry.error}\n`);
   }
 }
 
-if (!mapOnly) { // nothing was scored
+if (!prepare && !mapOnly && report.repositories.some((e) => e.precision && !e.skipped && !e.error)) {
   report.precision = { overall: rate(overall), by_detector: Object.fromEntries(Object.entries(byKind).sort().map(([k, v]) => [k, rate(v)])), by_language: Object.fromEntries(Object.entries(byLanguage).sort().map(([k, v]) => [k, rate(v)])) };
   report.recall = { by_detector: recallBy, by_language: recallByLang };
   writeFileSync(join(out, 'accuracy.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(join(out, 'accuracy.md'), markdown(report));
   process.stdout.write(`\nReports in ${out}\n`);
+} else if (!mapOnly && !prepare) {
+  writeFileSync(join(out, 'accuracy.json'), JSON.stringify(report, null, 2) + '\n');
+  writeFileSync(join(out, 'accuracy.md'), report.repositories.map((e) => e.name + ' — ' + (e.skipped ?? e.error)).join('\n') + '\n');
 }
-if (report.repositories.some((e) => e.error)) process.exitCode = 1; // a repository that failed to fetch or analyse is an error, not a gap in the numbers
+if (report.repositories.some((e) => e.error || e.skipped)) process.exitCode = 1; // a repository that failed to fetch or analyse is an error, not a gap in the numbers
 
 function pct(x) {
   return x === null ? 'n/a' : `${Math.round(x * 100)}%`;
 }
 function markdown(rep) {
-  const L = [`# Unknot accuracy, version ${rep.unknot}`, '', `Seed \`${rep.seed}\`, sample size ${rep.sample} per repository${rep.quick ? ', quick corpus' : ''}. Precision is the share of labelled sampled findings that are true; "factual" counts true plus true-but-not-worth-acting-on. Small samples are noisy: read the labelled column first.`, '', '## Repositories', '', '| Repository | Language | Files | Findings | Map | Diagnose | Sampled | Unlabelled |', '|---|---|---:|---:|---:|---:|---:|---:|'];
+  const L = [`# Unknot accuracy, version ${rep.unknot}`, '', ...(rep.tier ? [`Requested tier: ${rep.tier}.`, ''] : []), `Seed \`${rep.seed}\`, sample size ${rep.sample} per repository${rep.quick ? ', quick corpus' : ''}. Precision is the share of labelled sampled findings that are true; "factual" counts true plus true-but-not-worth-acting-on. Small samples are noisy: read the labelled column first.`, '', '## Repositories', '', '| Repository | Language | Files | Findings | Map | Diagnose | Sampled | Unlabelled |', '|---|---|---:|---:|---:|---:|---:|---:|'];
   for (const e of rep.repositories) {
-    if (e.error) L.push(`| ${e.name} | ${e.language} | | | | | | failed: ${e.error} |`);
+    if (e.skipped) L.push(`| ${e.name} | ${e.language} | | | | | | skipped: ${e.skipped} |`);
+    else if (e.error) L.push(`| ${e.name} | ${e.language} | | | | | | failed: ${e.error} |`);
     else L.push(`| ${e.name} | ${e.language} | ${e.files} | ${e.findings} | ${(e.map_ms / 1000).toFixed(0)}s | ${(e.diagnose_ms / 1000).toFixed(0)}s | ${e.sample} | ${e.precision.unlabelled} |`);
   }
   L.push('', '## Parse quality by language', '', '| Repository | Language | Files | Indexed by SCIP | Parse quality (files) |', '|---|---|---:|---:|---|');

@@ -165,3 +165,11 @@ test('finding changes compare the full inventories at the same commit, independe
   assert.ok(!rendered.includes('<script>'));
   assert.deepEqual(compareReports({ ...previous, repositories: [repo('shop', '111')] }, now).finding_changes, []);
 });
+
+test('a tier comparison names both tiers and cannot pass off a skipped measurement as a release result', () => {
+  const lexical = { ...previous, tier: 'lexical' };
+  const semantic = { ...current, tier: 'semantic' };
+  assert.match(renderComparison(compareReports(lexical, semantic)), /lexical → semantic/);
+  assert.match(gateReports(lexical, semantic).note, /Different requested tiers/);
+  assert.equal(gateReports(null, { ...semantic, repositories: [{ skipped: 'scip-dotnet is not installed on PATH' }] }).ok, false);
+});
