@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `unknot upgrade assess --target net8.0` inventories mapped C# projects and reports line-level evidence of classic .NET Framework API use. Text and versioned JSON include project style, declared frameworks and direct package references (#228).
+
 - Long-function findings can suggest exact lines to extract, with named inputs and one output. JavaScript and Python supply the first statement parsers. Findings explain when the available evidence rules out a suggestion (#272).
 
 - `diagnose` reports stored dependencies that violate declared `architecture.rules` for forbidden edges, layer direction and public component interfaces. `unknot architecture rules freeze` records existing exceptions. Slice verification rejects new violations and `apply finish` prunes resolved entries (#229).

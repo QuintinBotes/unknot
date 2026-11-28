@@ -146,6 +146,14 @@ When a refactor targets a file with unexecuted lines in a current coverage impor
 
 The latest report replaces the previous report. `explain <F-id>` shows the covered share of executable lines in the reported files in scope, how many files supplied data, the source and age. A report for another commit or past its 30-day expiry is marked stale. Reimporting identical data for the same source and revision preserves its age. Imported observations are advisory. Verification of changed lines is tracked in #231.
 
+### `unknot upgrade assess --target <tfm>`
+
+Run `unknot map` on the solution, then `unknot upgrade assess --target net8.0`. Use `--json` for the versioned report. The command reads the stored map offline. It accepts modern .NET targets such as `net8.0` and `net10.0-windows`. Each project lists its manifest, SDK or legacy style, declared framework values and package references. Each declaration carries its source line. A missing declaration has unknown value. Conditional declarations are listed as written.
+
+API entries give a migration hint, evidence tier, and the file and line of each reference. For example, a classic `HttpContext.Current` use and its `using System.Web;` import appear together. Importing that namespace alone warrants review because it also contains portable APIs. The versioned rules cover classic ASP.NET, Windows Workflow Foundation, COM+, .NET Remoting, WCF server hosting and application-domain creation. [Microsoft porting guide](https://learn.microsoft.com/en-us/dotnet/core/porting/net-framework-tech-unavailable), [ASP.NET migration guidance](https://learn.microsoft.com/en-us/aspnet/core/migration/fx-to-core/inc/systemweb-adapters)
+
+The first milestone reads declarations directly from mapped `.csproj` files and checks lexical C# references from mapped modules, including explicitly linked source files. Generated and vendored files, MSBuild import evaluation, cross-file aliases and package compatibility are outside this assessment. Project and package compatibility remain `unknown`. A scoped map yields a scoped inventory. Re-run `map` after editing the solution.
+
 ### `unknot diagnose [scope...]`
 
 Runs the detectors, ranks open findings, and reconciles them with earlier runs (a finding no longer seen is marked resolved).

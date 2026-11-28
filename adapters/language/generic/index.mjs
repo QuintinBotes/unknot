@@ -8,8 +8,9 @@
 
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
-import { analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
+import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
+import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo, normPath } from './frameworks.mjs';
 import { ormAccess, tableFacts } from '../orm-maps.mjs';
@@ -22,7 +23,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.24';
+const VERSION = '0.1.25';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -142,6 +143,10 @@ function extract(file, text, ctx) {
     parse_quality: 'lexical',
     analyses: [...analysesFor(lang)],
   };
+  if (lang === LANGUAGE_IDS.CSHARP) {
+    const uses = dotnetApiUses(lx);
+    if (uses) attrs.dotnet_api_uses = uses;
+  }
   if (an.impls.length) attrs.impls = an.impls;
   // Link-only inputs for type resolution and unused members; link() removes them so they are never persisted.
   if (MEMBER_SYNTAX[lang]) {

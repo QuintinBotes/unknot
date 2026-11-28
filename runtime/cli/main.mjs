@@ -11,6 +11,7 @@ export const COMMANDS = {
   diagnose: 'Find and rank simplification opportunities [scope] [--hotspots] [--format sarif]',
   explain: 'Evidence, uncertainty, alternatives and pattern fit for a finding <F-id>',
   decompose: 'Find decomposition boundaries and pick the least invasive treatment [scope]',
+  upgrade: 'Assess .NET project upgrade readiness from the stored map (assess --target <tfm>)',
   plan: 'Create or show a modernization campaign <objective>',
   next: 'Select the smallest unblocked slice [campaign]',
   apply: 'Patch one approved slice in a worktree <slice> (start|finish|replan|abandon)',
