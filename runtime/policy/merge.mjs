@@ -84,6 +84,10 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
     const o = Array.isArray(org.apply.allowed_kinds) ? org.apply.allowed_kinds : [];
     set('apply.allowed_kinds', intersect(c.apply?.allowed_kinds, o));
   }
+  if (org.quality?.min_touched_coverage != null) {
+    set('quality.min_touched_coverage', Math.max(c.quality.min_touched_coverage ?? 1, org.quality.min_touched_coverage));
+  }
+  if (unruledKeys === 'replace' && org.quality?.coverage_report) set('quality.coverage_report', org.quality.coverage_report);
   if (org.quality?.max_complexity_increase != null) {
     set('quality.max_complexity_increase', minNum(c.quality.max_complexity_increase, org.quality.max_complexity_increase));
   }

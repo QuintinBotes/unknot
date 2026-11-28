@@ -40,7 +40,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     workers: null,
   },
   repository: { publishes_api: true },
-  quality: { forbid_new_cycles: true, public_api_compatibility: 'required', max_complexity_increase: 0 },
+  quality: { forbid_new_cycles: true, public_api_compatibility: 'required', max_complexity_increase: 0, min_touched_coverage: 1, coverage_report: 'coverage/lcov.info' },
   security: {
     secrets_scan: 'required',
     sast: 'required_for_high_risk',

@@ -213,6 +213,15 @@
             "advisory"
           ]
         },
+        "min_touched_coverage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "coverage_report": {
+          "type": "string",
+          "minLength": 1
+        },
         "max_complexity_increase": {
           "type": "number"
         }

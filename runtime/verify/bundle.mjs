@@ -91,7 +91,8 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
     }
   }
   const evidence = ctx.store.all('SELECT record FROM evidence WHERE slice_id = ? ORDER BY at', slice.id).map((r) => JSON.parse(r.record));
-  put('verification.json', { slice: slice.id, diff_hash: slice.diff_hash, obligations: all.map((o) => ({ id: o.id, kind: o.kind, status: o.status, evidence: o.evidence_id, human: Boolean(o.requires_human), description: o.body.description })) });
+  const coverage = evidence.findLast((e) => e.diff_hash === slice.diff_hash && e.touched_coverage)?.touched_coverage;
+  put('verification.json', { touched_coverage: coverage ?? { measured: false, reason: 'No touched-line coverage measurement for this diff' }, slice: slice.id, diff_hash: slice.diff_hash, obligations: all.map((o) => ({ id: o.id, kind: o.kind, status: o.status, evidence: o.evidence_id, human: Boolean(o.requires_human), description: o.body.description })) });
   put('command-log.jsonl', `${evidence.map(canonicalJSON).join('\n')}\n`);
   const uncertainties = [...notes, ...sources.flatMap((s) => s?.uncertainties ?? []), ...sources.flatMap((s) => s?.evidence_gaps ?? [])];
   put('uncertainties.md', `# Residual uncertainty for ${slice.id}\n\n${uncertainties.map((u) => `- ${u}`).join('\n') || '- none recorded beyond the evidence above'}\n\nPassing tests do not prove semantic equivalence (spec §2.2); they prove the obligations listed in verification.json.\n`);

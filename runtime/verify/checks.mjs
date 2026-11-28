@@ -3,6 +3,7 @@
 // (per-file cache plus fresh extraction of changed files, then every adapter's link), so
 // a difference between them is a difference the change made.
 
+import { touchedCoverage } from './touched-coverage.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadAdapters } from '../../adapters/registry.mjs';
@@ -109,6 +110,7 @@ const sccKey = (c) => [...c].sort().join('|');
 
 /** Each check returns {verdict: 'pass'|'fail'|'inconclusive', detail, data}. */
 export const CHECKS = {
+  'touched-coverage': touchedCoverage,
   scope({ ctx, slice, config, changes }) {
     const bad = [];
     const guide = loadGuidance(ctx.root);

@@ -182,6 +182,25 @@ A breach is recorded in the ledger and blocks the operation and the run. There i
 | `forbid_new_cycles` | boolean, `true` | The `no-new-cycles` obligation. |
 | `public_api_compatibility` | `required` or `advisory`, `required` | The `api-compatibility` obligation: exported symbols and endpoints of touched modules must be unchanged or only added to. A removed public member that the graph marks declared-only (held only by an injected declaration and referenced by no other file) passes with a note: public but unused in this repository; consumers outside it are not visible. |
 | `max_complexity_increase` | number, `0` | Permitted rise in complexity of touched functions (`architecture-fitness`). |
+| `min_touched_coverage` | fraction from 0 to 1, `1` | Minimum share of changed baseline lines the tests must execute in each file. Higher values tighten policy. |
+| `coverage_report` | relative path, `coverage/lcov.info` | Fresh output from `commands.test_coverage` in each measurement worktree. |
+
+
+### Touched-line characterization coverage
+
+Set `commands.test_coverage` to a test command that writes a fresh LCOV, Cobertura or JaCoCo report. Set `quality.coverage_report` to the output path relative to the worktree (default `coverage/lcov.info`). For example, Node's built-in test runner can write LCOV directly.
+
+```yaml
+commands:
+  test_coverage: ["node", "--experimental-test-coverage", "--test", "--test-reporter=lcov", "--test-reporter-destination=hits.info"]
+quality:
+  coverage_report: hits.info
+  min_touched_coverage: 1
+```
+
+During verification the runtime runs that command inside an OS sandbox on two disposable worktrees, the baseline and the staged patch. Both commands must pass and produce readable reports. For each changed file, verification divides the number of executed changed baseline lines by the total baseline lines removed or replaced. The default requires every line. A file with no touched baseline line, no covered line, or a share below the configured minimum needs human attestation. The proof bundle records both executions and each file's covered share and missing lines in `verification.json`. With no coverage command it records that coverage was unmeasured.
+
+A person can set the minimum between 0 and 1 in accepted configuration. An unaccepted configuration change can only raise it. An imported report can inform planning and explanations. Only coverage measured by the verification run can pass this check.
 
 ### `security`
 
