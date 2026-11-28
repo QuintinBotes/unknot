@@ -654,6 +654,18 @@
         "type": "object"
       }
     },
+    "estimates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 10000 },
+        "hours_per_file": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "lines_per_hour": { "type": "number", "minimum": 1, "maximum": 1000000 },
+        "risk_step": { "type": "number", "minimum": 0, "maximum": 10 },
+        "low_factor": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "high_factor": { "type": "number", "exclusiveMinimum": 1, "maximum": 100 }
+      }
+    },
     "detectors": {
       "type": "object",
       "additionalProperties": {
