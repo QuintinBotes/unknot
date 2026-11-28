@@ -4,11 +4,14 @@
 import { UnknotError } from '../../core/errors.mjs';
 import { githubRepo } from '../../policy/forge.mjs';
 import { importCiEvidence, runInCi } from '../../verify/ci.mjs';
+import { compareParity, parityText } from '../../verify/parity.mjs';
+import { findProjectRoot, projectPaths } from '../../core/project.mjs';
+import { readManifest } from '../local-evidence.mjs';
 import { verifySlice } from '../../verify/verify.mjs';
 import { output, table, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot verify <slice> | --from-ci <pull request url or number> | --in-ci <evidence file> (CI only)';
+export const USAGE = 'usage: unknot verify <slice> | parity <manifest.json> [--json] | --from-ci <pull request url or number> | --in-ci <evidence file> (CI only)';
 
 /** The slice whose latest recorded pull request is `pr` (a URL, or a number in that pull request's repository). */
 function sliceOfPull(ctx, pr) {
@@ -20,6 +23,12 @@ function sliceOfPull(ctx, pr) {
 }
 
 export async function run({ positional, flags }) {
+  if (positional[0] === 'parity') {
+    if (positional.length !== 2 || flags.from_ci !== undefined || flags.in_ci !== undefined) throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
+    const root = findProjectRoot(flags.cwd);
+    const report = compareParity(readManifest({ root, paths: projectPaths(root) }, positional[1]));
+    return flags.json ? output(report, { json: true }) : output(parityText(report));
+  }
   if (typeof flags.in_ci === 'string') {
     // It runs the head commit's commands without the broker's sandbox: only in GitHub Actions, never in an agent session.
     if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) {

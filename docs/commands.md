@@ -195,6 +195,10 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | `--dry-run` | Compute and print; write no records and allocate no ids. |
 | `--json`, `--full` | JSON summary; `--full` adds per-recommendation details. |
 
+### `unknot decompose workflows <manifest.json> [--json]`
+
+Show the observed crossings between saved decomposition groups for each workflow sample. The report includes the source, observation window, graph generation, and the position of each crossing or gap. [Workflow manifest and example](runtime-evidence.md#workflow-samples)
+
 ### `unknot architecture [scope...]`
 
 Writes C4-style views, a style classification and (if the graph has one) a Structurizr DSL file to `.unknot/docs/architecture/` as Markdown. In `observe` mode it prints the pages and writes nothing. Flags: `--out <dir>` (inside the repository, not a credential path), `--max-nodes N` (default 60), `--container <id>`, `--json`. Fails with `UK_BASELINE_INVALID` if the graph is empty.
@@ -292,6 +296,10 @@ Exit 3 with `UK_APPROVAL_REQUIRED` lists missing roles and stale approvals.
 Executes the slice's proof obligations: built-in checks (scope, diff budget, parse, secrets, cycles, API, complexity) and configured commands through the broker. Obligations that need a person are listed as waiting. If all pass the slice becomes `REVIEW_READY` and a proof bundle is written under `.unknot/runs/<run-id>/`. Every run also writes its summary (the `--json` output) to `.unknot/runs/<run-id>/verify-summary.json`, outside the bundle's manifest. Exit 0 only for `REVIEW_READY`. `--json` supported.
 
 `unknot verify --from-ci <pull request url or number>` records the attested CI evidence of the slice whose pull request that is ([forge-approvals.md](forge-approvals.md#as-built-phase-3)). It needs `approvals.forge.ci_workflow`, a `REVIEW_READY` slice and the binding `unknot pr` posted. It downloads the evidence of the latest push run on the bound head, verifies its attestation with `gh attestation verify` and checks every certificate field itself; anything that does not hold refuses with `UK_INSUFFICIENT_EVIDENCE` (exit 3) and records nothing. A command obligation that passed in CI with the command this clone would run is recorded as passed, with actor `ci:<workflow>`; human obligations and built-in checks are never recorded from CI. Exit 1 when CI reports a failed obligation. `unknot verify --in-ci <file>` is the CI side the reusable workflow runs: it reads the plan from the head commit, runs it in the current directory and writes the evidence file. It opens no Unknot state and needs no key. Because it runs those commands without the broker's sandbox, it refuses to run outside GitHub Actions (`GITHUB_ACTIONS=true`) or in an agent session, and the shell rule refuses it from an agent.
+
+### `unknot verify parity <manifest.json> [--json]`
+
+Compare a harness's baseline and candidate observations against its expected case inventory. Exit 0 means the advisory report was produced, including when it contains mismatches or incomplete cases. The command works offline in a directory without initialized Unknot state. [Parity manifest and example](runtime-evidence.md#behavior-parity)
 
 ### `unknot pr <slice>` (human)
 

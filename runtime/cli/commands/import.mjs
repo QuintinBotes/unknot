@@ -9,10 +9,10 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { basename, isAbsolute, relative } from 'node:path';
+import { basename } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
 import { nowISO } from '../../core/clock.mjs';
-import { isSecretPath, resolveInside, toPosix } from '../../core/paths.mjs';
+import { inputPath } from '../local-evidence.mjs';
 import { head } from '../../apply/git.mjs';
 import { readCoverage } from '../../../adapters/quality/coverage.mjs';
 import { mapRepository } from '../../graph/builder.mjs';
@@ -42,16 +42,6 @@ const remap = (ctx, cfg, config, actor) => withRun(ctx, cfg, 'map', { actor, sco
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const LISTED = 20;
-
-/** The repository-relative path of a file the person named, or a refusal. */
-function inputPath(ctx, file) {
-  const { abs, rel } = resolveInside(ctx.root, file);
-  const state = toPosix(relative(ctx.root, ctx.paths.base));
-  const inState = rel === '.unknot' || rel.startsWith('.unknot/') || (!state.startsWith('..') && !isAbsolute(state) && state !== '' && (rel === state || rel.startsWith(`${state}/`)));
-  if (inState) throw new UnknotError('UK_POLICY_DENIED', `${rel} is inside Unknot's own state directory; import a file you exported elsewhere in the repository`);
-  if (isSecretPath(rel)) throw new UnknotError('UK_POLICY_DENIED', `${rel} is a credential path`);
-  return { abs, rel };
-}
 
 export async function run({ positional, flags }) {
   const [what, file, ...extra] = positional;
