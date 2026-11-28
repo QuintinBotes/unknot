@@ -26,7 +26,7 @@ import { classifyRisk, requiredApprovals } from './risk.mjs';
 export const LANE_KINDS = Object.freeze(['deletion', 'tests']);
 export const LANE_DEFAULTS = Object.freeze({ kinds: ['deletion', 'tests'], max_changed_files: 5, max_diff_lines: 60, expiry: '72h' });
 
-const classify = (slice, config, ctx) => classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven: ctx ? provenDeletion(ctx, slice, { config }) : null });
+const classify = (slice, config, ctx) => classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: ctx ? provenDeletion(ctx, slice, { config }) : null });
 const neededFor = (slice, config, ctx) => requiredApprovals(classify(slice, config, ctx), config);
 
 /** Why a slice cannot be in a lane (empty when it can). */
@@ -58,7 +58,7 @@ export function protectedScope(ctx, include, config) {
  */
 export function sliceStanding(slice, config, ctx = null) {
   const proof = ctx ? provenDeletion(ctx, slice, { config }) : null;
-  const c = classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven: proof });
+  const c = classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: proof });
   const needed = requiredApprovals(c, config);
   const problems = laneProblems({ ...slice, state: slice.state === 'PLANNED' ? 'AWAITING_APPROVAL' : slice.state }, config, ctx);
   const planOnly = planOnlyReason(ctx, slice.body, config);

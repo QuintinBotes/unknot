@@ -48,7 +48,7 @@ export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null
 
 export function neededApprovals(slice, config, ctx = null) {
   const proven = ctx ? provenDeletion(ctx, slice, { config }) : null;
-  return requiredApprovals(classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven }), config);
+  return requiredApprovals(classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven }), config);
 }
 
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
@@ -102,7 +102,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   assertEvidence(ctx, slice, config);
   // A slice planned as a proven deletion whose findings have since gone stale is judged as it
   // stands now: reclassified (risk only goes up here), which also voids approvals given to the old plan.
-  const now = classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven: provenDeletion(ctx, slice, { config }) });
+  const now = classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: provenDeletion(ctx, slice, { config }) });
   if (riskRank(now.risk) > riskRank(slice.risk)) {
     reclassifySlice(ctx, { config, slice, reason: 'the slice no longer qualifies for its planned risk' });
     slice = loadSlice(ctx, sliceId);

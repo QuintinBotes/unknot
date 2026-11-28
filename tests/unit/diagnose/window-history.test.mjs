@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { appendFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
+import { createCampaign } from '../../../runtime/plan/campaign.mjs';
+import { neededApprovals } from '../../../runtime/apply/apply.mjs';
 import { hashAuthor } from '../../../runtime/graph/history.mjs';
 
 after(() => K.cleanup());
@@ -50,4 +53,46 @@ test('a frequently changed module ranks first and only aggregate contributor cou
   const quiet = (await diagnose(p.ctx, { config: cfg })).findings.filter((f) => f.kind === 'code.long-function');
   assert.equal(quiet[0].impact, quiet[1].impact);
   assert.ok(quiet.every((f) => f.measurements['module.churn'] === null));
+});
+
+test('a quiet module needs review only when none of its recorded contributors committed anywhere in the window', async () => {
+  const p = K.makeProject();
+  const config = K.cfg({ decomposition: { min_shared_commits: 2, history_min_commits: 0 } });
+  const map = () => mapRepository(p.ctx, { config, configDigest: K.canonical.digest(config) });
+  const old = new Date(Date.now() - 450 * 86_400_000).toISOString();
+  function historical(file, email) {
+    writeFileSync(join(p.dir, file), file.endsWith('.py') ? 'quiet = 1\n' : 'export const quiet = 1;\n');
+    K.git(p.dir, 'add', '--', file);
+    execFileSync('git', ['-c', 'user.name=Private Author', '-c', `user.email=${email}`, 'commit', '-qm', 'historical change'], {
+      cwd: p.dir, env: { ...process.env, GIT_AUTHOR_DATE: old, GIT_COMMITTER_DATE: old },
+    });
+  }
+  historical('src/quiet.ts', 'away@example.test');
+  historical('src/covered.py', 'here@example.test');
+  for (const [file, email] of [['README.md', 'here@example.test'], ['src/a.js', 'recent@example.test'], ['src/b.js', 'recent@example.test']]) {
+    appendFileSync(join(p.dir, file), '\n');
+    K.git(p.dir, '-c', `user.email=${email}`, 'commit', '-qm', 'recent change', '--', file);
+  }
+  await map();
+  const res = await diagnose(p.ctx, { config });
+  assert.deepEqual(res.errors, []);
+  const findings = res.findings.filter((f) => f.kind === 'module.knowledge-concentration');
+  assert.deepEqual(findings.map((f) => f.scope), [['src/quiet.ts']]);
+  assert.match(findings[0].title, /no recorded contributor.*last 365 days/i);
+  assert.deepEqual(findings[0].measurements, { 'contributors.active': 0, 'contributors.previous': 1, 'history.window_days': 365 });
+  const output = JSON.stringify([res, p.ctx.store.all('SELECT attrs FROM nodes'), p.ctx.store.all('SELECT attrs FROM facts')]);
+  for (const identity of ['away@example.test', 'here@example.test', 'recent@example.test']) {
+    assert.ok(!output.includes(identity) && !output.includes(hashAuthor(identity)));
+  }
+  assert.ok(!output.includes('Private Author'));
+  const draft = { kind: 'code', objective: 'Simplify quiet module', scope: { include: ['src/**/*.ts'] } };
+  const { slices: [slice] } = createCampaign(p.ctx, { config, actor: 'model:main', objective: draft.objective, proposal: { slices: [draft] } });
+  assert.equal(slice.risk, 'medium');
+  assert.deepEqual(slice.approvals, ['affected-owner', 'code-owner']);
+  assert.deepEqual(neededApprovals({ body: slice }, config, p.ctx).roles, slice.approvals);
+  config.detectors['module.knowledge-concentration'] = { enabled: false };
+  await map();
+  assert.ok(!p.ctx.store.get("SELECT id FROM nodes WHERE json_extract(attrs, '$.inactive_contributors') IS NOT NULL"));
+  assert.ok(!(await diagnose(p.ctx, { config })).findings.some((f) => f.kind === 'module.knowledge-concentration'));
+  assert.deepEqual(neededApprovals({ body: slice }, config, p.ctx).roles, slice.approvals);
 });

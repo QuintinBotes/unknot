@@ -45,7 +45,7 @@ export function resolveRename(raw) {
 /**
  * Parse the output of `git ${GIT_LOG_ARGS}`. Binary files report `-` counts and are kept
  * with 0/0 lines (they still count as a touched file). Malformed lines are skipped.
- * @returns {{ sha:string, time:number, author:string, files:{path:string, added:number, deleted:number}[] }[]}
+ * @returns {{ sha:string, time:number, author?:string, files:{path:string, added:number, deleted:number}[] }[]}
  */
 export function parseGitLog(text) {
   const commits = [];
@@ -60,7 +60,7 @@ export function parseGitLog(text) {
       if (!m) continue;
       files.push({ path: resolveRename(m[3]), added: m[1] === '-' ? 0 : Number(m[1]), deleted: m[2] === '-' ? 0 : Number(m[2]) });
     }
-    commits.push({ sha: sha.trim(), time: Number(ct), author: hashAuthor(email), files });
+    commits.push({ sha: sha.trim(), time: Number(ct), ...(email && { author: hashAuthor(email) }), files });
   }
   return commits;
 }
@@ -156,6 +156,52 @@ export function contributorCounts(commits) {
     result.set(path, { contributors: shares.size, effective_contributors: 1 / squares });
   }
   return result;
+}
+
+export const concentrationDefaults = Object.freeze({ min_commits: 10, max_effective: 1.25 });
+
+export function contributorAnalysisEnabled(config) {
+  return config?.detectors?.module?.enabled !== false && config?.detectors?.['module.knowledge-concentration']?.enabled !== false;
+}
+
+export function hasKnowledgeRisk(attrs, options = {}) {
+  const min = Number.isFinite(options.min_commits) ? options.min_commits : concentrationDefaults.min_commits;
+  const max = Number.isFinite(options.max_effective) ? options.max_effective : concentrationDefaults.max_effective;
+  return attrs.inactive_contributors > 0 || (attrs.window_commits >= min
+    && Number.isFinite(attrs.effective_contributors) && attrs.effective_contributors <= max);
+}
+
+/** Compare historical path authors with recent authors anywhere in HEAD's ancestry.
+ * Git prefixes each author header with NUL and its first path with one formatting newline.
+ * Paths themselves are NUL-terminated, including ones that contain newlines.
+ */
+export function inactiveContributorCounts(recentEmails, pathLog, quietPaths) {
+  const active = new Set(recentEmails.split('\n').filter(Boolean).map(hashAuthor));
+  const covered = new Set();
+  const historical = new Map();
+  let author, header = false, firstPath = false;
+  for (let offset = 0, end; (end = pathLog.indexOf('\0', offset)) !== -1; offset = end + 1) {
+    const field = pathLog.slice(offset, end);
+    if (!field) { header = true; continue; }
+    if (header) {
+      const email = field.slice('author:'.length);
+      author = email ? hashAuthor(email) : null;
+      header = false;
+      firstPath = true;
+      continue;
+    }
+    const path = firstPath ? field.replace(/^\n/, '') : field;
+    firstPath = false;
+    if (!quietPaths.has(path) || covered.has(path)) continue;
+    if (!author || active.has(author)) {
+      covered.add(path);
+      historical.delete(path);
+    } else {
+      if (!historical.has(path)) historical.set(path, new Set());
+      historical.get(path).add(author);
+    }
+  }
+  return new Map([...historical].map(([path, authors]) => [path, authors.size]));
 }
 
 /** Parse the lightweight commit/author listing for cached diffs without storing an identity. */

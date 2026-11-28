@@ -294,6 +294,9 @@
         "destructive_infra": {
           "type": "boolean"
         },
+        "knowledge_concentration": {
+          "type": "boolean"
+        },
         "dependency_change": {
           "type": "boolean"
         }

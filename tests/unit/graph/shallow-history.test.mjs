@@ -51,6 +51,7 @@ test('scenarios 1 and 2: a shallow clone is named with the fix, and every record
   writeFileSync(join(p.dir, '.git/shallow'), `${git(p.dir, 'rev-parse', 'HEAD')}\n`);
   assert.equal(git(p.dir, 'rev-parse', '--is-shallow-repository'), 'true');
   const m = cli(p.dir, 'map');
+  assert.match(JSON.parse(cli(p.dir, 'diagnose', '--json').out).analysis.contributor_gap, /shallow/);
   assert.equal(m.code, 0, m.err);
   assert.match(m.out, /co-change unmeasured/);
   assert.equal(churnOf(p, file('orders', 0)), undefined, 'the boundary commit, which lists every file as added, is no churn');
@@ -77,6 +78,7 @@ test('scenarios 1 and 2: a shallow clone is named with the fix, and every record
 test('scenario 3: a full clone with fewer commits than co-change needs is too short, and unmeasured', () => {
   const p = project(1);
   const m = cli(p.dir, 'map');
+  assert.match(JSON.parse(cli(p.dir, 'diagnose', '--json').out).analysis.contributor_gap, /too short/);
   assert.match(m.err, /history is too short: 2 commits touch mapped source files, fewer than the 3 .*min_shared_commits/);
   for (const r of decompose(p.dir).details) assert.deepEqual(r.unmeasured, ['evolutionary']);
 });
@@ -95,6 +97,7 @@ test('a clone fetched with --shallow-since before the window start measures the 
   writeFileSync(join(p.dir, '.git/shallow'), `${git(p.dir, 'rev-list', '--max-parents=1', '--min-parents=1', '--reverse', 'HEAD').split('\n')[0]}\n`);
   assert.equal(git(p.dir, 'rev-parse', '--is-shallow-repository'), 'true');
   const m = cli(p.dir, 'map');
+  assert.match(JSON.parse(cli(p.dir, 'diagnose', '--json').out).analysis.contributor_gap, /shallow/);
   assert.doesNotMatch(m.err, /history/i);
   assert.ok(decompose(p.dir).details.every((r) => r.unmeasured === undefined));
 });

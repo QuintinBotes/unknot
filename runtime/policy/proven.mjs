@@ -145,7 +145,7 @@ export function provenDeletion(ctx, slice, { config } = {}) {
   // (e) no high or critical factor, and nothing medium that a removal does not account for
   if (!problems.length) {
     if (cfg) {
-      const after = classifyRisk(body, { config: cfg, surfaces: body.surfaces ?? {}, proven: { qualifies: true, reasons: [] } });
+      const after = classifyRisk(body, { ctx, config: cfg, surfaces: body.surfaces ?? {}, proven: { qualifies: true, reasons: [] } });
       if (riskRank(after.risk) > riskRank('low')) problems.push(`${after.risk} risk factors remain: ${after.reasons.filter((r) => !r.startsWith('proven deletion')).join('; ')}`);
     }
   }
@@ -196,7 +196,7 @@ export function reclassifySlice(ctx, { config, slice, reason }) {
   const row = ctx.store.get('SELECT * FROM slices WHERE id = ?', slice.id);
   if (!row) throw new UnknotError('UK_NOT_FOUND', `no slice ${slice.id}`);
   const body = JSON.parse(row.body);
-  const c = classifyRisk(body, { config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, { ...row, body }, { config }) });
+  const c = classifyRisk(body, { ctx, config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, { ...row, body }, { config }) });
   const next = { ...body, risk: c.risk, approvals: requiredApprovals(c, config).roles };
   invalidateApprovals(ctx, slice, reason);
   ctx.store.update('slices', row.id, row.version, { risk: next.risk, body: next, slice_digest: sliceDigest(next), updated_at: nowISO() });

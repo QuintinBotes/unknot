@@ -3,6 +3,7 @@
 // violations. They read IMPORTS / CO_CHANGES / CONTAINS edges only. Thresholds come from
 // config.detectors['module.<name>'] and every one in effect is echoed in the draft.
 
+import { concentrationDefaults, hasKnowledgeRisk } from '../../graph/history.mjs';
 import { packageName } from '../../core/paths.mjs';
 import { pathInScope, scopePredicate } from '../../core/scope.mjs';
 import { condense, cycleBreakdown, instability, shortestCycle, stronglyConnected } from '../../graph/algorithms.mjs';
@@ -792,18 +793,24 @@ const knowledgeConcentration = define({
   name: 'knowledge-concentration',
   kinds: ['module.knowledge-concentration'],
   needsHistory: true,
-  defaults: { min_commits: 10, max_effective: 1.25 },
+  defaults: concentrationDefaults,
   run(graph, options) {
     return sourceModules(graph).flatMap((m) => {
       const { window_commits: commits, effective_contributors: effective, contributors } = m.attrs;
-      if (!(commits >= options.min_commits && effective <= options.max_effective)) return [];
+      if (!hasKnowledgeRisk(m.attrs, options)) return [];
+      const inactive = m.attrs.inactive_contributors;
+      const days = m.attrs.contributor_window_days;
       return [draft({
         kind: 'module.knowledge-concentration', key: m.id, scope: [m.path],
-        title: `Changes to ${m.path} are concentrated among ${effective.toFixed(2)} effective contributors`,
-        measurements: { 'contributors.effective': effective, 'contributors.count': contributors, 'module.churn': commits },
-        thresholds: { ...options, note: 'Heuristic over non-bulk commits in the configured history window.' },
-        evidence: [{ ref: m.id, label: 'observed', source_ref: m.path, summary: `${commits} commits, ${contributors} contributors; effective count is the inverse sum of squared commit shares.` }],
-        why_accidental: 'Concentrated change history may leave a team dependent on a single reviewer.',
+        title: inactive ? `No recorded contributor to ${m.path} committed in the repository in the last ${days} days`
+          : `Changes to ${m.path} are concentrated among ${effective.toFixed(2)} effective contributors`,
+        measurements: inactive ? { 'contributors.active': 0, 'contributors.previous': inactive, 'history.window_days': days }
+          : { 'contributors.effective': effective, 'contributors.count': contributors, 'module.churn': commits },
+        thresholds: inactive ? { window_days: days, active_contributors: 0 } : { ...options, note: 'Heuristic over non-bulk commits in the configured history window.' },
+        evidence: [{ ref: m.id, label: 'observed', source_ref: m.path, summary: inactive ? `None of the ${inactive} recorded contributors committed anywhere in the repository during the window.`
+          : `${commits} commits, ${contributors} contributors; effective count is the inverse sum of squared commit shares.` }],
+        why_accidental: inactive ? 'Current maintainers may need more context to review changes to this module.'
+          : 'Concentrated change history may leave a team dependent on a single reviewer.',
         essential_considerations: ['Commit authorship omits pairing, reviews and knowledge gained outside version control.'],
         smallest_simplification: 'Have another maintainer review a representative change and record the module’s assumptions.',
         invariants: ['The module’s behavior is preserved.'], risks: ['Commit shares can understate shared knowledge.'],
