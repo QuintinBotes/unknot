@@ -13,6 +13,7 @@
 // statements that are cheap and idempotent).
 
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
+import { migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
@@ -63,6 +64,7 @@ export const MIGRATIONS = [
   { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)') },
   { id: 7, name: 'shared-fact-observations', breaks: true, up: migrateFactObservations },
   { id: 8, name: 'compact-edge-endpoints', breaks: true, up: scheduleEdgePacking },
+  { id: 9, name: 'grouped-extraction-results', breaks: true, up: migrateExtractionPages },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

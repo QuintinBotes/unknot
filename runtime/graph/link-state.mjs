@@ -3,7 +3,7 @@
 // after a partial map. A missing artifact means that linker must recompute its result.
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
-import { readExtraction } from '../state/extraction-cache.mjs';
+import { readExtraction, storedExtractions } from '../state/extraction-cache.mjs';
 import { linkFileCache } from './link-file-cache.mjs';
 
 const INPUTS_LABEL = 'link.inputs.v3';
@@ -38,7 +38,6 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
     // Adapter code owns its copy of the set.
     return new Set(diffs.get(ref));
   }
-  const getRows = store.db.prepare("SELECT facts FROM file_index WHERE path = ? AND adapter NOT LIKE '%:%'");
   return function forAdapter(id) {
     const metaKey = `link:${id}`;
     const label = `link.${id}`;
@@ -68,8 +67,9 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       get previous() { load(); return previous; },
       previousFacts(path) {
         load();
-        const rows = staleRows.get(path) ?? (perFile.has(path) ? [] : getRows.all(path).map((r) => r.facts));
-        return rows.flatMap(readExtraction);
+        const rows = staleRows.get(path);
+        if (rows) return rows.flatMap(readExtraction);
+        return perFile.has(path) ? [] : [...storedExtractions(store, path)].flatMap(([, facts]) => facts);
       },
       save(data) { next = data; },
       commit() {

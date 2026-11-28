@@ -47,7 +47,13 @@ export async function baselineFindings(ctx, { ref, commit, config, configDigest,
     // extraction cache, so every file the base shares with the tree is not read again.
     store = openStore(join(dir, 'base.db'));
     store.db.prepare('ATTACH DATABASE ? AS project').run(ctx.paths.db);
-    store.db.exec('INSERT OR IGNORE INTO file_index SELECT * FROM project.file_index; DETACH DATABASE project;');
+    store.tx(() => {
+      const hasPages = store.get("SELECT 1 FROM project.sqlite_master WHERE name='extraction_pages'");
+      const columns = 'path,adapter,adapter_version,config_digest,blob,facts' + (hasPages ? ',extraction_page' : '');
+      if (hasPages) store.db.exec('INSERT INTO extraction_pages(id,payload) SELECT id,payload FROM project.extraction_pages');
+      store.db.exec(`INSERT OR IGNORE INTO file_index(${columns}) SELECT ${columns} FROM project.file_index`);
+    }, { deferred: true });
+    store.db.exec('DETACH DATABASE project');
     // Imported runtime, database and delivery evidence lives in the store, not the commit: the base sees it too.
     // shortcut: an uncommitted SCIP index describes the tree only, so the base is read lexically; compare without one until the base can be indexed.
     for (const key of IMPORT_KEYS) if (ctx.store.meta(key)) store.meta(key, ctx.store.meta(key));

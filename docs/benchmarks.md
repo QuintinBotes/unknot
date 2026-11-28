@@ -638,6 +638,21 @@ Each linker retains the snapshot from its own last successful publication. On a
 changed map, linkers starting from the same snapshot share the file comparison.
 The first changed map after upgrading rebuilds the older linker caches.
 
+### Grouping per-file extraction results (#145)
+
+On the 50k fixture, 106,725 positive cache entries held 428,722 extracted facts. Their
+individual payloads occupied 65,772,718 bytes. Schema 9 packs nearby results from the
+same adapter into pages of at most 64 files and 256 KiB of input JSON. Each file keeps
+its own version, configuration and blob checks. The fixture used 1,706 pages with
+20,470,799 compressed bytes, plus the per-file references and remaining individual rows.
+
+During four alternating ten-file edits to copies of a warm 50k store, the first schema
+9 map converted older entries during cache replay. Extraction took 3.49 s on that map
+and 2.62 s with schema 8. The next three schema 9 extraction phases took 1.91, 1.70
+and 1.73 s. On schema 8 they took 2.26, 2.46 and 2.26 s. All eight maps reused
+299,946 entries and extracted 60. A separate cold map of the final commit agreed on
+the facts, nodes, edges and derived rows.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

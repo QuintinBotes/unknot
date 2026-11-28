@@ -22,7 +22,7 @@ function restoreInlineFacts(db) {
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '8', 'integer edge endpoints require schema 8');
+  assert.equal(s.meta('schema_version'), '9', 'grouped extraction results require schema 9');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -98,7 +98,7 @@ test('additive migrations keep schema_version where older releases accept it; a 
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '8', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '9', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -138,7 +138,7 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '8');
+  assert.equal(s.meta('schema_version'), '9');
   assert.ok(JSON.parse(s.meta('migrations')).includes('compact-edges'));
   const want = rows.map(([type, src, dst]) => ({ id: `${type}|${src}|${dst}`, type, src, dst, attrs: '{"count":1}', label: 'observed', fact_ids: '["f-1"]' })).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(s.all('SELECT id, type, src, dst, attrs, label, fact_ids FROM edges ORDER BY id').map((r) => ({ ...r })), want);
@@ -278,7 +278,7 @@ test('legacy fact provenance survives opening, an interrupted conversion, and re
   assert.equal(again.get('SELECT count(*) AS n FROM fact_observations').n, 3);
   assert.equal(again.get('SELECT count(*) AS n FROM fact_rows WHERE observation_id IS NULL').n, 0);
   assert.equal(again.meta('facts:inline-through'), null);
-  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 8 is newer/);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 9 is newer/);
   again.close();
   rmSync(dir, { recursive: true });
 });
@@ -324,10 +324,28 @@ test('schema 8 keeps every edge through a failed rebuild and retry, and maintain
   assert.deepEqual(names(), ['a|b', '名']);
   again.run('DELETE FROM edges');
   assert.deepEqual(names(), []);
-  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: earlier }), /schema 8 is newer/);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: earlier }), /schema 9 is newer/);
   again.close();
   const reopened = new Store(file);
   assert.equal(reopened.get('SELECT count(*) AS n FROM edges').n, 0);
   reopened.close();
   rmSync(dir, { recursive: true });
+});
+
+test('schema 9 opens a schema 8 extraction cache without rewriting legacy results', () => {
+  const file = join(tmp(), 's.db');
+  const s = new Store(file);
+  const older = MIGRATIONS.filter((m) => m.id < 9);
+  s.db.exec(`DROP TRIGGER extraction_page_deleted; DROP TRIGGER extraction_page_changed;
+    DROP INDEX extraction_members; ALTER TABLE file_index DROP COLUMN extraction_page;
+    DROP TABLE extraction_pages; UPDATE meta SET value='8' WHERE key IN ('schema_version','schema_applied')`);
+  s.meta('migrations', JSON.stringify(older.map((m) => m.name)));
+  s.run("INSERT INTO file_index VALUES('p','test','1','config','blob','[1]')");
+  assert.throws(() => runMigrations(s.db, { ddl: '', olderHooks: [{ version: 'prior', schema: 8 }] }), /reload plugins/);
+  s.close();
+  const upgraded = new Store(file);
+  assert.equal(upgraded.meta('schema_version'), '9');
+  assert.deepEqual({ ...upgraded.get("SELECT facts,extraction_page FROM file_index WHERE adapter='test'") }, { facts: '[1]', extraction_page: null });
+  assert.throws(() => runMigrations(upgraded.db, { ddl: '', migrations: older }), /schema 9 is newer/);
+  upgraded.close();
 });
