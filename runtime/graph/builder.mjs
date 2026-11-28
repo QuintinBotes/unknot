@@ -37,7 +37,7 @@ import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
-import { linkFileCache } from './link-file-cache.mjs';
+import { linkStates } from './link-state.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -53,7 +53,7 @@ const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 2; // Per-file linker results are stored in compressed pages.
+const LINK_STATE_VERSION = 3; // Linker results reference a shared input signature snapshot.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function optionsDigest(adapter, config) {
@@ -116,89 +116,6 @@ function censusCache(ctx) {
       ctx.store.tx(() => {
         for (const { path, blob, context: _, ...rest } of entries) put.run(path, rulesKey, blob, JSON.stringify(rest));
       });
-    },
-  };
-}
-
-/**
- * What a linker needs to re-link only what changed (#88, FR-001). `changed` is the set of paths whose
- * facts are not those the linker's saved state was computed from (extracted again by this map, or
- * added, deleted or reclassified since), or null when there is no usable state (first map, another
- * adapter set, options or configuration): then the linker links in full. `previous` is the data the
- * linker saved last time, `previousFacts(path)` the facts a changed path held before (from its old
- * cache rows), and `save(data)` keeps new data, written only when the link succeeds (`commit`).
- * The state lives in one CAS blob per adapter (meta `link:<id>`), replaced and the old one dropped.
- * A linker that keeps something per file uses `files()` (path → what it kept, for the same state)
- * and `saveFiles(map)` (the files it linked again): rows of file_index under `<id>:link`, grouped into
- * compressed pages. Removed paths are dropped on the next publication.
- */
-async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, staleRows }) {
-  const { casDrop, casGet, casPut } = await import('../state/cas.mjs');
-  const metaKey = `link:${id}`;
-  const label = `link.${id}`;
-  const sigOf = (path) => {
-    const f = filesByPath.get(path);
-    return f ? `${f.blob}|${f.kind}|${f.is_test ? 1 : 0}|${f.context ? 1 : 0}` : '';
-  };
-  let stamp = null;
-  let stored = null;
-  let prev = null;
-  let sigs = null;
-  let changed = null;
-  // Worked out when a linker first asks: most linkers keep no state, and need not pay for it (#145).
-  const load = () => {
-    if (sigs) return;
-    try {
-      stamp = ctx.store.meta(metaKey);
-      stored = JSON.parse(stamp ?? 'null');
-      if (stored?.key === key) prev = JSON.parse(casGet(ctx, stored.ref).toString('utf8'));
-    } catch {
-      prev = null; // unreadable: link in full
-    }
-    sigs = {};
-    for (const path of perFile.keys()) sigs[path] = sigOf(path);
-    if (prev) {
-      changed = new Set(extractedPaths);
-      for (const [path, sig] of Object.entries(sigs)) if (prev.sigs[path] !== sig) changed.add(path);
-      for (const path of Object.keys(prev.sigs)) if (!(path in sigs)) changed.add(path);
-    }
-  };
-  const getRows = ctx.store.db.prepare("SELECT facts FROM file_index WHERE path = ? AND adapter NOT LIKE '%:%'");
-  const fileCache = linkFileCache(ctx.store, id, key);
-  let next;
-  let nextFiles = null;
-  return {
-    files() {
-      load();
-      if (!prev) return new Map();
-      return fileCache.read(metaKey, stamp);
-    },
-    saveFiles(entries) { nextFiles = entries; },
-    get changed() {
-      load();
-      return changed;
-    },
-    get previous() {
-      load();
-      return prev?.data ?? null;
-    },
-    previousFacts(path) {
-      load();
-      const rows = staleRows.get(path) ?? (path in sigs ? [] : getRows.all(path).map((r) => r.facts));
-      return rows.flatMap(readExtraction);
-    },
-    save(data) { next = data; },
-    async commit() {
-      if (next === undefined) return;
-      load();
-      const ref = ctx.store.tx(() => {
-        if (ctx.store.meta(metaKey) !== stamp) return null; // a different map published while this one linked
-        if (nextFiles) fileCache.write(nextFiles, sigs);
-        const ref = casPut(ctx, JSON.stringify({ sigs, data: next }), { mediaType: 'application/json', label });
-        ctx.store.meta(metaKey, JSON.stringify({ key, ref }));
-        return ref;
-      });
-      if (ref && stored?.ref && stored.ref !== ref) casDrop(ctx, stored.ref, label);
     },
   };
 }
@@ -502,13 +419,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   const linkKey = digest({ v: LINK_STATE_VERSION, configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
+  const forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
   for (const adapter of loaded) {
     if (!adapter.link) continue;
-    const incremental = await linkState(ctx, adapter.id, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
+    const incremental = forAdapter(adapter.id);
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: perFile, options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
       pushAll(global, (linked ?? []).map(assertFact));
-      await incremental.commit();
+      incremental.commit();
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }

@@ -626,6 +626,18 @@ times of 2.14 s before and 2.06 s after conversion. Peak process memory rose fro
 Both reads produced identical ordered edge digests in each layout. Forward and reverse endpoint
 queries retain indexed plans, with extra lookups to resolve the names.
 
+### Sharing incremental linker inputs (#145)
+
+On the generated 50k fixture, the generic and quality linkers each saved the same
+4,136,030 bytes of input signatures for 50,002 paths. Their linker-specific JSON
+occupied 2 bytes and 51,708 bytes respectively. A shared Brotli snapshot at quality 1
+held the signatures in 1,322,466 bytes. On this machine encoding took 9–12 ms and
+decoding, parsing and counting the entries took 14–15 ms across three runs.
+
+Each linker retains the snapshot from its own last successful publication. On a
+changed map, linkers starting from the same snapshot share the file comparison.
+The first changed map after upgrading rebuilds the older linker caches.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
