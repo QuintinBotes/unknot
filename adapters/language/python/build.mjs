@@ -2,6 +2,7 @@
 // facts. Everything here is a pure function of the raw record, so both parsers share one
 // fact shape and differ only in provenance (ast/high versus inference/low).
 
+import { extractionRegion } from '../../../runtime/graph/extraction-region.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { dataLinePrefix, dataLinesIn } from '../../../runtime/graph/data-lines.mjs';
 import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
@@ -136,6 +137,7 @@ export function buildFacts(path, raw, text, quality) {
       : {
         ...common, kind: r.kind, params: r.params.length, ...(Number.isInteger(r.params_required) && { params_required: r.params_required }), param_names: r.params, ...(Number.isInteger(r.name_occurrences) && { name_occurrences: r.name_occurrences }), cyclomatic: r.cyclomatic,
         cognitive: r.cognitive, max_nesting: r.max_nesting, async: r.async, returns: r.returns, calls: r.calls,
+        ...(quality === 'ast' && r.statement_flow && { extraction_region: extractionRegion(r.statement_flow) }),
         class: sym.type === 'method' ? r.parent : null,
         // Lexical reader does not track control flow, so it reports none.
         unreachable: r.unreachable ?? [],

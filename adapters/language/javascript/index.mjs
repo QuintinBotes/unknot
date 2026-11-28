@@ -10,9 +10,10 @@ import { LANGUAGE_IDS, adapterGlobs } from '../../../runtime/graph/languages.mjs
 
 export default {
   id: LANGUAGE_IDS.JAVASCRIPT,
-  version: '0.1.16',
+  version: '0.1.17',
   kind: 'language',
   capabilities: {
+    statement_flow: true,
     get files() {
       return [...adapterGlobs(LANGUAGE_IDS.JAVASCRIPT), '**/package.json', '**/tsconfig*.json', '**/jsconfig.json'];
     },

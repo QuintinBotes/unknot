@@ -4,6 +4,7 @@
 // through config.detectors['local.<name>']; every threshold in effect is echoed back in the
 // draft so a reviewer can see what the claim rests on, and heuristic ones say so.
 
+import { extractionRegion } from '../../graph/extraction-region.mjs';
 import { derivedFor } from '../../graph/derived.mjs';
 import { LANGUAGE_IDS, language, languageForPath, lexicalLanguageIds, scriptLanguageIds } from '../../graph/languages.mjs';
 import { inLibraryDir } from '../conventions.mjs';
@@ -152,11 +153,15 @@ const longFunction = define({
       const dataNote = notableData(dataLines, total) ? ` (${dataLines} of them data; threshold ${limit})` : ` (threshold ${limit})`;
       // An anonymous default export is named after its file, so the title says where it is.
       const label = nameOf(n) === 'default' ? `The default export of ${n.path}` : nameOf(n);
+      const region = n.attrs.extraction_region ?? extractionRegion(n.attrs.statement_flow);
+      const advice = region.reason
+        ? 'Review the statement boundaries before choosing an extraction. ' + region.reason
+        : `Extract lines ${region.start}–${region.end} of ${n.path} into one helper. Pass ${region.inputs.join(', ')} and return ${region.outputs[0]}. The consecutive local assignments compute this single value used later in the function.`;
       const d = base(graph, n, {
         kind: 'code.long-function',
         title: `${component && nameOf(n) !== 'default' ? 'Component ' : ''}${label} is ${total} lines long${dataNote}`,
         summary: `${total} lines${dataLines ? ` (${dataLines} data)` : ''}, cyclomatic ${n.attrs.cyclomatic ?? '?'}, max nesting ${n.attrs.max_nesting ?? '?'}`,
-        measurements: { 'function.lines': total, ...(dataLines > 0 && { 'function.data_lines': dataLines }), ...(n.attrs.cyclomatic != null && { 'function.cyclomatic': n.attrs.cyclomatic }) },
+        measurements: { 'function.extraction': region, 'function.lines': total, ...(dataLines > 0 && { 'function.data_lines': dataLines }), ...(n.attrs.cyclomatic != null && { 'function.cyclomatic': n.attrs.cyclomatic }) },
         thresholds: { lines: limit, 'lines.note': 'heuristic: a readability guideline, not a defect limit' },
         benefit: 1 + lines / 80,
         cost: lines > 300 ? 4 : lines > 150 ? 3 : 2,
@@ -165,7 +170,7 @@ const longFunction = define({
         ...d,
         why_accidental: `A ${symbolKind(n)} of ${total} lines${dataLines ? ` (${lines} excluding data)` : ''} mixes several steps that each need to be understood, tested and changed together.`,
         essential_considerations: ['A long linear sequence (a parser table, a declarative mapping) can be clearer unbroken than split into arbitrary pieces.'],
-        smallest_simplification: `Extract the single most self-contained block of ${nameOf(n)} into a named function and call it; stop after one extraction and re-measure.`,
+        smallest_simplification: advice,
         risks: ['Extraction can change variable capture or evaluation order if blocks share mutable locals.'],
         alternatives: [
           { id: 'retain', summary: 'Keep it whole if the steps are strictly sequential and splitting would force passing many shared locals between pieces.' },

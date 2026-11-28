@@ -110,9 +110,10 @@ async function runPart(items, ctx, timeoutMs) {
 
 export default {
   id: LANGUAGE_IDS.PYTHON,
-  version: '0.1.15',
+  version: '0.1.16',
   kind: 'language',
   capabilities: {
+    statement_flow: true,
     get files() {
       return [...adapterGlobs(LANGUAGE_IDS.PYTHON), '**/pyproject.toml', '**/setup.cfg', '**/setup.py', '**/requirements*.txt'];
     },
