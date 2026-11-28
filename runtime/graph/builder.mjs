@@ -34,7 +34,7 @@ import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { Graph } from './graph.mjs';
-import { churn, coChange, commitAuthors, contributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
+import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -43,7 +43,7 @@ const PARALLEL_THRESHOLD = 400;
 const MAX_FACTS_PER_FILE = 5000;
 const COMMIT_CHUNK = 5000;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
-const FAST_VERSION = 3; // Windowed churn and contributor counts on modules.
+const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
@@ -585,7 +585,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       // A clone deepened since the last map has the same HEAD: its shallow boundary is part of the key.
       const shallow = git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true'
         ? shallowBoundary(ctx.root) : null;
-      const hkey = digest({ version: FAST_VERSION, day: nowISO().slice(0, 10), concentration: collectContributors(config), commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
+      const hkey = digest({ version: FAST_VERSION, day: nowISO().slice(0, 10), concentration: contributorAnalysisEnabled(config), commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
       const hc = ctx.store.meta('history:cache');
       let h = null;
       if (hc) {
@@ -751,20 +751,18 @@ function shallowBoundary(root) {
   }
 }
 
-function collectContributors(config) {
-  return config.detectors?.module?.enabled !== false && config.detectors?.['module.knowledge-concentration']?.enabled !== false;
-}
-
 function historyFacts(root, config, sourcePaths, shallow = null, known = new Map()) {
   const d = config.decomposition;
   const maxBuffer = 512 * 1024 * 1024;
+  const collectAuthors = contributorAnalysisEnabled(config);
+  const logArgs = collectAuthors ? GIT_LOG_ARGS : [...GIT_LOG_ARGS, '--format=%x1e%H%x1f%ct'];
   let read = 0;
   // The same commits, in the same order, as `git log` with these arguments prints; only those not in `known` are read.
   const log = (args) => {
     const shas = git(root, [...GIT_LIST_ARGS, ...args], { check: false, maxBuffer }).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
     const missing = shas.filter((s) => !known.has(s));
     if (missing.length) {
-      for (const c of parseGitLog(git(root, [...GIT_LOG_ARGS, '--no-walk=unsorted', '--stdin'], { check: false, maxBuffer, input: `${missing.join('\n')}\n` }).stdout)) known.set(c.sha, c);
+      for (const c of parseGitLog(git(root, [...logArgs, '--no-walk=unsorted', '--stdin'], { check: false, maxBuffer, input: `${missing.join('\n')}\n` }).stdout)) known.set(c.sha, c);
       read += missing.length;
     }
     return shas.map((s) => known.get(s)).filter(Boolean);
@@ -804,14 +802,33 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
   const windowGap = unmeasured ?? (window.length < need ? `only ${window.length} eligible commits in the ${d.history_days}-day window` : null);
   const activity = churn(windowGap ? [] : window);
   let contributors = new Map();
-  if (!windowGap && collectContributors(config)) {
+  let contributorGap = windowGap ?? (shallow ? 'shallow history omits earlier module contributors' : null);
+  if (!contributorGap && collectAuthors) {
     const missing = window.filter((c) => !c.author);
     if (missing.length) {
       const authors = commitAuthors(git(root, ['log', '--no-walk=unsorted', '--format=%H%x1f%ae', '--stdin'],
         { maxBuffer, input: missing.map((c) => c.sha).join('\n') + '\n' }).stdout);
       for (const c of missing) c.author = authors.get(c.sha);
     }
-    contributors = contributorCounts(window);
+    const quiet = new Set([...sourcePaths].filter((path) => !activity.has(path)));
+    if (quiet.size) {
+      try {
+        const active = git(root, ['log', `--since-as-filter=${new Date(start).toISOString()}`, '--format=%ae'], { maxBuffer }).stdout;
+        // Limit the diff to quiet paths. Git's --stdin path list is line-based, so fall back
+        // to the unfiltered NUL-delimited log when a filename cannot be represented there.
+        const names = [...quiet];
+        const input = names.some((p) => /[\r\n]/.test(p) || p.startsWith('"')) ? undefined : ['--', ...names, ''].join('\n');
+        const args = ['--literal-pathspecs', 'log', '--full-history', '--no-merges', '--no-renames', '--format=%x00author:%ae', '--name-only', '-z'];
+        if (input) args.push('--stdin');
+        const paths = git(root, args, { input, maxBuffer }).stdout;
+        for (const [path, count] of inactiveContributorCounts(active, paths, quiet)) {
+          facts.push(nodeFact('module', path, { path, attrs: { inactive_contributors: count, contributor_window_days: d.history_days } }, pv));
+        }
+      } catch {
+        contributorGap = 'Git could not read complete contributor history';
+      }
+    }
+    if (!contributorGap) contributors = contributorCounts(window);
   }
   // A boundary commit lists every file as added: it is no change.
   for (const [path, c] of churn(commits.filter((c) => !boundary.has(c.sha)))) {
@@ -825,7 +842,7 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     facts.push(nodeFact('module', path, { path, attrs }, pv));
   }
   const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
-  return { facts, commits, stats: { window_days: d.history_days, window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
+  return { facts, commits, stats: { ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }), window_days: d.history_days, window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
 }
 
 const PLACEHOLDER_TYPE = (id) => {

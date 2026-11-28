@@ -17,7 +17,7 @@ import { riskRank } from '../policy/defaults.mjs';
 import { sliceEvidence } from '../policy/evidence.mjs';
 import { planOnlyReason } from '../policy/kinds.mjs';
 import { provenDeletion } from '../policy/proven.mjs';
-import { classifyRisk, DEP_MANIFESTS, requiredApprovals } from '../policy/risk.mjs';
+import { classifyRisk, DEP_MANIFESTS, requiredApprovals, touchesKnowledgeRisk } from '../policy/risk.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
@@ -97,6 +97,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }) {
   const evidence = sliceEvidence(ctx, body);
   body.gaps = evidence.gaps;
   body.evidence_strength = evidence.strength;
+  if (touchesKnowledgeRisk(ctx, body, config)) body.surfaces = { ...body.surfaces, knowledge_concentration: true };
   const risk = classifyRisk(body, { config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, body, { config }) });
   body.risk = risk.risk;
   if (body.irreversible && riskRank(body.risk) < riskRank('critical')) body.risk = 'critical';

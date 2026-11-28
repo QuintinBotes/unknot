@@ -240,7 +240,8 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const unmeasured = history?.unmeasured;
   if (!history?.window_measured) analysis.history_gap = history?.window_gap ?? unmeasured ?? 'windowed history unmeasured; rerun map';
   const heldKinds = new Set(unmeasured ? detectors.filter((d) => d.needs_history).flatMap((d) => d.kinds) : []);
-  if (!history?.window_measured && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
+  if (history?.contributor_gap) analysis.contributor_gap = history.contributor_gap;
+  if ((!history?.window_measured || history.contributor_gap) && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
   for (const d of detectors) {
@@ -306,7 +307,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     }
     return out;
   });
-  if (held.length) analysis.held_open = { findings: held, reason: `history unmeasured: ${unmeasured ?? history?.window_gap ?? 'window unavailable'}` };
+  if (held.length) analysis.held_open = { findings: held, reason: `history unmeasured: ${unmeasured ?? history?.contributor_gap ?? history?.window_gap ?? 'window unavailable'}` };
   const cats = objectiveCategories(objective);
   // Human decisions recalibrate ranking per detector (the learning loop); the §12
   // priority itself is unchanged and stays comparable across runs.

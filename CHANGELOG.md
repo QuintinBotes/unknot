@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Diagnose modules whose recorded contributors have no recent repository commits. Slices touching these modules or modules with concentrated authorship require at least medium-risk review (#240).
+
 - `import dependencies` accepts versioned module dependencies from external analyzers in any language. Inspect their provenance with `graph edges IMPORTS --evidence` (#269).
 
 - Compare a proposed file or build-unit move between saved groups with `decompose compare`, including the imports, shared tables and affinity weights behind each change (#270).

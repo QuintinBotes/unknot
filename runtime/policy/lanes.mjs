@@ -18,6 +18,7 @@ import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.
 import { isTestCode } from '../graph/census.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
+import { riskRank } from './defaults.mjs';
 import { modulePaths, weakEvidenceLine } from './evidence.mjs';
 import { planOnlyReason } from './kinds.mjs';
 import { provenDeletion } from './proven.mjs';
@@ -26,15 +27,17 @@ import { classifyRisk, requiredApprovals } from './risk.mjs';
 export const LANE_KINDS = Object.freeze(['deletion', 'tests']);
 export const LANE_DEFAULTS = Object.freeze({ kinds: ['deletion', 'tests'], max_changed_files: 5, max_diff_lines: 60, expiry: '72h' });
 
-const classify = (slice, config, ctx) => classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven: ctx ? provenDeletion(ctx, slice, { config }) : null });
+const classify = (slice, config, ctx) => classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: ctx ? provenDeletion(ctx, slice, { config }) : null });
 const neededFor = (slice, config, ctx) => requiredApprovals(classify(slice, config, ctx), config);
 
 /** Why a slice cannot be in a lane (empty when it can). */
 export function laneProblems(slice, config, ctx = null) {
   const problems = [];
   if (slice.state !== 'AWAITING_APPROVAL') problems.push(`state ${slice.state}`);
-  if (slice.risk !== 'low') problems.push(`${slice.risk} risk`);
-  const needed = neededFor(slice, config, ctx);
+  const current = classify(slice, config, ctx);
+  const risk = riskRank(current.risk) > riskRank(slice.risk) ? current.risk : slice.risk;
+  if (risk !== 'low') problems.push(`${risk} risk`);
+  const needed = requiredApprovals(current, config);
   if (needed.roles.length !== 1 || needed.min_approvers > 1) problems.push(`needs ${needed.roles.join('+')} from ${needed.min_approvers} approver(s)`);
   const touched = protectedScope(ctx, slice.body.scope?.include ?? [], config);
   if (touched.length) problems.push(`protected paths ${touched.join(', ')}`);
@@ -58,14 +61,14 @@ export function protectedScope(ctx, include, config) {
  */
 export function sliceStanding(slice, config, ctx = null) {
   const proof = ctx ? provenDeletion(ctx, slice, { config }) : null;
-  const c = classifyRisk(slice.body, { config, surfaces: slice.body.surfaces ?? {}, proven: proof });
+  const c = classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: proof });
   const needed = requiredApprovals(c, config);
   const problems = laneProblems({ ...slice, state: slice.state === 'PLANNED' ? 'AWAITING_APPROVAL' : slice.state }, config, ctx);
   const planOnly = planOnlyReason(ctx, slice.body, config);
   return {
     ...(proof && { proven_deletion: { qualifies: proof.qualifies, reasons: proof.reasons, problems: proof.problems } }),
     ...(planOnly && { plan_only: planOnly }),
-    risk: slice.risk,
+    risk: riskRank(c.risk) > riskRank(slice.risk) ? c.risk : slice.risk,
     risk_reasons: c.reasons.length ? c.reasons : ['no risk factor found'],
     approvals: needed,
     lane: problems.length ? { eligible: false, problems } : { eligible: true, problems: [] },

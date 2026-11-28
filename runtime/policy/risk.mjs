@@ -1,7 +1,8 @@
 // Risk classification and required approvals (spec §20, §15.9, §14.11). Classification
 // only ever raises risk; nothing a slice declares about itself can lower it.
 
-import { matchAny, scopeReachesAny } from '../core/glob.mjs';
+import { matcher, matchAny, scopeReachesAny } from '../core/glob.mjs';
+import { contributorAnalysisEnabled, hasKnowledgeRisk } from '../graph/history.mjs';
 import { CONTAINER_PATHS, RISKS, riskRank } from './defaults.mjs';
 import { weakEvidenceReasons } from './evidence.mjs';
 
@@ -20,16 +21,41 @@ const raise = (state, risk, reason) => {
   state.reasons.push(`${risk}: ${reason}`);
 };
 
+// Reuse the map's module aggregates across slices in a campaign. Re-mapping invalidates them.
+const contributorCache = new WeakMap();
+
+export function touchesKnowledgeRisk(ctx, slice, config) {
+  if (!ctx?.store || !contributorAnalysisEnabled(config)) return false;
+  const generation = ctx.store.meta('generation');
+  let cached = contributorCache.get(ctx.store);
+  if (!cached || generation !== cached.generation) {
+    const rows = ctx.store.all(`SELECT path, json_extract(attrs, '$.window_commits') AS window_commits,
+      json_extract(attrs, '$.effective_contributors') AS effective_contributors,
+      json_extract(attrs, '$.inactive_contributors') AS inactive_contributors
+      FROM nodes WHERE type = 'module' AND path IS NOT NULL AND coalesce(json_extract(attrs, '$.is_test'), 0) = 0
+      AND (effective_contributors IS NOT NULL OR inactive_contributors IS NOT NULL)`);
+    cached = { generation, rows };
+    contributorCache.set(ctx.store, cached);
+  }
+  const changes = new Set((slice.changes ?? []).map((c) => c.path));
+  const include = slice.scope?.include ?? [];
+  const included = matcher(include);
+  const excluded = matcher(slice.scope?.exclude);
+  const options = config?.detectors?.['module.knowledge-concentration'];
+  return cached.rows.some((m) => hasKnowledgeRisk(m, options)
+    && (changes.has(m.path) || ((!include.length || included(m.path)) && !excluded(m.path))));
+}
+
 /**
  * @param {object} slice slice body (spec §17.3 schema)
- * @param {{config: object, surfaces?: object, proven?: {qualifies: boolean, reasons?: string[]}|null}} opts surfaces are
+ * @param {{ctx?: object, config: object, surfaces?: object, proven?: {qualifies: boolean, reasons?: string[]}|null}} opts surfaces are
  *   measured facts about the change (from the graph or the diff): public_api, internal_contract,
  *   module_boundary, tenant_boundary, data_movement, destructive_infra. `proven` is the verdict of
  *   provenDeletion (policy/proven.mjs), computed from Unknot's own stored data and never from
  *   what a slice says about itself: it only skips the medium factors below that a proven
  *   deletion cannot trigger, and nothing high or critical.
  */
-export function classifyRisk(slice, { config, surfaces = {}, proven = null } = {}) {
+export function classifyRisk(slice, { ctx, config, surfaces = {}, proven = null } = {}) {
   const state = { risk: 'low', reasons: [], specialists: new Set() };
   const proof = proven?.qualifies === true;
   if (proof) state.reasons.push(`proven deletion: ${(proven.reasons ?? []).join('; ')}`);
@@ -43,6 +69,7 @@ export function classifyRisk(slice, { config, surfaces = {}, proven = null } = {
   if (slice.declared_risk && riskRank(slice.declared_risk) > 0 && !(proof && slice.declared_risk === 'medium')) raise(state, slice.declared_risk, 'declared by the planner');
   if (!proof && ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment)) raise(state, 'medium', `treatment ${slice.treatment} changes module boundaries`);
   if (!proof && (surfaces.module_boundary || surfaces.internal_contract)) raise(state, 'medium', 'module boundary or internal contract changes');
+  if (surfaces.knowledge_concentration || touchesKnowledgeRisk(ctx, slice, config)) raise(state, 'medium', 'scope includes a module with concentrated or inactive contributors');
   if (any(DEP_MANIFESTS) || surfaces.dependency_change) raise(state, 'medium', 'dependency manifest changes');
 
   if (surfaces.public_api) raise(state, 'high', 'public API surface changes');
