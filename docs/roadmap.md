@@ -52,8 +52,9 @@ code read lexically says so; one about code read semantically does not need to.
 - C# member analysis uses Autofac and Unity property registrations to identify injected
   properties. The finding cites the registration. [Adapter details](adapters.md), [#230].
 
-**Next.** Compare the semantic and lexical tiers on the same labelled nopCommerce checkout.
-The precision and recall difference is still unmeasured. [#233]
+The nopCommerce benchmark compares both tiers at the same pinned commit. SCIP covered 3,498
+of 3,499 C# files. Both 20-finding samples scored 30% precision and 95% factual accuracy, and
+both tiers found the seeded unused injected member. [Measured results](accuracy.md#nopcommerce-results), [#233].
 
 **Production grade.**
 
@@ -351,7 +352,7 @@ Unknot's own state, and every refusal message has a rule id, a reason and a next
    from the last five releases; release channels. *Open:* [#244], [#245], [#246], [#247], [#248].
 2. **Depth:** item 1, starting with the SCIP importer (one piece of work, many languages) and
    the dependency-injection and data-access packs, measured on the corpus. *Done:* the SCIP
-   importer and brokered indexers ([#54]), the container and ORM rules. *Open:* [#230], [#233].
+   importer and brokered indexers ([#54]), the container and ORM rules, C# property injection ([#230]) and the nopCommerce tier comparison ([#233]).
 3. **Breadth:** item 2 (contracts across repositories), then item 3 (evidence connectors).
    *Done:* typed clients and workspace links ([#30]), cross-repository seams in decompose ([#44]),
    file imports with expiry ([#36]). *Open:* [#234], [#236], [#239], [#241].
