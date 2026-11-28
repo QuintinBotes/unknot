@@ -132,11 +132,11 @@
       "type": "object",
       "properties": {
         "max_changed_files": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 1
         },
         "max_diff_lines": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 1
         }
       },

@@ -64,7 +64,13 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
     const o = get(org, key);
     if (o) set(key, union(get(c, key), o));
   }
-  for (const [k, v] of Object.entries(org.limits ?? {})) if (typeof v === 'number') set(`limits.${k}`, minNum(c.limits[k], v));
+  // The transform cap inherits the ordinary one on either side when unspecified. In
+  // particular an unaccepted proposal cannot raise an inherited cap by setting a new key.
+  if (c.limits?.transform_max_changed_files != null || org.limits?.transform_max_changed_files != null) {
+    const orgCap = org.limits?.transform_max_changed_files ?? org.limits?.max_changed_files;
+    if (typeof orgCap === 'number') set('limits.transform_max_changed_files', minNum(c.limits.transform_max_changed_files ?? c.limits.max_changed_files, orgCap));
+  }
+  for (const [k, v] of Object.entries(org.limits ?? {})) if (k !== 'transform_max_changed_files' && typeof v === 'number') set(`limits.${k}`, minNum(c.limits[k], v));
   // Prices are facts the organization pays, not a tightness choice: its table wins. An
   // unaccepted repository edit may only raise prices (charging more is tighter).
   if (org.limits?.pricing && unruledKeys === 'replace') set('limits.pricing', structuredClone(org.limits.pricing));

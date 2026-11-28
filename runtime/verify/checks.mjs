@@ -3,6 +3,7 @@
 // (per-file cache plus fresh extraction of changed files, then every adapter's link), so
 // a difference between them is a difference the change made.
 
+import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
 import { readFileSync } from 'node:fs';
@@ -17,7 +18,7 @@ import { diffStat } from '../apply/worktree.mjs';
 import { derivedFor, sccsOf } from '../graph/derived.mjs';
 import { languageOf } from '../graph/census.mjs';
 import { Graph } from '../graph/graph.mjs';
-import { checkDiffBudget } from '../policy/budget.mjs';
+import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { DEP_MANIFESTS } from '../policy/risk.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -111,6 +112,7 @@ const sccKey = (c) => [...c].sort().join('|');
 
 /** Each check returns {verdict: 'pass'|'fail'|'inconclusive', detail, data}. */
 export const CHECKS = {
+  'transform-reproducible': verifyTransform,
   'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
   'upgrade-target'({ slice, pair, changes }) {
@@ -148,7 +150,7 @@ export const CHECKS = {
   },
   'diff-budget'({ slice, config }) {
     const stat = diffStat(slice.worktree);
-    const v = checkDiffBudget({ ...config.limits, ...slice.body.budgets }, stat);
+    const v = checkDiffBudget(sliceDiffLimits(config.limits, slice.body), stat);
     return { verdict: v.ok ? 'pass' : 'fail', detail: v.ok ? `${stat.files} files, ${stat.lines} lines` : v.problems.join('; '), data: stat };
   },
   secrets({ patch, config }) {

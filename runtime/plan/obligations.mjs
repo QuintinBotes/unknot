@@ -26,6 +26,7 @@ export function generateObligations(slice, { config, risk, root = null }) {
   out.push(ob('scope-check', 'Every changed path is inside the slice scope and outside protected, generated and vendored paths', { builtin: 'scope' }));
   out.push(ob('diff-budget', `Changed files and lines are within budget (${slice.budgets.max_changed_files} files, ${slice.budgets.max_diff_lines} lines)`, { builtin: 'diff-budget' }));
   out.push(ob('parse', 'Every changed source file still parses (re-mapped by the language adapters without extraction failures)', { builtin: 'parse' }));
+  if (slice.transform) out.push(ob('transform-reproducible', 'Replaying the approved transform on its base produces the staged patch', { builtin: 'transform-reproducible' }));
   if (Object.keys(config.architecture?.rules ?? {}).length) {
     out.push(ob('architecture-rules', 'Declared architecture rules hold and the frozen baseline only shrinks when dependencies disappear', { builtin: 'architecture-rules' }));
   }

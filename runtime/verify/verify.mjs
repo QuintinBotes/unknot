@@ -41,6 +41,20 @@ export function recordEvidence(ctx, { run, slice, obligation, record, verdict, h
   });
 }
 
+function replayObligation(slice, planned) {
+  if (!slice.body.transform) return null;
+  const o = planned.find((o) => o.kind === 'transform-reproducible' && o.body.builtin === o.kind &&
+    !o.requires_human && slice.body.proof_obligations?.includes(o.id));
+  if (!o) throw new UnknotError('UK_STATE_CONFLICT', 'Replan this transform slice so its signed plan includes the reproducibility obligation.');
+  return o;
+}
+
+export function assertTransformEvidence(ctx, slice, config) {
+  if (!slice.body.transform) return;
+  const o = replayObligation(slice, obligationsOf(ctx, slice.id));
+  if (!evidenceValid(ctx, slice, o, config)) throw new UnknotError('UK_STATE_CONFLICT', 'Verify the transform on its approved base before accepting the change.');
+}
+
 function assertArchitecturePlan(planned, config) {
   if (Object.keys(config.architecture?.rules ?? {}).length && !planned.some((o) => o.body.builtin === 'architecture-rules')) {
     throw new UnknotError('UK_STATE_CONFLICT', 'Replan this slice for the current architecture rules so its approved plan includes the architecture-rules obligation.');
@@ -78,8 +92,9 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   const changes = changedPaths(slice.worktree, slice.baseline_commit);
   const planned = obligationsOf(ctx, sliceId);
   assertArchitecturePlan(planned, config);
+  replayObligation(slice, planned);
   const obligations = planned.filter((o) => !o.requires_human && (o.status !== 'pass' ||
-    ((o.kind === 'architecture-rules' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
+    ((o.kind === 'architecture-rules' || o.kind === 'transform-reproducible' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
@@ -119,6 +134,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
         artifact_refs: [casPut(ctx, body, { mediaType: 'application/json', runId: run.id, label: `${o.id}.${check}` })],
         verdict: res.verdict,
         kind: 'builtin',
+        ...(check === 'transform-reproducible' && { transform_reproducible: res.data }),
         ...(check === 'architecture-rules' && { architecture_rules: res.data }),
         ...(check === 'touched-coverage' && { touched_coverage: res.data }),
         detail: res.detail,
@@ -149,6 +165,8 @@ function evidenceValid(ctx, slice, o, config) {
   const ev = ctx.store.get('SELECT verdict, diff_hash, record FROM evidence WHERE id = ?', o.evidence_id);
   if (!ev || ev.verdict !== 'pass' || ev.diff_hash !== slice.diff_hash) return false;
   const record = JSON.parse(ev.record);
+  if (o.kind === 'transform-reproducible' && (record.kind !== 'builtin' || record.transform_reproducible?.baseline !== slice.baseline_commit ||
+      record.transform_reproducible?.replayed_diff_hash !== slice.diff_hash || record.transform_reproducible?.transform_digest !== digest(slice.body.transform))) return false;
   if (o.kind === 'architecture-rules' && (record.kind !== 'builtin' ||
       record.architecture_rules?.policy_digest !== architecturePolicyDigest(config))) return false;
   if (o.kind === 'characterization' && config.commands?.test_coverage && record.kind !== 'human') {
@@ -165,6 +183,7 @@ function evidenceValid(ctx, slice, o, config) {
 export async function decide(ctx, { cfg, run, slice, actor, results = [], notes = [], pair = null }) {
   const all = obligationsOf(ctx, slice.id);
   assertArchitecturePlan(all, cfg.config);
+  replayObligation(slice, all);
   const failed = all.filter((o) => o.status === 'fail');
   const inconclusive = all.filter((o) => o.status === 'inconclusive');
   const waitingHuman = all.filter((o) => o.requires_human && !evidenceValid(ctx, slice, o, cfg.config));

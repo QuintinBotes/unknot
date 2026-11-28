@@ -13,7 +13,7 @@ import { UnknotError } from '../core/errors.mjs';
 import { guidanceDigests } from '../core/guidance.mjs';
 import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
-import { checkDiffBudget } from '../policy/budget.mjs';
+import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
@@ -197,12 +197,13 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
   let provenance = null;
   if (slice.body.transform) {
-    const execution = ctx.store.get(`SELECT id FROM evidence WHERE slice_id=? AND diff_hash=? AND verdict='pass'
+    const execution = ctx.store.get(`SELECT id,diff_hash FROM evidence WHERE slice_id=? AND verdict='pass'
       AND json_extract(record,'$.kind')='transform' AND json_extract(record,'$.baseline')=?
       AND json_extract(record,'$.transform_digest')=? ORDER BY at DESC LIMIT 1`,
-      sliceId, staged.diff_hash, slice.baseline_commit, digest(slice.body.transform));
-    if (!execution) throw new UnknotError('UK_STATE_CONFLICT', 'staged changes differ from the executed transform');
-    provenance = { produced_by: 'transform', execution: execution.id, transform_diff_hash: staged.diff_hash };
+      sliceId, slice.baseline_commit, digest(slice.body.transform));
+    if (!execution) throw new UnknotError('UK_STATE_CONFLICT', 'no recorded transform execution for this plan and base');
+    provenance = { produced_by: execution.diff_hash === staged.diff_hash ? 'transform' : 'modified-after-transform',
+      execution: execution.id, transform_diff_hash: execution.diff_hash };
   }
   if (Object.keys(cfg.config.architecture?.rules ?? {}).length) {
     const { pruneArchitectureBaseline } = await import('../verify/architecture-rules.mjs');
@@ -212,7 +213,7 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   // Budget and lane fit are measured on what was staged against the baseline: that is what is
   // hashed and approved, whatever the worktree's own history says.
   const stat = stagedStat(slice.worktree, slice.baseline_commit);
-  const budget = checkDiffBudget({ ...cfg.config.limits, ...slice.body.budgets }, stat);
+  const budget = checkDiffBudget(sliceDiffLimits(cfg.config.limits, slice.body), stat);
   await assertPatchKinds(ctx, { config: cfg.config, slice, stat });
   // Under a lane the patch itself must fit: only deletions or only tests, within its caps.
   const lane = laneOfSlice(ctx, sliceId);

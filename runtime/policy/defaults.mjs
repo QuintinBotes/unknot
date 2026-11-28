@@ -23,7 +23,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   generated_paths: [],
   commands: {},
   limits: {
-    max_changed_files: 12,
+    max_changed_files: 12, // Also the transform cap when transform_max_changed_files is omitted.
     max_diff_lines: 500,
     max_runtime_minutes: 30,
     max_network_requests: 0,

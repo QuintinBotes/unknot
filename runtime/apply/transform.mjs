@@ -7,7 +7,7 @@ import { digest } from '../core/canonical.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { globToRegExp, matchAny } from '../core/glob.mjs';
 import { isInside, isSecretPath, resolveInside } from '../core/paths.mjs';
-import { checkDiffBudget } from '../policy/budget.mjs';
+import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { git } from './git.mjs';
 import { hasUnstagedChanges, linkDependencies, stagedPatch, stagedStat, stagePatch } from './worktree.mjs';
 
@@ -54,7 +54,7 @@ export function planTransform(root, config, draft) {
 
 /** Generate the patch on an isolated copy of the approved base. A failed or interrupted
  * command cannot leave half of a rewrite in the slice worktree. */
-export async function transformPatch(ctx, { config, slice, base, run }) {
+export async function transformPatch(ctx, { config, slice, base, run, verify = false }) {
   const planned = slice.body.transform;
   mkdirSync(ctx.paths.worktrees, { recursive: true });
   const tree = mkdtempSync(join(ctx.paths.worktrees, 'transform-'));
@@ -69,13 +69,22 @@ export async function transformPatch(ctx, { config, slice, base, run }) {
       cwd: tree, config, run, sliceId: slice.id, timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60000 });
     if (result.record.verdict !== 'pass') throw new UnknotError('UK_TOOL_FAILED', 'transform failed: ' + result.stderrTail.slice(-1200), { details: { evidence: result.record.id } });
     if (!lstatSync(gitfile).isFile() || readFileSync(gitfile, 'utf8') !== pointer) throw new UnknotError('UK_INTEGRITY', 'transform changed its Git worktree metadata');
-    const staged = stagePatch(tree, base);
+    let staged = stagePatch(tree, base);
     const paths = git(tree, ['diff', '--cached', '--name-only', '--no-renames', '-z', base]).stdout.split('\0').filter(Boolean);
     const outside = paths.filter((p) => !matchAny(p, [planned.scope]) || !matchAny(p, slice.body.scope.include) || matchAny(p, slice.body.scope.exclude));
     if (outside.length) throw new UnknotError('UK_SCOPE_VIOLATION', 'transform changed paths outside its approved scope: ' + outside.join(', '));
-    const budget = checkDiffBudget({ ...config.limits, ...slice.body.budgets }, stagedStat(tree, base));
+    const budget = checkDiffBudget(sliceDiffLimits(config.limits, slice.body), stagedStat(tree, base));
     if (!budget.ok) throw new UnknotError('UK_BUDGET_EXCEEDED', budget.problems.join('; '));
-    return { ...staged, record: result.record };
+    const rawHash = staged.diff_hash;
+    const rawTree = git(tree, ['write-tree']).stdout.trim();
+    // Finish may also remove resolved architecture exceptions. Replay that same
+    // deterministic step before comparing the complete patch that was staged.
+    if (verify && Object.keys(config.architecture?.rules ?? {}).length) {
+      const { pruneArchitectureBaseline } = await import('../verify/architecture-rules.mjs');
+      if (await pruneArchitectureBaseline(ctx, config, { ...slice, worktree: tree, baseline_commit: base }, staged)) staged = stagePatch(tree, base);
+    }
+    const treeId = staged.diff_hash === rawHash ? rawTree : git(tree, ['write-tree']).stdout.trim();
+    return { ...staged, rawHash, rawTree, treeId, record: result.record };
   } finally {
     git(ctx.root, ['worktree', 'remove', '--force', tree], { check: false });
     rmSync(tree, { recursive: true, force: true });
@@ -94,5 +103,5 @@ export async function applyTransform(ctx, { config, slice, base, run, worktree }
   }
   if (!existing.patch) git(worktree, ['apply', '--index', '--binary', '--whitespace=nowarn', '-'], { input: generated.patch });
   return { ...generated.record, kind: 'transform', baseline: base, transform_digest: digest(slice.body.transform),
-    transform: slice.body.transform, diff_hash: generated.diff_hash };
+    transform: slice.body.transform, diff_hash: generated.diff_hash, result_tree: generated.rawTree };
 }

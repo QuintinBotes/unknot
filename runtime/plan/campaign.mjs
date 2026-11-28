@@ -12,6 +12,7 @@ import { assertArtifact, validateArtifact } from '../core/schema.mjs';
 import { stringifyYAML } from '../core/yaml.mjs';
 import { getFinding } from '../diagnose/engine.mjs';
 import { topoOrder } from '../graph/algorithms.mjs';
+import { sliceDiffLimits } from '../policy/budget.mjs';
 import { sliceDigest } from '../policy/approvals.mjs';
 import { riskRank } from '../policy/defaults.mjs';
 import { sliceEvidence } from '../policy/evidence.mjs';
@@ -46,12 +47,9 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
   const kind = draft.kind ?? 'code';
   const prefix = kind === 'database' ? 'UK-DB' : kind === 'infrastructure' ? 'UK-INFRA' : 'UK';
   const id = ctx.store.nextId(prefix, 4);
-  const budgets = {
-    max_changed_files: Math.min(draft.budgets?.max_changed_files ?? config.limits.max_changed_files, config.limits.max_changed_files),
-    max_diff_lines: Math.min(draft.budgets?.max_diff_lines ?? config.limits.max_diff_lines, config.limits.max_diff_lines),
-  };
-  const changes = (draft.changes ?? []).slice(0, 200);
-  if (changes.length > budgets.max_changed_files) {
+  const budgets = sliceDiffLimits(config.limits, draft);
+  const changes = draft.transform ? draft.changes ?? [] : (draft.changes ?? []).slice(0, 200);
+  if (budgets.max_changed_files != null && changes.length > budgets.max_changed_files) {
     throw new UnknotError('UK_BUDGET_EXCEEDED', `slice "${draft.objective}" plans ${changes.length} file changes, over max_changed_files ${budgets.max_changed_files}; split it`, { details: { changes: changes.length } });
   }
   const body = {

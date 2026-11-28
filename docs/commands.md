@@ -321,9 +321,11 @@ paths for scripts in the project. The slice's usual scope and budgets also apply
 `apply start` runs the command in a fresh worktree at the approved commit, with an OS sandbox,
 network disabled, and a private temporary directory inside that worktree. It copies the resulting
 patch into the slice worktree after checking the changed paths. Review that patch and run
-`apply finish`. A changed tool needs a new plan. A manual edit to the generated patch prevents
-finish from attributing it to the transform. The proof bundle includes `transform.json` and the
-broker execution in `command-log.jsonl`.
+`apply finish`. A changed tool needs a new plan. `verify` reruns the command in a fresh worktree from the same commit.
+If the staged patch differs, verification names the affected files. On success, the proof bundle
+records both hashes and the replay verdict in `transform.json`. Earlier transform plans need a new
+plan approval to include this check. Set `limits.transform_max_changed_files` in the accepted
+configuration to allow larger rewrites. The line budget and all other proof obligations still apply.
 
 ### `unknot next [campaign]`
 

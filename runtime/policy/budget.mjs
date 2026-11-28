@@ -51,6 +51,17 @@ export function checkWallClock(run, nowDate = new Date()) {
   return elapsed > limit ? { ok: false, elapsed, limit } : { ok: true, elapsed, limit };
 }
 
+const smallerLimit = (a, b) => a == null ? b : b == null ? a : Math.min(a, b);
+
+/** A signed slice can tighten current policy. Only a transform gets its own file-count cap. */
+export function sliceDiffLimits(limits, body) {
+  const files = body.transform ? limits.transform_max_changed_files ?? limits.max_changed_files : limits.max_changed_files;
+  return {
+    max_changed_files: smallerLimit(files, body.budgets?.max_changed_files) ?? null,
+    max_diff_lines: smallerLimit(limits.max_diff_lines, body.budgets?.max_diff_lines) ?? null,
+  };
+}
+
 /** Diff budget against config limits; `stat` from git diff --numstat. */
 export function checkDiffBudget(limits, stat) {
   const problems = [];

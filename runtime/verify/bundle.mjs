@@ -94,7 +94,9 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
   if (slice.body.transform) {
     const finished = ctx.store.get("SELECT payload FROM events WHERE type='apply.finished' AND slice_id=? AND json_extract(payload,'$.diff_hash')=? ORDER BY seq DESC LIMIT 1", slice.id, slice.diff_hash);
     const provenance = JSON.parse(finished?.payload ?? '{}');
-    put('transform.json', { transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
+    const replayId = all.find((o) => o.kind === 'transform-reproducible')?.evidence_id;
+    const replay = evidence.find((record) => record.id === replayId && record.diff_hash === slice.diff_hash);
+    put('transform.json', { reproducibility: replay && { verdict: replay.verdict, detail: replay.detail, ...replay.transform_reproducible }, transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
       produced_by: provenance.produced_by, execution: provenance.execution, transform_diff_hash: provenance.transform_diff_hash });
   }
   const coverage = evidence.findLast((e) => e.diff_hash === slice.diff_hash && e.touched_coverage)?.touched_coverage;
