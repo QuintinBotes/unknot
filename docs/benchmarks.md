@@ -556,6 +556,18 @@ converting eligible entries. After compaction the resulting database contained 6
 1,003 MiB on the same revision of the fixture. An upgrade leaves freed SQLite pages available
 for future writes. The mapper does not run a full compaction.
 
+### Shared observation timestamps and commits (#145)
+
+The 50k fixture held 893,337 facts with two distinct observation timestamp and commit pairs.
+Schema 7 stores each pair once. An unchanged fact keeps the observation from its last change,
+including when another fact changes in the same map.
+
+On a copy of the schema 6 benchmark database, opening the store left all facts inline. The
+next projection converts up to 5,000 rows per transaction. Comparing all 18 columns by fact
+ID after conversion found zero differences. With both databases compacted, the file fell from
+833 MiB to 784 MiB. Existing stores reuse the freed pages on later writes. This comparison
+measures the SQLite database alone, while the store-to-tree gate measures the entire store.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

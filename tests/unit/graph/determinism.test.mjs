@@ -38,7 +38,8 @@ async function snapshot(files, workers) {
   const rows = (sql) => p.ctx.store.all(sql).map((r) => JSON.stringify(r));
   return {
     map,
-    facts: rows('SELECT id, kind, subject, predicate, object, attrs, path FROM facts ORDER BY rowid'),
+    // Compare insertion order in the backing table. A SQLite view has no rowid.
+    facts: rows('SELECT id, kind, subject, predicate, object, attrs, path FROM fact_rows ORDER BY rowid'),
     nodes: rows('SELECT * FROM nodes ORDER BY id'),
     edges: rows('SELECT * FROM edges ORDER BY id'),
     findings: diag.findings.map((f) => f.fingerprint).sort(),

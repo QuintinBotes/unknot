@@ -12,6 +12,7 @@
 // correctly (every migration states it). `always: true` re-runs it on every open (only for
 // statements that are cheap and idempotent).
 
+import { migrateFactObservations } from './fact-observations.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
 // Edges keyed by (src, type, dst) in the table itself: the text id is computed, not stored, and the
@@ -55,6 +56,7 @@ export const MIGRATIONS = [
   // Packed extraction results are written by map. Old runtimes would parse those
   // bytes as JSON. Index the per-adapter scans without repacking a project on open.
   { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)') },
+  { id: 7, name: 'shared-fact-observations', breaks: true, up: migrateFactObservations },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

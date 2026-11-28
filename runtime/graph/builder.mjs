@@ -28,6 +28,7 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
+import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
 import { encodeExtraction, readExtraction } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage } from '../diagnose/analysis-coverage.mjs';
@@ -1089,6 +1090,7 @@ function runDelta(store, runs, generation0) {
  */
 export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   const { store } = ctx;
+  packInlineObservations(store);
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
   const runs = factRuns(store, facts);
@@ -1184,7 +1186,7 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   }
   const db = store.db;
   const insertFact = db.prepare(
-    'INSERT OR REPLACE INTO facts(id, generation, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, observed_at, commit_sha, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, observed_at, observation_id, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const getEdge = db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? AND dst = ?');
@@ -1197,7 +1199,8 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   const delta = { nodes: new Map(), edges: [] }; // rows written or deleted (node id → [before, after]), for derived facts
   store.tx(() => {
     commitEvidence?.();
-    const delFact = db.prepare('DELETE FROM facts WHERE id = ?');
+    const observation = fresh.length ? observationId(db, observedAt, commit) : null;
+    const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ?');
     for (const id of staleIds) delFact.run(id);
     for (const i of fresh) {
       const f = facts[i];
@@ -1206,8 +1209,9 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
       const sig = key.slice(ID_LEN);
       const p = f.provenance;
       // `path` is left empty: no query reads it, and it repeats the head of `source_ref` (#145).
-      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, canonicalJSON(f.attrs ?? {}), p.source_type, p.source_ref ?? null, p.extractor, observedAt, commit, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), null, f.attrs?.expires_at ?? null, sig);
+      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, canonicalJSON(f.attrs ?? {}), p.source_type, p.source_ref ?? null, p.extractor, observation, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), null, f.attrs?.expires_at ?? null, sig);
     }
+    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     // Nodes: a touched id, or an endpoint of a touched edge, may now be real, a placeholder, or gone.
     const ofNode = (id) => {
       const n = nodes.get(id);

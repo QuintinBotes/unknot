@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
+import { packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
@@ -12,10 +13,15 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const tmp = () => mkTmp(join(tmpdir(), 'uk-mig-'));
 const meta = (db, k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value;
 
+// Recreate the schema-6 fact table in a fresh test store, as it existed before the SQL view.
+function restoreInlineFacts(db) {
+  db.exec('DROP VIEW facts; DROP INDEX facts_observation; ALTER TABLE fact_rows DROP COLUMN observation_id; ALTER TABLE fact_rows RENAME TO facts; DROP TABLE fact_observations;');
+}
+
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '6', 'packed extraction rows require schema 6');
+  assert.equal(s.meta('schema_version'), '7', 'shared observations require schema 7');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -91,7 +97,7 @@ test('additive migrations keep schema_version where older releases accept it; a 
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '6', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '7', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -131,7 +137,7 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '6');
+  assert.equal(s.meta('schema_version'), '7');
   assert.ok(JSON.parse(s.meta('migrations')).includes('compact-edges'));
   const want = rows.map(([type, src, dst]) => ({ id: `${type}|${src}|${dst}`, type, src, dst, attrs: '{"count":1}', label: 'observed', fact_ids: '["f-1"]' })).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(s.all('SELECT id, type, src, dst, attrs, label, fact_ids FROM edges ORDER BY id').map((r) => ({ ...r })), want);
@@ -152,12 +158,13 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
 test('drop-unused-fact-indexes removes the facts indexes no query reads, without raising schema_version (#145)', () => {
   const dir = tmp();
   const file = join(dir, 's.db');
-  const factIndexes = (s) => s.all("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'facts' AND sql IS NOT NULL ORDER BY name").map((r) => r.name);
+  const factIndexes = (s) => s.all("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'fact_rows' AND sql IS NOT NULL ORDER BY name").map((r) => r.name);
   const fresh = new Store(file);
-  assert.deepEqual(factIndexes(fresh), ['facts_object'], 'a new store never has them');
+  assert.deepEqual(factIndexes(fresh), ['facts_object', 'facts_observation'], 'a new store never has them');
   fresh.close();
   // A store an older release opened last: it created them again and left the name out of the list.
   const db = new DatabaseSync(file);
+  restoreInlineFacts(db);
   db.exec('CREATE INDEX facts_subject ON facts(subject); CREATE INDEX facts_path ON facts(path); CREATE INDEX facts_generation ON facts(generation);');
   db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run();
   db.prepare("UPDATE meta SET value = ? WHERE key = 'migrations'").run(JSON.stringify(['initial-schema', 'facts-digest', 'compact-edges']));
@@ -165,7 +172,7 @@ test('drop-unused-fact-indexes removes the facts indexes no query reads, without
   assert.equal(meta(db, 'schema_version'), '3', 'dropping indexes was additive');
   db.close();
   const s = new Store(file);
-  assert.deepEqual(factIndexes(s), ['facts_object']);
+  assert.deepEqual(factIndexes(s), ['facts_object', 'facts_observation']);
   assert.ok(JSON.parse(s.meta('migrations')).includes('drop-unused-fact-indexes'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -217,6 +224,9 @@ test('schema 6 preserves cache rows on open and older runtimes refuse the upgrad
   assert.throws(() => runMigrations(db, { ddl: '', olderHooks: [{ version: 'before-packed-cache', schema: 5 }] }), /reload plugins/);
   assert.equal(meta(db, 'schema_version'), '3');
   assert.equal(db.prepare("SELECT typeof(facts) AS type FROM file_index WHERE adapter='one'").get().type, 'text');
+  runMigrations(db, { ddl: '', migrations: MIGRATIONS.filter((m) => m.id <= 6) });
+  assert.equal(meta(db, 'schema_version'), '6');
+  assert.throws(() => runMigrations(db, { ddl: '', migrations: previous }), /schema 6 is newer/);
   db.close();
   const migrated = new Store(file);
   const read = (id) => migrated.get("SELECT facts FROM file_index WHERE path='sample' AND adapter=? AND adapter_version='1' AND config_digest='options' AND blob='commit'", id).facts;
@@ -226,10 +236,48 @@ test('schema 6 preserves cache rows on open and older runtimes refuse the upgrad
   assert.equal(read('three'), '[1]');
   assert.equal(read('discover:uses'), json);
   assert.deepEqual([...read('generic:link')], [1, 2]);
-  assert.equal(migrated.meta('schema_version'), '6');
-  assert.throws(() => runMigrations(migrated.db, { ddl: '', migrations: previous }), /schema 6 is newer/);
   assert.deepEqual(migrated.migrate(), []);
   assert.equal(read('one'), json);
   migrated.close();
+  rmSync(dir, { recursive: true });
+});
+
+test('legacy fact provenance survives opening, an interrupted conversion, and resuming with distinct commits at the same time', () => {
+  const dir = tmp();
+  const file = join(dir, 's.db');
+  new Store(file).close();
+  const db = new DatabaseSync(file);
+  restoreInlineFacts(db);
+  const previous = MIGRATIONS.filter((m) => m.id < 7);
+  db.prepare("UPDATE meta SET value=? WHERE key='migrations'").run(JSON.stringify(previous.map((m) => m.name)));
+  db.exec("UPDATE meta SET value='6' WHERE key IN ('schema_version','schema_applied')");
+  const insert = db.prepare("INSERT INTO facts(id,generation,kind,subject,source_type,extractor,observed_at,commit_sha,confidence) VALUES(?,1,'node','module:a','ast','adapter',?,?, 'high')");
+  db.exec('BEGIN');
+  for (let i = 0; i < 5002; i++) insert.run('F-' + i, '2026-10-01', [null, '', 'abc'][i % 3]);
+  db.exec('COMMIT');
+  const query = 'SELECT * FROM facts ORDER BY id';
+  const original = db.prepare(query).all();
+  assert.throws(() => runMigrations(db, { ddl: '', olderHooks: [{ version: 'old', schema: 6 }] }), /reload plugins/);
+  db.close();
+
+  const migrated = new Store(file);
+  assert.deepEqual(migrated.all(query), original);
+  assert.equal(migrated.get('SELECT count(*) AS n FROM fact_observations').n, 0);
+  // Abort the second transaction. The first chunk is durable and every public row stays readable.
+  migrated.db.exec("CREATE TRIGGER stop_pack BEFORE UPDATE OF observation_id ON fact_rows WHEN OLD.id='F-0' BEGIN SELECT RAISE(ABORT,'interrupt conversion'); END;");
+  assert.throws(() => packInlineObservations(migrated), /interrupt conversion/);
+  assert.equal(migrated.get('SELECT count(*) AS n FROM fact_rows WHERE observation_id IS NULL').n, 2);
+  assert.deepEqual(migrated.all(query), original);
+  migrated.db.exec('DROP TRIGGER stop_pack');
+  migrated.close();
+
+  const again = new Store(file);
+  packInlineObservations(again);
+  assert.deepEqual(again.all(query), original);
+  assert.equal(again.get('SELECT count(*) AS n FROM fact_observations').n, 3);
+  assert.equal(again.get('SELECT count(*) AS n FROM fact_rows WHERE observation_id IS NULL').n, 0);
+  assert.equal(again.meta('facts:inline-through'), null);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 7 is newer/);
+  again.close();
   rmSync(dir, { recursive: true });
 });

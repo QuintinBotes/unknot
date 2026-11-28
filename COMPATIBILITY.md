@@ -38,8 +38,8 @@ OTLP/JSON, and the benchmark harness.
 A store is migrated forward when a newer release opens it, never back. A migration older releases
 cannot live with raises the store's `schema_version`, after which those releases refuse to write it
 (their hooks still allow read-only commands); the release that ships one says so in the CHANGELOG
-migration notes. Examples include the compact edge table (schema 3, #88) and compressed extraction results
-(schema 6, #145).
+migration notes. Examples include the compact edge table (schema 3, #88), compressed extraction results
+(schema 6, #145) and shared fact observations (schema 7, #145).
 
 ## Compatibility matrix
 
