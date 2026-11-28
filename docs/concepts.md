@@ -79,7 +79,12 @@ Benefit, blast, cost and uncertainty are each scored 1 to 5 by the detector; evi
 | `module.dependency-cycle` | files in the cycle + edges that must be cut |
 | `module.package-cycle` | packages in the cycle |
 | `module.hub-module` | fan-in × size in hundreds of lines |
+| code-level findings (the `local` detectors) | number of distinct files × (1 + min(1, log₂(1 + commits) / 6)). The busiest scoped file supplies the count. |
 | any other kind | distinct files in its scope |
+
+For local findings, `explain` shows `module.churn`, `module.last_change` and the applied multiplier. Counts cover the configured history window and exclude bulk commits. Missing or insufficient history leaves the original impact in force. A measured file with zero changes has a multiplier of one.
+
+The `module.knowledge-concentration` detector uses the same window. Four equally frequent contributors give an effective count of four. One contributor gives one. The count is the reciprocal of the sum of squared commit shares. The finding reports aggregate counts. Pair programming and code reviews can distribute knowledge beyond the commit authors.
 
 Ties go to the larger impact, then to the finding id, so the order is the same on every run. Findings about one subject seen from two angles (a file cycle and a package cycle over the same files) are one finding, whose `related_kinds` names the folded kind; a finding stored for the folded one is resolved with `replaced_by` naming it. `diagnose` shows each finding's `impact`, and the MCP `findings_list` tool uses the same order. The default listing then puts at most `diagnose.max_per_kind` findings of one kind (default 10) before the others; the rest follow in the same order, so nothing is hidden. It does not override policy, owners, approvals or failed guardrails. If you pass `--objective`, findings in categories the objective mentions are boosted by 1.5. Per-detector calibration from your accept and reject decisions multiplies the rank within bounds (see [learning.md](learning.md)); the underlying priority is unchanged so it stays comparable between runs.
 

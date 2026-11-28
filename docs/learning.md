@@ -113,3 +113,9 @@ Until `config accept`, the new thresholds do nothing. This is the same path as e
 - The loop knows nothing about findings you never looked at.
 - Thresholds only move up (fewer findings). Unknot does not propose lowering one.
 - Detectors outside the seven above are re-ranked but get no threshold proposals.
+
+## Campaign effort estimates
+
+Run `unknot status CMP-0001 --estimate` for a reviewer-hour range for each planned slice and the sum over the campaign. Add `--json` to consume the values, factors and formula. The report labels every campaign a **default heuristic**. The size input is the approved line budget, which can considerably exceed the eventual diff. The range describes the original planned scope, including any slices already settled.
+
+The midpoint is `(base_hours + distinct_planned_paths × hours_per_file + max_diff_lines / lines_per_hour) × (1 + risk_steps × risk_step)`. Risk steps run from zero for low to three for critical. Multiply by `low_factor` and `high_factor` to get the range. With the defaults, a low-risk slice with five paths and a 250-line budget yields 1–3 reviewer-hours. See [configuration](configuration.md#campaign-estimates) for defaults. Calibration against observed local outcomes is tracked in #238.

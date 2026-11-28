@@ -134,6 +134,12 @@ Loads a table of call volumes, p95 latency and error rates (CSV or JSON, columns
 
 Loads delivery history (a JSON array, JSON Lines or CSV with a header; one row per deployment with the columns `unit, deployed_at, status, environment, commit, committed_at, release, code_root`) as delivery evidence for `decompose`. Only rows of one environment count (`--environment`, default `production`); statuses that are not deployments and rows of other environments are skipped and counted. Each unit becomes a `deployable` node carrying its deployments, deploys per week, change failure rate and lead times with their window and expiry, and units sharing a `release` id get a `RELEASED_WITH` edge; the command re-maps so the graph holds them, and prints which units' code roots hold modules and which do not. The same file imported again is unchanged; a different file with the same `--source` replaces the earlier import. The file must be inside the repository, outside `.unknot/`, and not a credential path. A malformed row refuses the whole file. The format and conversion recipes are in [runtime-evidence.md](runtime-evidence.md#delivery-history-how-often-each-unit-deploys-and-with-what). `--json` prints the summary.
 
+### `unknot import coverage <file>`
+
+`unknot import coverage <file> [--commit <full SHA>] [--source <label>]` reads LCOV or Cobertura after a map. Supply the tested revision for a CI export. An omitted revision uses the local HEAD at import. Use repository-relative paths or Cobertura source roots that identify mapped modules in this checkout. The summary counts unmatched paths. Repeated entries for one line count once, and any positive hit marks that line covered.
+
+The latest report replaces the previous report. `explain <F-id>` shows the covered share of executable lines in the reported files in scope, how many files supplied data, the source and age. A report for another commit or past its 30-day expiry is marked stale. Reimporting identical data for the same source and revision preserves its age. Imported observations are advisory. Verification of changed lines is tracked in #231.
+
 ### `unknot diagnose [scope...]`
 
 Runs the detectors, ranks open findings, and reconciles them with earlier runs (a finding no longer seen is marked resolved).
@@ -141,6 +147,7 @@ Runs the detectors, ranks open findings, and reconciles them with earlier runs (
 | Flag | Meaning |
 |---|---|
 | `--objective "text"` | Boosts findings in categories the objective mentions (for example "database", "deployment coupling", "monolith"). |
+| `--format sarif` | Emit SARIF 2.1.0. The SARIF default and maximum are 5,000 ranked results. `runs[0].properties.omittedResults` records how many were cut. |
 | `--only a,b` | Run only these detectors. |
 | `--limit N` | Rows to show (default 25). |
 | `--json` | Stats, detector errors and findings (the document below). |
@@ -152,6 +159,23 @@ Detector problems are listed, not hidden.
 A finding's severity is `diagnose.severity` of its kind, else of its category, else `medium` (see [configuration.md](configuration.md#diagnose)): by default cycles and hubs are `high`, security findings `high`, `local` (code-level) findings `low`. A base that cannot be mapped (not a commit of the repository, or its map fails) exits 5 with `UK_BASELINE_INVALID` and the reason, so a gate tells it from new findings.
 
 `--json` prints, at `schema_version` `1.0` (a field removed or changed in meaning bumps it): `stats`, `errors` and `analysis` as before; `baseline` with `--baseline` (`ref`, `commit`, `findings` in the base, `new`, and `extraction_failures` `{tree, base}`: files that could not be read, where a finding may be missing or reported as new); `fail_on` and `failed` with `--fail-on`; and `findings`, at most `--limit`, each a finding record ([schemas/finding.schema.json](../schemas/finding.schema.json): `id`, `kind`, `evidence`, ...) plus `severity` and `location` (its first evidence `source_ref`, else the first path in its scope). Without `--baseline` the findings are every open finding of the scope, in rank order.
+
+#### Upload findings on a pull request
+
+In a `pull_request` job with `contents: read` and `security-events: write`, check out the project with `fetch-depth: 0` and install an Unknot CLI containing the exporter. These steps use the PR base commit and emit repository-relative source locations. The upload action computes GitHub’s primary line fingerprints from the checkout. The SARIF also carries Unknot’s stable finding fingerprints and evidence labels.
+
+```yaml
+- name: Find new architecture issues
+  env:
+    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  run: |
+    unknot init
+    unknot diagnose --baseline "$BASE_SHA" --format sarif > "$RUNNER_TEMP/unknot.sarif"
+- uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+  with:
+    sarif_file: ${{ runner.temp }}/unknot.sarif
+    category: unknot
+```
 
 ### `unknot explain <F-id>`
 
@@ -207,6 +231,8 @@ The MCP tool `search_text` returns the same, capped like the other graph tools.
 Lists, shows or evaluates pattern cards against signals you supply. `fit` returns `fits`, `contraindicated`, `not_applicable` or `insufficient_evidence`, with reasons.
 
 ### `unknot status`
+
+`unknot status <campaign> --estimate [--json]` reports a reviewer-hour range using the planned files, diff budget and risk of every slice. The [estimate documentation](learning.md#campaign-effort-estimates) gives a worked example.
 
 Mode, config acceptance, the active run, whether the graph is stale relative to `HEAD`, finding counts, campaigns, slices, blockers (blocked, `NEEDS_REPLAN`, `VERIFICATION_FAILED`), slices awaiting approval (not those `apply` would refuse on `apply.allowed_kinds` or weak evidence: they are listed with the reason under "Not offered for approval", and in `for_you.held`), open obligations and stale evidence (expired runtime facts, expired approvals). Flags: `--json`; `--read-only` opens the store read-only and writes nothing to the project (no migration, keys or `.gitignore`), as the campaign panel does.
 
