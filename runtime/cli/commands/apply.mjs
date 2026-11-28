@@ -25,6 +25,7 @@ export async function run({ positional, flags }) {
       `${sliceId} is PATCHING in ${s.worktree} (branch ${s.branch}, baseline ${s.baseline_commit.slice(0, 12)}).`,
       `Objective: ${s.body.objective}`,
       `Allowed paths (inside the worktree): ${s.body.scope.include.join(', ')}${s.body.scope.exclude.length ? `; excluded: ${s.body.scope.exclude.join(', ')}` : ''}`,
+      ...(s.body.transform ? [`Transform ${s.body.transform.command} produced the patch. Review the worktree before running finish.`] : []),
       `Budget: ${s.body.budgets.max_changed_files} files, ${s.body.budgets.max_diff_lines} lines.`,
       res.baseline ? `Baseline check ${res.baseline.verdict} (${res.baseline.command.join(' ')}).` : 'No test_unit command configured: behaviour preservation will need human attestation.',
       ...(guide.files.length ? [

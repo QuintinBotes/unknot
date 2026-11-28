@@ -91,6 +91,12 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
     }
   }
   const evidence = ctx.store.all('SELECT record FROM evidence WHERE slice_id = ? ORDER BY at', slice.id).map((r) => JSON.parse(r.record));
+  if (slice.body.transform) {
+    const finished = ctx.store.get("SELECT payload FROM events WHERE type='apply.finished' AND slice_id=? AND json_extract(payload,'$.diff_hash')=? ORDER BY seq DESC LIMIT 1", slice.id, slice.diff_hash);
+    const provenance = JSON.parse(finished?.payload ?? '{}');
+    put('transform.json', { transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
+      produced_by: provenance.produced_by, execution: provenance.execution, transform_diff_hash: provenance.transform_diff_hash });
+  }
   const coverage = evidence.findLast((e) => e.diff_hash === slice.diff_hash && e.touched_coverage)?.touched_coverage;
   put('verification.json', { touched_coverage: coverage ?? { measured: false, reason: 'No touched-line coverage measurement for this diff' }, slice: slice.id, diff_hash: slice.diff_hash, obligations: all.map((o) => ({ id: o.id, kind: o.kind, status: o.status, evidence: o.evidence_id, human: Boolean(o.requires_human), description: o.body.description })) });
   put('command-log.jsonl', `${evidence.map(canonicalJSON).join('\n')}\n`);

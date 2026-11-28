@@ -308,6 +308,23 @@ With `--from-upgrade`, referenced projects come first. Each retarget slice depen
 
 Creates a campaign and its slices. Needs mode `plan` or higher. The runtime, not the planner, assigns each slice's risk, required approvers and proof obligations; a proposal can add obligations but not remove them. Every slice starts `AWAITING_APPROVAL`. `unknot plan show <CMP-id>` prints a campaign and its slices. `--json` supported.
 
+A proposal slice can name a configured rewrite tool and the paths it may change. For example,
+with `commands.rename_api` set to `["node", "tools/rename-api.mjs"]`, add this field to the slice:
+
+```json
+{ "transform": { "command": "rename_api", "args": ["oldName", "newName"], "scope": "src/**" } }
+```
+
+The approval prompt shows the full argument vector, the executable's SHA-256 digest, and the
+digests of regular files named as individual arguments, including the script. Use repository-relative
+paths for scripts in the project. The slice's usual scope and budgets also apply.
+`apply start` runs the command in a fresh worktree at the approved commit, with an OS sandbox,
+network disabled, and a private temporary directory inside that worktree. It copies the resulting
+patch into the slice worktree after checking the changed paths. Review that patch and run
+`apply finish`. A changed tool needs a new plan. A manual edit to the generated patch prevents
+finish from attributing it to the transform. The proof bundle includes `transform.json` and the
+broker execution in `command-log.jsonl`.
+
 ### `unknot next [campaign]`
 
 Selects the smallest unblocked, highest-value slice and says why; lists other ready slices and blocked ones. A slice `unknot apply` would refuse is never selected: one whose kinds `apply.allowed_kinds` refuses is listed as `Plan-only` (`plan_only`), and one whose scope was mostly read lexically without `evidence.allow_weak` for its campaign as `Waits on evidence` (`waits_on_evidence`, with `ways_forward`). A blocked slice whose dependency is held that way gets a line `<slice> waits on <dependency> (<reason>)` (`blocked[].held_by`). `--json` supported.

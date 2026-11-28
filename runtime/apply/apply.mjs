@@ -24,6 +24,8 @@ import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
+import { digest } from '../core/canonical.mjs';
+import { applyTransform } from './transform.mjs';
 import { head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
@@ -148,19 +150,19 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
       throw new UnknotError('UK_BASELINE_INVALID', `baseline ${unit.join(' ')} does not pass before any change (exit ${r.record.exit_code}); fix the baseline first${hint ? `. ${hint}` : ''}`, { slice_id: sliceId, details: { evidence: r.record.id, stderr: r.stderrTail.slice(-1500), ...(hint && { hint }) } });
     }
   }
-  transitionSlice(ctx, {
-    slice,
-    to: 'PATCHING',
-    actor,
-    reason: 'approved plan; worktree created',
-    run_id: run.id,
-    guards: [guard],
-    extra: { worktree: wt.path, branch: wt.branch, baseline_commit: commit },
+  const transform = slice.body.transform ? await applyTransform(ctx, { config, slice, base: commit, run, worktree: wt.path }) : null;
+  ctx.store.tx(() => {
+    transitionSlice(ctx, {
+      slice, to: 'PATCHING', actor, reason: 'approved plan; worktree created', run_id: run.id, guards: [guard],
+      extra: { worktree: wt.path, branch: wt.branch, baseline_commit: commit },
+    });
+    if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
+      record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
   appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null } });
-  return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline };
+  return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };
 }
 
 /** Whether the staged patch removes public surface, by the same API check verify runs. */
@@ -193,6 +195,15 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
+  let provenance = null;
+  if (slice.body.transform) {
+    const execution = ctx.store.get(`SELECT id FROM evidence WHERE slice_id=? AND diff_hash=? AND verdict='pass'
+      AND json_extract(record,'$.kind')='transform' AND json_extract(record,'$.baseline')=?
+      AND json_extract(record,'$.transform_digest')=? ORDER BY at DESC LIMIT 1`,
+      sliceId, staged.diff_hash, slice.baseline_commit, digest(slice.body.transform));
+    if (!execution) throw new UnknotError('UK_STATE_CONFLICT', 'staged changes differ from the executed transform');
+    provenance = { produced_by: 'transform', execution: execution.id, transform_diff_hash: staged.diff_hash };
+  }
   if (Object.keys(cfg.config.architecture?.rules ?? {}).length) {
     const { pruneArchitectureBaseline } = await import('../verify/architecture-rules.mjs');
     if (await pruneArchitectureBaseline(ctx, cfg.config, slice, staged)) staged = stagePatch(slice.worktree, slice.baseline_commit);
@@ -236,8 +247,8 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   }
   // Any previous verification described a different diff.
   ctx.store.run("UPDATE proof_obligations SET status = 'open', evidence_id = NULL, version = version + 1 WHERE slice_id = ? AND requires_human = 0", sliceId);
-  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref } });
-  return { diff_hash, files, stat, ...(proven.lost && { proven_deletion_lost: proven.problems }) };
+  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref, ...provenance } });
+  return { diff_hash, files, stat, ...provenance, ...(proven.lost && { proven_deletion_lost: proven.problems }) };
 }
 
 export function replan(ctx, { run, sliceId, actor, reason }) {
