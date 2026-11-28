@@ -12,6 +12,8 @@ is the repeatable version.
 (shallow, into `--work`, never into this checkout), then runs `init`, `map` and `diagnose` with
 the current checkout of Unknot.
 
+Each report records the mapper’s per-language file counts and parse quality, including the number of files covered by SCIP. A partly indexed language retains its lexical or syntax-tree counts for the remaining files. The JSON report also carries the mapper’s SCIP coverage reasons when available.
+
 **Precision.** Findings are grouped into strata of (finding kind, language of the first file in
 scope). Strata and the members of each stratum are ordered by a hash seeded with `--seed`, and
 the sample takes them round-robin until it has `--sample N` findings (default 20 per
@@ -107,6 +109,8 @@ the change in precision, factual accuracy and seeded recall, overall and per det
 downloads the artifact of the last successful run for it, and says so instead of failing when
 there is none. Unlabelled samples are not counted, so a change in a small labelled sample is noise
 until the labels grow.
+
+For two runs with finding inventories at the same repository commit, the comparison also lists findings present in only one run, with fingerprints, source paths and existing labels. This compares all emitted findings before sampling, so a different sample alone does not introduce a difference. Older reports still support the aggregate comparison.
 
 ## Adding a repository
 
