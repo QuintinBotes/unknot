@@ -60,8 +60,8 @@ export async function graphPair(ctx, { config, worktree, base, changes }) {
   const notes = [];
   if ((ctx.store.meta('mapped_commit') || null) !== base) notes.push(`the cached graph was mapped at ${ctx.store.meta('mapped_commit') || 'unknown'}, not the baseline ${base}; unchanged files use cached facts`);
   const cached = new Map();
-  // A row whose adapter has a colon is a builder cache (`<id>:uses`, `census:entry`), not facts.
-  for (const r of ctx.store.iterate("SELECT path, facts FROM file_index WHERE adapter NOT LIKE '%:%'")) {
+  // Include files whose extractors produced no facts, including older individual empty rows.
+  for (const r of ctx.store.iterate("SELECT path, facts FROM file_index WHERE adapter NOT LIKE '%:%' OR adapter='cache:empty'")) {
     cached.set(r.path, [...(cached.get(r.path) ?? []), ...JSON.parse(r.facts)]);
   }
   const touched = changes.filter((c) => !isSecretPath(c.path));
