@@ -10,6 +10,8 @@ import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
+import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
+import { dotnetProject } from './dotnet-project.mjs';
 import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo, normPath } from './frameworks.mjs';
@@ -23,7 +25,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.25';
+const VERSION = '0.1.26';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -102,6 +104,9 @@ function cfgTestLines(code) {
 function extract(file, text, ctx) {
   void ctx;
   const path = file.path;
+  if (DIRECTORY_FILES.includes(basename(path))) {
+    return [nodeFact('file', path, { name: basename(path), path, attrs: { dotnet_settings: dotnetProject(text) } }, prov_(path, 1))];
+  }
   if (manifestKind(path)) return manifestFacts(path, text, (line) => prov_(path, line));
   const lang = languageOf(path, text);
   if (!lang) return [];
@@ -963,7 +968,7 @@ export default {
   capabilities: {
     get files() {
       return [
-        ...genericGlobs(),
+        ...genericGlobs(), ...DIRECTORY_FILES.map((name) => '**/' + name),
         '**/go.mod', '**/Cargo.toml', '**/pom.xml', '**/build.gradle', '**/build.gradle.kts', '**/settings.gradle',
         '**/settings.gradle.kts', '**/*.csproj', '**/*.sln', '**/Gemfile', '**/composer.json', '**/Package.swift',
         '**/CMakeLists.txt',
