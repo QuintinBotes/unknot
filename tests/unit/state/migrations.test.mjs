@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
+import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 import { packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
@@ -21,7 +22,7 @@ function restoreInlineFacts(db) {
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '7', 'shared observations require schema 7');
+  assert.equal(s.meta('schema_version'), '8', 'integer edge endpoints require schema 8');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -97,7 +98,7 @@ test('additive migrations keep schema_version where older releases accept it; a 
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '7', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '8', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -137,7 +138,7 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '7');
+  assert.equal(s.meta('schema_version'), '8');
   assert.ok(JSON.parse(s.meta('migrations')).includes('compact-edges'));
   const want = rows.map(([type, src, dst]) => ({ id: `${type}|${src}|${dst}`, type, src, dst, attrs: '{"count":1}', label: 'observed', fact_ids: '["f-1"]' })).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(s.all('SELECT id, type, src, dst, attrs, label, fact_ids FROM edges ORDER BY id').map((r) => ({ ...r })), want);
@@ -277,7 +278,56 @@ test('legacy fact provenance survives opening, an interrupted conversion, and re
   assert.equal(again.get('SELECT count(*) AS n FROM fact_observations').n, 3);
   assert.equal(again.get('SELECT count(*) AS n FROM fact_rows WHERE observation_id IS NULL').n, 0);
   assert.equal(again.meta('facts:inline-through'), null);
-  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 7 is newer/);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 8 is newer/);
   again.close();
+  rmSync(dir, { recursive: true });
+});
+
+test('schema 8 keeps every edge through a failed rebuild and retry, and maintains names when edges move', () => {
+  const dir = tmp();
+  const file = join(dir, 's.db');
+  new Store(file).close();
+  const db = new DatabaseSync(file);
+  const earlier = MIGRATIONS.filter((m) => m.id < 8);
+  db.prepare("UPDATE meta SET value=? WHERE key='migrations'").run(JSON.stringify(earlier.map((m) => m.name)));
+  db.exec("UPDATE meta SET value='7' WHERE key IN ('schema_version','schema_applied'); DELETE FROM meta WHERE key='edges:pack-endpoints'");
+  const add = db.prepare("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES(?,'CALLS',?,'{}','observed','[]')");
+  for (const [src, dst] of [['a|b', '名'], ['名', 'a|b'], ['名', '名'], ['extra', '🪢']]) add.run(src, dst);
+  const sql = 'SELECT * FROM edges ORDER BY id,src,dst';
+  const original = db.prepare(sql).all();
+  assert.throws(() => runMigrations(db, { ddl: '', olderHooks: [{ version: 'earlier', schema: 7 }] }), /reload plugins/);
+  db.close();
+
+  const store = new Store(file);
+  assert.deepEqual(store.all(sql), original);
+  assert.equal(store.get("SELECT type FROM sqlite_master WHERE name='edges'").type, 'table');
+  store.db.exec("CREATE TRIGGER interrupt_edge_pack BEFORE DELETE ON meta WHEN OLD.key='edges:pack-endpoints' BEGIN SELECT RAISE(ABORT,'interrupt edge packing'); END;");
+  assert.throws(() => packEdgeEndpoints(store), /interrupt edge packing/);
+  assert.deepEqual(store.all(sql), original);
+  assert.equal(store.get("SELECT type FROM sqlite_master WHERE name='edge_rows'"), null);
+  store.db.exec('DROP TRIGGER interrupt_edge_pack');
+  store.close();
+
+  const again = new Store(file);
+  packEdgeEndpoints(again);
+  assert.equal(again.get("SELECT type FROM sqlite_master WHERE name='edges'").type, 'view');
+  assert.deepEqual(again.all(sql), original);
+  const names = () => again.all('SELECT name FROM edge_names ORDER BY name').map((r) => r.name);
+  assert.deepEqual(names(), ['a|b', 'extra', '名', '🪢']);
+  again.run("UPDATE edges SET src='new',dst='名',label='inferred' WHERE src='extra'");
+  assert.deepEqual(names(), ['a|b', 'new', '名']);
+  again.run("INSERT OR REPLACE INTO edges(src,type,dst,attrs,label,fact_ids) VALUES('new','CALLS','名','{}','observed','[]')");
+  again.run("INSERT OR IGNORE INTO edges(src,type,dst,attrs,label,fact_ids) VALUES('ignored','CALLS','名',NULL,'observed','[]')");
+  assert.equal(again.get("SELECT label FROM edges WHERE id='CALLS|new|名'").label, 'observed');
+  assert.deepEqual(names(), ['a|b', 'new', '名']);
+  again.run("DELETE FROM edges WHERE src!='名'");
+  assert.deepEqual(names(), ['a|b', '名']);
+  again.run('DELETE FROM edges');
+  assert.deepEqual(names(), []);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: earlier }), /schema 8 is newer/);
+  again.close();
+  const reopened = new Store(file);
+  assert.equal(reopened.get('SELECT count(*) AS n FROM edges').n, 0);
+  reopened.close();
   rmSync(dir, { recursive: true });
 });

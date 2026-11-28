@@ -3,6 +3,7 @@
 // being compared against a baseline).
 
 import { edgeId } from './facts.mjs';
+import { storedEdges } from './store-edges.mjs';
 
 export class Graph {
   constructor() {
@@ -25,18 +26,19 @@ export class Graph {
 
   /** `edgeTypes`: only edges of these types, for a reader that needs no others. */
   static fromStore(store, { edgeTypes = null } = {}) {
-    const g = new Graph();
-    for (const r of store.iterate('SELECT * FROM nodes ORDER BY id')) {
-      g.nodeMap.set(r.id, { id: r.id, type: r.type, name: r.name, path: r.path, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
-      g.index(g.typeIdx, r.type, r.id);
-    }
-    const only = edgeTypes ? ` WHERE type IN (${edgeTypes.map(() => '?').join(', ')})` : '';
-    for (const r of store.iterate(`SELECT * FROM edges${only} ORDER BY id`, ...(edgeTypes ?? []))) {
-      const e = { id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) };
-      g.edgeMap.set(r.id, e);
-      g.indexEdge(e);
-    }
-    return g;
+    const read = () => {
+      const g = new Graph();
+      for (const r of store.iterate('SELECT * FROM nodes ORDER BY id')) {
+        g.nodeMap.set(r.id, { id: r.id, type: r.type, name: r.name, path: r.path, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
+        g.index(g.typeIdx, r.type, r.id);
+      }
+      for (const e of storedEdges(store, g.nodeMap, edgeTypes)) {
+        g.edgeMap.set(e.id, e);
+        g.indexEdge(e);
+      }
+      return g;
+    };
+    return store.tx ? store.tx(read, { deferred: true }) : read();
   }
 
   /** Add an edge already in edgeMap to every edge index. */

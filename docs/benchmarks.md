@@ -611,6 +611,21 @@ The fresh 50k store used 869,137,515 bytes, down from 891,538,471 bytes, a reduc
 Already compressed entries keep their bytes. A subsequent cache hit can compress a previously
 plain result that meets the new threshold. Results above 16 MiB stay in plain JSON.
 
+### Storing each graph endpoint name once (#145)
+
+The 50k fixture had 597,823 edges referencing 195,502 distinct names. In a copy of its warm
+schema 7 store, the edge table and reverse index occupied 150.7 MiB. After migration, the
+edge rows, name dictionary and both indexes occupied 93.2 MiB in SQLite pages. Opening the
+copy took 2 ms. The first projection's edge rebuild took 2.62 s. A comparison of all seven
+public edge columns found the same rows and row count before and after conversion. Existing
+database files retain freed pages for reuse.
+
+Three alternating warm graph reads per layout on the same fixture gave median full graph load
+times of 2.14 s before and 2.06 s after conversion. Peak process memory rose from 712 to
+755 MiB. Filtering to four types (585,393 edges) took 2.17 s before and 2.37 s after conversion.
+Both reads produced identical ordered edge digests in each layout. Forward and reverse endpoint
+queries retain indexed plans, with extra lookups to resolve the names.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
