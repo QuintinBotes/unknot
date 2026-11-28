@@ -8,6 +8,9 @@ import { UnknotError } from '../../core/errors.mjs';
 import { isSecretPath, resolveInside } from '../../core/paths.mjs';
 import { redact } from '../../core/redact.mjs';
 import { configuredLayers, layersFor, readDerived } from '../../graph/derived.mjs';
+import { mapRepository } from '../../graph/builder.mjs';
+import { architectureViolations } from '../../graph/architecture-rules.mjs';
+import { BASELINE_PATH, baselineFor, writeBaseline } from '../../graph/architecture-baseline.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
 import { architectureViews, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
@@ -18,6 +21,19 @@ const DEFAULT_OUT = '.unknot/docs/architecture';
 
 export async function run({ positional, flags }) {
   const { ctx, cfg, config, actor } = open(flags);
+  if (positional[0] === 'rules' && positional[1] === 'freeze') {
+    if (positional.length !== 2) throw new UnknotError('UK_SCHEMA_INVALID', 'usage: unknot architecture rules freeze [--json]');
+    if (modeRank(config.mode) < modeRank('plan')) throw new UnknotError('UK_POLICY_DENIED', 'freezing architecture rules requires plan mode or above');
+    const result = await withRun(ctx, cfg, 'architecture', { actor }, async (run) => {
+      const mapped = await mapRepository(ctx, { config, configDigest: cfg.digest, run });
+      if (mapped.failure_count) throw new UnknotError('UK_BASELINE_INVALID', 'Fix the map extraction failures before freezing rule violations.');
+      const graph = Graph.fromStore(ctx.store);
+      const baseline = baselineFor(architectureViolations(graph, config.architecture?.rules));
+      writeBaseline(ctx.root, baseline);
+      return { path: BASELINE_PATH, count: Object.keys(baseline.violations).length };
+    });
+    return output(flags.json ? result : `Wrote ${result.count} violation(s) to ${result.path}. Commit the file to freeze them.`, { json: flags.json });
+  }
   const res = await withRun(ctx, cfg, 'architecture', { actor, scope: positional }, async () => {
     const graph = Graph.fromStore(ctx.store);
     if (graph.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');

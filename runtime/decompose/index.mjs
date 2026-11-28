@@ -21,7 +21,7 @@ import { fingerprintIndex, fingerprintOf, currentGeneration, loadRecords, predec
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
 import { readinessFor, selectTreatment } from './select.mjs';
 
-const OBLIGATION_KINDS = new Set(['characterization', 'parse', 'lint', 'typecheck', 'unit', 'integration', 'contract', 'architecture-fitness', 'security-scan', 'secrets-scan', 'migration-rehearsal', 'reconciliation', 'infra-plan', 'performance', 'smoke', 'rollback-rehearsal', 'human-review', 'api-compatibility', 'no-new-cycles', 'diff-budget', 'scope-check']);
+const OBLIGATION_KINDS = new Set(['characterization', 'parse', 'lint', 'typecheck', 'unit', 'integration', 'contract', 'architecture-fitness', 'architecture-rules', 'security-scan', 'secrets-scan', 'migration-rehearsal', 'reconciliation', 'infra-plan', 'performance', 'smoke', 'rollback-rehearsal', 'human-review', 'api-compatibility', 'no-new-cycles', 'diff-budget', 'scope-check']);
 
 function firstSlice(treatment, cand, sel) {
   const c = card(sel.card);

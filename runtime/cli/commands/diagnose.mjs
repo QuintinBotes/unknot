@@ -58,7 +58,7 @@ export async function run({ positional, flags }) {
   } catch (err) {
     return unmapped(err);
   }
-  const found = res.findings.filter((f) => !base?.fingerprints.has(f.fingerprint)).map((f) => ({ ...f, severity: severityOf(f, config), location: locationOf(f) }));
+  const found = res.findings.filter((f) => !(base && (f.baselined || base.fingerprints.has(f.fingerprint)))).map((f) => ({ ...f, severity: severityOf(f, config), location: locationOf(f) }));
   const failed = failOn !== null ? found.some((f) => SEVERITIES.indexOf(f.severity) >= threshold) : null;
   const code = failed ? 1 : 0;
   if (sarif) {
@@ -85,7 +85,7 @@ export async function run({ positional, flags }) {
     output({ schema_version: DIAGNOSE_JSON_VERSION, ...compared, ...(failOn !== null && { fail_on: failOn, failed }), stats: res.stats, errors: res.errors, analysis: res.analysis, ...named, ...(hotspots && { hotspots }), findings: found.slice(0, limit) }, { json: true });
     return code;
   }
-  const rows = found.slice(0, limit).map((f) => ({ id: f.id, priority: f.priority.score.toFixed(3), impact: f.impact ?? '', severity: f.severity, risk: f.risk, kind: f.kind, title: f.title }));
+  const rows = found.slice(0, limit).map((f) => ({ id: f.id, priority: f.priority.score.toFixed(3), impact: f.impact ?? '', severity: f.severity, risk: f.risk, kind: f.kind, title: f.baselined ? '[baselined] ' + f.title : f.title }));
   const lines = [
     `${res.stats.open} open finding(s) from ${res.stats.detectors} detector(s)${res.stats.objective ? ` · objective: ${res.stats.objective}` : ''}; ${res.stats.suppressed} suppressed by decisions, ${res.stats.accepted} accepted.`,
   ];

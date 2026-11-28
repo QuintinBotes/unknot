@@ -3,6 +3,7 @@
 // (per-file cache plus fresh extraction of changed files, then every adapter's link), so
 // a difference between them is a difference the change made.
 
+import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -110,6 +111,7 @@ const sccKey = (c) => [...c].sort().join('|');
 
 /** Each check returns {verdict: 'pass'|'fail'|'inconclusive', detail, data}. */
 export const CHECKS = {
+  'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
   scope({ ctx, slice, config, changes }) {
     const bad = [];
@@ -117,7 +119,11 @@ export const CHECKS = {
     const inc = slice.body.scope.include;
     const exc = slice.body.scope.exclude;
     for (const c of changes) {
-      if (matchAny(c.path, exc) || (inc.length && !matchAny(c.path, inc))) bad.push(`${c.path}: outside slice scope`);
+      const baseline = baselineEdits(ctx, slice, c.path);
+      if (baseline?.grows) bad.push('A slice cannot add exceptions to the architecture baseline.');
+      // The dedicated obligation verifies the derived reduction included alongside the scoped source change.
+      const derived = baseline?.shrinks && hasArchitectureRules(config);
+      if (matchAny(c.path, exc) || (inc.length && !derived && !matchAny(c.path, inc))) bad.push(`${c.path}: outside slice scope`);
       else if (matchAny(c.path, config.generated_paths ?? []) || matchAny(c.path, ['**/vendor/**', '**/node_modules/**', '**/dist/**'])) bad.push(`${c.path}: generated or vendored`);
       else if (matchAny(c.path, config.protected_paths ?? [], { nocase: true }) && !['high', 'critical'].includes(slice.risk)) bad.push(`${c.path}: protected path in a ${slice.risk}-risk slice`);
       for (const h of protectedByGuidance(guidanceFor(ctx.root, c.path, guide), [c.path])) bad.push(`${c.path}: ${h.file}:${h.line} says not to edit it ("${h.sentence}")`);

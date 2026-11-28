@@ -28,14 +28,13 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "forbid": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["from", "to"],
-                "properties": {
-                  "from": { "$ref": "#/$defs/architectureSelector" },
-                  "to": { "$ref": "#/$defs/architectureSelector" }
-                }
+              "forbid": { "$ref": "#/$defs/architectureBoundary" },
+              "allow-only": { "$ref": "#/$defs/architectureBoundary" },
+              "component": { "$ref": "#/$defs/architectureSelector" },
+              "accessible": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/architectureSelector" }
               },
               "layers": {
                 "type": "array",
@@ -44,7 +43,12 @@
                 "items": { "$ref": "#/$defs/architectureSelector" }
               }
             },
-            "oneOf": [{ "required": ["forbid"] }, { "required": ["layers"] }]
+            "oneOf": [
+              { "required": ["forbid"], "maxProperties": 1 },
+              { "required": ["allow-only"], "maxProperties": 1 },
+              { "required": ["layers"], "maxProperties": 1 },
+              { "required": ["component", "accessible"], "maxProperties": 2 }
+            ]
           }
         }
       }
@@ -1018,6 +1022,15 @@
     }
   },
   "$defs": {
+    "architectureBoundary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {
+        "from": { "$ref": "#/$defs/architectureSelector" },
+        "to": { "$ref": "#/$defs/architectureSelector" }
+      }
+    },
     "architectureSelector": { "type": "string", "pattern": "\\S" }
   },
   "required": [

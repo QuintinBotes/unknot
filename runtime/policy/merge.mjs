@@ -77,10 +77,24 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
     if (!validation.valid) throw new UnknotError('UK_CONFIG_INVALID', 'Invalid architecture rules: ' + validation.errors[0].message);
   }
   if (org.architecture?.rules) {
-    // Each id adds a constraint. Only an accepted edit can replace an existing definition.
     const current = c.architecture?.rules ?? {};
     const incoming = org.architecture.rules;
-    set('architecture.rules', unruledKeys === 'ignore' ? { ...incoming, ...current } : { ...current, ...incoming });
+    const rules = unruledKeys === 'ignore' ? { ...incoming, ...current } : { ...current, ...incoming };
+    for (const [id, rule] of Object.entries(incoming)) {
+      const prior = current[id];
+      if (rule.component && prior?.component === rule.component) {
+        // The component exposes only selectors that both policies explicitly permit.
+        // Incomparable glob expressions might overlap, so only intersect literal selector lists
+        // when one is contained in the other. Otherwise keep the controlling definition.
+        if (rule.accessible.every((s) => prior.accessible.includes(s))) rules[id] = rule;
+        else if (prior.accessible.every((s) => rule.accessible.includes(s))) rules[id] = prior;
+      }
+      if (prior?.layers && rule.layers && prior.layers.every((s, i) => rule.layers[i] === s)) {
+        // Appending lower layers leaves the first-match assignment of existing layers intact.
+        rules[id] = rule;
+      }
+    }
+    set('architecture.rules', rules);
   }
   if (org.repository?.publishes_api === true) set('repository.publishes_api', true);
   if (org.quality?.forbid_new_cycles) set('quality.forbid_new_cycles', true);

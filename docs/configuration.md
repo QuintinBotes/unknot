@@ -195,7 +195,22 @@ architecture:
 
 Selectors accept repository paths, globs, namespace prefixes such as `ns:Shop.Orders`, and build-unit ids such as `package:src/Orders/Orders.csproj`. A build unit includes its member modules. Calls and inheritance between symbols count against their owning modules.
 
-Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. Removing a rule or replacing its definition requires `unknot config accept`.
+Use `allow-only` to limit outgoing dependencies from a component. Its own modules can still use each other. Use `component` and `accessible` to declare which parts of a component other components may depend on. An empty list makes the whole component private.
+
+```yaml
+architecture:
+  rules:
+    web-dependencies:
+      allow-only:
+        from: src/Web
+        to: src/App
+    orders-interface:
+      component: ns:Orders
+      accessible:
+        - ns:Orders.Api
+```
+
+Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. An edit can also shorten the same component’s `accessible` list or append lower layers. Removing a rule, loosening it, or otherwise replacing its definition requires `unknot config accept`.
 
 ### `quality`
 
