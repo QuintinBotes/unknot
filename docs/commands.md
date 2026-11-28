@@ -177,7 +177,7 @@ In a `pull_request` job with `contents: read` and `security-events: write`, chec
     category: unknot
 ```
 
-To check the GitHub ingestion profile locally with Microsoft SARIF Multitool 5.9.0, inspect its validation report for errors.
+To run the cycle-and-long-function fixture through Microsoft SARIF Multitool 5.9.0 during `npm test`, set `UNKNOT_SARIF_VALIDATOR` to its executable path. To validate another report, inspect the validator output for errors.
 
 ```sh
 sarif validate unknot.sarif --rule-kind Ghas --level 'Note;Warning;Error' --output validation.sarif

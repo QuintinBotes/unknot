@@ -5,7 +5,7 @@
 import '../../helpers/git-env.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -242,7 +242,7 @@ test('a project below the repository root is compared at the same directory; a b
   assert.deepEqual(cycles(same.findings), []);
 });
 
-test('SARIF exports the same new findings and fingerprints as JSON, including when the gate fails', () => {
+test('SARIF exports the same new findings and fingerprints as JSON, including when the gate fails', async (t) => {
   const dir = fixture((d) => {
     cyclePair(d, 'c', 'd');
     writeFileSync(join(d, 'src/long.js'), `function work(n) {\n${'  n += 1;\n'.repeat(100)}  return n;\n}\nwork(0);\n`);
@@ -268,4 +268,18 @@ test('SARIF exports the same new findings and fingerprints as JSON, including wh
   const cut = JSON.parse(unknot(dir, ...args, '--format', 'sarif', '--limit', '1').stdout).runs[0];
   assert.deepEqual(cut.results, run.results.slice(0, 1));
   assert.equal(cut.properties.omittedResults, 1);
+
+  await t.test('SARIF schema and GitHub ingestion rules', { skip: !process.env.UNKNOT_SARIF_VALIDATOR }, () => {
+    const temp = mkTmp(join(tmpdir(), 'uk-sarif-validation-'));
+    const input = join(temp, 'delta.sarif');
+    const output = join(temp, 'validation.sarif');
+    writeFileSync(input, report.stdout);
+    execFileSync(process.env.UNKNOT_SARIF_VALIDATOR, ['validate', input, '--rule-kind', 'Ghas', '--level', 'Note;Warning;Error', '--output', output]);
+    const validation = JSON.parse(readFileSync(output, 'utf8'));
+    assert.ok(validation.runs.length > 0);
+    for (const run of validation.runs) {
+      assert.equal(run.invocations[0].executionSuccessful, true);
+      assert.deepEqual((run.results ?? []).filter((r) => r.level === 'error'), []);
+    }
+  });
 });
