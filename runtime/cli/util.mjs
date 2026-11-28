@@ -19,7 +19,7 @@ export function agentSession(env = process.env) {
 
 // Flags that are only ever on or off: the word after one is a positional, not its value
 // (`unknot diagnose --all src`, `unknot map --replace src/b`).
-const SWITCHES = new Set(['json', 'all', 'replace', 'scan', 'regex', 'supersede', 'dry_run', 'no_history', 'estimate', 'summary', 'verbose', 'detected_only', 'keep', 'quick', 'include_large', 'no_recall', 'progress', 'read_only']);
+const SWITCHES = new Set(['json', 'all', 'replace', 'scan', 'regex', 'supersede', 'dry_run', 'no_history', 'estimate', 'summary', 'verbose', 'detected_only', 'keep', 'quick', 'include_large', 'no_recall', 'evidence', 'progress', 'read_only']);
 // Flags that only make sense with a value: given bare they are a usage error, never `true` (#186).
 const VALUED = new Map(Object.entries({
   adapter: '<id>[,<id>...]', findings: '<F-id>[,<F-id>...]', proposal: '<file>', scope: '<path>', from: '<id>', to: '<id>',

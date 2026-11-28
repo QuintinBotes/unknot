@@ -2,6 +2,8 @@
 // entry per source label, and are turned into graph facts on every map so a re-map keeps
 // them. An import replaces the earlier one with the same source.
 
+import { DEPENDENCY_KEY } from './dependency-imports.mjs';
+
 const KEY = 'runtime_imports';
 
 /** @returns {{source: string, file: string, digest: string, imported_at: string, rows: object[]}[]} */
@@ -45,7 +47,7 @@ export function saveStatsImport(store, entry) {
 // Imported delivery history (`unknot import deliveries`) is kept the same way.
 const DELIVERY_KEY = 'delivery_imports';
 /** The meta keys every import is kept under, for a store that must see the same evidence (diagnose --baseline). */
-export const IMPORT_KEYS = [KEY, STATS_KEY, DELIVERY_KEY];
+export const IMPORT_KEYS = [KEY, STATS_KEY, DELIVERY_KEY, DEPENDENCY_KEY];
 
 /** @returns {{source: string, file: string, digest: string, imported_at: string, environment: string, rows: object[], window: object}[]} */
 export function loadDeliveryImports(store) {

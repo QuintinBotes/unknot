@@ -12,10 +12,11 @@ import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
 import { nowISO } from '../../core/clock.mjs';
-import { inputPath } from '../local-evidence.mjs';
+import { inputPath, readManifest } from '../local-evidence.mjs';
 import { head } from '../../apply/git.mjs';
 import { readCoverage } from '../../../adapters/quality/coverage.mjs';
 import { mapRepository } from '../../graph/builder.mjs';
+import { dependencyManifest } from '../../graph/dependency-imports.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { loadDeliveryImports, loadImports, loadStatsImports, saveDeliveryImport, saveImport, saveStatsImport } from '../../graph/runtime-imports.mjs';
 import { STATS_COLUMNS, STATS_FORMATS, readStats } from '../../../adapters/database/stats/format.mjs';
@@ -29,6 +30,7 @@ import { open } from './_shared.mjs';
 export const USAGE = `usage: unknot import runtime <file> [--source <label>] [--json]
        unknot import database-stats <file> [--format ${STATS_FORMATS.join('|')}] [--source <label>] [--window <w>] [--json]
        unknot import deliveries <file> [--source <label>] [--environment <name>] [--json]
+       unknot import dependencies <manifest.json> [--json]
        unknot import coverage <file> [--commit <full SHA>] [--source <label>] [--json]
   file    CSV or JSON rows with the columns ${IMPORT_COLUMNS.join(', ')} (see docs/runtime-evidence.md)
   --source  names the data's origin; importing again with the same source replaces the earlier import (default: the file name)
@@ -45,6 +47,15 @@ const LISTED = 20;
 
 export async function run({ positional, flags }) {
   const [what, file, ...extra] = positional;
+  if (what === 'dependencies' && file && !extra.length) {
+    const { ctx, cfg, config, actor } = open(flags);
+    const { value, rel, digest } = readManifest(ctx, file, { withDigest: true });
+    const entry = dependencyManifest(value, rel, digest);
+    const mapped = await withRun(ctx, cfg, 'map', { actor }, (run) => mapRepository(ctx, { config, configDigest: cfg.digest, run, dependencyImport: entry }));
+    const report = mapped.dependencies.find((r) => r.producer === entry.producer);
+    return flags.json ? output({ ...report, generation: mapped.generation }, { json: true })
+      : output(`${report.producer}: ${report.status}, ${report.mapped_modules} modules and ${report.observations} dependency observations in generation ${mapped.generation}.`);
+  }
   if (what === 'coverage' && file && !extra.length) return runCoverage(file, flags);
   if (what === 'database-stats' && file && !extra.length) return runStats({ file, flags });
   if (what === 'deliveries' && file && !extra.length) return runDeliveries({ file, flags });
