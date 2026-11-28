@@ -24,6 +24,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { gitHead } from '../state/runs.mjs';
 import { conventionReport, forbiddenCommand, guidanceDigests, guidanceForScope, loadGuidance, protectedByGuidance, scopeHits } from '../core/guidance.mjs';
 import { digest } from '../core/canonical.mjs';
+import { coveragePrerequisite } from './coverage.mjs';
 import { generateObligations } from './obligations.mjs';
 
 const RECOVERY_BY_TREATMENT = { T3: 'roll_forward', T6: 'roll_forward', T7: 'revert' };
@@ -174,7 +175,7 @@ function draftsFromDecomposition(ctx, decId) {
       rationale: `From ${decId}: ${rec.favoring_signals.map((f) => `${f.signal}=${f.value}`).join(', ') || 'no favouring signals (retain)'}`,
     });
   }
-  return { drafts, alternatives: ['retain_and_document', ...rec.rejected_treatments.map((r) => r.treatment), rec.treatment].filter((v, i, a) => a.indexOf(v) === i), selected: rec.treatment, drivers: rec.driver };
+  return { drafts, characterizationPlanned: steps.includes('characterization'), alternatives: ['retain_and_document', ...rec.rejected_treatments.map((r) => r.treatment), rec.treatment].filter((v, i, a) => a.indexOf(v) === i), selected: rec.treatment, drivers: rec.driver };
 }
 
 function draftsFromFindings(ctx, ids) {
@@ -215,6 +216,9 @@ export function createCampaign(ctx, { config, actor, objective, scope = [], cons
   const id = ctx.store.nextId('CMP', 1);
   const at = nowISO();
   const baseline = gitHead(ctx.root) ?? 'working-tree';
+  const report = JSON.parse(ctx.store.meta('coverage_report') ?? 'null');
+  const coverage = !plan.characterizationPlanned && report?.commit === baseline && report.expires_at > at ? report : null;
+  const preparations = new Map();
   const slices = [];
   // Drafts are sequential unless they say otherwise: each depends on the one before. Under
   // apply.allowed_kinds an applicable slice skips plan-only ones, which can never be accepted (#217).
@@ -223,7 +227,20 @@ export function createCampaign(ctx, { config, actor, objective, scope = [], cons
   for (const draft of plan.drafts) {
     const applicable = !planOnlyReason(ctx, { kind: 'code', ...draft }, config);
     const implicit = applicable ? previousApplicable : previous;
-    const s = createSlice(ctx, { config, campaignId: id, draft: { ...draft, preconditions: draft.preconditions ?? (implicit ? [implicit] : []) }, actor });
+    const preconditions = draft.preconditions ?? (implicit ? [implicit] : []);
+    const preparation = coveragePrerequisite(ctx, coverage, draft);
+    let dependency;
+    if (preparation) {
+      const key = JSON.stringify(preparation.targets);
+      dependency = preparations.get(key);
+      if (!dependency) {
+        dependency = createSlice(ctx, { config, campaignId: id, draft: { ...preparation.draft, preconditions }, actor });
+        preparations.set(key, dependency);
+        slices.push(dependency);
+        if (!planOnlyReason(ctx, dependency, config)) previousApplicable = dependency.id;
+      }
+    }
+    const s = createSlice(ctx, { config, campaignId: id, draft: { ...draft, preconditions: dependency ? [...new Set([...preconditions, dependency.id])] : preconditions }, actor });
     slices.push(s);
     previous = s.id;
     if (applicable) previousApplicable = s.id;

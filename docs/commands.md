@@ -142,6 +142,8 @@ Loads delivery history (a JSON array, JSON Lines or CSV with a header; one row p
 
 `unknot import coverage <file> [--commit <full SHA>] [--source <label>]` reads LCOV or Cobertura after a map. Supply the tested revision for a CI export. An omitted revision uses the local HEAD at import. Use repository-relative paths or Cobertura source roots that identify mapped modules in this checkout. The summary counts unmatched paths. Repeated entries for one line count once, and any positive hit marks that line covered.
 
+When a refactor targets a file with unexecuted lines in a current coverage import, `plan` proposes a characterization-test slice as a prerequisite. It names the affected files and prefers tests already linked to them in the map. An expired report, a report for another revision, or a file absent from the report adds no prerequisite.
+
 The latest report replaces the previous report. `explain <F-id>` shows the covered share of executable lines in the reported files in scope, how many files supplied data, the source and age. A report for another commit or past its 30-day expiry is marked stale. Reimporting identical data for the same source and revision preserves its age. Imported observations are advisory. Verification of changed lines is tracked in #231.
 
 ### `unknot diagnose [scope...]`
