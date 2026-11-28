@@ -805,7 +805,7 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     facts.push(nodeFact('module', path, { path, attrs }, pv));
   }
   const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
-  return { facts, commits, stats: { window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
+  return { facts, commits, stats: { window_days: d.history_days, window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
 }
 
 const PLACEHOLDER_TYPE = (id) => {

@@ -197,7 +197,7 @@ export function disambiguate(candidates) {
   return candidates;
 }
 
-function ownersOfTables(graph, cache) {
+export function ownersOfTables(graph, cache) {
   // table → Map(module → 'w'|'r')
   const owners = new Map();
   for (const type of ['MUTATES', 'WRITES', 'OWNS_DATA', 'QUERIES', 'READS']) {

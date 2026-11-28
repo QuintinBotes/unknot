@@ -264,3 +264,24 @@ The next step is yours: `unknot plan "Put module boundaries around orders and bi
 ## What to do with a retain
 
 A retain recommendation with `evidence_gaps` is information, not a refusal. The gaps tell you what would change the answer: import traces (`evidence.traces`) and database catalog data (`evidence.db_metadata`), add CODEOWNERS or a service catalog, record a driver if one is real, or add characterization tests. Re-run `map` and `decompose` after.
+
+## Compare a proposed move
+
+Use `unknot decompose show <DEC-id> --json` to get the saved run ID, graph generation, and member IDs. Choose two groups saved by the same run for the same target and current graph generation. Save a local JSON file such as `move.json` with the following shape, substituting the IDs from your records.
+
+```json
+{
+  "version": 1,
+  "graph_generation": 7,
+  "run_id": "run-20261128-fadc4321",
+  "from": "DEC-0001",
+  "to": "DEC-0002",
+  "member": "module:orders/invoice.js"
+}
+```
+
+Run `unknot decompose compare move.json`, optionally with `--json`. For groups built from projects or packages, use the ID from `candidate.units`. Moving a build unit moves all its member files together.
+
+Each group is compared with the rest of the graph. Incoming and outgoing counts use directed module imports, excluding tests and low-confidence or namespace-only links. A shared table has observed writers both inside and outside the group. Without any write evidence the metric is unmeasured. The report gives the contributing edges and table writers for each side of the move.
+
+Cohesion is the share of the group's touching affinity weight that stays inside. Both sides use the same target, scope and current configured weights, which appear in JSON. The calculation uses the saved member files, including folded siblings. A group with no touching weight has unmeasured cohesion. The comparison runs locally and reads the saved graph and groups. Rerun decomposition after a graph rebuild before comparing again.

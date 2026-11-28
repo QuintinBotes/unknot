@@ -8,13 +8,15 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Compare a proposed file or build-unit move between saved groups with `decompose compare`, including the imports, shared tables and affinity weights behind each change (#270).
+- Campaign estimates use local apply-to-accept history once five other settled slices have usable evidence. Finding explanations show a yearly review-effort range from file size and measured churn (#238).
+
 - `decompose workflows` reports observed crossings between saved candidates for each named workflow sample, including gaps and stale evidence (#271).
 - `verify parity` compares baseline and candidate observations against an expected case inventory and lists the differing fields and ordered effects (#273).
 
 - Export ranked findings or baseline deltas with `diagnose --format sarif` (#235). Rule descriptions and file locations support GitHub ingestion. The run reports how many findings lacked a mapped location.
 - Import LCOV or Cobertura with `import coverage` and inspect measured line coverage, age and revision in `explain` (#231).
 - Local finding impact now reflects recent non-bulk changes when history is sufficient (#232). A module finding reports concentrated contributor history using aggregate counts (#240).
-- `status <campaign> --estimate` reports a configurable heuristic range in reviewer-hours (#238).
 
 - `workspace map` and `workspace graph` report version skew (#234): a typed client operation that misses another repository's endpoint by exactly one `v<n>` path segment, or only by its method, is listed under `client_operations.skew` with `kind` `version` or `method`, the consumer route, the provider repository and the provider route, instead of under `unmatched`; two or more near matches keep it unmatched with the `candidates` listed. An OpenAPI or AsyncAPI document with the same `info.title` and a different `info.version` in two repositories is listed under `contract_skew`, one line each in the text output. Only facts already in the graphs are read. New JSON fields only; an operation served under another method, which used to be `unmatched`, is now `skew`.
 - Container property injection is read as injection (#230): an Autofac registration chained with `.PropertiesAutowired()` and a Unity `RegisterType<IService, Impl>(new InjectionProperty("Name"))` carry `properties` (`'autowired'`, or the names) on their `RESOLVES_TO` and `DEPENDS_ON` edges, and the implementation's public settable auto-properties (all of them, or only the named ones) become injected members, so the unused-injected-member check considers them; its finding names the registration's file and line as `inferred` evidence. Without such a registration public properties stay contract members, so repositories that use neither container see no new finding. Unity `RegisterType<IService, Impl>()` and `RegisterSingleton<IService, Impl>()` are new `DI_SYNTAX` rows (container `unity`, in a file that uses Unity, since home-grown wrappers share the names; transient, or singleton for `RegisterSingleton` or a `ContainerControlledLifetimeManager` argument). The `di` adapter is bumped to 0.1.1 and the `generic` adapter to 0.1.24, so C# files are read again once at the next map.
