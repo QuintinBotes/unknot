@@ -370,3 +370,25 @@ Metrics and traces. The Query Results API returns aggregated query results, not 
 - Strip personal data and secrets: no API keys in files or shell history committed to the repository; no user identifiers in span attributes you added; exports of `db.statement` are redacted by Unknot at import but not at rest, so check the raw file.
 - Keep files outside version control if they are large; evidence paths must stay inside the repository and must not have credential-like names.
 - Re-export on a schedule; imported facts expire.
+
+## Workflow samples
+
+Run `unknot decompose workflows workflows.json --json` after `unknot map` and `unknot decompose`. Select the current, non-overlapping DEC IDs from `decompose list` in the manifest's `groups` array. Use graph node IDs for steps, such as `module:orders.js` or `function:billing.js#refund`. A node's source file determines its group. [Complete checkout, refund and asynchronous dispatch example](../tests/fixtures/runtime/workflows.json)
+
+Set `version` to 1, give the export a `source` label and specify a UTC `window` with an inclusive start and exclusive end. Each workflow has an `id` and a `samples` array. Give each sample its own ID, observation timestamp, graph generation and ordered steps. A sample from another generation or outside the declared window is stale. An empty samples array marks a declared workflow as unobserved.
+
+The report counts transitions between consecutive resolved steps. A step outside the selected groups, an unknown node or an incoming `"handoff": "unknown"` breaks the sequence. Crossings in a partial sample count only its observed segments. Step indices start at zero. Identical copies of a sample count once per workflow. Conflicting copies produce an error. Running the report reads the graph and leaves the saved recommendations and campaign state intact.
+
+## Behavior parity
+
+Run `unknot verify parity parity.json --json` on a sanitized harness export. Give `version: 1`, `baseline_revision` and `candidate_revision`, and list every expected operation and case ID in `expected`. Each baseline and candidate row repeats that pair, names the revision actually exercised and supplies an observation. Use opaque, shareable labels for IDs and field names. [Complete request/response and event example](../tests/fixtures/runtime/parity.json)
+
+Each observation has three required fields.
+
+- `status` is a numeric HTTP status or `null` for an event.
+- `output` maps a slash-prefixed field path to a JSON scalar. A harness can supply a digest for a sensitive value. Use decimal strings for exact monetary quantities and large integers. The comparator distinguishes types, missing fields and explicit nulls. Field path segments accept ASCII letters, digits, underscores, periods and hyphens.
+- `effects` is an ordered array of string summaries or digests. Its length and each position are compared.
+
+Declare exact output paths such as `/timestamp` in `ignore_output_paths` to exclude them from all comparisons. To check baseline stability, include additional observations from the same build under the baseline row's `repeats`. Missing rows, duplicate rows, disagreement among baseline repeats and revision mismatches produce an incomplete case. The denominator always comes from `expected`. Rows outside that inventory produce an error.
+
+The report shows both revisions, the exclusions, case counts, and differing field paths or effect indices. Printed results omit observed values. Both evidence commands read local JSON files up to 16 MiB inside the project and outside its state and credential paths. Parity comparison leaves proof obligations and approvals unchanged.

@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "window": {
+    "start": "2026-01-01T00:00:00Z",
+    "end": "2026-01-02T00:00:00Z"
+  },
+  "groups": [
+    "DEC-0001",
+    "DEC-0002"
+  ],
+  "workflows": [
+    {
+      "id": "checkout",
+      "samples": [
+        {
+          "id": "first",
+          "observed_at": "2026-01-01T00:00:00Z",
+          "graph_generation": 7,
+          "steps": [
+            {
+              "node": "module:orders.js"
+            },
+            {
+              "node": "module:orders.js"
+            },
+            {
+              "node": "function:billing.js#refund"
+            },
+            {
+              "node": "module:orders.js"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "refund",
+      "samples": [
+        {
+          "id": "first",
+          "observed_at": "2026-01-01T00:00:00Z",
+          "graph_generation": 7,
+          "steps": [
+            {
+              "node": "function:billing.js#refund"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dispatch",
+      "samples": [
+        {
+          "id": "async",
+          "observed_at": "2026-01-01T00:00:00Z",
+          "graph_generation": 7,
+          "steps": [
+            {
+              "node": "module:orders.js"
+            },
+            {
+              "node": "function:billing.js#refund",
+              "handoff": "unknown"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cancel",
+      "samples": []
+    }
+  ]
+}

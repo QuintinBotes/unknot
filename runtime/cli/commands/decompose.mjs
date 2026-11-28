@@ -7,15 +7,18 @@
 //   --driver-source <id>=<url> / --driver-quote <id>=<text>   where, and in whose words, a driver was stated (repeatable)
 //   --drivers-file <json>          drivers with their source and quote
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { UnknotError } from '../../core/errors.mjs';
+import { findProjectRoot, projectPaths } from '../../core/project.mjs';
+import { readManifest } from '../local-evidence.mjs';
+import { workflowReport, workflowText } from '../../decompose/workflows.mjs';
 import { decompose } from '../../decompose/index.mjs';
 import { listRecords, pruneRecords, showRecord, summaryLine } from '../../decompose/records.mjs';
 import { output, table, withRun } from '../util.mjs';
 import { progressFor } from '../progress.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | list | show <DEC-id> [--json] | prune [--dry-run]';
+export const USAGE = 'usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]';
 
 const BOOLEAN_FLAGS = ['json', 'full', 'summary', 'dry_run'];
 
@@ -140,6 +143,14 @@ const driverNotices = (res) => (res.drivers?.length ? [] : [
 ]);
 
 export async function run({ positional, flags }) {
+  if (positional[0] === 'workflows') {
+    if (positional.length !== 2) throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
+    const paths = projectPaths(findProjectRoot(flags.cwd));
+    if (!existsSync(paths.db)) throw new UnknotError('UK_NOT_INITIALIZED', 'run unknot map and decompose first');
+    const { ctx } = open(flags, { readOnly: true });
+    const report = workflowReport(ctx, readManifest(ctx, positional[1]));
+    return flags.json ? output(report, { json: true }) : output(workflowText(report));
+  }
   const { ctx, cfg, config, actor } = open(flags);
   const rest = [...positional];
   // A flag with no value takes the next word: `--summary src/x` must keep `src/x` as scope.

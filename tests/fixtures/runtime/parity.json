@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "baseline_revision": "js-v1",
+  "candidate_revision": "go-v2",
+  "ignore_output_paths": [
+    "/timestamp"
+  ],
+  "expected": [
+    {
+      "case_id": "small",
+      "operation": "checkout"
+    },
+    {
+      "case_id": "small",
+      "operation": "dispatch"
+    }
+  ],
+  "baseline": [
+    {
+      "case_id": "small",
+      "operation": "checkout",
+      "revision": "js-v1",
+      "observation": {
+        "status": 200,
+        "output": {
+          "/total": "12.50",
+          "/timestamp": "2026-01-01"
+        },
+        "effects": []
+      }
+    },
+    {
+      "case_id": "small",
+      "operation": "dispatch",
+      "revision": "js-v1",
+      "observation": {
+        "status": null,
+        "output": {},
+        "effects": [
+          "invoice-issued"
+        ]
+      }
+    }
+  ],
+  "candidate": [
+    {
+      "case_id": "small",
+      "operation": "checkout",
+      "revision": "go-v2",
+      "observation": {
+        "status": 200,
+        "output": {
+          "/timestamp": "2026-01-02",
+          "/total": "12.00"
+        },
+        "effects": []
+      }
+    },
+    {
+      "case_id": "small",
+      "operation": "dispatch",
+      "revision": "go-v2",
+      "observation": {
+        "status": null,
+        "output": {},
+        "effects": [
+          "invoice-issued"
+        ]
+      }
+    }
+  ]
+}

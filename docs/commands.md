@@ -147,7 +147,7 @@ Runs the detectors, ranks open findings, and reconciles them with earlier runs (
 | Flag | Meaning |
 |---|---|
 | `--objective "text"` | Boosts findings in categories the objective mentions (for example "database", "deployment coupling", "monolith"). |
-| `--format sarif` | Emit SARIF 2.1.0. The SARIF default and maximum are 5,000 ranked results. `runs[0].properties.omittedResults` records how many were cut. |
+| `--format sarif` | Emit SARIF 2.1.0. The SARIF default and maximum are 5,000 ranked results. `runs[0].properties.omittedResults` counts all omitted findings. Its `unlocatedResults` subset counts findings with no matching file in the checkout. Use JSON to inspect these findings. The quality gate evaluates every finding before export. |
 | `--only a,b` | Run only these detectors. |
 | `--limit N` | Rows to show (default 25). |
 | `--json` | Stats, detector errors and findings (the document below). |
@@ -177,6 +177,13 @@ In a `pull_request` job with `contents: read` and `security-events: write`, chec
     category: unknot
 ```
 
+To run the cycle-and-long-function fixture through Microsoft SARIF Multitool 5.9.0 during `npm test`, set `UNKNOT_SARIF_VALIDATOR` to its executable path. To validate another report, inspect the validator output for errors.
+
+```sh
+sarif validate unknot.sarif --rule-kind Ghas --level 'Note;Warning;Error' --output validation.sarif
+jq -e 'all(.runs[].results[]?; .level != "error")' validation.sarif
+```
+
 ### `unknot explain <F-id>`
 
 By default, prints the ten questions as readable headings, with evidence locations as `path:line`, followed by alternatives and the supporting pattern-fit, priority and measurement details. `--json` keeps the full JSON record keyed by `1_what`, `2_evidence` (each item with provenance), `3_why_accidental`, `4_smallest_simplification`, `5_invariants`, `6_what_could_fail`, `7_verification`, `8_recovery`, `9_approvers`, `10_uncertainty`; plus alternatives, pattern fit, priority factors, measurements, thresholds and earlier decisions.
@@ -194,6 +201,10 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. |
 | `--dry-run` | Compute and print; write no records and allocate no ids. |
 | `--json`, `--full` | JSON summary; `--full` adds per-recommendation details. |
+
+### `unknot decompose workflows <manifest.json> [--json]`
+
+Show the observed crossings between saved decomposition groups for each workflow sample. The report includes the source, observation window, graph generation, and the position of each crossing or gap. [Workflow manifest and example](runtime-evidence.md#workflow-samples)
 
 ### `unknot architecture [scope...]`
 
@@ -292,6 +303,10 @@ Exit 3 with `UK_APPROVAL_REQUIRED` lists missing roles and stale approvals.
 Executes the slice's proof obligations: built-in checks (scope, diff budget, parse, secrets, cycles, API, complexity) and configured commands through the broker. Obligations that need a person are listed as waiting. If all pass the slice becomes `REVIEW_READY` and a proof bundle is written under `.unknot/runs/<run-id>/`. Every run also writes its summary (the `--json` output) to `.unknot/runs/<run-id>/verify-summary.json`, outside the bundle's manifest. Exit 0 only for `REVIEW_READY`. `--json` supported.
 
 `unknot verify --from-ci <pull request url or number>` records the attested CI evidence of the slice whose pull request that is ([forge-approvals.md](forge-approvals.md#as-built-phase-3)). It needs `approvals.forge.ci_workflow`, a `REVIEW_READY` slice and the binding `unknot pr` posted. It downloads the evidence of the latest push run on the bound head, verifies its attestation with `gh attestation verify` and checks every certificate field itself; anything that does not hold refuses with `UK_INSUFFICIENT_EVIDENCE` (exit 3) and records nothing. A command obligation that passed in CI with the command this clone would run is recorded as passed, with actor `ci:<workflow>`; human obligations and built-in checks are never recorded from CI. Exit 1 when CI reports a failed obligation. `unknot verify --in-ci <file>` is the CI side the reusable workflow runs: it reads the plan from the head commit, runs it in the current directory and writes the evidence file. It opens no Unknot state and needs no key. Because it runs those commands without the broker's sandbox, it refuses to run outside GitHub Actions (`GITHUB_ACTIONS=true`) or in an agent session, and the shell rule refuses it from an agent.
+
+### `unknot verify parity <manifest.json> [--json]`
+
+Compare a harness's baseline and candidate observations against its expected case inventory. Exit 0 means the advisory report was produced, including when it contains mismatches or incomplete cases. The command works offline in a directory without initialized Unknot state. [Parity manifest and example](runtime-evidence.md#behavior-parity)
 
 ### `unknot pr <slice>` (human)
 

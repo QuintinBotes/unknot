@@ -8,7 +8,10 @@ All notable changes are documented here. The format follows
 
 ### Added
 
-- Export ranked findings or baseline deltas with `diagnose --format sarif` (#235).
+- `decompose workflows` reports observed crossings between saved candidates for each named workflow sample, including gaps and stale evidence (#271).
+- `verify parity` compares baseline and candidate observations against an expected case inventory and lists the differing fields and ordered effects (#273).
+
+- Export ranked findings or baseline deltas with `diagnose --format sarif` (#235). Rule descriptions and file locations support GitHub ingestion. The run reports how many findings lacked a mapped location.
 - Import LCOV or Cobertura with `import coverage` and inspect measured line coverage, age and revision in `explain` (#231).
 - Local finding impact now reflects recent non-bulk changes when history is sufficient (#232). A module finding reports concentrated contributor history using aggregate counts (#240).
 - `status <campaign> --estimate` reports a configurable heuristic range in reviewer-hours (#238).
