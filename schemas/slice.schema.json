@@ -367,6 +367,17 @@
       ],
       "additionalProperties": false
     },
+    "upgrade": {
+      "type": "object",
+      "description": "The assessed project, target framework and project references bound to a retarget slice.",
+      "properties": {
+        "manifest": { "type": "string", "minLength": 1 },
+        "target": { "type": "string", "pattern": "^net[0-9]+[.]0(-[a-z][a-z0-9.]*)?$" },
+        "references": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      },
+      "required": ["manifest", "target", "references"],
+      "additionalProperties": false
+    },
     "rationale": {
       "type": "string"
     }

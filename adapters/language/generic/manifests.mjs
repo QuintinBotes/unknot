@@ -187,8 +187,9 @@ function readCsproj(path, text) {
   const name = tag(t, 'AssemblyName') ?? tag(t, 'PackageId') ?? basename(path).replace(/\.csproj$/, '');
   const upgrade = dotnetProject(text);
   const deps = upgrade.packages.map(({ name }) => ({ name }));
-  const refs = [...t.matchAll(/<ProjectReference\s+Include=(["'])([^"']+)\1/gi)].map((m) => m[2]);
-  const local = refs.filter((r) => !r.includes('$(')).map((r) => resolvePath(dir, r));
+  const refs = upgrade.project_references;
+  const unresolved = (path) => /[$@%*?]|^([a-z]:|[/\\])/i.test(path);
+  const local = refs.filter((r) => !unresolved(r)).map((r) => resolvePath(dir, r));
   const file = basename(path).replace(/\.csproj$/, '');
   const assembly = tag(t, 'AssemblyName') ?? file;
   const friend = (s) => s.replace(/\$\(AssemblyName\)/g, assembly).replace(/\$\(MSBuildProjectName\)/g, file).split(',')[0].trim();
@@ -216,7 +217,7 @@ function readCsproj(path, text) {
       compile_includes: uniq([...t.matchAll(/<Compile\s+Include=(["'])([^"'*?;$]+)\1/gi)].map((m) => resolvePath(dir, m[2])).filter((p) => dir && !p.startsWith(`${dir}/`))),
       parse_error: !/<Project\b/.test(t) || undefined,
       // A reference through an MSBuild property (`$(SolutionDir)…`) names a project this reader cannot resolve.
-      references_unresolved: refs.some((r) => r.includes('$(')) || undefined,
+      references_unresolved: refs.some(unresolved) || undefined,
     },
   };
 }

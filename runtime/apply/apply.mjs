@@ -4,6 +4,7 @@
 // `finish` stages the patch, binds its hash and moves to VERIFYING. Nothing here merges,
 // pushes or deploys.
 
+import { upgradeHold } from '../plan/upgrade.mjs';
 import { TOUCHED_COVERAGE_DESCRIPTION } from '../plan/obligations.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -74,6 +75,12 @@ export function sandboxHint(output, config) {
   return hints.join('. ');
 }
 
+function assertUpgradeReady(ctx, slice) {
+  if (!slice.body.upgrade) return;
+  const reason = upgradeHold(ctx, slice.body.upgrade, head(ctx.root));
+  if (reason) throw new UnknotError('UK_INSUFFICIENT_EVIDENCE', reason, { slice_id: slice.id });
+}
+
 /** Start patching an approved slice. */
 async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   const config = cfg.config;
@@ -81,6 +88,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
     throw new UnknotError('UK_POLICY_DENIED', `mode ${config.mode} does not permit patching; a human sets mode: assist (or higher) in .unknot/config.yaml`, { slice_id: sliceId, details: { policy: 'mode.write', required_mode: 'assist' } });
   }
   let slice = loadSlice(ctx, sliceId);
+  assertUpgradeReady(ctx, slice);
   // Checked on every start, resumes included: a list narrowed since planning applies at once.
   assertKindsAllowed(config, plannedKinds(ctx, slice.body), { sliceId, from: 'its plan' });
   if (slice.state === 'REVIEW_READY' && !(run.scope ?? []).includes(sliceId) && !String(actor).startsWith('human:')) {
@@ -170,6 +178,7 @@ async function publicSurfaceRemoved(ctx, { config, slice }) {
  * set repository.publishes_api: false; the graph pair is only built when the list could refuse that.
  */
 export async function assertPatchKinds(ctx, { config, slice, stat = stagedStat(slice.worktree, slice.baseline_commit) }) {
+  assertUpgradeReady(ctx, slice);
   const allowed = config.apply?.allowed_kinds;
   if (!Array.isArray(allowed)) return;
   assertKindsAllowed(config, plannedKinds(ctx, slice.body), { sliceId: slice.id, from: 'its plan' });

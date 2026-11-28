@@ -113,6 +113,15 @@ const sccKey = (c) => [...c].sort().join('|');
 export const CHECKS = {
   'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
+  'upgrade-target'({ slice, pair, changes }) {
+    if (!slice.body.upgrade) return { verdict: 'fail', detail: 'The slice has no upgrade target.' };
+    const { manifest, target } = slice.body.upgrade;
+    const project = pair.after.node('package:' + manifest);
+    const targets = project?.attrs.dotnet_project?.frameworks.map((f) => f.value) ?? [];
+    const changed = changes.some((c) => c.path === manifest && c.status !== 'D');
+    return { verdict: changed && targets.includes(target) ? 'pass' : 'fail',
+      detail: manifest + ' must declare ' + target + ' in the changed manifest', data: { target, declared: targets, changed } };
+  },
   scope({ ctx, slice, config, changes }) {
     const bad = [];
     const guide = loadGuidance(ctx.root);

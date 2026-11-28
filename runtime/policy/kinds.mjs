@@ -4,6 +4,7 @@
 // (at `apply finish`). What a slice says about itself can add kinds, never remove them.
 
 import { UnknotError } from '../core/errors.mjs';
+import { upgradeHold } from '../plan/upgrade.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { isTestCode } from '../graph/census.mjs';
 import { modulePaths } from './evidence.mjs';
@@ -79,7 +80,9 @@ export function refusedKinds(config, { reach, shape }) {
 }
 
 /** One line for plan output: empty when applicable, else why the slice is plan-only. */
-export function planOnlyReason(ctx, body, config) {
+export function planOnlyReason(ctx, body, config, head) {
+  const hold = upgradeHold(ctx, body.upgrade, head);
+  if (hold) return 'plan-only: ' + hold;
   const refused = refusedKinds(config, plannedKinds(ctx, body));
   return refused.length ? `plan-only: apply.allowed_kinds [${config.apply.allowed_kinds.join(', ')}] excludes ${refused.join(', ')}` : '';
 }

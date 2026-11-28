@@ -5,6 +5,7 @@
 import { loadConfig } from '../policy/config.mjs';
 import { evidenceRefusal } from '../policy/evidence.mjs';
 import { planOnlyReason } from '../policy/kinds.mjs';
+import { gitHead } from '../state/runs.mjs';
 import { conventionDrift } from './staleness.mjs';
 
 const BLAST = { local: 0, bounded: 1, moderate: 2, high: 3 };
@@ -27,8 +28,8 @@ function evidenceOf(ctx, body) {
  * runs: `{ plan_only }` for a kind `apply.allowed_kinds` refuses, `{ waits_on_evidence, ways_forward }`
  * for weak evidence without `evidence.allow_weak`; null when neither holds it back.
  */
-export function applyHold(ctx, slice, config) {
-  const planOnly = planOnlyReason(ctx, slice.body, config);
+export function applyHold(ctx, slice, config, head) {
+  const planOnly = planOnlyReason(ctx, slice.body, config, head);
   if (planOnly) return { plan_only: planOnly };
   // A resumed slice is past the evidence check; apply runs it only before the first patch.
   const weak = slice.state === 'VERIFICATION_FAILED' ? null : evidenceRefusal(ctx, slice, config);
@@ -38,6 +39,7 @@ export function applyHold(ctx, slice, config) {
 export function selectNext(ctx, { campaign = null, config = loadConfig(ctx).config } = {}) {
   const rows = ctx.store.all(`SELECT * FROM slices ${campaign ? 'WHERE campaign_id = ?' : ''} ORDER BY id`, ...(campaign ? [campaign] : []));
   const byId = new Map(rows.map((r) => [r.id, { ...r, body: JSON.parse(r.body) }]));
+  const head = [...byId.values()].some((s) => s.body.upgrade && READY.has(s.state)) ? gitHead(ctx.root) : undefined;
   const dependents = new Map();
   for (const s of byId.values()) for (const p of s.body.preconditions) dependents.set(p, (dependents.get(p) ?? 0) + 1);
   const candidates = [];
@@ -53,17 +55,22 @@ export function selectNext(ctx, { campaign = null, config = loadConfig(ctx).conf
       })();
       return !pre || pre.state !== 'ACCEPTED';
     });
+    // An upgrade can have both a pending project dependency and its own API blocker.
+    if (open.length && s.body.upgrade) {
+      const reason = planOnlyReason(ctx, s.body, config, head);
+      if (reason) planOnly.push({ id: s.id, reason });
+    }
     if (open.length) {
       // Say which dependency apply would refuse, and why, so the wait is not silent (#217).
       const heldBy = open.flatMap((p) => {
         const pre = byId.get(p);
-        const hold = pre && READY.has(pre.state) && applyHold(ctx, pre, config);
+        const hold = pre && READY.has(pre.state) && applyHold(ctx, pre, config, head);
         return hold ? [{ id: p, reason: hold.plan_only ?? hold.waits_on_evidence }] : [];
       });
       blocked.push({ id: s.id, waiting_for: open, ...(heldBy.length && { held_by: heldBy }) });
       continue;
     }
-    const hold = applyHold(ctx, s, config);
+    const hold = applyHold(ctx, s, config, head);
     if (hold?.plan_only) {
       planOnly.push({ id: s.id, reason: hold.plan_only });
       continue;
