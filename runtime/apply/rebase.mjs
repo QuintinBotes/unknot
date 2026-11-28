@@ -58,8 +58,8 @@ export function prepareTransformRebase(ctx, { cfg, sliceId, actor }) {
       return { slice: loadSlice(ctx, existing.slice_id), campaign: body };
     }
     const { command, args, scope } = source.body.transform;
-    const { id } = createSlice(ctx, { campaignId: source.campaign_id, config: cfg.config, actor: source.body.proposed_by,
-      draft: { ...source.body, transform: { command, args, scope } } }, { persistFile: false });
+    const { id } = createSlice(ctx, { campaignId: source.campaign_id, config: cfg.config, actor,
+      draft: { ...source.body, transform: { command, args, scope } } }, { persistFile: false, proposedBy: source.body.proposed_by });
     const slice = loadSlice(ctx, id);
     if (transformGrant(ctx, slice) !== grant) throw new UnknotError('UK_APPROVAL_REQUIRED', 'The tool pins, plan or verification requirements changed. Review and approve a new plan.');
     bindActiveRun(id);

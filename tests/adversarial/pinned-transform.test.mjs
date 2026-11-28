@@ -296,6 +296,9 @@ test('the CLI rebases an approved, unstarted plan, refusing exact-only or revoke
   const result = rebase();
   assert.equal(result.state, 'REVIEW_READY');
   assert.equal(result.source, slice.id);
+  const created = p.ctx.store.get("SELECT actor FROM events WHERE type='slice.created' AND slice_id=?", result.slice);
+  assert.notEqual(created.actor, slice.body.proposed_by);
+  assert.equal(loadSlice(p.ctx, result.slice).body.proposed_by, slice.body.proposed_by);
   assert.equal(rebase().slice, result.slice);
   K.approvals.invalidateApprovals(p.ctx, slice, 'test grant revocation');
   assert.throws(rebase, (err) => /UK_APPROVAL_REQUIRED/.test(err.stdout + err.stderr));

@@ -50,7 +50,7 @@ export function persistRevision(ctx, slice, campaign) {
 }
 
 /** Turn a draft (from any source) into a validated, stored slice in AWAITING_APPROVAL. */
-export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true } = {}) {
+export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true, proposedBy = actor } = {}) {
   const kind = draft.kind ?? 'code';
   const prefix = kind === 'database' ? 'UK-DB' : kind === 'infrastructure' ? 'UK-INFRA' : 'UK';
   const id = ctx.store.nextId(prefix, 4);
@@ -79,7 +79,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     status: 'PLANNED',
     owners: draft.owners ?? [],
     approvals: [],
-    proposed_by: actor,
+    proposed_by: proposedBy,
     sources: draft.sources ?? [],
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),
