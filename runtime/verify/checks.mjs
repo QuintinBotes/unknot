@@ -3,7 +3,7 @@
 // (per-file cache plus fresh extraction of changed files, then every adapter's link), so
 // a difference between them is a difference the change made.
 
-import { readExtraction } from '../state/extraction-cache.mjs';
+import { storedExtractions } from '../state/extraction-cache.mjs';
 import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
@@ -63,9 +63,11 @@ export async function graphPair(ctx, { config, worktree, base, changes }) {
   if ((ctx.store.meta('mapped_commit') || null) !== base) notes.push(`the cached graph was mapped at ${ctx.store.meta('mapped_commit') || 'unknown'}, not the baseline ${base}; unchanged files use cached facts`);
   const cached = new Map();
   // Include files whose extractors produced no facts, including older individual empty rows.
-  for (const r of ctx.store.iterate("SELECT path, facts FROM file_index WHERE adapter NOT LIKE '%:%' OR adapter='cache:empty'")) {
-    cached.set(r.path, [...(cached.get(r.path) ?? []), ...readExtraction(r.facts)]);
-  }
+  ctx.store.tx(() => {
+    for (const [path, facts] of storedExtractions(ctx.store)) {
+      cached.set(path, [...(cached.get(path) ?? []), ...facts]);
+    }
+  }, { deferred: true });
   const touched = changes.filter((c) => !isSecretPath(c.path));
   const beforeFiles = touched.filter((c) => c.status !== 'A');
   const afterFiles = touched.filter((c) => c.status !== 'D');

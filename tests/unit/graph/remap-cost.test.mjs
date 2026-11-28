@@ -288,7 +288,7 @@ test('cache lookups batch ordinary rows, keep census order and fetch oversized p
   store.run('DELETE FROM file_index WHERE path=? AND adapter=?', gone.path, 'test');
   const remaining = [...iter];
   assert.deepEqual(remaining.map(([f]) => f.path), files.slice(1).map((f) => f.path));
-  assert.deepEqual({ ...remaining[0][1] }, { path: big.path, blob: 'new', adapter_version: '2', config_digest: 'updated', facts: 'replaced' });
+  assert.deepEqual({ ...remaining[0][1] }, { path: big.path, blob: 'new', adapter_version: '2', config_digest: 'updated', extraction_page: null, facts: 'replaced' });
   assert.equal(remaining[1][1], undefined);
   assert.deepEqual([...remaining[2][1].facts], [0, 31, 255]);
   assert.equal(batches, 3);
