@@ -177,7 +177,7 @@ A breach is recorded in the ledger and blocks the operation and the run. There i
 
 ### `architecture.rules`
 
-Give each rule an id. A `forbid` rule disallows a dependency from one selector to another. A `layers` rule lists selectors from top to bottom. Dependencies may stay in one layer or point to a lower layer. The first matching selector assigns the layer. Endpoints outside the listed layers are unrestricted by that rule.
+Give each rule an id. A `forbid` rule disallows dependencies from its `from` selector to its `to` selector. A `layers` rule lists selectors from top to bottom. Dependencies may stay in one layer or point to a lower layer. The first matching selector assigns the layer. Endpoints outside the listed layers are unrestricted by that rule.
 
 ```yaml
 architecture:
