@@ -531,6 +531,18 @@ All adapters share the same cache encoding. Unknot compresses a nonempty extract
 between 1 KiB and 16 MiB when compression saves space. Small results stay as JSON. An index on
 the adapter column lets SQLite look up the census, linker and projection entries for one adapter.
 
+The fresh-store benchmark used an Apple M5 Max, Node 26.13.1 and
+`node scripts/bench.mjs --sizes 50k --gate` on 2026-11-28. The baseline is the shared-empty-entry
+run above. Timings are one run per revision.
+
+| Revision | Cold | No change | 10 changed | Whole store | Changed / no change | Store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 60.44 s | 0.593 s | 7.48 s | 1,076 MiB | 12.62 | 46.07 |
+| Compressed extraction results | 53.29 s | 0.501 s | 6.22 s | 906 MiB | 12.42 | 38.83 |
+
+The no-change gate passed. The ten-file map still exceeded the 2× target and the whole store
+exceeded the 3× tree-size target.
+
 On the same 50k fixture, we restored the SQLite store and its corresponding linker cache before
 each trial and reverted the same ten-file change three times per revision. The median changed
 map took 15.36 s on `95b0ef6` and 14.11 s with compression. The individual timings ranged
