@@ -4,6 +4,7 @@
 // `finish` stages the patch, binds its hash and moves to VERIFYING. Nothing here merges,
 // pushes or deploys.
 
+import { TOUCHED_COVERAGE_DESCRIPTION } from '../plan/obligations.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { nowISO } from '../core/clock.mjs';
@@ -212,6 +213,13 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
     guards: [() => ({ ok: budget.ok, id: 'diff-budget', detail: budget.problems.join('; ') })],
     extra: { diff_hash },
   });
+  // A human fallback applied to the previous diff. Give a changed patch its own measurement.
+  if (slice.diff_hash !== diff_hash) {
+    ctx.store.run(`UPDATE proof_obligations SET requires_human = 0,
+      body = json_set(body, '$.requires_human', json('false'), '$.description', ?)
+      WHERE slice_id = ? AND requires_human = 1 AND json_extract(body, '$.builtin') = 'touched-coverage'
+      AND json_type(body, '$.command') = 'array'`, TOUCHED_COVERAGE_DESCRIPTION, sliceId);
+  }
   // Any previous verification described a different diff.
   ctx.store.run("UPDATE proof_obligations SET status = 'open', evidence_id = NULL, version = version + 1 WHERE slice_id = ? AND requires_human = 0", sliceId);
   appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref } });

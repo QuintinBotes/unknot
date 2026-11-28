@@ -17,6 +17,7 @@ import { settleProven } from '../policy/proven.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
+import { coveragePolicyDigest } from './touched-coverage.mjs';
 import { CHECKS, changedPaths, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
 import { emitProofBundle } from './bundle.mjs';
@@ -25,11 +26,14 @@ export function obligationsOf(ctx, sliceId) {
   return ctx.store.all('SELECT * FROM proof_obligations WHERE slice_id = ? ORDER BY CAST(substr(id, 4) AS INTEGER)', sliceId).map((o) => ({ ...o, body: JSON.parse(o.body) }));
 }
 
-export function recordEvidence(ctx, { run, slice, obligation, record, verdict, actor = 'runtime:verifier' }) {
+export function recordEvidence(ctx, { run, slice, obligation, record, verdict, humanDetail = null, actor = 'runtime:verifier' }) {
   ctx.store.tx(() => {
     ctx.store.insert('evidence', { id: record.id, obligation_id: obligation.id, slice_id: slice.id, run_id: run.id, record, verdict, diff_hash: slice.diff_hash, at: nowISO() });
     const status = verdict === 'pass' ? 'pass' : verdict === 'fail' ? 'fail' : 'inconclusive';
-    ctx.store.run('UPDATE proof_obligations SET status = ?, evidence_id = ?, version = version + 1 WHERE id = ?', status, record.id, obligation.id);
+    if (humanDetail) {
+      ctx.store.run("UPDATE proof_obligations SET status = 'open', requires_human = 1, body = ?, evidence_id = ?, version = version + 1 WHERE id = ?",
+        JSON.stringify({ ...obligation.body, builtin: 'touched-coverage', requires_human: true, description: humanDetail }), record.id, obligation.id);
+    } else ctx.store.run('UPDATE proof_obligations SET status = ?, evidence_id = ?, version = version + 1 WHERE id = ?', status, record.id, obligation.id);
     // The record's digest goes into the signed, chained ledger; evidence counts only if it
     // still matches, so a row written straight into the database proves nothing.
     appendEvent(ctx, { type: 'evidence.recorded', run_id: run.id, slice_id: slice.id, actor, payload: { obligation: obligation.id, kind: obligation.kind, verdict, evidence: record.id, record_digest: digest(record), diff_hash: slice.diff_hash } });
@@ -54,7 +58,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   // Belt and braces: the staged patch is what was approved, so a proven deletion is checked against it again.
   if (settleProven(ctx, { config, slice, stat: stagedStat(slice.worktree, slice.baseline_commit), actor }).lost) slice = loadSlice(ctx, sliceId);
   const changes = changedPaths(slice.worktree, slice.baseline_commit);
-  const obligations = obligationsOf(ctx, sliceId).filter((o) => o.status !== 'pass' && !o.requires_human);
+  const obligations = obligationsOf(ctx, sliceId).filter((o) => !o.requires_human && (o.status !== 'pass' || (o.kind === 'characterization' && config.commands?.test_coverage && !evidenceValid(ctx, slice, o, config))));
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
@@ -64,13 +68,17 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   // Deleted paths are left out; changedPaths has no renames, so a renamed file is under its new name.
   const hookPaths = changes.filter((c) => c.status !== 'D').map((c) => c.path);
   for (const o of obligations) {
-    const scoped = o.body.command && o.body.hook ? scopedHookArgv(o.body.hook, hookPaths) : null;
-    if (o.body.builtin || (scoped && !hookPaths.length)) {
-      const check = o.body.builtin ?? o.body.hook;
+    const coverageCommand = o.kind === 'characterization' && config.commands?.test_coverage;
+    const command = coverageCommand || o.body.command;
+    const rule = command && forbiddenCommand(guide, command);
+    const scoped = command && o.body.hook ? scopedHookArgv(o.body.hook, hookPaths) : null;
+    const builtin = coverageCommand ? 'touched-coverage' : o.body.builtin;
+    if ((builtin || (scoped && !hookPaths.length)) && !rule) {
+      const check = builtin ?? o.body.hook;
       const t0 = Date.now();
       let res;
       try {
-        res = o.body.builtin ? await CHECKS[o.body.builtin]({ ctx, slice, config, changes, patch: staged.patch, pair }) : { verdict: 'pass', detail: `no changed files for ${o.body.hook} to check`, data: {} };
+        res = builtin ? await CHECKS[builtin]({ ctx, slice, config, changes, patch: staged.patch, pair, run, obligation: o.id }) : { verdict: 'pass', detail: `no changed files for ${o.body.hook} to check`, data: {} };
       } catch (err) {
         res = { verdict: 'inconclusive', detail: `check failed to run: ${err.message}`, data: {} };
       }
@@ -90,18 +98,18 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
         artifact_refs: [casPut(ctx, body, { mediaType: 'application/json', runId: run.id, label: `${o.id}.${check}` })],
         verdict: res.verdict,
         kind: 'builtin',
+        ...(check === 'touched-coverage' && { touched_coverage: res.data }),
         detail: res.detail,
         diff_hash: slice.diff_hash,
       };
-      recordEvidence(ctx, { run, slice, obligation: o, record, verdict: res.verdict });
+      recordEvidence(ctx, { run, slice, obligation: o, record, verdict: res.verdict, humanDetail: res.needsHuman ? res.detail : null });
       results.push({ id: o.id, kind: o.kind, verdict: res.verdict, detail: res.detail });
-    } else if (o.body.command && forbiddenCommand(guide, o.body.command)) {
+    } else if (rule) {
       // Guidance can forbid a command, never permit one: the obligation is left for a person.
-      const rule = forbiddenCommand(guide, o.body.command);
       const note = `not run: ${rule.file}:${rule.line} says "${rule.sentence}"; a person confirms`;
       const body = { ...o.body, command: null, requires_human: true, description: `${String(o.body.description).replace(/ \(not run: .*$/, '')} (${note})` };
       ctx.store.run('UPDATE proof_obligations SET requires_human = 1, body = ?, version = version + 1 WHERE id = ?', JSON.stringify(body), o.id);
-      results.push({ id: o.id, kind: o.kind, verdict: 'needs_human', detail: `${o.body.command.join(' ')} ${note}` });
+      results.push({ id: o.id, kind: o.kind, verdict: 'needs_human', detail: `${command.join(' ')} ${note}` });
     } else if (o.body.command) {
       const r = await brokerExec(ctx, { argv: scoped ?? o.body.command, cwd: slice.worktree, origin: 'configured', run, config, writable: [slice.worktree], timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000, obligation: o.id, sliceId, diffHash: slice.diff_hash });
       recordEvidence(ctx, { run, slice, obligation: o, record: { ...r.record, kind: 'command' }, verdict: r.record.verdict });
@@ -114,11 +122,15 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
 }
 
 /** Evidence for an obligation is valid only if it is for this exact diff. */
-function evidenceValid(ctx, slice, o) {
+function evidenceValid(ctx, slice, o, config) {
   if (o.status !== 'pass' || !o.evidence_id) return false;
   const ev = ctx.store.get('SELECT verdict, diff_hash, record FROM evidence WHERE id = ?', o.evidence_id);
   if (!ev || ev.verdict !== 'pass' || ev.diff_hash !== slice.diff_hash) return false;
-  const want = digest(JSON.parse(ev.record));
+  const record = JSON.parse(ev.record);
+  if (o.kind === 'characterization' && config.commands?.test_coverage && record.kind !== 'human') {
+    if (!record.touched_coverage?.measured || record.touched_coverage.policy_digest !== coveragePolicyDigest(config)) return false;
+  }
+  const want = digest(record);
   for (const e of ctx.store.all("SELECT payload FROM events WHERE type = 'evidence.recorded' AND slice_id = ?", slice.id)) {
     const p = JSON.parse(e.payload);
     if (p.evidence === o.evidence_id && p.obligation === o.id && p.record_digest === want && p.verdict === 'pass' && p.diff_hash === slice.diff_hash) return true;
@@ -130,8 +142,8 @@ export async function decide(ctx, { cfg, run, slice, actor, results = [], notes 
   const all = obligationsOf(ctx, slice.id);
   const failed = all.filter((o) => o.status === 'fail');
   const inconclusive = all.filter((o) => o.status === 'inconclusive');
-  const waitingHuman = all.filter((o) => o.requires_human && !evidenceValid(ctx, slice, o));
-  const unproven = all.filter((o) => !evidenceValid(ctx, slice, o));
+  const waitingHuman = all.filter((o) => o.requires_human && !evidenceValid(ctx, slice, o, cfg.config));
+  const unproven = all.filter((o) => !evidenceValid(ctx, slice, o, cfg.config));
   let to = null;
   let reason;
   if (failed.length) {
@@ -152,7 +164,7 @@ export async function decide(ctx, { cfg, run, slice, actor, results = [], notes 
           if (!highDb) return { ok: true, id: 'database.recovery' };
           const plan = approvalStatus(ctx, slice, 'plan', { cfg, commit: slice.baseline_commit });
           const dataOwner = plan.valid.some((v) => v.role === 'data-owner');
-          const rehearsed = all.some((o) => o.kind === 'rollback-rehearsal' && evidenceValid(ctx, slice, o));
+          const rehearsed = all.some((o) => o.kind === 'rollback-rehearsal' && evidenceValid(ctx, slice, o, cfg.config));
           return { ok: dataOwner && rehearsed, id: 'database.recovery', detail: 'a high-risk database slice needs data-owner approval and a passed recovery rehearsal (spec §14.11)' };
         },
       ]

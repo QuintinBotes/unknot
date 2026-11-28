@@ -5,6 +5,7 @@
 // counts that evidence only after forge.mjs has verified the attestation, and only for command
 // obligations whose command is the one this clone would run: human obligations never.
 
+import { loadConfig } from '../policy/config.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { git } from '../apply/git.mjs';
@@ -23,13 +24,13 @@ const SCHEMA = 'unknot-ci-evidence-v1';
 const MAX_MINUTES = 30;
 
 /** What CI does for each obligation: run its command (scoped as `unknot verify` scopes it), or not, and why. */
-export function ciPlan(ctx, slice) {
+export function ciPlan(ctx, slice, config = loadConfig(ctx).config) {
   const hookPaths = changedPaths(slice.worktree, slice.baseline_commit).filter((c) => c.status !== 'D').map((c) => c.path);
   return obligationsOf(ctx, slice.id).map((o) => {
     const base = { id: o.id, kind: o.kind };
     if (o.requires_human) return { ...base, not_run: 'needs a person' };
     const scoped = o.body.command && o.body.hook ? scopedHookArgv(o.body.hook, hookPaths) : null;
-    if (o.body.builtin || (scoped && !hookPaths.length)) return { ...base, not_run: 'built-in check; unknot verify runs it locally' };
+    if (o.body.builtin || (o.kind === 'characterization' && config.commands?.test_coverage) || (scoped && !hookPaths.length)) return { ...base, not_run: 'built-in check; unknot verify runs it locally' };
     const run = scoped ?? o.body.command;
     return run ? { ...base, run } : { ...base, not_run: 'no command configured' };
   });
@@ -99,7 +100,7 @@ export async function importCiEvidence(ctx, { cfg, run, sliceId }) {
   const actor = `ci:${ciWorkflowPin(cfg.config).signer}`.slice(0, 131);
   const byId = new Map(obligationsOf(ctx, slice.id).map((o) => [o.id, o]));
   const results = [];
-  for (const p of ciPlan(ctx, slice)) {
+  for (const p of ciPlan(ctx, slice, cfg.config)) {
     const r = got.get(p.id);
     if (!p.run) {
       results.push({ id: p.id, kind: p.kind, verdict: 'not_counted', detail: `${p.not_run}; CI evidence cannot pass it` });

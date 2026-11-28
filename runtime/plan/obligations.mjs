@@ -10,6 +10,8 @@ import { detectHookSystems, onPath } from './hooks.mjs';
 
 export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => matchAny(p, DEP_MANIFESTS));
 
+export const TOUCHED_COVERAGE_DESCRIPTION = 'Baseline tests execute the touched lines and the tests pass after the change';
+
 const ob = (kind, description, { command = null, builtin = null, requires_human = false } = {}) => ({ kind, description, command, builtin, requires_human });
 
 /**
@@ -47,8 +49,10 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (c.contract && ['T3', 'T5', 'T7', 'T9'].includes(slice.treatment)) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract }));
     else if (['T3', 'T5', 'T7', 'T9'].includes(slice.treatment)) out.push(ob('contract', 'No contract test command is configured: a human confirms consumers are unaffected', { requires_human: true }));
   }
-  if ((slice.sources ?? []).length && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
-    out.push(ob('characterization', 'Behaviour of the touched code is pinned by tests that pass before and after the change', { command: c.test_unit ?? null, requires_human: !c.test_unit }));
+  if (((slice.sources ?? []).length || (c.test_coverage && slice.kind === 'code' && !plannedDocsOnly(slice))) && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
+    if (c.test_coverage) out.push(ob('characterization', TOUCHED_COVERAGE_DESCRIPTION,
+      { command: c.test_coverage, builtin: 'touched-coverage' }));
+    else out.push(ob('characterization', 'Behaviour of the touched code is pinned by tests that pass before and after the change', { command: c.test_unit ?? null, requires_human: !c.test_unit }));
   }
   if (c.sast && (config.security.sast === 'required' || (config.security.sast === 'required_for_high_risk' && high))) {
     out.push(ob('security-scan', 'Static analysis reports no new issues', { command: c.sast }));

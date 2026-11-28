@@ -23,6 +23,7 @@ All notable changes are documented here. The format follows
 
 - Export ranked findings or baseline deltas with `diagnose --format sarif` (#235). Rule descriptions and file locations support GitHub ingestion. The run reports how many findings lacked a mapped location.
 - Import LCOV or Cobertura with `import coverage` and inspect measured line coverage, age and revision in `explain` (#231).
+- Verification can run a sandboxed coverage command on the baseline and staged patch. Characterization requires measured coverage of the changed baseline lines or a human attestation (#231).
 - Local finding impact now reflects recent non-bulk changes when history is sufficient (#232). A module finding reports concentrated contributor history using aggregate counts (#240).
 
 - `workspace map` and `workspace graph` report version skew (#234): a typed client operation that misses another repository's endpoint by exactly one `v<n>` path segment, or only by its method, is listed under `client_operations.skew` with `kind` `version` or `method`, the consumer route, the provider repository and the provider route, instead of under `unmatched`; two or more near matches keep it unmatched with the `candidates` listed. An OpenAPI or AsyncAPI document with the same `info.title` and a different `info.version` in two repositories is listed under `contract_skew`, one line each in the text output. Only facts already in the graphs are read. New JSON fields only; an operation served under another method, which used to be `unmatched`, is now `skew`.
