@@ -28,7 +28,7 @@ import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
-import { encodeExtraction, readExtraction } from '../state/extraction-cache.mjs';
+import { encodeExtraction, extractionRows, readExtraction } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
@@ -243,7 +243,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   let degradedAny = false; // a degraded batch is retried by the next map, so that map is not skipped
   const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
-  const getIndex = ctx.store.db.prepare('SELECT blob, adapter_version, config_digest, facts FROM file_index WHERE path = ? AND adapter = ?');
+  const cachedRows = extractionRows(ctx.store.db);
   const packOld = ctx.store.db.prepare('UPDATE file_index SET facts=? WHERE path=? AND adapter=? AND facts=?');
   const putIndex = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
 
@@ -367,23 +367,27 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const readsContext = matcher(adapter.capabilities?.context_files);
     const files = cen.files.filter((f) => (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id));
     const misses = [];
-    let scanned = 0;
-    for (const f of files) {
-      onProgress?.(scanned++, files.length, `map ${adapter.id} files`);
-      if (!f.blob) {
-        try {
-          readEntry(ctx.root, f);
-        } catch (err) {
-          failures.push({ path: f.path, adapter: adapter.id, error: err.message });
+    function* filesToLookUp() {
+      let scanned = 0;
+      for (const f of files) {
+        onProgress?.(scanned++, files.length, `map ${adapter.id} files`);
+        if (!f.blob) {
+          try {
+            readEntry(ctx.root, f);
+          } catch (err) {
+            failures.push({ path: f.path, adapter: adapter.id, error: err.message });
+            continue;
+          }
+        }
+        if (emptyCache.has(f.path, f.blob, kindOf(f))) {
+          addFacts(f.path, [], adapter.id);
+          stats.cached++;
           continue;
         }
+        yield f;
       }
-      if (emptyCache.has(f.path, f.blob, kindOf(f))) {
-        addFacts(f.path, [], adapter.id);
-        stats.cached++;
-        continue;
-      }
-      const hit = getIndex.get(f.path, adapter.id);
+    }
+    for (const [f, hit] of cachedRows(adapter.id, filesToLookUp())) {
       if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
         if (hit.facts === '[]') legacy.push({ file: f });
         else if (typeof hit.facts === 'string') {
