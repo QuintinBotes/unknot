@@ -79,7 +79,8 @@ test('a quiet module needs review only when none of its recorded contributors co
   const findings = res.findings.filter((f) => f.kind === 'module.knowledge-concentration');
   assert.deepEqual(findings.map((f) => f.scope), [['src/quiet.ts']]);
   assert.match(findings[0].title, /no recorded contributor.*last 365 days/i);
-  assert.deepEqual(findings[0].measurements, { 'contributors.active': 0, 'contributors.previous': 1, 'history.window_days': 365 });
+  assert.deepEqual(findings[0].measurements, { 'contributors.active': 0, 'contributors.previous': 1, 'history.window_days': 365,
+    'module.churn': 0, 'module.last_change': null, 'module.churn_multiplier': 1 });
   const output = JSON.stringify([res, p.ctx.store.all('SELECT attrs FROM nodes'), p.ctx.store.all('SELECT attrs FROM facts')]);
   for (const identity of ['away@example.test', 'here@example.test', 'recent@example.test']) {
     assert.ok(!output.includes(identity) && !output.includes(hashAuthor(identity)));

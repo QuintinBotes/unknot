@@ -7,7 +7,7 @@ export const IMPACT = {
   'module.hub-module': { measure: 'module.fan_in × module.loc / 100: how many files a change can reach, times how much there is to change (in hundreds of lines, so it reads on the scale of a file count)', of: (m) => ((m['module.fan_in'] ?? 0) * (m['module.loc'] ?? 0)) / 100 },
 };
 
-/** The busiest file in a multi-file local finding supplies its churn. A measured quiet file has zero commits. */
+/** The busiest file in a multi-file finding supplies its churn. A measured quiet file has zero commits. */
 export function changeFrequency(scope, graph, history) {
   if (!history?.window_measured) return { 'module.churn': null, 'module.last_change': null, 'module.churn_basis': history?.window_gap ?? history?.unmeasured ?? 'history unmeasured; rerun map' };
   let commits = 0;
@@ -20,6 +20,33 @@ export function changeFrequency(scope, graph, history) {
     }
   }
   return { 'module.churn': commits, 'module.last_change': latest, 'module.churn_multiplier': 1 + Math.min(1, Math.log2(1 + commits) / 6) };
+}
+
+/** Find the elbow of the descending, scoped file/commit curve. The elbow's entire
+ * tie group is below the cutoff. Two distinct levels need no interpolation.
+ */
+export function churnHotspots(modules, scoped, history) {
+  if (!history?.window_measured) return { measured: false, cutoff: null, files: [] };
+  const files = [];
+  for (const m of modules) {
+    if (!m.path || m.attrs.is_test || !scoped(m)) continue;
+    files.push({ path: m.path, commits: m.attrs.window_commits ?? 0 });
+  }
+  files.sort((a, b) => b.commits - a.commits || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const max = files[0]?.commits;
+  const min = files.at(-1)?.commits;
+  let cutoff = null;
+  if (max > min) {
+    const span = files.length - 1;
+    let best = 0;
+    for (let i = 1; i < span; i++) {
+      // Vertical distance below the chord, scaled to integer units.
+      const distance = (max - files[i].commits) * span - (max - min) * i;
+      if (distance > best) { best = distance; cutoff = files[i].commits; }
+    }
+    if (cutoff === null && files.every((f) => f.commits === min || f.commits === max)) cutoff = min;
+  }
+  return { measured: true, cutoff, files: cutoff === null ? [] : files.filter((f) => f.commits > cutoff) };
 }
 
 export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size) * (f.measurements?.['module.churn_multiplier'] ?? 1);

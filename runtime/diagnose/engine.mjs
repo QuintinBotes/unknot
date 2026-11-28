@@ -12,7 +12,7 @@ import { pathInScope, scopePredicate } from '../core/scope.mjs';
 import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
-import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, impactOf, impactRank } from './impact.mjs';
+import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { DETECTORS } from './detectors/index.mjs';
@@ -224,7 +224,7 @@ function suppressionFor(ctx, fingerprint, at) {
  * Run detectors over the current graph and persist findings.
  * @returns {{findings: object[], stats: object, errors: object[]}}
  */
-async function diagnoseInner(ctx, { config, run = null, scope = [], objective = null, only = null, graph = null, all = false }) {
+async function diagnoseInner(ctx, { config, run = null, scope = [], objective = null, only = null, graph = null, all = false, hotspots = false }) {
   const t0 = Date.now();
   const g = graph ?? Graph.fromStore(ctx.store);
   if (g.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
@@ -260,7 +260,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     const subject = draft.evidence?.map((e) => e.ref).filter((r) => g.node(r)) ?? [];
     const f = finalize(draft, detector, { ...global, ...scopeSignals(g, subject) }, config, g);
     if (!inScope(f)) continue;
-    if (detector.category === 'local') Object.assign(f.measurements, changeFrequency(f.scope, g, history));
+    if (detector.category === 'local' || detector.category === 'module') Object.assign(f.measurements, changeFrequency(f.scope, g, history));
     const v = validateArtifact('finding', { ...f, id: 'F-0000' });
     if (!v.valid) {
       errors.push({ detector: detector.id, error: `invalid finding ${f.kind}: ${v.errors.slice(0, 2).map((e) => `${e.path} ${e.message}`).join('; ')}` });
@@ -331,8 +331,9 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   };
   appendEvent(ctx, { type: 'finding.upserted', run_id: run?.id, actor: 'runtime:diagnose', payload: { ...stats, errors: errors.length } });
   const named = applyObjective(ranked, objective, { all });
-  if (!named) return { findings: ranked, stats, errors, analysis };
-  return { findings: named.findings, stats, errors, analysis, objective: named.objective, hidden: named.hidden, hidden_kinds: named.hidden_kinds };
+  return { findings: named?.findings ?? ranked, stats, errors, analysis,
+    ...(named && { objective: named.objective, hidden: named.hidden, hidden_kinds: named.hidden_kinds }),
+    ...(hotspots && { hotspots: churnHotspots(g.nodes('module'), scoped, history) }) };
 }
 
 /** Why a finding was rejected; mirrors the accuracy corpus labels (docs/accuracy.md). */

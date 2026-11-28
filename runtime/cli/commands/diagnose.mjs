@@ -21,7 +21,8 @@ export async function run({ positional, flags }) {
   const sarif = flags.format === 'sarif';
   if (flags.format !== undefined && !sarif) throw new UnknotError('UK_SCHEMA_INVALID', '--format takes sarif');
   const limit = Number(flags.limit ?? (sarif ? SARIF_MAX_RESULTS : 25));
-  if (sarif && (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '')) {
+  if (sarif && flags.hotspots) throw new UnknotError('UK_SCHEMA_INVALID', '--hotspots supports text and JSON output');
+  if ((sarif || flags.hotspots) && (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '')) {
     throw new UnknotError('UK_SCHEMA_INVALID', '--limit needs a non-negative integer');
   }
   const { ctx, cfg, config, actor } = open(flags);
@@ -49,7 +50,7 @@ export async function run({ positional, flags }) {
     // Judged against a base, the tree is mapped first: a graph of an older tree would hide what it adds.
     if (ref) tree = await mapRepository(ctx, { config, configDigest: cfg.digest, run: r });
     // A gate judges every new finding, including those a named objective folds out of view.
-    return diagnose(ctx, { config, run: r, scope: positional, objective: flags.objective ?? null, only, all: Boolean(flags.all || ref) });
+    return diagnose(ctx, { config, run: r, scope: positional, objective: flags.objective ?? null, only, hotspots: Boolean(flags.hotspots), all: Boolean(flags.all || ref) });
   });
   let base = null;
   try {
@@ -69,10 +70,19 @@ export async function run({ positional, flags }) {
     return code;
   }
   const named = res.objective ? { objective: res.objective, hidden: res.hidden, hidden_kinds: res.hidden_kinds } : {};
+  let hotspots;
+  if (res.hotspots) {
+    const files = res.hotspots.files.slice(0, limit).map((f) => ({ ...f, findings: [] }));
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    for (const finding of found) {
+      for (const path of finding.scope) byPath.get(path)?.findings.push(finding.id);
+    }
+    hotspots = { ...res.hotspots, total: res.hotspots.files.length, files };
+  }
   if (flags.json) {
     const failures = base && { tree: tree.failure_count ?? 0, base: base.failures };
     const compared = base && { baseline: { ref, commit, findings: base.findings, new: found.length, extraction_failures: failures } };
-    output({ schema_version: DIAGNOSE_JSON_VERSION, ...compared, ...(failOn !== null && { fail_on: failOn, failed }), stats: res.stats, errors: res.errors, analysis: res.analysis, ...named, findings: found.slice(0, limit) }, { json: true });
+    output({ schema_version: DIAGNOSE_JSON_VERSION, ...compared, ...(failOn !== null && { fail_on: failOn, failed }), stats: res.stats, errors: res.errors, analysis: res.analysis, ...named, ...(hotspots && { hotspots }), findings: found.slice(0, limit) }, { json: true });
     return code;
   }
   const rows = found.slice(0, limit).map((f) => ({ id: f.id, priority: f.priority.score.toFixed(3), impact: f.impact ?? '', severity: f.severity, risk: f.risk, kind: f.kind, title: f.title }));
@@ -82,7 +92,14 @@ export async function run({ positional, flags }) {
   if (base) lines.push(`${found.length} new compared with ${ref} (${commit.slice(0, 12)}, which has ${base.findings}).`);
   if (base && (tree.failure_count || base.failures)) lines.push(`Not every file could be read (${tree.failure_count ?? 0} in the tree, ${base.failures} in the base): a finding there may be missing or reported as new.`);
   if (failOn !== null) lines.push(`--fail-on ${failOn}: ${failed ? 'FAILED' : 'passed'}.`);
-  lines.push('', table(rows, ['id', 'priority', 'impact', 'severity', 'risk', 'kind', 'title']));
+  if (hotspots) {
+    if (!hotspots.measured) lines.push('Hotspots unmeasured.');
+    else if (!hotspots.total) lines.push('No file stands above the change-frequency knee.');
+    else {
+      lines.push('', `Hotspots above ${hotspots.cutoff} commits (showing ${hotspots.files.length} of ${hotspots.total}):`);
+      for (const f of hotspots.files) lines.push(`${f.commits} commits  ${f.path}  ${f.findings.join(', ') || '(no open findings)'}`);
+    }
+  } else lines.push('', table(rows, ['id', 'priority', 'impact', 'severity', 'risk', 'kind', 'title']));
   if (res.hidden) lines.push('', `${res.hidden} code-style finding${res.hidden === 1 ? '' : 's'} hidden (--all to show)`);
   const gaps = analysisGapLines(res.analysis?.unavailable ?? []);
   if (gaps.length) lines.push('', 'Analysis not run:', ...gaps);
