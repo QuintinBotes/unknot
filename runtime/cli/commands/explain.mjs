@@ -5,6 +5,7 @@ import { yearlyInterest } from '../../learn/estimate.mjs';
 import { scopeCoverage } from '../../../adapters/quality/coverage.mjs';
 import { head } from '../../apply/git.mjs';
 import { nowISO } from '../../core/clock.mjs';
+import { IMPACT, impactOf } from '../../diagnose/impact.mjs';
 import { getFinding } from '../../diagnose/engine.mjs';
 import { scopeSignals, globalSignals } from '../../diagnose/signals.mjs';
 import { Graph } from '../../graph/graph.mjs';
@@ -78,6 +79,7 @@ export function renderExplain(out) {
   lines.push('', 'Alternatives', bullets(out.alternatives.map((alternative) => `${alternative.id}: ${alternative.summary}`)));
   if (out.pattern_fit.length) lines.push('', 'Pattern fit', bullets(out.pattern_fit.map((fit) => `${fit.id}: ${fit.fit}${fit.reasons?.length ? ` (${fit.reasons.join('; ')})` : ''}`)));
   lines.push('', `Priority: ${out.priority.score}`);
+  if (out.impact) lines.push(`Impact: ${out.impact.value} (${out.impact.measure}; change-frequency multiplier ${out.impact.churn_multiplier ?? 'unmeasured'})`);
   if (out.yearly_interest) {
     const y = out.yearly_interest;
     lines.push('', y.basis, y.formula, y.low === null ? 'Unmeasured: ' + y.reason : `${y.low}–${y.high} ${y.unit}`);
@@ -127,6 +129,8 @@ export async function run({ positional, flags }) {
     alternatives: f.alternatives,
     pattern_fit: fit,
     priority: f.priority,
+    ...(['module', 'local'].includes(f.category) && { impact: { value: +impactOf(f).toFixed(2),
+      measure: IMPACT[f.kind]?.measure ?? 'distinct files in scope', churn_multiplier: f.measurements['module.churn_multiplier'] ?? null } }),
     measurements: f.measurements,
     thresholds: f.thresholds,
     decisions,

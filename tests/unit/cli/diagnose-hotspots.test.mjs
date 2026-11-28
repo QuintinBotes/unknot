@@ -39,6 +39,9 @@ test('diagnose --hotspots measures scoped source files before applying the displ
     assert.ok(hot.files[0].findings.includes(finding.id));
     assert.equal(finding.measurements['module.churn'], 10);
     assert.ok(finding.measurements['module.churn_multiplier'] > 1);
+    const explanation = JSON.parse(cli('explain', finding.id, '--json'));
+    assert.equal(explanation.impact.value, finding.impact);
+    assert.equal(explanation.impact.churn_multiplier, finding.measurements['module.churn_multiplier']);
   }
   assert.match(cli('diagnose', '--hotspots', '--limit', '1'), /10 commits  src\/a\.js  F-/);
   assert.deepEqual(JSON.parse(cli('diagnose', '--hotspots', 'src/b.js', '--json')).hotspots.files, []);
