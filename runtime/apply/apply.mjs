@@ -66,12 +66,16 @@ function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
   if (source.campaign_id !== slice.campaign_id || ['ABANDONED', 'ROLLED_BACK', 'NEEDS_REPLAN'].includes(source.state) || transformGrant(ctx, source) !== origin.grant) return null;
   const base = { cfg, commit: origin.approved_base };
   if (stage === 'change') {
-    if (source.state !== 'ACCEPTED' || !source.diff_hash || slice.state !== 'REVIEW_READY' || diffHash !== slice.diff_hash || !patchWithinGrant(slice)) return null;
+    if (slice.state !== 'REVIEW_READY' || diffHash !== slice.diff_hash || !patchWithinGrant(slice)) return null;
     const plan = evaluateApprovals(ctx, { config: cfg.config, slice: source, current: currentBinding(ctx, source, 'plan', base),
       requiredGrant: origin.grant, needed: neededApprovals(source, cfg.config, ctx) });
     if (!plan.satisfied) return null;
+    const change = origin.change_source && origin.change_source !== source.id ? loadSlice(ctx, origin.change_source) : source;
+    if (change.state !== 'ACCEPTED' || !change.diff_hash || change.campaign_id !== slice.campaign_id ||
+        transformGrant(ctx, change) !== origin.grant || !descendant(ctx.root, change.baseline_commit, commit)) return null;
+    return { sliceId: change.id, grant: origin.grant, binding: currentBinding(ctx, change, stage, { cfg, commit: change.baseline_commit, diffHash: change.diff_hash }) };
   }
-  return { sliceId: source.id, grant: origin.grant, binding: currentBinding(ctx, source, stage, { ...base, diffHash: stage === 'change' ? source.diff_hash : null }) };
+  return { sliceId: source.id, grant: origin.grant, binding: currentBinding(ctx, source, stage, base) };
 }
 
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {

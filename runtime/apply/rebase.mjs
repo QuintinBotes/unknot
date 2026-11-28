@@ -20,7 +20,7 @@ function approvedBase(ctx, cfg, source, base, grant) {
     const status = evaluateApprovals(ctx, { config: cfg.config, slice: source, current, requiredGrant: grant, needed: neededApprovals(source, cfg.config, ctx) });
     if (status.satisfied) return sha;
   }
-  throw new UnknotError('UK_APPROVAL_REQUIRED', 'A signed transform plan must authorize descendant commits. Use --allow-transform-rebase when approving the plan, or approve a fresh plan at the new base.');
+  return null;
 }
 
 export function prepareTransformRebase(ctx, { cfg, sliceId, actor }) {
@@ -32,10 +32,19 @@ export function prepareTransformRebase(ctx, { cfg, sliceId, actor }) {
     throw new UnknotError('UK_STATE_CONFLICT', 'Rebase requires a live pinned transform slice.');
   }
   const parent = rebaseOrigin(ctx, requested.id);
-  const source = parent ? loadSlice(ctx, parent.source) : requested;
+  const grant = transformGrant(ctx, requested);
+  let source = requested;
+  let approved = approvedBase(ctx, cfg, source, base, grant);
+  if (!approved && parent) {
+    source = loadSlice(ctx, parent.source);
+    if (transformGrant(ctx, source) === grant) approved = approvedBase(ctx, cfg, source, base, grant);
+  }
   if (['ROLLED_BACK', 'ABANDONED', 'NEEDS_REPLAN'].includes(source.state)) throw new UnknotError('UK_STATE_CONFLICT', 'The source plan is no longer active.');
-  const grant = transformGrant(ctx, source);
-  const approved = approvedBase(ctx, cfg, source, base, grant);
+  if (!approved) throw new UnknotError('UK_APPROVAL_REQUIRED', 'A signed transform plan must authorize descendant commits. Use --allow-transform-rebase when approving the plan, or approve a fresh plan at the new base.');
+  // A later revision may have its own change approval. Its signer decides whether
+  // that change may be carried again, even when the plan grant came from the original.
+  const localChange = ctx.store.get("SELECT id FROM approvals WHERE slice_id=? AND stage='change' LIMIT 1", requested.id);
+  const changeSource = localChange ? requested.id : parent?.change_source ?? source.id;
   function bindActiveRun(id) {
     const run = activeRun(ctx.store);
     if (run) setRunSlice(ctx, run.id, id, actor, { mode: cfg.config.mode });
@@ -56,7 +65,7 @@ export function prepareTransformRebase(ctx, { cfg, sliceId, actor }) {
     bindActiveRun(id);
     body.slices.push(id);
     ctx.store.update('campaigns', campaign.id, campaign.version, { body, updated_at: nowISO() });
-    appendEvent(ctx, { type: 'transform.rebased', slice_id: id, campaign_id: campaign.id, actor, payload: { source: source.id, approved_base: approved, base, grant } });
+    appendEvent(ctx, { type: 'transform.rebased', slice_id: id, campaign_id: campaign.id, actor, payload: { source: source.id, change_source: changeSource, approved_base: approved, base, grant } });
     return { slice, campaign: body };
   });
   persistRevision(ctx, { ...result.slice.body, status: result.slice.state }, result.campaign);

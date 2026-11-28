@@ -99,8 +99,8 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
     const replay = evidence.find((record) => record.id === replayId && record.diff_hash === slice.diff_hash);
     const origin = rebaseOrigin(ctx, slice.id);
     const rebase = origin && { ...origin, signed_approvals: ctx.store.all(
-      "SELECT id, stage, role, approver, binding, signature, revoked_at FROM approvals WHERE slice_id=? AND json_extract(binding,'$.transform_rebase')=?",
-      origin.source, origin.grant).map((row) => ({ ...row, binding: JSON.parse(row.binding) })) };
+      "SELECT id, slice_id, stage, role, approver, key_fingerprint, binding, signature, revoked_at FROM approvals WHERE slice_id IN (?,?) AND json_extract(binding,'$.transform_rebase')=?",
+      origin.source, origin.change_source ?? origin.source, origin.grant).map((row) => ({ ...row, binding: JSON.parse(row.binding) })) };
     put('transform.json', { ...(rebase && { rebase }), reproducibility: replay && { verdict: replay.verdict, detail: replay.detail, ...replay.transform_reproducible }, transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
       produced_by: provenance.produced_by, execution: provenance.execution, transform_diff_hash: provenance.transform_diff_hash });
   }

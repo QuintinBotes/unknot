@@ -249,6 +249,19 @@ for (const reusableChange of [true, false]) test('rebase re-verifies a new call 
   assert.ok(proof.rebase.signed_approvals.length);
   assert.deepEqual(prepareTransformRebase(p.ctx, { cfg, sliceId, actor }), revision);
   K.runs.endRun(p.ctx, run.id);
+  if (!reusableChange) {
+    const nextBinding = currentBinding(p.ctx, successor, 'change', { cfg, commit: revision.base, diffHash: successor.diff_hash, allowTransformRebase: true });
+    for (const role of successor.body.approvals) K.approvals.recordApproval(p.ctx, { config, slice: successor, binding: nextBinding, role, approver: signer, privateKey: K.keys.loadApproverKey(signer, 'transform test passphrase') });
+    await accept(p.ctx, cfg, successor, approvalStatus(p.ctx, successor, 'change', { cfg, commit: revision.base, diffHash: successor.diff_hash }), signer);
+    writeFileSync(join(p.dir, 'README.md'), '# Next commit\n');
+    K.git(p.dir, 'commit', '-qam', 'advance the base again');
+    const third = prepareTransformRebase(p.ctx, { cfg, sliceId: successor.id, actor });
+    const nextRun = K.runs.startRun(p.ctx, { command: 'apply', actor, config, configDigest: cfg.digest, slice_id: third.slice });
+    const result = await applyRebasedTransform(p.ctx, { cfg, run: nextRun, actor, revision: third });
+    assert.equal(result.state, 'ACCEPTED');
+    assert.ok(result.carried_change_approvals.length);
+    K.runs.endRun(p.ctx, nextRun.id);
+  }
   writeFileSync(join(p.dir, 'rewrite.mjs'), '// different recipe');
   K.git(p.dir, 'commit', '-qam', 'change recipe');
   assert.throws(() => prepareTransformRebase(p.ctx, { cfg, sliceId, actor }), { code: 'UK_APPROVAL_REQUIRED' });
