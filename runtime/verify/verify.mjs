@@ -17,6 +17,7 @@ import { settleProven } from '../policy/proven.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
+import { architecturePolicyDigest } from '../graph/architecture-rules.mjs';
 import { coveragePolicyDigest } from './touched-coverage.mjs';
 import { CHECKS, changedPaths, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
@@ -40,6 +41,23 @@ export function recordEvidence(ctx, { run, slice, obligation, record, verdict, h
   });
 }
 
+function assertArchitecturePlan(planned, config) {
+  if (Object.keys(config.architecture?.rules ?? {}).length && !planned.some((o) => o.body.builtin === 'architecture-rules')) {
+    throw new UnknotError('UK_STATE_CONFLICT', 'Replan this slice for the current architecture rules so its approved plan includes the architecture-rules obligation.');
+  }
+}
+
+/** A policy change between verification and approval must be covered by the evidence used for acceptance. */
+export function assertArchitectureEvidence(ctx, slice, config) {
+  if (!Object.keys(config.architecture?.rules ?? {}).length) return;
+  const planned = obligationsOf(ctx, slice.id);
+  assertArchitecturePlan(planned, config);
+  const obligation = planned.find((o) => o.body.builtin === 'architecture-rules');
+  if (!evidenceValid(ctx, slice, obligation, config)) {
+    throw new UnknotError('UK_STATE_CONFLICT', 'Verify the slice against the current architecture rules before accepting its change.');
+  }
+}
+
 /** Run every executable obligation of a slice in VERIFYING and decide the next state. */
 async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   const config = cfg.config;
@@ -58,7 +76,10 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   // Belt and braces: the staged patch is what was approved, so a proven deletion is checked against it again.
   if (settleProven(ctx, { config, slice, stat: stagedStat(slice.worktree, slice.baseline_commit), actor }).lost) slice = loadSlice(ctx, sliceId);
   const changes = changedPaths(slice.worktree, slice.baseline_commit);
-  const obligations = obligationsOf(ctx, sliceId).filter((o) => !o.requires_human && (o.status !== 'pass' || (o.kind === 'characterization' && config.commands?.test_coverage && !evidenceValid(ctx, slice, o, config))));
+  const planned = obligationsOf(ctx, sliceId);
+  assertArchitecturePlan(planned, config);
+  const obligations = planned.filter((o) => !o.requires_human && (o.status !== 'pass' ||
+    ((o.kind === 'architecture-rules' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
@@ -98,6 +119,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
         artifact_refs: [casPut(ctx, body, { mediaType: 'application/json', runId: run.id, label: `${o.id}.${check}` })],
         verdict: res.verdict,
         kind: 'builtin',
+        ...(check === 'architecture-rules' && { architecture_rules: res.data }),
         ...(check === 'touched-coverage' && { touched_coverage: res.data }),
         detail: res.detail,
         diff_hash: slice.diff_hash,
@@ -127,6 +149,8 @@ function evidenceValid(ctx, slice, o, config) {
   const ev = ctx.store.get('SELECT verdict, diff_hash, record FROM evidence WHERE id = ?', o.evidence_id);
   if (!ev || ev.verdict !== 'pass' || ev.diff_hash !== slice.diff_hash) return false;
   const record = JSON.parse(ev.record);
+  if (o.kind === 'architecture-rules' && (record.kind !== 'builtin' ||
+      record.architecture_rules?.policy_digest !== architecturePolicyDigest(config))) return false;
   if (o.kind === 'characterization' && config.commands?.test_coverage && record.kind !== 'human') {
     if (!record.touched_coverage?.measured || record.touched_coverage.policy_digest !== coveragePolicyDigest(config)) return false;
   }
@@ -140,6 +164,7 @@ function evidenceValid(ctx, slice, o, config) {
 
 export async function decide(ctx, { cfg, run, slice, actor, results = [], notes = [], pair = null }) {
   const all = obligationsOf(ctx, slice.id);
+  assertArchitecturePlan(all, cfg.config);
   const failed = all.filter((o) => o.status === 'fail');
   const inconclusive = all.filter((o) => o.status === 'inconclusive');
   const waitingHuman = all.filter((o) => o.requires_human && !evidenceValid(ctx, slice, o, cfg.config));

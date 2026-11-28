@@ -1,8 +1,14 @@
 // Architecture rules operate on projected dependencies, independently of the adapter that emitted them.
+import { digest } from '../core/canonical.mjs';
 import { resolveScope } from '../core/scope.mjs';
 import { moduleOf } from '../decompose/affinity.mjs';
 
-const DEPENDENCIES = ['IMPORTS', 'CALLS', 'EXTENDS', 'IMPLEMENTS', 'INSTANTIATES', 'DEPENDS_ON'];
+const DEPENDENCIES = ['IMPORTS', 'CALLS', 'EXTENDS', 'IMPLEMENTS', 'INSTANTIATES', 'REFERENCES', 'DEPENDS_ON'];
+
+export function architecturePolicyDigest(config) {
+  return digest({ architecture: config.architecture, scope: config.scope, adapters: config.adapters,
+    evidence: config.evidence, limits: config.limits, generated_paths: config.generated_paths });
+}
 
 function selected(graph, selector) {
   const unit = graph.node(selector);
@@ -45,12 +51,19 @@ export function architectureViolations(graph, rules = {}) {
   const checks = Object.entries(rules).map(([id, rule]) => [id, compileRule(rule, select)]);
   if (!checks.length) return [];
   const modules = new Map();
-  const endpoint = (id) => moduleOf(graph, id, modules) ?? id;
+  function endpoint(id) {
+    const node = graph.node(id);
+    if (node?.type === 'package') return id;
+    return moduleOf(graph, id, modules) ?? (node?.path ? graph.node('module:' + node.path)?.id : null);
+  }
   const violations = [];
   for (const type of DEPENDENCIES) {
     for (const edge of graph.edges(type)) {
+      // Plain path and string mentions do not establish a dependency on the named module.
+      if (type === 'REFERENCES' && edge.attrs.via !== 'scip') continue;
       const from = endpoint(edge.from);
       const to = endpoint(edge.to);
+      if (!from || !to) continue;
       for (const [id, violates] of checks) {
         if (violates(from, to)) violations.push({ id, edge, from, to });
       }

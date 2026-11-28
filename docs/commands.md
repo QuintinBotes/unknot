@@ -225,7 +225,7 @@ Writes C4-style views, a style classification and (if the graph has one) a Struc
 
 ### `unknot architecture rules freeze`
 
-Maps the current tree and writes the violations of `architecture.rules` to `.unknot/architecture-baseline.json` in a deterministic order. Run in plan mode or above. Review and commit the file. Subsequent diagnoses mark the recorded dependencies as `baselined`, including after line numbers move. The comparison with `--baseline <ref> --fail-on new:<severity>` excludes them. Re-run the freeze command to refresh the file after a deliberate change to the intended architecture.
+Maps the current tree and writes the violations of `architecture.rules` to `.unknot/architecture-baseline.json` in a deterministic order. Run in plan mode or above. Review and commit the file. Subsequent diagnoses mark the recorded dependencies as `baselined`, including after line numbers move. The comparison with `--baseline <ref> --fail-on new:<severity>` excludes them. A slice with architecture rules gets an `architecture-rules` obligation. Verification maps the approved baseline and the staged patch in disposable storage. A dependency passes when its fingerprint is frozen and the edge was present on the approved baseline. The verifier reports the rule id and endpoints of any new violation. With an existing freeze file, `apply finish` stages the removal of resolved entries before hashing the patch. The source change and its baseline reduction are reviewed together. Re-run the freeze command outside a slice to refresh the file after a deliberate change to the intended architecture.
 
 ### `unknot database [scope...]`, `unknot infrastructure [scope...]`, `unknot security [scope | slice-id]`
 

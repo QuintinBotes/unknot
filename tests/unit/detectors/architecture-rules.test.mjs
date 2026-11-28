@@ -105,6 +105,11 @@ test('component rules allow internal dependencies and expose only the declared e
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.findings.map((f) => [f.measurements.rule, f.measurements.to]).sort(),
     [['entry', 'module:src/db'], ['imports', 'module:src/env']]);
+  const narrower = { entry: { component: 'ns:Orders', accessible: [] } };
+  const tighten = (rules, edit) => K.merge.applyOrgPolicy(K.cfg({ architecture: { rules } }),
+    { architecture: { rules: edit } }, { unruledKeys: 'ignore' }).config.architecture.rules;
+  assert.deepEqual(tighten(spec, narrower).entry, narrower.entry);
+  assert.deepEqual(tighten(narrower, spec).entry, narrower.entry);
   const allPrivate = await run({ entry: { component: 'ns:Orders', accessible: [] } });
   assert.equal(allPrivate.findings.length, 3);
 });

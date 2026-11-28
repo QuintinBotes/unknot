@@ -75,7 +75,7 @@
         "api",
         "complexity",
         "infra-plan",
-        "touched-coverage"
+        "architecture-rules", "touched-coverage"
       ],
       "description": "A runtime-executed check, when the obligation is not a configured command."
     },
@@ -116,6 +116,7 @@
         "integration",
         "contract",
         "architecture-fitness",
+        "architecture-rules",
         "security-scan",
         "secrets-scan",
         "migration-rehearsal",
@@ -201,7 +202,7 @@
             "api",
             "complexity",
             "infra-plan",
-            "touched-coverage"
+            "architecture-rules", "touched-coverage"
           ],
           "description": "A runtime-executed check, when the obligation is not a configured command."
         },

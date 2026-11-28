@@ -133,6 +133,8 @@ Ten treatments, each a pattern card in `patterns/decomposition/` with applicabil
 | T8 | Frontend modular monolith | A strong independent-deploy driver across teams (consider T7) | Layer or slice import rules in warn mode with a baseline |
 | T9 | Backend for frontend | One client; identical requests; latency budget cannot absorb a hop | One read-only BFF endpoint for one screen |
 
+For the first T1 slice, declare the allowed direction of dependencies under `architecture.rules` and run `unknot map` and `unknot diagnose` to review the violations. Run `unknot architecture rules freeze` and commit the resulting baseline alongside the rules. Subsequent slices verify new dependencies against those boundaries.
+
 The thresholds inside the cards (0.8 ownership, 0.2 co-change leak, 5 calls per request) are heuristics. The output labels them as such. The cards keep 0.8, 0.2 and 5 as defaults. `decomposition.thresholds.ownership_alignment`, `co_change_leak` and `chatty_calls_p95` override them (see [configuration.md](configuration.md#decomposition)).
 
 ### Measured runtime traffic

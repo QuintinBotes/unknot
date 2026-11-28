@@ -210,7 +210,7 @@ architecture:
         - ns:Orders.Api
 ```
 
-Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. Removing a rule or replacing its definition requires `unknot config accept`.
+Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. An edit can also shorten the same component’s `accessible` list or append lower layers. Removing a rule, loosening it, or otherwise replacing its definition requires `unknot config accept`.
 
 ### `quality`
 

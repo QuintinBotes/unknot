@@ -183,7 +183,12 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   let slice = loadSlice(ctx, sliceId);
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
-  const { patch, diff_hash, files } = stagePatch(slice.worktree, slice.baseline_commit);
+  let staged = stagePatch(slice.worktree, slice.baseline_commit);
+  if (Object.keys(cfg.config.architecture?.rules ?? {}).length) {
+    const { pruneArchitectureBaseline } = await import('../verify/architecture-rules.mjs');
+    if (await pruneArchitectureBaseline(ctx, cfg.config, slice, staged)) staged = stagePatch(slice.worktree, slice.baseline_commit);
+  }
+  const { patch, diff_hash, files } = staged;
   // Budget and lane fit are measured on what was staged against the baseline: that is what is
   // hashed and approved, whatever the worktree's own history says.
   const stat = stagedStat(slice.worktree, slice.baseline_commit);
