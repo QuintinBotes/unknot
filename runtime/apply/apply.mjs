@@ -26,6 +26,7 @@ import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
 import { digest } from '../core/canonical.mjs';
 import { applyTransform } from './transform.mjs';
+import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
 import { head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
@@ -35,8 +36,8 @@ export function loadSlice(ctx, id) {
   return { ...row, body: JSON.parse(row.body) };
 }
 
-export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null }) {
-  return bindingFor({
+export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null, allowTransformRebase = false }) {
+  const binding = bindingFor({
     slice,
     stage,
     commit,
@@ -48,6 +49,8 @@ export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null
     expiry: cfg.config.approvals.expiry,
     guidanceDigests: guidanceDigests(ctx.root, slice.body),
   });
+  if (allowTransformRebase && slice.body.transform && ['plan', 'change'].includes(stage)) binding.transform_rebase = transformGrant(ctx, slice);
+  return binding;
 }
 
 export function neededApprovals(slice, config, ctx = null) {
@@ -55,9 +58,26 @@ export function neededApprovals(slice, config, ctx = null) {
   return requiredApprovals(classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven }), config);
 }
 
+function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
+  if (!slice.body.transform || stage === 'rollback') return null;
+  const origin = rebaseOrigin(ctx, slice.id);
+  if (!origin || origin.base !== commit || !descendant(ctx.root, origin.approved_base, commit) || transformGrant(ctx, slice) !== origin.grant) return null;
+  const source = loadSlice(ctx, origin.source);
+  if (source.campaign_id !== slice.campaign_id || ['ABANDONED', 'ROLLED_BACK', 'NEEDS_REPLAN'].includes(source.state) || transformGrant(ctx, source) !== origin.grant) return null;
+  const base = { cfg, commit: origin.approved_base };
+  if (stage === 'change') {
+    if (source.state !== 'ACCEPTED' || !source.diff_hash || slice.state !== 'REVIEW_READY' || diffHash !== slice.diff_hash || !patchWithinGrant(slice)) return null;
+    const plan = evaluateApprovals(ctx, { config: cfg.config, slice: source, current: currentBinding(ctx, source, 'plan', base),
+      requiredGrant: origin.grant, needed: neededApprovals(source, cfg.config, ctx) });
+    if (!plan.satisfied) return null;
+  }
+  return { sliceId: source.id, grant: origin.grant, binding: currentBinding(ctx, source, stage, { ...base, diffHash: stage === 'change' ? source.diff_hash : null }) };
+}
+
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
   const current = currentBinding(ctx, slice, stage, { cfg, commit, diffHash });
-  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx) });
+  const inherited = inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash });
+  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited });
   return withForge(ctx, status, { config: cfg.config, slice, current });
 }
 

@@ -2,6 +2,7 @@
 // with a manifest of digests so the bundle can be checked later. Only applicable
 // artifacts are written.
 
+import { rebaseOrigin } from '../apply/transform-approval.mjs';
 import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJSON, sha256 } from '../core/canonical.mjs';
@@ -96,7 +97,11 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
     const provenance = JSON.parse(finished?.payload ?? '{}');
     const replayId = all.find((o) => o.kind === 'transform-reproducible')?.evidence_id;
     const replay = evidence.find((record) => record.id === replayId && record.diff_hash === slice.diff_hash);
-    put('transform.json', { reproducibility: replay && { verdict: replay.verdict, detail: replay.detail, ...replay.transform_reproducible }, transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
+    const origin = rebaseOrigin(ctx, slice.id);
+    const rebase = origin && { ...origin, signed_approvals: ctx.store.all(
+      "SELECT id, stage, role, approver, binding, signature, revoked_at FROM approvals WHERE slice_id=? AND json_extract(binding,'$.transform_rebase')=?",
+      origin.source, origin.grant).map((row) => ({ ...row, binding: JSON.parse(row.binding) })) };
+    put('transform.json', { ...(rebase && { rebase }), reproducibility: replay && { verdict: replay.verdict, detail: replay.detail, ...replay.transform_reproducible }, transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
       produced_by: provenance.produced_by, execution: provenance.execution, transform_diff_hash: provenance.transform_diff_hash });
   }
   const coverage = evidence.findLast((e) => e.diff_hash === slice.diff_hash && e.touched_coverage)?.touched_coverage;

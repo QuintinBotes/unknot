@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { stringifyYAML } from '../../runtime/core/yaml.mjs';
 import { after, test } from 'node:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -6,6 +8,8 @@ import * as K from '../helpers/kernel.mjs';
 import { createCampaign } from '../../runtime/plan/campaign.mjs';
 import { approvalStatus, currentBinding, finishApply, loadSlice, startApply } from '../../runtime/apply/apply.mjs';
 import { planTransform, transformPatch } from '../../runtime/apply/transform.mjs';
+import { prepareTransformRebase, applyRebasedTransform } from '../../runtime/apply/rebase.mjs';
+import { accept } from '../../runtime/cli/commands/approve.mjs';
 import { verifySlice } from '../../runtime/verify/verify.mjs';
 import { sliceDiffLimits } from '../../runtime/policy/budget.mjs';
 import { applyOrgPolicy } from '../../runtime/policy/merge.mjs';
@@ -53,7 +57,7 @@ test('a changed script or a patch outside the approved transform scope cannot be
   assert.equal(readFileSync(join(p.dir, 'src/a.js'), 'utf8'), 'export const a = 1;\n');
 });
 
-async function approveTransform(p, config, args, approver) {
+async function approveTransform(p, config, args, approver, allowTransformRebase = false) {
   const pass = 'transform test passphrase';
   config.approvers = { [approver]: { roles: ['code-owner', 'affected-owner'], public_key: K.keys.generateApproverKey(approver, pass) } };
   const cfg = { config, digest: K.canonical.digest(config) };
@@ -64,7 +68,7 @@ async function approveTransform(p, config, args, approver) {
   const run = K.runs.startRun(p.ctx, { command: 'apply', actor, config, configDigest: cfg.digest, slice_id: sliceId });
   const opts = { cfg, run, sliceId, actor };
   await assert.rejects(startApply(p.ctx, opts), { code: 'UK_APPROVAL_REQUIRED' });
-  const binding = currentBinding(p.ctx, slice, 'plan', { cfg, commit: p.commit });
+  const binding = currentBinding(p.ctx, slice, 'plan', { cfg, commit: p.commit, allowTransformRebase });
   for (const role of slice.body.approvals) K.approvals.recordApproval(p.ctx, { config, slice, binding, role, approver, privateKey: K.keys.loadApproverKey(approver, pass) });
   assert.ok(approvalStatus(p.ctx, slice, 'plan', { cfg, commit: p.commit }).satisfied);
   return { opts, binding };
@@ -205,4 +209,81 @@ test('transform budgets respect accepted and organizational caps and leave ordin
   assert.equal(fileCap(accepted.limits, { transform: {}, budgets: { max_changed_files: 5 } }), 5);
   assert.equal(fileCap(applyOrgPolicy(accepted, { limits: { max_changed_files: 10 } }).config.limits), 10);
   assert.equal(fileCap(applyOrgPolicy(config, { limits: requested }, { unruledKeys: 'ignore' }).config.limits), 12);
+});
+
+for (const reusableChange of [true, false]) test('rebase re-verifies a new call site with ' + (reusableChange ? 'scoped' : 'exact-base') + ' change consent', { skip: !hasSandbox }, async () => {
+  const p = K.makeProject({ files: { 'rewrite.mjs': "import fs from 'node:fs'; for(const n of fs.readdirSync('src')) {const p='src/'+n;fs.writeFileSync(p,fs.readFileSync(p,'utf8').replaceAll('/* old */','/* new */'));}",
+    'src/a.js': 'export const a = 1; /* old */\n', 'package.json': '{"type":"module"}',
+    'check.mjs': "import {a} from './src/a.js'; import assert from 'node:assert/strict'; assert.equal(a,1);" } });
+  const config = configFor();
+  config.commands.test_unit = [process.execPath, 'check.mjs'];
+  const signer = reusableChange ? 'pat' : 'lee';
+  const { opts } = await approveTransform(p, config, [], signer, true);
+  const { cfg, sliceId } = opts;
+  await startApply(p.ctx, opts);
+  await finishApply(p.ctx, opts);
+  assert.equal((await verifySlice(p.ctx, opts)).state, 'REVIEW_READY');
+  const source = loadSlice(p.ctx, sliceId);
+  const binding = currentBinding(p.ctx, source, 'change', { cfg, commit: p.commit, diffHash: source.diff_hash, allowTransformRebase: reusableChange });
+  for (const role of source.body.approvals) K.approvals.recordApproval(p.ctx, { config, slice: source, binding, role, approver: signer, privateKey: K.keys.loadApproverKey(signer, 'transform test passphrase') });
+  const status = approvalStatus(p.ctx, source, 'change', { cfg, commit: p.commit, diffHash: source.diff_hash });
+  await accept(p.ctx, cfg, source, status, signer);
+  K.runs.endRun(p.ctx, opts.run.id);
+  writeFileSync(join(p.dir, 'src/more.js'), 'export const b = 2; /* old */\n');
+  K.git(p.dir, 'add', 'src/more.js');
+  K.git(p.dir, 'commit', '-qm', 'add another call');
+  const revision = prepareTransformRebase(p.ctx, { cfg, sliceId, actor });
+  assert.notEqual(revision.slice, sliceId);
+  const run = K.runs.startRun(p.ctx, { command: 'apply', actor, config, configDigest: cfg.digest, slice_id: revision.slice });
+  const rebased = await applyRebasedTransform(p.ctx, { cfg, run, actor, revision });
+  assert.equal(rebased.state, reusableChange ? 'ACCEPTED' : 'REVIEW_READY');
+  assert.equal(rebased.carried_change_approvals.length > 0, reusableChange);
+  const successor = loadSlice(p.ctx, revision.slice);
+  assert.match(readFileSync(join(successor.worktree, 'src/more.js'), 'utf8'), /new/);
+  assert.notEqual(successor.diff_hash, source.diff_hash);
+  assert.equal(loadSlice(p.ctx, sliceId).state, 'ACCEPTED');
+  const proof = JSON.parse(readFileSync(join(p.ctx.paths.runs, run.id, 'transform.json')));
+  assert.equal(proof.reproducibility.verdict, 'pass');
+  assert.equal(proof.reproducibility.baseline, revision.base);
+  assert.equal(proof.rebase.source, sliceId);
+  assert.ok(proof.rebase.signed_approvals.length);
+  assert.deepEqual(prepareTransformRebase(p.ctx, { cfg, sliceId, actor }), revision);
+  K.runs.endRun(p.ctx, run.id);
+  writeFileSync(join(p.dir, 'rewrite.mjs'), '// different recipe');
+  K.git(p.dir, 'commit', '-qam', 'change recipe');
+  assert.throws(() => prepareTransformRebase(p.ctx, { cfg, sliceId, actor }), { code: 'UK_APPROVAL_REQUIRED' });
+});
+
+
+test('the CLI rebases an approved, unstarted plan, refusing exact-only or revoked consent', { skip: !hasSandbox }, () => {
+  const p = K.makeProject({ files: { 'rewrite.mjs': recipe, 'src/a.js': 'const a = 1; export default 1;\n', 'package.json': '{"type":"module"}',
+    'check.mjs': "import result from './src/a.js'; import assert from 'node:assert/strict'; assert.equal(result,1);" } });
+  const pass = 'cli transform test passphrase';
+  const configText = stringifyYAML({ version: 1, mode: 'assist', commands: { [command]: [process.execPath, 'rewrite.mjs'], test_unit: [process.execPath, 'check.mjs'] },
+    protected_paths: [], approvers: { dana: { roles: ['code-owner', 'affected-owner'], public_key: K.keys.generateApproverKey('dana', pass) } } });
+  writeFileSync(join(p.ctx.paths.base, 'config.yaml'), configText);
+  K.configMod.recordAcceptedConfig(p.ctx, configText, 'human:dana');
+  K.git(p.dir, 'add', '.unknot/config.yaml');
+  K.git(p.dir, 'commit', '-qm', 'accept repository config');
+  const base = K.git(p.dir, 'rev-parse', 'HEAD');
+  const cfg = K.configMod.loadConfig(p.ctx);
+  const { slices } = createCampaign(p.ctx, { config: cfg.config, actor, objective: 'Rename a local', proposal:
+    { slices: [{ objective: 'Rename a local', scope: { include: ['src/**'] }, transform: proposal(['src/a.js']) }] } });
+  const slice = loadSlice(p.ctx, slices[0].id);
+  const sign = (allowTransformRebase) => {
+    const binding = currentBinding(p.ctx, slice, 'plan', { cfg, commit: base, allowTransformRebase });
+    for (const role of slice.body.approvals) K.approvals.recordApproval(p.ctx, { config: cfg.config, slice, binding, role, approver: 'dana', privateKey: K.keys.loadApproverKey('dana', pass) });
+  };
+  sign(false);
+  writeFileSync(join(p.dir, 'README.md'), '# New base\n');
+  K.git(p.dir, 'commit', '-qam', 'advance main');
+  const rebase = () => JSON.parse(execFileSync(join(K.REPO_ROOT, 'bin/unknot'), ['apply', slice.id, 'rebase', '--json'], { cwd: p.dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
+  assert.throws(rebase, (err) => /UK_APPROVAL_REQUIRED/.test(err.stdout + err.stderr));
+  sign(true);
+  const result = rebase();
+  assert.equal(result.state, 'REVIEW_READY');
+  assert.equal(result.source, slice.id);
+  assert.equal(rebase().slice, result.slice);
+  K.approvals.invalidateApprovals(p.ctx, slice, 'test grant revocation');
+  assert.throws(rebase, (err) => /UK_APPROVAL_REQUIRED/.test(err.stdout + err.stderr));
 });

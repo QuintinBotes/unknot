@@ -1,7 +1,7 @@
 ---
 name: apply
 description: Patch one approved Unknot slice inside its isolated git worktree, then stage it for verification. Use when the user runs /unknot:apply <slice-id> for a slice whose exact plan a human has already approved.
-argument-hint: <slice-id> [finish|replan|abandon]
+argument-hint: <slice-id> [finish|rebase|replan|abandon]
 disable-model-invocation: true
 ---
 
@@ -10,6 +10,9 @@ disable-model-invocation: true
 You are implementing exactly one approved slice: `$ARGUMENTS`. The Unknot runtime, not you,
 decides what you may touch; its hooks deny anything outside the slice. Work with them, not
 around them.
+
+If the user requests `rebase`, run `unknot apply $0 rebase` and report the successor slice ID and
+verification state. The runtime checks the signed transform grant and verifies against the new base.
 
 ## 1. Start
 
