@@ -151,3 +151,25 @@ test('command line: --gate exits 1 on an unexplained drop, 0 when explained or w
 test('the committed explanations file is valid', () => {
   checkExplanations(JSON.parse(readFileSync(new URL('../../../corpus/accuracy-explained.json', import.meta.url), 'utf8')));
 });
+
+test('finding changes compare the full inventories at the same commit, independently of samples', () => {
+  const item = (fingerprint, title = fingerprint) => ({ fingerprint, title, kind: 'code.long-function', path: 'a.cs', label: null });
+  const repo = (name, sha, finding_inventory) => ({ name, sha, finding_inventory });
+  const old = { ...previous, repositories: [repo('shop', '111', [item('a'), item('shared')]), repo('moved', '111', [item('old')])] };
+  const now = { ...current, repositories: [repo('shop', '111', [item('b', '<script>'), item('shared')]), repo('moved', '222', [])] };
+  const comparison = compareReports(old, now);
+  assert.deepEqual(comparison.finding_changes, [{ name: 'shop', sha: '111', previous_only: [item('a')], current_only: [item('b', '<script>')] }]);
+  const rendered = renderComparison(comparison);
+  assert.match(rendered, /Previous only: 1. Current only: 1/);
+  assert.match(rendered, /&lt;script&gt;/);
+  assert.ok(!rendered.includes('<script>'));
+  assert.deepEqual(compareReports({ ...previous, repositories: [repo('shop', '111')] }, now).finding_changes, []);
+});
+
+test('a tier comparison names both tiers and cannot pass off a skipped measurement as a release result', () => {
+  const lexical = { ...previous, tier: 'lexical' };
+  const semantic = { ...current, tier: 'semantic' };
+  assert.match(renderComparison(compareReports(lexical, semantic)), /lexical → semantic/);
+  assert.match(gateReports(lexical, semantic).note, /Different requested tiers/);
+  assert.equal(gateReports(null, { ...semantic, repositories: [{ skipped: 'scip-dotnet is not installed on PATH' }] }).ok, false);
+});

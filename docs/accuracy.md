@@ -12,6 +12,8 @@ is the repeatable version.
 (shallow, into `--work`, never into this checkout), then runs `init`, `map` and `diagnose` with
 the current checkout of Unknot.
 
+Each report records the mapper’s per-language file counts and parse quality, including the number of files covered by SCIP. A partly indexed language retains its lexical or syntax-tree counts for the remaining files. The JSON report also carries the mapper’s SCIP coverage reasons when available.
+
 **Precision.** Findings are grouped into strata of (finding kind, language of the first file in
 scope). Strata and the members of each stratum are ordered by a hash seeded with `--seed`, and
 the sample takes them round-robin until it has `--sample N` findings (default 20 per
@@ -95,6 +97,41 @@ sampled findings with titles, scope, evidence and fingerprints for labelling. Ot
 must be outside this repository. The exit status is 1 when any repository fails to fetch or
 analyse.
 
+### Comparing lexical and semantic tiers
+
+Use `--tier lexical` or `--tier semantic` with a pinned checkout prepared in the harness work directory. Tier runs operate offline. The lexical run disables SCIP and keeps the other language adapters. The semantic run uses a locally produced, untracked `index.scip` or invokes an installed indexer through the network-disabled broker. The mapper checks index freshness. If the requested language has no semantic coverage, the harness exits with the reason. If the semantic sample needs labels, the harness writes its findings for review and withholds the scores.
+
+Seeded recall needs its own index. Prepare the seeded checkout once with `--prepare-seeds`, then index it separately. On nopCommerce the harness places its C# seeds inside the compiled Nop.Core project. It verifies the seeded checkout against the pinned parent and expected seed contents before reuse. A semantic recall score requires index coverage of the planted defects.
+
+The following commands use a dedicated work directory. The first command prepares the base checkout through the ordinary corpus fetch. The second prints the path of the seeded checkout.
+
+```sh
+work="$HOME/uk-corpus"
+node scripts/accuracy.mjs --only nopcommerce --map-only --work "$work" --out "$HOME/uk-prepare"
+node scripts/accuracy.mjs --only nopcommerce --tier lexical --prepare-seeds --work "$work" --out "$HOME/uk-prepare"
+
+# With the pinned SDK, scip-dotnet and packages prepared, index each checkout separately.
+# Restore its solution before invoking the offline indexer.
+for checkout in "$work/nopcommerce@db2443c22d9c/src" "$work/nopcommerce@db2443c22d9c/seeded-csharp"; do
+  (cd "$checkout" && scip-dotnet index src/NopCommerce.sln --working-directory "$PWD" --skip-dotnet-restore --output index.scip)
+done
+
+node scripts/accuracy.mjs --only nopcommerce --tier lexical --work "$work" --out "$HOME/uk-lexical"
+node scripts/accuracy.mjs --only nopcommerce --tier semantic --work "$work" --out "$HOME/uk-semantic"
+node scripts/accuracy-compare.mjs "$HOME/uk-lexical/accuracy.json" "$HOME/uk-semantic/accuracy.json"
+```
+
+#### nopCommerce results
+
+Both runs used Unknot 0.4.0, commit `db2443c22d9cd27a5843235ff45db7a4c9adcdce` of nopCommerce, seed `unknot-1`, and the same [source-checked labels](../corpus/labels/nopcommerce@db2443c22d9cd27a5843235ff45db7a4c9adcdce.json). Separate base and seeded indexes were produced with scip-dotnet 0.2.14 and .NET SDK 10.0.404 from restored packages in a network-disabled container.
+
+| Tier | C# files indexed / mapped | Labelled | True | Wrong | Not worth | Precision | Factual accuracy | Unused injected member found / seeded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Lexical | 0 / 3,499 | 20 | 6 | 1 | 13 | 30% | 95% | 1 / 1 |
+| Semantic | 3,498 / 3,499 | 20 | 6 | 1 | 13 | 30% | 95% | 1 / 1 |
+
+The separate ClearPluginAssemblies build tool's `Program.cs` remained lexical. Of 1,125 lexical and 1,212 semantic findings, 6 appeared only in the lexical run and 93 only in the semantic run. Both tiers found the planted cycle and long function and missed the dead function. The identical sampled scores are based on 20 findings per tier.
+
 ### Scheduled run
 
 `.github/workflows/quality.yml` runs weekly (Monday 04:23 UTC) and on demand (Actions, Quality,
@@ -119,6 +156,8 @@ the change in precision, factual accuracy and seeded recall, overall and per det
 downloads the artifact of the last successful run for it, and says so instead of failing when
 there is none. Unlabelled samples are not counted, so a change in a small labelled sample is noise
 until the labels grow.
+
+For two runs with finding inventories at the same repository commit, the comparison also lists findings present in only one run, with fingerprints, source paths and existing labels. This compares all emitted findings before sampling, so a different sample alone does not introduce a difference. Older reports still support the aggregate comparison.
 
 ## Adding a repository
 
