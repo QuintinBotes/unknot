@@ -4,7 +4,7 @@ import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { compatLevel, MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
+import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
@@ -15,8 +15,7 @@ const meta = (db, k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  // compact-edges (3, #88) is the first migration since the initial schema that older releases cannot live with.
-  assert.equal(s.meta('schema_version'), '3', 'the newest migration older releases cannot live with');
+  assert.equal(s.meta('schema_version'), '6', 'packed extraction rows require schema 6');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -29,6 +28,7 @@ test('a store from before names were recorded (version 1, no list) is named, not
   const s = new Store(file);
   s.run("INSERT INTO sequences(name, value) VALUES ('keep', 7)");
   s.run("DELETE FROM meta WHERE key = 'migrations'");
+  s.run("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
   s.close();
   const again = new Store(file);
   assert.equal(again.get("SELECT value FROM sequences WHERE name = 'keep'").value, 7);
@@ -84,11 +84,14 @@ test('additive migrations keep schema_version where older releases accept it; a 
   new Store(file).close();
   // 0.2.0 recorded the highest applied id, which 0.1.15 (it accepts schema_version <= 1) refused.
   const db = new DatabaseSync(file);
+  const previous = MIGRATIONS.filter((m) => m.id <= 2);
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'migrations'").run(JSON.stringify(previous.map((m) => m.name)));
   db.prepare("UPDATE meta SET value = '2' WHERE key = 'schema_version'").run();
+  runMigrations(db, { ddl: '', migrations: previous });
+  assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '3', 'raised by compact-edges only');
-  assert.equal(compatLevel(new Set(['initial-schema', 'facts-digest'])), 1, 'facts-digest is additive');
+  assert.equal(s.meta('schema_version'), '6', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -128,7 +131,7 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '3');
+  assert.equal(s.meta('schema_version'), '6');
   assert.ok(JSON.parse(s.meta('migrations')).includes('compact-edges'));
   const want = rows.map(([type, src, dst]) => ({ id: `${type}|${src}|${dst}`, type, src, dst, attrs: '{"count":1}', label: 'observed', fact_ids: '["f-1"]' })).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(s.all('SELECT id, type, src, dst, attrs, label, fact_ids FROM edges ORDER BY id').map((r) => ({ ...r })), want);
@@ -156,11 +159,13 @@ test('drop-unused-fact-indexes removes the facts indexes no query reads, without
   // A store an older release opened last: it created them again and left the name out of the list.
   const db = new DatabaseSync(file);
   db.exec('CREATE INDEX facts_subject ON facts(subject); CREATE INDEX facts_path ON facts(path); CREATE INDEX facts_generation ON facts(generation);');
+  db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run();
   db.prepare("UPDATE meta SET value = ? WHERE key = 'migrations'").run(JSON.stringify(['initial-schema', 'facts-digest', 'compact-edges']));
+  runMigrations(db, { ddl: '', migrations: MIGRATIONS.filter((m) => m.id <= 4) });
+  assert.equal(meta(db, 'schema_version'), '3', 'dropping indexes was additive');
   db.close();
   const s = new Store(file);
   assert.deepEqual(factIndexes(s), ['facts_object']);
-  assert.equal(s.meta('schema_version'), '3', 'older releases can still write the store');
   assert.ok(JSON.parse(s.meta('migrations')).includes('drop-unused-fact-indexes'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -176,11 +181,13 @@ test('decision-reason adds the column to a store written before it; old rejectio
     CREATE TABLE decisions (id TEXT PRIMARY KEY, finding_id TEXT, fingerprint TEXT NOT NULL, decision TEXT NOT NULL,
       rationale TEXT NOT NULL, actor TEXT NOT NULL, suppress_until TEXT, at TEXT NOT NULL);`);
   db.prepare("INSERT INTO decisions VALUES ('D-0001', 'F-0001', 'fp-1', 'reject', 'not for this codebase', 'human:x', NULL, '2026-01-01T00:00:00Z')").run();
+  db.prepare("UPDATE meta SET value = '3' WHERE key = 'schema_version'").run();
   db.prepare("UPDATE meta SET value = ? WHERE key = 'migrations'").run(JSON.stringify(['initial-schema', 'facts-digest', 'compact-edges', 'drop-unused-fact-indexes']));
+  runMigrations(db, { ddl: '', migrations: MIGRATIONS.filter((m) => m.id <= 5) });
+  assert.equal(meta(db, 'schema_version'), '3', 'adding decision reasons was additive');
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '3', 'additive: older releases can still open the store');
   assert.ok(JSON.parse(s.meta('migrations')).includes('decision-reason'));
   assert.equal(s.get("SELECT reason FROM decisions WHERE id = 'D-0001'").reason, null);
   const { rejectReasons } = await import('../../../runtime/diagnose/engine.mjs');
@@ -189,5 +196,40 @@ test('decision-reason adds the column to a store written before it; old rejectio
   s.run("INSERT INTO decisions(id, finding_id, fingerprint, decision, rationale, actor, suppress_until, at) VALUES ('D-0002', NULL, 'fp-2', 'reject', 'still not for us', 'human:x', NULL, '2026-01-02T00:00:00Z')");
   assert.equal(rejectReasons({ store: s }).get('fp-2'), 'other');
   s.close();
+  rmSync(dir, { recursive: true });
+});
+
+test('schema 6 preserves cache rows on open and older runtimes refuse the upgraded store', () => {
+  const dir = tmp();
+  const file = join(dir, 's.db');
+  const previous = MIGRATIONS.filter((m) => m.id < 6);
+  const old = new Store(file);
+  old.run("UPDATE meta SET value=? WHERE key='migrations'", JSON.stringify(previous.map((m) => m.name)));
+  old.run("UPDATE meta SET value='3' WHERE key='schema_version'");
+  old.run("UPDATE meta SET value='5' WHERE key='schema_applied'");
+  old.run('DROP INDEX file_index_adapter');
+  const value = [{ name: '測試🚀'.repeat(180) }];
+  const json = JSON.stringify(value);
+  const insert = old.db.prepare("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES('sample',?,'1','options','commit',?)");
+  for (const [id, payload] of [['one', json], ['two', '[]'], ['three', '[1]'], ['discover:uses', json], ['generic:link', Buffer.from([1, 2])]]) insert.run(id, payload);
+  old.close();
+  const db = new DatabaseSync(file);
+  assert.throws(() => runMigrations(db, { ddl: '', olderHooks: [{ version: 'before-packed-cache', schema: 5 }] }), /reload plugins/);
+  assert.equal(meta(db, 'schema_version'), '3');
+  assert.equal(db.prepare("SELECT typeof(facts) AS type FROM file_index WHERE adapter='one'").get().type, 'text');
+  db.close();
+  const migrated = new Store(file);
+  const read = (id) => migrated.get("SELECT facts FROM file_index WHERE path='sample' AND adapter=? AND adapter_version='1' AND config_digest='options' AND blob='commit'", id).facts;
+  assert.equal(read('one'), json);
+  assert.ok(migrated.all('PRAGMA index_list(file_index)').some((index) => index.name === 'file_index_adapter'));
+  assert.equal(read('two'), '[]');
+  assert.equal(read('three'), '[1]');
+  assert.equal(read('discover:uses'), json);
+  assert.deepEqual([...read('generic:link')], [1, 2]);
+  assert.equal(migrated.meta('schema_version'), '6');
+  assert.throws(() => runMigrations(migrated.db, { ddl: '', migrations: previous }), /schema 6 is newer/);
+  assert.deepEqual(migrated.migrate(), []);
+  assert.equal(read('one'), json);
+  migrated.close();
   rmSync(dir, { recursive: true });
 });

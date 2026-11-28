@@ -525,6 +525,37 @@ Both changed maps extracted 60 adapter-file pairs and reused 299,946. Store size
 Machine load varied during the runs, so the timing difference needs replication. The changed-map
 target is 2× the unchanged time, and the store target is 3× the source tree.
 
+### Compressed per-file extraction results (#145)
+
+All adapters share the same cache encoding. Unknot compresses a nonempty extraction result
+between 1 KiB and 16 MiB when compression saves space. Small results stay as JSON. An index on
+the adapter column lets SQLite look up the census, linker and projection entries for one adapter.
+
+The fresh-store benchmark used an Apple M5 Max, Node 26.13.1 and
+`node scripts/bench.mjs --sizes 50k --gate` on 2026-11-28. The baseline is the shared-empty-entry
+run above. Timings are one run per revision.
+
+| Revision | Cold | No change | 10 changed | Whole store | Changed / no change | Store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 60.44 s | 0.593 s | 7.48 s | 1,076 MiB | 12.62 | 46.07 |
+| Compressed extraction results | 53.29 s | 0.501 s | 6.22 s | 906 MiB | 12.42 | 38.83 |
+
+The no-change gate passed. The ten-file map still exceeded the 2× target and the whole store
+exceeded the 3× tree-size target.
+
+On the same 50k fixture, we restored the SQLite store and its corresponding linker cache before
+each trial and reverted the same ten-file change three times per revision. The median changed
+map took 15.36 s on `95b0ef6` and 14.11 s with compression. The individual timings ranged
+from 7.72 to 16.65 s across both builds. That spread prevents a reliable speedup claim.
+Each changed map reused 299,946 adapter-file results, extracted 60 and relinked 19 generic
+modules and 10 quality modules.
+
+Opening a copy of the old database built the index in 1.35 s and left all extraction results
+as JSON. The first changed map on another copy took 17.33 s while
+converting eligible entries. After compaction the resulting database contained 64,647 compressed entries and occupied 833 MiB, down from
+1,003 MiB on the same revision of the fixture. An upgrade leaves freed SQLite pages available
+for future writes. The mapper does not run a full compaction.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

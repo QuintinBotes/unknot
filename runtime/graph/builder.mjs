@@ -27,6 +27,7 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge } from '../policy/budget.mjs';
+import { encodeExtraction, readExtraction } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
@@ -186,7 +187,7 @@ async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, s
     previousFacts(path) {
       load();
       const rows = staleRows.get(path) ?? (path in sigs ? [] : getRows.all(path).map((r) => r.facts));
-      return rows.flatMap((r) => JSON.parse(r));
+      return rows.flatMap(readExtraction);
     },
     save(data) { next = data; },
     async commit() {
@@ -250,10 +251,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
   const getIndex = ctx.store.db.prepare('SELECT blob, adapter_version, config_digest, facts FROM file_index WHERE path = ? AND adapter = ?');
+  const packOld = ctx.store.db.prepare('UPDATE file_index SET facts=? WHERE path=? AND adapter=? AND facts=?');
   const putIndex = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
 
   const moduleBy = new Map(); // path → adapter id that produced its module fact
-  const staleRows = new Map(); // path → facts (JSON) its cache rows held before this map re-extracted it
+  const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   const addFacts = (path, facts, adapterId) => {
     if (adapterId && !moduleBy.has(path) && facts.some((f) => f.kind === 'node' && f.type === 'module')) moduleBy.set(path, adapterId);
@@ -343,13 +345,18 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
     const keyOf = (f) => od + '|' + kindOf(f);
     const emptyCache = empty.forAdapter(adapter.id, od);
-    const legacyEmpty = [];
-    const migrateEmpty = () => {
-      if (!legacyEmpty.length) return;
+    const legacy = [];
+    let legacySize = 0;
+    const migrateCache = () => {
+      if (!legacy.length) return;
       ctx.store.tx(() => {
-        for (const f of legacyEmpty) emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+        for (const { file, json, packed } of legacy) {
+          if (packed) packOld.run(packed, file.path, adapter.id, json);
+          else emptyCache.promote(file.path, file.blob, kindOf(file), keyOf(file));
+        }
       });
-      legacyEmpty.length = 0;
+      legacy.length = 0;
+      legacySize = 0;
     };
     const options = config.adapters?.[adapter.id] ?? {};
     // Repository-level context files (kept outside the scope) go only to adapters that declare them.
@@ -382,11 +389,18 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       }
       const hit = getIndex.get(f.path, adapter.id);
       if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
-        if (hit.facts === '[]') {
-          legacyEmpty.push(f);
-          if (legacyEmpty.length === COMMIT_CHUNK) migrateEmpty();
+        if (hit.facts === '[]') legacy.push({ file: f });
+        else if (typeof hit.facts === 'string') {
+          const packed = encodeExtraction(hit.facts);
+          if (Buffer.isBuffer(packed)) {
+            legacy.push({ file: f, json: hit.facts, packed });
+            legacySize += hit.facts.length;
+          }
         }
-        addFacts(f.path, hit.facts === '[]' ? [] : JSON.parse(hit.facts), adapter.id);
+        // Older JSON is repacked on reuse. Bound the retained input between writes,
+        // even when one adapter returns a large result for each file.
+        if (legacy.length >= COMMIT_CHUNK || legacySize >= 1024 * 1024) migrateCache();
+        addFacts(f.path, hit.facts === '[]' ? [] : readExtraction(hit.facts), adapter.id);
         stats.cached++;
       } else {
         misses.push(f);
@@ -394,7 +408,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.facts]);
       }
     }
-    migrateEmpty();
+    migrateCache();
     if (run) {
       // A file read by several adapters is still one file read.
       const fresh = misses.filter((f) => !charged.has(f.path));
@@ -448,7 +462,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
             const blob = r.blob ?? entry?.blob ?? 'unknown';
             if (facts.length) {
               emptyCache.clear(r.path);
-              putIndex.run(r.path, adapter.id, adapter.version, keyOf(entry), blob, text);
+              putIndex.run(r.path, adapter.id, adapter.version, keyOf(entry), blob, encodeExtraction(text));
             } else emptyCache.put(r.path, blob, kindOf(entry));
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
