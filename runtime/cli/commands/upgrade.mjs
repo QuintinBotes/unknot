@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
 import { projectDeclarations } from '../../graph/dotnet-declarations.mjs';
 import { DOTNET_RULES, RULESET_VERSION } from '../../graph/dotnet-upgrade-rules.mjs';
@@ -17,9 +18,9 @@ function projectReport(graph, project, target, metadata) {
   if (!data) throw new UnknotError('UK_EVIDENCE_INCONCLUSIVE', 'Run unknot map to refresh the .NET project facts for ' + manifest);
   const declarations = projectDeclarations(graph, project);
   const groups = new Map(), truncatedFiles = [];
-  const add = (symbol, path, line, kind) => {
+  const add = (symbol, path, line, kind, generated = false) => {
     if (!groups.has(symbol)) groups.set(symbol, []);
-    groups.get(symbol).push({ path, line, kind });
+    groups.get(symbol).push({ path, line, kind, ...(generated && { generated: true }) });
   };
   for (const assembly of declarations.assemblies) {
     if (rules.has(assembly.name)) add(assembly.name, assembly.path ?? manifest, assembly.line, 'assembly');
@@ -29,11 +30,15 @@ function projectReport(graph, project, target, metadata) {
     const module = graph.node('module:' + path);
     if (module) owned.add(module);
   }
+  for (const rel of data.compile_files ?? []) {
+    const file = graph.node('file:' + posix.join(project.attrs.dir, rel));
+    if (file?.attrs.generated && file.attrs.dotnet_api_uses) owned.add(file);
+  }
   for (const mod of owned) {
     const uses = mod.attrs.dotnet_api_uses;
     if (!uses) continue;
     if (uses.truncated) truncatedFiles.push(mod.path);
-    for (const { symbol, line, kind } of uses.locations) add(symbol, mod.path, line, kind);
+    for (const { symbol, line, kind } of uses.locations) add(symbol, mod.path, line, kind, mod.attrs.generated);
   }
   const blockers = [], review = [];
   if (data.style === 'legacy') blockers.push({ kind: 'project-format', hint: 'Review conversion to an SDK-style project.',
@@ -76,12 +81,12 @@ function render(report) {
     for (const [label, rows] of [['Blocker', p.blockers], ['Review', p.review]]) {
       for (const row of rows) {
         lines.push('  ' + label + ' — ' + (row.symbol ?? row.package ?? row.kind) + '. ' + row.hint);
-        for (const e of row.evidence) lines.push('    ' + e.path + (e.pointer ? '#' + e.pointer : ':' + e.line) + ' (' + e.kind + ')');
+        for (const e of row.evidence) lines.push('    ' + e.path + (e.pointer ? '#' + e.pointer : ':' + e.line) + ' (' + e.kind + (e.generated ? ', generated' : '') + ')');
       }
     }
     if (p.truncated_files.length) lines.push('  Evidence limit reached in ' + p.truncated_files.join(', '));
   }
-  lines.push('Generated and vendored sources are outside the stored source map. Overall project compatibility is unknown.');
+  lines.push('Generated evidence covers C# files named by literal Compile items. Overall project compatibility is unknown.');
   return lines.join('\n');
 }
 

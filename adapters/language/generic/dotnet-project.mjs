@@ -6,7 +6,7 @@ const importSettings = new Set([
 ]);
 
 export function dotnetProject(text) {
-  const frameworks = [];
+  const frameworks = [], compile = new Set();
   const packages = [];
   const assemblies = [], versions = [], centralSettings = [];
   const conditions = [];
@@ -57,9 +57,17 @@ export function dotnetProject(text) {
     } else if (activePackage && (tag === 'version' || tag === 'versionoverride')) {
       activePackage.version = value() || null;
       if (conditional && Object.hasOwn(activePackage, 'conditional')) activePackage.conditional = true;
+    } else if (tag === 'compile' && !conditional) {
+      // Literal Include/Remove items are evidence of ownership even for linked designer files.
+      for (const item of (attrs.include ?? attrs.remove ?? '').split(';')) {
+        const name = item.trim().replaceAll('\\', '/');
+        if (!name || /[$@%*?]/.test(name)) continue;
+        if (attrs.remove) compile.delete(name);
+        else if (!attrs.exclude) compile.add(name);
+      }
     } else if (tag === 'reference' && attrs.include) {
       assemblies.push({ name: attrs.include.split(',')[0].trim(), line });
     }
   }
-  return { style, style_line: styleLine, frameworks, packages, assemblies, versions, central_settings: centralSettings, custom_imports: customImports };
+  return { style, style_line: styleLine, frameworks, packages, assemblies, versions, central_settings: centralSettings, custom_imports: customImports, compile_files: [...compile] };
 }

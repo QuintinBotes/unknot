@@ -25,7 +25,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.26';
+const VERSION = '0.1.27';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -104,6 +104,11 @@ function cfgTestLines(code) {
 function extract(file, text, ctx) {
   void ctx;
   const path = file.path;
+  if (file.kind === 'generated') {
+    if (languageForPath(path)?.id !== LANGUAGE_IDS.CSHARP) return [];
+    const uses = dotnetApiUses(lex(text, LANGUAGE_IDS.CSHARP));
+    return uses ? [nodeFact('file', path, { path, attrs: { generated: true, dotnet_api_uses: uses } }, prov_(path, 1, 'medium', 'inference'))] : [];
+  }
   if (DIRECTORY_FILES.includes(basename(path))) {
     return [nodeFact('file', path, { name: basename(path), path, attrs: { dotnet_settings: dotnetProject(text) } }, prov_(path, 1))];
   }
@@ -966,6 +971,7 @@ export default {
   version: VERSION,
   kind: 'language',
   capabilities: {
+    get generated_evidence() { return language(LANGUAGE_IDS.CSHARP).globs; },
     get files() {
       return [
         ...genericGlobs(), ...DIRECTORY_FILES.map((name) => '**/' + name),

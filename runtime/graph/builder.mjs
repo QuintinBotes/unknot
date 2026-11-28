@@ -261,11 +261,21 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     list.push(...facts);
   };
 
+  // Only an adapter declaring generated-evidence globs may read a generated file. Keep
+  // these inputs in the same budget, dirty-file check and per-file cache as its other inputs.
+  const generatedMatchers = new Map(loaded.filter((a) => a.capabilities?.generated_evidence?.length)
+    .map((a) => [a.id, matcher(a.capabilities.generated_evidence)]));
+  const generatedInputs = new Map();
+  for (const f of cen.files) {
+    if (f.kind !== 'generated' || f.context || f.too_large) continue;
+    const readers = [...generatedMatchers].filter(([, matches]) => matches(f.path)).map(([id]) => id);
+    if (readers.length) generatedInputs.set(f.path, readers);
+  }
   // Too big for the run's read budget: say so before reading anything, naming the setting.
   const charged = new Set();
   if (run) {
     const budget = config.limits?.max_files_read;
-    const analysed = cen.files.filter((f) => analysable(f) && !f.context).length;
+    const analysed = cen.files.filter((f) => (analysable(f) && !f.context) || generatedInputs.has(f.path)).length;
     if (Number.isFinite(budget) && analysed > budget) {
       throw new UnknotError('UK_BUDGET_EXCEEDED', `${analysed} files to analyse is above limits.max_files_read (${budget}): raise it in .unknot/config.yaml (a person accepts the change), or map a scope`, { details: { files: analysed, limit: budget } });
     }
@@ -282,7 +292,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const dirtyDependencies = new Set(dependencies.entries.length && commit
     ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
-  const fastKey = cen.files.every((f) => f.blob || !analysable(f)) ? digest({
+  const fastKey = cen.files.every((f) => f.blob || (!analysable(f) && !generatedInputs.has(f.path))) ? digest({
     v: FAST_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
@@ -340,7 +350,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     };
     const reads = matcher(adapter.capabilities?.files);
     const readsContext = matcher(adapter.capabilities?.context_files);
-    const files = cen.files.filter((f) => analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f)));
+    const files = cen.files.filter((f) => (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id));
     const misses = [];
     let scanned = 0;
     for (const f of files) {
