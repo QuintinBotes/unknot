@@ -7,6 +7,7 @@
 import { edgeFact, nodeFact } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, language, languages } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
+import { dotnetProject } from './dotnet-project.mjs';
 
 export const dirname = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 export const basename = (p) => p.slice(p.lastIndexOf('/') + 1);
@@ -184,7 +185,8 @@ function readCsproj(path, text) {
   const t = xmlStrip(text);
   const dir = dirname(path);
   const name = tag(t, 'AssemblyName') ?? tag(t, 'PackageId') ?? basename(path).replace(/\.csproj$/, '');
-  const deps = [...t.matchAll(/<PackageReference\s+(?:Include|Update)="([^"]+)"/gi)].map((m) => ({ name: m[1] }));
+  const upgrade = dotnetProject(text);
+  const deps = upgrade.packages.map(({ name }) => ({ name }));
   const refs = [...t.matchAll(/<ProjectReference\s+Include=(["'])([^"']+)\1/gi)].map((m) => m[2]);
   const local = refs.filter((r) => !r.includes('$(')).map((r) => resolvePath(dir, r));
   const file = basename(path).replace(/\.csproj$/, '');
@@ -203,7 +205,8 @@ function readCsproj(path, text) {
       // An Aspire app host names the projects it orchestrates as references; its shared project is a library.
       app_host: /Aspire\.AppHost\.Sdk/i.test(sdk) || flag('IsAspireHost') || undefined,
       aspire_shared: flag('IsAspireSharedProject') || undefined,
-      target_framework: tag(t, 'TargetFramework') ?? tag(t, 'TargetFrameworks'),
+      target_framework: tag(t, 'TargetFramework') ?? tag(t, 'TargetFrameworks') ?? (upgrade.frameworks.map((f) => f.value).join(';') || null),
+      dotnet_project: upgrade,
       assembly,
       internals_visible_to: uniq([
         ...[...t.matchAll(/<InternalsVisibleTo\s+Include=(["'])([^"']+)\1/gi)].map((m) => m[2]),
