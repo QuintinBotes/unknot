@@ -244,10 +244,14 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   if ((!history?.window_measured || history.contributor_gap) && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
+  const sourceRefs = (edge) => edge.provenance?.map((p) => p.source_ref) ?? ctx.store.all(
+    'SELECT source_ref FROM facts WHERE id IN (SELECT value FROM json_each(?)) AND source_ref IS NOT NULL ORDER BY source_ref',
+    JSON.stringify(edge.fact_ids ?? []),
+  ).map((row) => row.source_ref);
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
-      const out = d.detect({ graph: g, store: ctx.store, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
+      const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
       for (const draft of out) drafts.push({ draft, detector: d });
     } catch (err) {
       errors.push({ detector: d.id, error: String(err?.message ?? err) });
