@@ -18,6 +18,16 @@ function compileRule(rule, select) {
     const to = select(rule.forbid.to);
     return (src, dst) => from.has(src) && to.has(dst);
   }
+  if (rule['allow-only']) {
+    const from = select(rule['allow-only'].from);
+    const to = select(rule['allow-only'].to);
+    return (src, dst) => from.has(src) && !from.has(dst) && !to.has(dst);
+  }
+  if (rule.component) {
+    const inside = select(rule.component);
+    const exposed = rule.accessible.map(select);
+    return (src, dst) => !inside.has(src) && inside.has(dst) && !exposed.some((part) => part.has(dst));
+  }
   // The first matching layer owns the endpoint when selectors overlap.
   const layer = new Map();
   for (const [index, selector] of rule.layers.entries()) {

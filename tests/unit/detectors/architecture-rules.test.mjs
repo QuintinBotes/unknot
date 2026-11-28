@@ -82,3 +82,29 @@ test('stored symbol edges lift to a build unit and namespace, with their origina
   assert.deepEqual([f.evidence[0].source_ref, f.evidence[0].label], ['infra/db.cs:12', 'inferred']);
   assert.equal((await run()).findings[0].fingerprint, f.fingerprint);
 });
+
+test('component rules allow internal dependencies and expose only the declared entry points to callers', async () => {
+  const p = K.makeProject();
+  const spec = {
+    imports: { 'allow-only': { from: 'src/Web', to: 'ns:Orders' } },
+    entry: { component: 'ns:Orders', accessible: ['ns:Orders.Api'] },
+  };
+  const observed = prov({ source_type: 'ast', extractor: 'fixture' });
+  const nodes = Object.entries({
+    'src/Web/start': 'UI', 'src/Web/other': 'UI', 'src/api': 'Orders.Api.Commands',
+    'src/db': 'Orders.Internal', 'src/env': 'Environment',
+  }).map(([path, namespace]) => nodeFact('module', path, { path, attrs: { namespace } }, observed));
+  const pairs = [
+    ['Web/start', 'Web/other'], ['Web/start', 'api'], ['Web/start', 'db'],
+    ['Web/start', 'env'], ['api', 'db'], ['env', 'api'],
+  ];
+  const edges = pairs.map(([from, to]) => edgeFact('IMPORTS', 'module:src/' + from, 'module:src/' + to, { line: 1 }, observed));
+  project(p.ctx, [...nodes, ...edges], { commit: p.commit, observedAt: new Date().toISOString() });
+  const run = (rules) => diagnose(p.ctx, { config: K.cfg({ architecture: { rules } }), only: ['architecture'] });
+  const result = await run(spec);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.findings.map((f) => [f.measurements.rule, f.measurements.to]).sort(),
+    [['entry', 'module:src/db'], ['imports', 'module:src/env']]);
+  const allPrivate = await run({ entry: { component: 'ns:Orders', accessible: [] } });
+  assert.equal(allPrivate.findings.length, 3);
+});
