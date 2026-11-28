@@ -1,8 +1,8 @@
 # Roadmap to production grade
 
 Unknot works today on real repositories, and the [dogfood log](dogfood/README.md) records what
-that looked like. Production use on large codebases needs seven things it does not have in full
-yet, numbered as in the roadmap issue [#16], plus [precise guardrails](#precise-guardrails), which
+that looked like. The seven areas below track production readiness for large codebases in
+roadmap issue [#16], alongside [precise guardrails](#precise-guardrails), which
 that issue does not track. None of them is specific to one language or framework. The first
 proving ground was a large .NET monolith, but every item below is written for any language,
 framework, forge and observability stack, with a plug-in point where those differ.
@@ -49,8 +49,11 @@ code read lexically says so; one about code read semantically does not need to.
   (`tests/golden/equivalent-architecture.test.mjs`) maps to the same unit dependencies, route,
   table and container binding in each; what a tier cannot see is named in the test.
 
-**Next.** Measure what the semantic tier gains: nopCommerce with a scip-dotnet index against the
-lexical run ([#233]). Read container property injection as injected members ([#230]).
+- C# member analysis uses Autofac and Unity property registrations to identify injected
+  properties. The finding cites the registration. [Adapter details](adapters.md), [#230].
+
+**Next.** Compare the semantic and lexical tiers on the same labelled nopCommerce checkout.
+The precision and recall difference is still unmeasured. [#233]
 
 **Production grade.**
 
@@ -114,9 +117,10 @@ same architecture fixture written in several languages gives equivalent graphs, 
   a workspace map, a caller in another repository is still invisible, and decompose says "no
   seam visible in this repository".
 
-**Next.** Report version skew between a consumer's operation and its provider ([#234]). The
-two-repository fixture covers one language pair, TypeScript to TypeScript; a C# client calling a
-Java service is the second ([#236]).
+- A workspace map reports version or HTTP method mismatches with one unambiguous provider
+  candidate. It also reports differing versions of the same named OpenAPI contract. [#234]
+- Two repository pairs exercise the seam through decomposition, a TypeScript client and server,
+  and a C# Refit client calling a Java Spring service. [Workspace seam tests](../tests/unit/enterprise/workspace-decompose.test.mjs), [#236]
 
 **Production grade.**
 
@@ -148,13 +152,12 @@ calls operation Y". The same fixture must pass in at least two language pairs.
 - delivery history: deployment rows per deployable unit (`unknot import deliveries`);
 - infrastructure plans and state.
 
-Facts carry their source, window and an expiry. `unknot status` lists expired ones as stale, and
-decompose stops using them. Recipes for exporting from
-hosted observability vendors are in [runtime-evidence.md](runtime-evidence.md).
+Facts carry their source, observation window and expiry. Decomposition reports the age of
+observed evidence. Expired runtime calls and shared transactions stay visible with a stale label
+and lower confidence. [Runtime evidence](runtime-evidence.md), [#239]
 
-**Next.** There is no connector yet; the first is a read-only OTLP trace query through the broker,
-with a host allowlist and recorded freshness ([#241]). Decompose readiness does not show the age of
-its evidence, and expired evidence is dropped instead of lowering confidence ([#239]).
+**Next.** Add a read-only OTLP trace query through the broker with a host allowlist and
+recorded freshness. [#241]
 
 **Production grade.**
 
@@ -219,12 +222,10 @@ strongly connected components (`scc`, `scc_strict`), declared-only dependencies
 (`ownership`) (`runtime/graph/derived.mjs`). `graph cycles`, `diagnose`, `decompose`, the MCP
 tools and the API check read them. Before that, the commands disagreed: an edge marked as
 removable produced no finding, and the API check would have failed the change the graph
-recommended. The cross-command consistency check (`scripts/consistency.mjs`) runs weekly over the
-quick corpus (`.github/workflows/quality.yml`) and gates every release on it ([#154],
-[release.md](release.md)).
-
-**Next.** Run the release consistency gate over every corpus repository that is not marked large
-([#244]), and store layers as a derived fact, checked by the suite ([#245]).
+recommended. Layer assignments are also stored and checked across diagnosis, architecture
+inspection and MCP. The weekly consistency check covers the quick corpus. The release workflow
+requires a map and a passing consistency check for every corpus repository classified as
+non-large. Large repositories remain outside that release gate. [Release gates](release.md), [#244], [#245]
 
 **Production grade.**
 
@@ -249,7 +250,9 @@ quick corpus (`.github/workflows/quality.yml`) and gates every release on it ([#
   labels in `corpus/labels/`, gives precision, factual accuracy and seeded recall per detector
   and language (`scripts/accuracy.mjs`, [accuracy.md](accuracy.md)). After 0.4.0: 20% precision
   and 95% factual accuracy on 216 labelled findings. `quality.yml` runs it weekly and compares
-  with the previous run, but no number gates anything yet.
+  with the previous run. Release notes include the quick-corpus accuracy table. The release gate
+  checks per-detector drops in precision and seeded recall when the samples meet the comparison
+  criteria. [Release accuracy policy](release.md#accuracy-regressions), [#246], [#247]
 - Golden scenario tests run in CI, and a live-session suite drives real Claude Code sessions on
   three pinned public repositories (`scripts/live-suite.json`).
 - Releases are signed and attested, and publish only when their gates pass on the tagged commit:
@@ -263,9 +266,7 @@ quick corpus (`.github/workflows/quality.yml`) and gates every release on it ([#
   ([operations.md](operations.md#5-upgrades-and-stored-shapes)). Extraction caches are keyed so
   that adapter or classification changes refresh them.
 
-**Next.** Put the accuracy table in the release notes ([#246]), fail a release on an unexplained
-per-detector precision or recall drop ([#247]), and add a large, labelled C# application monolith to
-the corpus ([#248]).
+**Next.** Add a large, labelled C# application monolith to the corpus. [#248]
 
 **Production grade.**
 
