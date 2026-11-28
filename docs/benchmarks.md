@@ -599,6 +599,18 @@ the same edit. Extraction, including cache reads, took 3.76, 2.88, 3.57 and 3.17
 With batching it took 3.12, 2.53, 2.83 and 2.77 s. Every map reused 299,946 entries and extracted
 60. Median total map time was 9.78 s on the parent and 8.70 s with batching on a shared machine.
 
+### Compression of smaller extraction results (#145)
+
+On the 50k fixture, sampling every sixth positive row per adapter produced 17,790 entries.
+Lowering the compression threshold from 1,024 to 256 bytes and using DEFLATE level 5 reduced
+the sample from 14,186,550 to 10,956,257 stored bytes. Encoding took 296 ms versus 152–175 ms
+at the previous settings. Decoding and parsing recovered the same 72,341 facts.
+
+The fresh 50k store used 869,137,515 bytes, down from 891,538,471 bytes, a reduction of
+21.4 MiB. The encoding remains readable by versions that support compressed extraction rows.
+Already compressed entries keep their bytes. A subsequent cache hit can compress a previously
+plain result that meets the new threshold. Results above 16 MiB stay in plain JSON.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
