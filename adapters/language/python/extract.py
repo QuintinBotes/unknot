@@ -280,10 +280,109 @@ def is_entry_script(text, tree):
     return False
 
 
+def numeric_builtins_unshadowed(tree):
+    """Only interpret a numeric type guard when all three builtin names keep their usual meaning."""
+    names = {'type', 'int', 'float'}
+    for item in ast.walk(tree):
+        if isinstance(item, ast.Name) and ((isinstance(item.ctx, (ast.Store, ast.Del)) and item.id in names)
+                                          or item.id in ('globals', 'locals', 'exec', '__builtins__')):
+            return False
+        if getattr(item, 'name', None) in names or getattr(item, 'rest', None) in names:
+            return False
+        if isinstance(item, ast.Attribute) and isinstance(item.ctx, (ast.Store, ast.Del)) and item.attr in names:
+            return False
+        if isinstance(item, ast.arg) and item.arg in names:
+            return False
+        if isinstance(item, ast.alias) and (item.name == '*' or (item.asname or item.name.split('.')[0]) in names):
+            return False
+    return True
+
+
+def guarded_number(st, parameters):
+    """if type(arg) is not int/float: raise ... leaves an exact builtin on fallthrough."""
+    if not isinstance(st, ast.If) or st.orelse or len(st.body) != 1 or not isinstance(st.body[0], ast.Raise):
+        return None
+    test = st.test
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)):
+        return None
+    call, typ = test.left, test.comparators[0]
+    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == 'type'
+            and not call.keywords and len(call.args) == 1 and isinstance(call.args[0], ast.Name)
+            and call.args[0].id in parameters and isinstance(typ, ast.Name) and typ.id in ('int', 'float')):
+        return call.args[0].id
+    return None
+
+
+def statement_flow(n, parameters, builtin_guards):
+    if len(n.body) > 256:
+        return {'reason': 'The function exceeds the statement analysis limit.'}
+    numeric = set()
+    bound = set(parameters)
+    statements = []
+    writing = False
+    expression_nodes = 0
+    for st in n.body:
+        write, exit_kind, reads = None, 'next', []
+        guard = guarded_number(st, parameters) if builtin_guards and not writing else None
+        if guard:
+            exit_kind = 'guard'
+            reads.append(guard)
+            numeric.add(guard)
+        else:
+            if isinstance(st, ast.Assign):
+                if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+                    return {'reason': 'A write may mutate an object through an alias.'}
+                write = st.targets[0].id
+                if write in bound and write not in numeric:
+                    return {'reason': 'Rebinding this local may release an object with unknown effects.'}
+                writing = True
+            elif isinstance(st, ast.Return):
+                exit_kind = 'return'
+            elif isinstance(st, ast.Try) and st.finalbody:
+                return {'reason': 'A finally block introduces a cleanup boundary.'}
+            elif isinstance(st, (ast.If, ast.For, ast.While, ast.With, ast.Raise, ast.Try)):
+                return {'reason': 'A branch, early exit or cleanup boundary has unresolved control flow.'}
+            else:
+                return {'reason': 'A call, mutation or unsupported statement has unresolved effects.'}
+            primitive, operated = True, False
+            pending = [st.value]
+            while pending:
+                expression_nodes += 1
+                if expression_nodes > 4096:
+                    return {'reason': 'The function exceeds the expression analysis limit.'}
+                value = pending.pop()
+                if isinstance(value, ast.Name):
+                    reads.append(value.id)
+                    primitive = primitive and value.id in numeric
+                elif isinstance(value, ast.Constant) and type(value.value) in (int, float):
+                    pass
+                elif isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod)):
+                    if isinstance(value.op, (ast.Div, ast.Mod)) and not (
+                            isinstance(value.right, ast.Constant) and type(value.right.value) in (int, float)
+                            and value.right.value != 0):
+                        return {'reason': 'Division by an unproven divisor introduces an exceptional exit.'}
+                    operated = True
+                    pending.extend([value.right, value.left])
+                else:
+                    return {'reason': 'A call, attribute access or unsupported expression has unresolved effects.'}
+            if operated and not primitive:
+                return {'reason': 'Arithmetic may invoke an overloaded operator on an input of unknown type.'}
+            if write:
+                bound.add(write)
+                if primitive:
+                    numeric.add(write)
+                else:
+                    numeric.discard(write)
+        statements.append({'start': st.lineno, 'end': st.end_lineno, 'reads': reads, 'write': write,
+                           'exit': exit_kind, 'effect': 'local'})
+    return {'parameters': parameters, 'statements': statements}
+
+
 class Analyzer(object):
     def __init__(self, path, text, tree):
         self.path = path
         self.tree = tree
+        self.numeric_guards = 'type' in text and numeric_builtins_unshadowed(tree)
         self.functions = []
         self.classes = []
         self.imports = []
@@ -455,6 +554,8 @@ class Analyzer(object):
                'max_nesting': depth, 'decorators': decs, 'async': isinstance(n, ast.AsyncFunctionDef),
                'returns': unparse(n.returns, 120) if n.returns is not None else None, 'calls': [],
                'stub': is_stub(n), 'unreachable': unreachable_in(n), 'name_occurrences': self.name_counts.get(n.name, 0)}
+        if end - n.lineno >= 3:
+            rec['statement_flow'] = statement_flow(n, params, self.numeric_guards)
         self.functions.append(rec)
         self.fn_calls[qual] = (rec, set())
         for d in n.decorator_list:

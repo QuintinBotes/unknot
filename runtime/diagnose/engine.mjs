@@ -176,6 +176,8 @@ export function mergeFunctionFindings(findings) {
     const m = { ...primary.measurements };
     const seen = new Set(primary.evidence.map((e) => `${e.ref}|${e.summary}`));
     for (const o of rest) {
+      // The block advice belongs to the same function even when complexity is its primary finding.
+      if (o.kind === 'code.long-function' && o.measurements['function.extraction']) primary.smallest_simplification += ' ' + o.smallest_simplification;
       for (const [k, v] of Object.entries(o.measurements)) if (!(k in m)) m[k] = v;
       for (const [k, v] of Object.entries(o.thresholds)) if (!(k in primary.thresholds)) primary.thresholds[k] = v;
       for (const e of o.evidence) {
