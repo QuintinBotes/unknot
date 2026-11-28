@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Import JaCoCo XML line coverage, including grouped reports, with the same commit and expiry tracking as Cobertura and LCOV (#231).
+
 - Diagnose modules whose recorded contributors have no recent repository commits. Slices touching these modules or modules with concentrated authorship require at least medium-risk review (#240).
 
 - `import dependencies` accepts versioned module dependencies from external analyzers in any language. Inspect their provenance with `graph edges IMPORTS --evidence` (#269).
