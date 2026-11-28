@@ -259,3 +259,37 @@ test('a changed map reuses and packs legacy extraction JSON while verification c
   assert.deepEqual(readExtraction(again), expected);
   assert.deepEqual(symbols(await pair()), before);
 });
+
+test('cache lookups batch ordinary rows, keep census order and fetch oversized payloads individually', async () => {
+  const { extractionRows } = await import('../../../runtime/state/extraction-cache.mjs');
+  const { ctx: { store } } = K.makeProject({ files: {} });
+  const files = Array.from({ length: 130 }, (_, i) => ({ path: `dir/quoted"名-${130 - i}.ts` }));
+  const put = store.db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,?,?,?,?)');
+  for (const f of files) put.run(f.path, 'test', '1', 'config', f.path, '[]');
+  const [first, big, gone, packed] = files;
+  put.run(big.path, 'test', '1', 'config', 'old', '名'.repeat(24000));
+  put.run(gone.path, 'test', '1', 'config', 'old', Buffer.alloc(72000));
+  put.run(packed.path, 'test', '1', 'config', 'packed', Buffer.from([0, 31, 255]));
+  put.run(first.path, 'other', '1', 'config', 'other', 'wrong adapter');
+
+  let batches = 0, singles = 0;
+  const rows = extractionRows({ prepare(sql) {
+    const s = store.db.prepare(sql);
+    return {
+      all(...args) { batches++; return s.all(...args); },
+      get(...args) { singles++; return s.get(...args); },
+    };
+  } });
+  const iter = rows('test', files);
+  assert.equal(iter.next().value[1].blob, first.path);
+  // The large values are fetched on demand, including their current validity metadata.
+  put.run(big.path, 'test', '2', 'updated', 'new', 'replaced');
+  store.run('DELETE FROM file_index WHERE path=? AND adapter=?', gone.path, 'test');
+  const remaining = [...iter];
+  assert.deepEqual(remaining.map(([f]) => f.path), files.slice(1).map((f) => f.path));
+  assert.deepEqual({ ...remaining[0][1] }, { path: big.path, blob: 'new', adapter_version: '2', config_digest: 'updated', facts: 'replaced' });
+  assert.equal(remaining[1][1], undefined);
+  assert.deepEqual([...remaining[2][1].facts], [0, 31, 255]);
+  assert.equal(batches, 3);
+  assert.equal(singles, 2);
+});

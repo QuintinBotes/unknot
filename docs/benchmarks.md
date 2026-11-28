@@ -581,6 +581,24 @@ The old cache held 8,604,835 compressed bytes on the ten-file revert. The groupe
 generic linker's payload only. The first changed map after an upgrade rebuilds the linker cache.
 Subsequent ten-file remaps relinked 19 generic modules and 10 quality modules.
 
+### Batched extraction-cache reads (#145)
+
+On a changed map the mapper reads positive extraction results from every participating adapter.
+A read-only test queried the same 106,725 rows from the compacted 50k database and checked the
+same total payload and metadata length on every pass. Individual lookups took 0.79–0.89 s in
+three trials. Groups of 64 took 0.24–0.26 s. This test measured lookups alone and excluded JSON
+decoding, linking and projection.
+
+The mapper skips known empty results before querying SQLite and consumes the remaining rows in
+census order. Up to 64 KiB of payload per ordinary result fits in the prefetched batch. Larger
+results are read one at a time with their current cache metadata. This bounds the extra buffered
+payloads at 4 MiB and keeps existing stores readable.
+
+On two copies of the same warm 50k store, four ten-file remaps alternately applied and reverted
+the same edit. Extraction, including cache reads, took 3.76, 2.88, 3.57 and 3.17 s on the parent.
+With batching it took 3.12, 2.53, 2.83 and 2.77 s. Every map reused 299,946 entries and extracted
+60. Median total map time was 9.78 s on the parent and 8.70 s with batching on a shared machine.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
