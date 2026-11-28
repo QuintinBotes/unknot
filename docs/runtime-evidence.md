@@ -1,6 +1,39 @@
 # Getting runtime evidence out of a hosted observability vendor
 
-Unknot never calls a vendor. It reads files you export and list under `evidence.traces`, `evidence.metrics` and `evidence.profiles` in `.unknot/config.yaml`. Without them, decomposition's runtime signals (chattiness, independent scaling, call coupling) stay unknown rather than zero. For call volumes, latency and errors across a boundary there is also one plain table you can import directly (see "Import table" below). This page shows how to produce those files from a hosted vendor. Vendor details were taken from the vendors' own documentation (linked per section); anything not verified is said so.
+Unknot can query an explicitly configured Tempo backend. It also reads files you export and list under `evidence.traces`, `evidence.metrics` and `evidence.profiles` in `.unknot/config.yaml`. Without them, decomposition's runtime signals (chattiness, independent scaling, call coupling) stay unknown rather than zero. For call volumes, latency and errors across a boundary there is also one plain table you can import directly (see "Import table" below). This page shows how to produce those files from a hosted vendor. Vendor details were taken from the vendors' own documentation (linked per section); anything not verified is said so.
+
+## Collecting traces from Tempo
+
+A project can enable one read-only Grafana Tempo query frontend. Add its exact HTTPS origin,
+the name of an environment variable holding a read-only bearer token, and the time window
+to `.unknot/config.yaml`. List the hostname in the network allowlist. For example:
+
+```yaml
+network:
+  allowed_domains: [tempo.example.org]
+limits:
+  max_network_requests: 21
+connectors:
+  tempo:
+    origin: https://tempo.example.org
+    token_env: TEMPO_READ_TOKEN
+    window: PT1H
+    max_traces: 20
+```
+
+Run `unknot config accept` in a terminal and make the named credential available in your
+environment. Run `unknot import tempo` to collect. `unknot status` shows the latest collection
+time, expiry and whether coverage was partial. Later maps reuse its derived facts offline.
+Each successful collection replaces the previous Tempo collection, including an empty result.
+
+The broker makes one search and one GET per distinct returned trace ID. Each request consumes
+the run's network budget before it is sent. The default search limit is 20 and the maximum is
+1,000. The connector requires valid HTTPS certificates and rejects redirects. It reads the v2
+trace-by-ID response and applies the same byte, span and fact limits as a local OTLP export,
+with the byte cap shared across the entire collection. It counts spans starting in the queried
+window. Reaching the search limit, receiving a partial trace, or truncating the parsed results
+marks coverage partial. Expiry uses the window end and the runtime adapter's TTL. An interrupted
+or refused query preserves the last published collection. [Tempo HTTP API](https://grafana.com/docs/tempo/latest/api_docs/)
 
 ## What Unknot needs
 

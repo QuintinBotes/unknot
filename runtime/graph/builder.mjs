@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { tempoSnapshot } from './tempo-import.mjs';
 import { matcher } from '../core/glob.mjs';
 import { parseScope } from '../core/scope.mjs';
 import { resolveScopes } from './mapped-scopes.mjs';
@@ -26,7 +27,7 @@ import { dependencySnapshot, eligibleDependencyFile, projectDependencies } from 
 import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-imports.mjs';
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
-import { charge } from '../policy/budget.mjs';
+import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { encodeExtraction, readExtraction } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage } from '../diagnose/analysis-coverage.mjs';
@@ -215,7 +216,7 @@ function evidenceReader(ctx, config) {
     const { abs, rel } = resolveInside(ctx.root, path);
     if (isSecretPath(rel)) throw new UnknotError('UK_POLICY_DENIED', `${rel} is a credential path`);
     const size = statSync(abs).size;
-    const max = Math.max(config.limits.max_file_bytes ?? 0, 256 * 1024 * 1024);
+    const max = evidenceByteLimit(config);
     if (size > max) throw new UnknotError('UK_BUDGET_EXCEEDED', `${rel} is ${size} bytes, over ${max}`);
     return readFileSync(abs, 'utf8');
   };
@@ -225,7 +226,7 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null, tempoImport = null }) {
   const t0 = Date.now();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
@@ -286,6 +287,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Nothing a map reads has changed since the last complete one (same commit, same bytes in every
   // file, same adapters, options, evidence and imports): its result stands. Only the checkout
   // notice, which depends on the branch now, is worked out again.
+  const tempo = tempoSnapshot(ctx.store, tempoImport);
   const dependencies = dependencySnapshot(ctx.store, dependencyImport);
   if (dependencyImport) {
     for (const path of dependencyImport.modules) {
@@ -300,11 +302,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
+    ...(tempo.entry && { tempo: tempo.entry.digest }),
     imports: [loadImports(ctx.store), loadStatsImports(ctx.store), loadDeliveryImports(ctx.store)],
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
-  if (last && !dependencyImport) {
+  if (last && !dependencyImport && !tempoImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
       const checkout = checkoutState(ctx.root);
@@ -312,6 +315,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
       ctx.store.tx(() => {
         dependencies.commit();
+        tempo.commit();
         ctx.store.meta('mapped_commit', commit ?? '');
         ctx.store.meta('mapped_at', observedAt);
       });
@@ -599,6 +603,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     stats.dependencies = external.reports;
     for (const r of external.reports) notes.push(`Dependency evidence from ${r.producer}: ${r.status}, ${r.observations} observations mapped from ${r.declared_observations} supplied. Missing edges are unknown.`);
   }
+  if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
   const imports = loadImports(ctx.store);
   if (imports.length) {
@@ -701,7 +706,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stale = checkoutNotice(checkout, { expected: branchOk });
   if (stale) notes.push(stale);
   if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-  const projection = project(ctx, all, { commit, observedAt, commitEvidence: dependencies.commit });
+  const projection = project(ctx, all, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
   lap('projection_ms');
   ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
   // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).

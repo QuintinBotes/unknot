@@ -73,3 +73,6 @@ export function checkDiffBudget(limits, stat) {
   }
   return { ok: problems.length === 0, problems };
 }
+
+// A trace collection shares the byte cap of a single local evidence export.
+export const evidenceByteLimit = (config) => Math.max(config.limits.max_file_bytes ?? 0, 256 * 1024 * 1024);

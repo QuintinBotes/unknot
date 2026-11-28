@@ -1,5 +1,6 @@
 // /unknot:status — campaigns, slices, approvals, blockers and stale evidence.
 
+import { tempoSnapshot } from '../../graph/tempo-import.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { estimateCampaign, settledRatios } from '../../learn/estimate.mjs';
 import { head } from '../../apply/git.mjs';
@@ -68,7 +69,9 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   const scopes = readMappedScopes(ctx.store);
   const forYou = humanSteps(ctx, cfg, { checkCli: true, ...(unknotOnPath === undefined ? {} : { unknotOnPath }) });
   const held = new Set(forYou.held.map((h) => h.slice));
+  const tempo = tempoSnapshot(ctx.store).entry?.summary;
   const status = {
+    ...(tempo && { tempo }),
     mode: config.mode,
     config_acceptance: cfg.acceptance,
     active_run: run ? { id: run.id, command: run.command, started_at: run.started_at, slice: run.slice_id } : null,
@@ -98,6 +101,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
     'Slices:',
     table(slices, ['id', 'campaign_id', 'state', 'risk']),
   ];
+  if (tempo) lines.push(tempo.source + ' collected ' + tempo.collected_at + ', expires ' + tempo.expires_at + (tempo.partial ? ' (partial coverage)' : ''));
   if (proven.qualifying.length || proven.not_qualifying.length) {
     lines.push('', 'Proven deletions (one approval from approvals.proven_deletion; a person still signs at a terminal):');
     for (const q of proven.qualifying) lines.push(`  ${q.id}: proven deletion: yes (${q.reasons.join('; ')})`);

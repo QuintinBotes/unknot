@@ -7,6 +7,13 @@ export const EXTRACTOR = 'runtime@0.1.1';
 export const DEFAULT_TTL_DAYS = 14;
 export const MAX_SPANS = 2_000_000;
 export const MAX_FACTS_PER_FILE = 5000;
+export function runtimeLimits(options) {
+  const positive = (n, fallback) => Number.isInteger(n) && n > 0 ? n : fallback;
+  return {
+    maxSpans: positive(options.max_spans_per_file, MAX_SPANS),
+    maxFacts: positive(options.max_facts_per_file, MAX_FACTS_PER_FILE),
+  };
+}
 const DAY_MS = 86_400_000;
 
 /** Strip control characters and cap length: names become node ids and must stay inert. */
