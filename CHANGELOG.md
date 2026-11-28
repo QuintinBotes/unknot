@@ -9,7 +9,7 @@ All notable changes are documented here. The format follows
 ### Added
 
 - Compare a proposed file or build-unit move between saved groups with `decompose compare`, including the imports, shared tables and affinity weights behind each change (#270).
-- Campaign estimates use local apply-to-accept history once five other settled slices have usable evidence. Finding explanations show a yearly review-effort range from file size and measured churn (#238).
+- `status <campaign> --estimate` reports a reviewer-hour range calibrated from local apply-to-accept history when five other settled slices have usable evidence. `explain` shows a yearly review-effort range from file size and measured churn (#238).
 
 - `decompose workflows` reports observed crossings between saved candidates for each named workflow sample, including gaps and stale evidence (#271).
 - `verify parity` compares baseline and candidate observations against an expected case inventory and lists the differing fields and ordered effects (#273).
