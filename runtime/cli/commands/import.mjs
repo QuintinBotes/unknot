@@ -13,6 +13,8 @@ import { basename, isAbsolute, relative } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
 import { nowISO } from '../../core/clock.mjs';
 import { isSecretPath, resolveInside, toPosix } from '../../core/paths.mjs';
+import { head } from '../../apply/git.mjs';
+import { readCoverage } from '../../../adapters/quality/coverage.mjs';
 import { mapRepository } from '../../graph/builder.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { loadDeliveryImports, loadImports, loadStatsImports, saveDeliveryImport, saveImport, saveStatsImport } from '../../graph/runtime-imports.mjs';
@@ -27,6 +29,7 @@ import { open } from './_shared.mjs';
 export const USAGE = `usage: unknot import runtime <file> [--source <label>] [--json]
        unknot import database-stats <file> [--format ${STATS_FORMATS.join('|')}] [--source <label>] [--window <w>] [--json]
        unknot import deliveries <file> [--source <label>] [--environment <name>] [--json]
+       unknot import coverage <file> [--commit <full SHA>] [--source <label>] [--json]
   file    CSV or JSON rows with the columns ${IMPORT_COLUMNS.join(', ')} (see docs/runtime-evidence.md)
   --source  names the data's origin; importing again with the same source replaces the earlier import (default: the file name)
   database-stats reads query statistics exported from a database (columns ${STATS_COLUMNS.join(', ')}; see docs/runtime-evidence.md)
@@ -52,6 +55,7 @@ function inputPath(ctx, file) {
 
 export async function run({ positional, flags }) {
   const [what, file, ...extra] = positional;
+  if (what === 'coverage' && file && !extra.length) return runCoverage(file, flags);
   if (what === 'database-stats' && file && !extra.length) return runStats({ file, flags });
   if (what === 'deliveries' && file && !extra.length) return runDeliveries({ file, flags });
   if (what !== 'runtime' || !file || extra.length) throw new UnknotError('UK_CONFIG_INVALID', USAGE);
@@ -239,4 +243,32 @@ async function runDeliveries({ file, flags }) {
     lines.push('', `Units not placed under code${report.units_unmatched.length > LISTED ? ` (first ${LISTED} of ${report.units_unmatched.length})` : ''} (a code_root column places them):`, table(summary.units_unmatched.map((unit) => ({ unit })), ['unit']));
   }
   output(lines.join('\n'));
+}
+
+function runCoverage(file, flags) {
+  const { ctx } = open(flags);
+  const { abs, rel } = inputPath(ctx, file);
+  if (!ctx.store.meta('generation')) throw new UnknotError('UK_NOT_INITIALIZED', 'run unknot map before importing coverage');
+  if (statSync(abs).size > MAX_BYTES) throw new UnknotError('UK_BUDGET_EXCEEDED', 'coverage report exceeds the import size limit');
+  const text = readFileSync(abs, 'utf8');
+  const paths = new Set(ctx.store.all("SELECT DISTINCT path FROM nodes WHERE type = 'module' AND path IS NOT NULL").map((r) => r.path));
+  let parsed;
+  try {
+    parsed = readCoverage(text, { paths, root: ctx.root });
+  } catch (err) {
+    throw new UnknotError('UK_SCHEMA_INVALID', `${rel}: ${err.message}`);
+  }
+  const source = flags.source ?? rel;
+  if (flags.source !== undefined && (typeof source !== 'string' || !SOURCE_LABEL.test(source))) throw new UnknotError('UK_CONFIG_INVALID', 'invalid coverage --source label');
+  const commit = flags.commit ?? head(ctx.root);
+  if (flags.commit !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new UnknotError('UK_CONFIG_INVALID', '--commit needs the full source revision');
+  const digest = createHash('sha256').update(text).digest('hex');
+  const previous = JSON.parse(ctx.store.meta('coverage_report') ?? 'null');
+  const same = previous?.digest === digest && previous.commit === commit && previous.source === source;
+  const imported_at = same ? previous.imported_at : nowISO();
+  const expires_at = new Date(Date.parse(imported_at) + 30 * 86400000).toISOString();
+  const info = { format: parsed.format, source, commit, digest, imported_at, expires_at };
+  ctx.store.meta('coverage_report', JSON.stringify({ ...info, files: parsed.files }));
+  output(flags.json ? { ...info, mapped: parsed.files.length, unmatched: parsed.unmatched } :
+    `Coverage (${parsed.format}): ${parsed.files.length} mapped files, ${parsed.unmatched} unmatched. Expires ${expires_at}.`, { json: Boolean(flags.json) });
 }
