@@ -12,7 +12,7 @@ import { pathInScope, scopePredicate } from '../core/scope.mjs';
 import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
-import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, impactOf, impactRank } from './impact.mjs';
+import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { DETECTORS } from './detectors/index.mjs';
@@ -236,12 +236,16 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const at = nowISO();
   const commit = ctx.store.meta('mapped_commit') || null;
   // Co-change the map could not measure (#78) is not evidence that a coupling is gone: those findings stay as they are.
-  const unmeasured = JSON.parse(ctx.store.meta('mapped_history') ?? 'null')?.unmeasured;
+  const history = JSON.parse(ctx.store.meta('mapped_history') ?? 'null');
+  const unmeasured = history?.unmeasured;
+  if (!history?.window_measured) analysis.history_gap = history?.window_gap ?? unmeasured ?? 'windowed history unmeasured; rerun map';
   const heldKinds = new Set(unmeasured ? detectors.filter((d) => d.needs_history).flatMap((d) => d.kinds) : []);
+  if (!history?.window_measured && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
   for (const d of detectors) {
     try {
+      if (config.detectors?.[d.id]?.enabled === false) continue;
       const out = d.detect({ graph: g, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
       for (const draft of out) drafts.push({ draft, detector: d });
     } catch (err) {
@@ -255,6 +259,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     const subject = draft.evidence?.map((e) => e.ref).filter((r) => g.node(r)) ?? [];
     const f = finalize(draft, detector, { ...global, ...scopeSignals(g, subject) }, config, g);
     if (!inScope(f)) continue;
+    if (detector.category === 'local') Object.assign(f.measurements, changeFrequency(f.scope, g, history));
     const v = validateArtifact('finding', { ...f, id: 'F-0000' });
     if (!v.valid) {
       errors.push({ detector: detector.id, error: `invalid finding ${f.kind}: ${v.errors.slice(0, 2).map((e) => `${e.path} ${e.message}`).join('; ')}` });
@@ -301,7 +306,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     }
     return out;
   });
-  if (held.length) analysis.held_open = { findings: held, reason: `history unmeasured: ${unmeasured}` };
+  if (held.length) analysis.held_open = { findings: held, reason: `history unmeasured: ${unmeasured ?? history?.window_gap ?? 'window unavailable'}` };
   const cats = objectiveCategories(objective);
   // Human decisions recalibrate ranking per detector (the learning loop); the §12
   // priority itself is unchanged and stays comparable across runs.

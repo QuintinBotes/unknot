@@ -148,6 +148,24 @@ export function ownershipShares(commits) {
   return out;
 }
 
+/** Summarize author shares while identities are in memory. Only aggregate counts reach graph facts. */
+export function contributorCounts(commits) {
+  const result = new Map();
+  for (const [path, shares] of ownershipShares(commits)) {
+    const squares = [...shares.values()].reduce((sum, share) => sum + share * share, 0);
+    result.set(path, { contributors: shares.size, effective_contributors: 1 / squares });
+  }
+  return result;
+}
+
+/** Parse the lightweight commit/author listing for cached diffs without storing an identity. */
+export function commitAuthors(listing) {
+  return new Map(listing.trimEnd().split('\n').filter(Boolean).map((line) => {
+    const [sha, email] = line.split(US);
+    return [sha, hashAuthor(email)];
+  }));
+}
+
 /**
  * Co-change between groups (modules, packages, candidates). Without `commits` the result
  * is file-pair level: `weight` sums the shared counts of cross-group file pairs and
