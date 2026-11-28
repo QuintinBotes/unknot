@@ -1,0 +1,82 @@
+{
+  "sha256:c529b4296a7e3214b5cba4b82a8107024d1e209a7f51d2a848995e94db4c1ee9": {
+    "label": "false",
+    "note": "src/OrchardCore.Modules/OrchardCore.AdminMenu/Models/AdminMenuList.cs:10 refers to the AdminMenu model in its own namespace, declared in src/OrchardCore/OrchardCore.AdminMenu.Abstractions/Models/AdminMenu.cs:3. The reported edge back to the navigation provider resolves the wrong type."
+  },
+  "sha256:8b56504e002861c1b152898bed54decbe6c36ef033214cb1eb22fc3c5840e2fe": {
+    "label": "not-worth",
+    "note": "src/OrchardCore.Modules/OrchardCore.Templates/Assets/ts/template-edit.ts:1 and template-create.ts:1 each import three shared Bloom helpers. The seventh import wires bulk selection in template-index.ts. These are separate page entry points."
+  },
+  "sha256:9896f690174522bc9da92fffd2e7a2fdb04b56b5f54479cc9487cfe7a27b9c7b": {
+    "label": "true",
+    "note": "src/OrchardCore.Modules/OrchardCore.Templates/Assets/ts/template-preview.ts:53 and :135 write rendered HTML into a preview document. Views/Preview/Index.cshtml:8 declares the frame without a sandbox. Reviewing preview isolation is warranted even though the controller checks template permissions."
+  },
+  "sha256:33a70a50e753d4f7faf126a587c55b611e17544a6e2e578bad77091920ef74cd": {
+    "label": "not-worth",
+    "note": "src/OrchardCore.Modules/OrchardCore.Settings/Controllers/AdminController.cs:6 imports the admin, display, shell and localization contracts used to edit settings. The settings deployment source also implements a framework extension point. These are intended dependencies of the module."
+  },
+  "sha256:d77392d00c93354524cf58d175878908acb69bf07133acc097193e2aa511d436": {
+    "label": "false",
+    "note": "mkdocs.yml:77 loads .scripts/docs/manuals.py as a build hook. Its on_files and on_page_markdown callbacks generate links between manuals. No Python module needs to import it."
+  },
+  "sha256:74e8daabae05bbc78c97d8dee9b2ab7b61ae675ca1e806572bd59d7a4525aaab": {
+    "label": "false",
+    "note": "src/OrchardCore.Modules/OrchardCore.Resources/Assets.json:703 copies the upstream Popper distribution from node_modules into wwwroot/Vendor/popper-1.16.1. The size is real, but the file is a vendored asset and is regenerated from the dependency."
+  },
+  "sha256:b73dedc68e9018f2f84480ffb8e767ea922e19a652f226e08bd5952faa887847": {
+    "label": "true",
+    "note": "src/OrchardCore.Modules/OrchardCore.Demo/Controllers/HomeController.cs:22 declares _contentDisplay and :39 assigns the injected value. Those are the only references to the field."
+  },
+  "sha256:21cebb4a14f1a34d09c2537c41e6cfcae1d4b4b41d54a35703f207908dcd8132": {
+    "label": "not-worth",
+    "note": ".scripts/bloom/ambient.d.ts:60 describes the external EasyMDE editor. The wrapper at line 70 accepts the narrow interface. One declared implementer is expected in this ambient type definition."
+  },
+  "sha256:6caf877e5d33e3826a000785ed516bc7c1a12bb76423c9015007a42fcbcfa77a": {
+    "label": "not-worth",
+    "note": "src/docs/reference/modules/Elasticsearch/docker-compose.yml:27 defines es02 without a healthcheck. It is the second node in a documentation example, and the example has no service waiting for es02 to become healthy."
+  },
+  "sha256:842fa53269f1b5d26cc58ffc0454be124e935f3a31a51eea5c99f31dd905ae03": {
+    "label": "not-worth",
+    "note": ".scripts/bloom/media/interfaces.ts:4 defines a shared file DTO. Gallery imports dominate, but src/OrchardCore.Modules/OrchardCore.Media/Assets/media-picker/src/services/MediaPath.ts:1 also consumes it, as does the Bloom file-data service. Moving the DTO into the gallery would introduce a dependency for those consumers."
+  },
+  "sha256:c02e8353c9ede7c1a862add0ee0fbbf3a614cdf1038a168e50b63f98f90dc319": {
+    "label": "not-worth",
+    "note": "src/OrchardCore/OrchardCore.Data.YesSql/OrchardCoreBuilderExtensions.cs:206 installs this serializer in the production store. Five tests also instantiate it when constructing stores. The serializer belongs with the production implementation."
+  },
+  "sha256:36425388b911f7c73b9ab8322e15e6bdcf738e7a4f0b83ae947f6dc5a8cfafcc": {
+    "label": "not-worth",
+    "note": "src/OrchardCore/OrchardCore.Abstractions/Json/Dynamic/JsonDynamicValue.cs:675 compares JSON values. The branches handle null ordering, numeric representations, booleans and strings. The cases have distinct comparison semantics."
+  },
+  "sha256:15c243b78243ac148c5ffe56ab97fbcf25dafb95d2d52152695aa5aa3fa86872": {
+    "label": "not-worth",
+    "note": "src/OrchardCore/OrchardCore.DisplayManagement/Shapes/Shape.cs:9 names ShapeDebugView in DebuggerTypeProxy. The debugger view intentionally depends on the shape it displays."
+  },
+  "sha256:2cfacdcae7a05d9dc8300e9d723ae9f5af184b3d3119036d0384e13a1f27b055": {
+    "label": "false",
+    "note": "src/OrchardCore.Modules/OrchardCore.Media/Assets/media-gallery/standalone/silent-callback.html:8 loads entry-silent.ts as a module script. The file is the HTML entry point for the silent callback."
+  },
+  "sha256:80c0c3c3e4acfd899ab3cd8674014fd43a3fa6815f4fd4fda26045f7c44eac78": {
+    "label": "true",
+    "note": ".scripts/assets-manager/build.mjs:205 joins process arguments into one string and invokes the manager through execSync. Preserving argument boundaries would make the build wrapper more robust."
+  },
+  "sha256:9ba0448146c771354c8b78c40c36de254d0115e0b1a6336b383e77ba11655046": {
+    "label": "true",
+    "note": "src/OrchardCore.Modules/OrchardCore.AdminDashboard/Assets/ts/dashboard.ts:40 starts a 199-line initializer. It sets up sorting, pointer resize handling, undo and dropdown positioning. Those behaviors have separate event lifecycles."
+  },
+  "sha256:fa5ba44be15e872ee4de5437b6cfe8f1df05ab20d682dc080f6a9fc657f8ac71": {
+    "label": "true",
+    "note": ".github/workflows/frontend_unit_tests.yml:16 declares the test job. Neither the workflow nor the job specifies token permissions, so this pull-request workflow depends on repository defaults."
+  },
+  "sha256:9aa3f4723de1717b0a078427488cb17343c149e37f2ba7a16b9fb40ec7ef2970": {
+    "label": "not-worth",
+    "note": "src/OrchardCore.Modules/OrchardCore.Email.Smtp/Services/SmtpOptionsConfiguration.cs:27 has eight injected dependencies. They support settings lookup, secret resolution, logging and pickup-path configuration in one options configurator."
+  },
+  "sha256:591a0252218776ee669542d33239fbdd447bf09266c2934572fc36fefec7e4b9": {
+    "label": "true",
+    "note": "src/OrchardCore/OrchardCore.Elasticsearch.Core/Services/ElasticsearchIndexManager.cs:119 manages index creation. The same class handles rebuilding, searches, analyzer construction and search-response processing across more than 500 lines."
+  },
+  "sha256:59c2dc51f1e9eeafe46eb453cfd4d098d238342f2d11d3953b7b0fcec9eb51ee": {
+    "label": "false",
+    "note": "Dockerfile:17-19 selects the final base by target OS. The Linux ASP.NET 11.0 images default to root, but the Windows Nano Server image config specifies ContainerUser (manifest sha256:4ce745cd205b4903440cc4501e794271b3f5d3c11bb1fd2747345f33588bea77). The unconditional root claim is wrong on Windows."
+  }
+}

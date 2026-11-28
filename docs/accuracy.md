@@ -65,6 +65,18 @@ Shallow checkouts of all twelve total about 4.9 GB with the map state. Twenty is
 `large` because it has 35,763 files and needs `limits.max_files_read` above its default of
 50,000 (the harness raises it); it runs only with `--include-large` or `--only twenty`.
 
+### OrchardCore CMS
+
+OrchardCore is a modular, multi-tenant ASP.NET Core application distributed under BSD-3-Clause. Its CMS web host loads the modules into one application. The corpus pins commit `e7b09c9c1d7c31e6897177a6077699f0f9939f0e` and includes it in large or explicitly selected runs. [Source and license](https://github.com/OrchardCMS/OrchardCore/tree/e7b09c9c1d7c31e6897177a6077699f0f9939f0e)
+
+The scored run with Unknot 0.4.0 mapped 13,380 files in 23.1 seconds and diagnosed 1,420 findings in 2.3 seconds. Mapping recorded zero extraction failures and diagnosis recorded zero detector errors. The mapper reported partial coverage because C# references were resolved lexically.
+
+| Sample seed | Labelled | True | Wrong | Not worth | Precision | Factual accuracy |
+|---|---:|---:|---:|---:|---:|---:|
+| `unknot-1` | 20 | 6 | 5 | 9 | 30% | 75% |
+
+The C# recall run found the planted dependency cycle, long function and unused injected member. It missed the dead function. Each proposed label includes its source rationale in the [label file](../corpus/labels/orchardcore@e7b09c9c1d7c31e6897177a6077699f0f9939f0e.json). Reproduce the sample and recall with `node scripts/accuracy.mjs --only orchardcore --work ~/uk-corpus --out ~/uk-orchardcore-accuracy`.
+
 ## Running it
 
 ```sh
