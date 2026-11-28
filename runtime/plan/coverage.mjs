@@ -21,9 +21,10 @@ function testScope(ctx, files) {
     if (associated.has('module:' + f.path)) continue;
     const { name, ext } = posix.parse(f.path);
     const stem = name.replace(/[^\p{Letter}\p{Number}_.-]/gu, '?');
-    const conventions = languageForPath(f.path)?.testGlobs.filter((g) => g.startsWith('**/') && g.slice(3).includes('*')) ?? [];
+    const conventions = languageForPath(f.path)?.testGlobs.filter((glob) => /^\*\*\/[^*/]*\*[^*/]*$/.test(glob)) ?? [];
     for (const glob of conventions.length ? conventions : ['**/*.test' + ext]) {
-      scope.add('**/' + glob.slice(3).replace('*', () => stem));
+      const [prefix, suffix] = glob.slice(3).split('*');
+      scope.add('**/' + prefix + stem + suffix);
     }
   }
   return [...scope].sort();
