@@ -41,11 +41,13 @@ export function generateObligations(slice, { config, risk, root = null }) {
   // Judged by the files the plan reaches, not the label: a documentation slice that reaches code gets the code checks (#149).
   if (!plannedDocsOnly(slice)) {
     if (config.quality.forbid_new_cycles) out.push(ob('no-new-cycles', 'No dependency cycle exists after the change that did not exist before', { builtin: 'cycles' }));
-    if (config.quality.public_api_compatibility === 'required') out.push(ob('api-compatibility', 'Exported symbols and endpoints of touched modules are unchanged or only added to', { builtin: 'api' }));
+    if (slice.upgrade || config.quality.public_api_compatibility === 'required') out.push(ob('api-compatibility', 'Exported symbols and endpoints of touched modules are unchanged or only added to', { builtin: 'api' }));
     out.push(ob('architecture-fitness', 'Complexity of touched functions does not increase beyond quality.max_complexity_increase', { builtin: 'complexity' }));
+    if (slice.upgrade) out.push(ob('parse', 'The retargeted manifest declares ' + slice.upgrade.target, { builtin: 'upgrade-target' }));
     if (c.lint) out.push(ob('lint', 'Project linter passes', { command: c.lint }));
     if (c.typecheck) out.push(ob('typecheck', 'Type check passes', { command: c.typecheck }));
     if (c.build) out.push(ob('parse', 'Project builds', { command: c.build }));
+    else if (slice.upgrade) out.push(ob('parse', 'Confirm the project builds for ' + slice.upgrade.target + ' (no build command configured)', { requires_human: true }));
     if (c.test_unit) out.push(ob('unit', 'Unit tests pass on the changed worktree (and passed on the baseline)', { command: c.test_unit }));
     else out.push(ob('unit', 'No unit test command is configured: a human confirms behaviour is preserved', { requires_human: true }));
     if (c.test_integration && risk.risk !== 'low') out.push(ob('integration', 'Integration tests pass', { command: c.test_integration }));

@@ -161,3 +161,80 @@ test('declared generated files provide lexical evidence without becoming source 
   json(p, 'map');
   assert.deepEqual(assess().blockers.find((b) => b.symbol === 'System.Web').evidence.map((e) => e.path), ['UI/Screen.Designer.cs']);
 });
+
+test('plan --from-upgrade orders the project DAG, reuses gates, and holds a retarget until blockers are removed', () => {
+  const config = { version: 1, mode: 'assist', commands: { build: ['dotnet', 'build'], test_unit: ['dotnet', 'test'] },
+    security: { dependency_changes: 'approval_required' } };
+  const p = K.makeProject({ files, config: JSON.stringify(config) });
+  json(p, 'map');
+  json(p, 'upgrade', 'assess', '--target', 'net10.0');
+  const { slices, campaign } = json(p, 'plan', '--from-upgrade');
+  assert.equal(campaign.selected, 'retarget_projects');
+  assert.equal(slices.length, 4);
+  const [contracts, core, web, worker] = slices;
+  assert.deepEqual(slices.map((s) => s.upgrade.manifest), ['Contracts/Contracts.csproj', 'Core/Core.csproj', 'Web/Web.csproj', 'Worker/Worker.csproj']);
+  assert.deepEqual(slices.map((s) => s.preconditions), [[], [contracts.id], [core.id], [core.id]]);
+  for (const s of slices) {
+    assert.equal(s.upgrade.target, 'net10.0');
+    assert.deepEqual(s.scope.include, [s.upgrade.manifest]);
+    const obs = p.ctx.store.all('SELECT body FROM proof_obligations WHERE slice_id=?', s.id).map((r) => JSON.parse(r.body));
+    assert.ok(obs.some((o) => o.builtin === 'api'));
+    assert.ok(obs.some((o) => o.builtin === 'upgrade-target'));
+    assert.ok(obs.some((o) => o.command?.join(' ') === 'dotnet build'));
+    assert.ok(obs.some((o) => o.command?.join(' ') === 'dotnet test'));
+    assert.ok(obs.some((o) => o.requires_human && o.description.includes('security.dependency_changes')));
+  }
+  const next = () => json(p, 'next', campaign.id);
+  assert.equal(next().next.id, contracts.id);
+  assert.match(next().plan_only.find((hold) => hold.id === web.id).reason, /System.Web/);
+  const apply = cli(p, 'apply', web.id, 'start', '--json');
+  assert.notEqual(apply.status, 0);
+  assert.match(JSON.parse(apply.stdout).error.message, /System.Web/);
+  assert.equal(p.ctx.store.get('SELECT worktree FROM slices WHERE id=?', web.id).worktree, null);
+  writeFileSync(join(p.dir, 'Web/Legacy.cs'), 'class Converted {}');
+  writeFileSync(join(p.dir, 'Common/Linked.cs'), 'class Linked {}');
+  writeFileSync(join(p.dir, web.upgrade.manifest), files[web.upgrade.manifest].replace(/<Reference Include="System.Web[^"]*"\s*\/>/, ''));
+  K.git(p.dir, 'add', 'Web', 'Common');
+  K.git(p.dir, 'commit', '-qm', 'Remove classic web references');
+  assert.match(next().plan_only.find((hold) => hold.id === contracts.id).reason, /committed checkout/);
+  json(p, 'map');
+  assert.match(next().plan_only.find((hold) => hold.id === web.id).reason, /assess again/);
+  json(p, 'upgrade', 'assess', '--target', 'net10.0');
+  assert.ok(!next().plan_only.some((hold) => hold.id === web.id));
+  assert.deepEqual(next().blocked.find((s) => s.id === worker.id).waiting_for, [core.id]);
+});
+
+test('cycles, missing references and forbidden dependency changes refuse the campaign atomically', () => {
+  for (const [ref, back, forbidden, reason] of [
+    ['../B/B.csproj', '../A/A.csproj', false, /cycle/],
+    ['../Missing.csproj', null, false, /unresolved/i],
+    ['../B/B.csproj', null, true, /security.dependency_changes/],
+  ]) {
+    const proj = (r) => '<Project Sdk="Microsoft.NET.Sdk">' + (r ? '<ItemGroup><ProjectReference Condition="true" Include="' + r + '"/></ItemGroup>' : '') + '</Project>';
+    const p = K.makeProject({ files: { 'A/A.csproj': proj(ref), 'B/B.csproj': proj(back) },
+      config: JSON.stringify({ version: 1, mode: 'plan', ...(forbidden && { security: { dependency_changes: 'forbidden' } }) }) });
+    json(p, 'map');
+    json(p, 'upgrade', 'assess', '--target', 'net8.0');
+    const failed = cli(p, 'plan', '--from-upgrade', '--json');
+    assert.notEqual(failed.status, 0);
+    assert.match(JSON.parse(failed.stdout).error.message, reason);
+    assert.equal(p.ctx.store.get('SELECT count(*) AS n FROM slices').n, 0);
+  }
+});
+
+test('verification checks the edited project declares the planned target', async () => {
+  const { CHECKS, graphPair } = await import('../../../runtime/verify/checks.mjs');
+  const manifest = 'App/App.csproj';
+  const text = '<Project Sdk="Microsoft.NET.Sdk"><TargetFramework>net6.0</TargetFramework></Project>';
+  const p = K.makeProject({ files: { [manifest]: text } });
+  json(p, 'map');
+  const config = K.configMod.loadConfig(p.ctx).config;
+  const changes = [{ path: manifest, status: 'M' }];
+  const slice = { body: { upgrade: { manifest, target: 'net8.0' } } };
+  for (const [tfm, expected] of [['net7.0', 'fail'], ['net8.0', 'pass']]) {
+    writeFileSync(join(p.dir, manifest), text.replace('net6.0', tfm));
+    const pair = await graphPair(p.ctx, { config, worktree: p.dir, base: p.commit, changes });
+    assert.equal(CHECKS['upgrade-target']({ slice, pair, changes }).verdict, expected);
+    assert.equal(CHECKS['upgrade-target']({ slice, pair, changes: [] }).verdict, 'fail');
+  }
+});

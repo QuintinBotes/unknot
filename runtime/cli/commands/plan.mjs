@@ -24,10 +24,12 @@ export async function run({ positional, flags }) {
     return output(flags.json ? { campaign: c, slices } : `${c.id}: ${c.objective}\nselected ${c.selected} (alternatives: ${c.alternatives.join(', ')})\n\n${table(slices, ['id', 'state', 'risk', 'objective'])}\n\nWhy each risk, and whether a lane can cover it:\n${why.join('\n')}`, { json: flags.json });
   }
   if (modeRank(config.mode) < modeRank('plan')) throw new UnknotError('UK_POLICY_DENIED', `mode ${config.mode} does not permit writing plans; a human sets mode: plan in .unknot/config.yaml`);
+  const fromUpgrade = flags.from_upgrade;
+  if (fromUpgrade && (flags.proposal || flags.from || flags.findings || flags.scope)) throw new UnknotError('UK_SCHEMA_INVALID', '--from-upgrade uses the complete assessed project graph and is a separate plan source.');
   const objective = positional.join(' ');
   const proposal = flags.proposal ? JSON.parse(readFileSync(flags.proposal, 'utf8')) : null;
   const res = await withRun(ctx, cfg, 'plan', { actor }, () =>
-    createCampaign(ctx, { config, actor, objective, decomposition: flags.from ?? null, findings: flags.findings ? String(flags.findings).split(',') : null, proposal, scope: flags.scope ? String(flags.scope).split(',') : [] }),
+    createCampaign(ctx, { config, actor, objective, fromUpgrade: fromUpgrade && (flags.target ?? true), decomposition: flags.from ?? null, findings: flags.findings ? String(flags.findings).split(',') : null, proposal, scope: flags.scope ? String(flags.scope).split(',') : [] }),
   );
   const { sliceStanding, laneLine, provenLine } = await import('../../policy/lanes.mjs');
   const standing = (body) => sliceStanding({ id: body.id, campaign_id: res.campaign.id, state: 'AWAITING_APPROVAL', risk: body.risk, body }, config, ctx);

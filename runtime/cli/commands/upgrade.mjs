@@ -6,6 +6,7 @@ import { LANGUAGE_IDS } from '../../graph/languages.mjs';
 import { packageCompatibility, packageMetadata } from '../../graph/dotnet-package-compatibility.mjs';
 import { readManifest } from '../local-evidence.mjs';
 import { Graph } from '../../graph/graph.mjs';
+import { recordUpgradeAssessment } from '../../plan/upgrade.mjs';
 import { output } from '../util.mjs';
 import { open } from './_shared.mjs';
 
@@ -95,19 +96,23 @@ export function run({ positional, flags }) {
   if (typeof flags.target !== 'string' || !/^net(?:[5-9]|[1-9]\d+)\.0(?:-[a-z][a-z0-9.]*)?$/.test(flags.target)) {
     throw new UnknotError('UK_CONFIG_INVALID', 'Provide a modern .NET target framework, for example --target net8.0.');
   }
-  const { ctx } = open(flags, { readOnly: true });
-  const mappedAt = ctx.store.meta('mapped_at');
-  if (!mappedAt) throw new UnknotError('UK_EVIDENCE_INCONCLUSIVE', 'Run unknot map before assessing an upgrade.');
+  const { ctx } = open(flags);
   let metadata, source;
   if (flags.package_metadata !== undefined) {
     const file = readManifest(ctx, flags.package_metadata, { withDigest: true });
     metadata = packageMetadata(file.value, file.rel);
     source = { path: file.rel, sha256: file.digest };
   }
-  const graph = Graph.fromStore(ctx.store);
-  const projects = graph.nodes('package').filter((p) => p.attrs.ecosystem === 'dotnet')
-    .sort((a, b) => a.path.localeCompare(b.path)).map((p) => projectReport(graph, p, flags.target, metadata));
-  const report = { schema_version: 1, ruleset_version: RULESET_VERSION, target: flags.target, mapped_at: mappedAt,
-    ...(source && { package_metadata: source }), mapped_commit: ctx.store.meta('mapped_commit') || null, scope: JSON.parse(ctx.store.meta('mapped_scopes') || 'null'), projects };
+  const report = ctx.store.tx(() => {
+    const mappedAt = ctx.store.meta('mapped_at');
+    if (!mappedAt) throw new UnknotError('UK_EVIDENCE_INCONCLUSIVE', 'Run unknot map before assessing an upgrade.');
+    const graph = Graph.fromStore(ctx.store);
+    const projects = graph.nodes('package').filter((p) => p.attrs.ecosystem === 'dotnet')
+      .sort((a, b) => a.path.localeCompare(b.path)).map((p) => projectReport(graph, p, flags.target, metadata));
+    const result = { schema_version: 1, ruleset_version: RULESET_VERSION, target: flags.target, mapped_at: mappedAt,
+      ...(source && { package_metadata: source }), mapped_commit: ctx.store.meta('mapped_commit') || null, scope: JSON.parse(ctx.store.meta('mapped_scopes') || 'null'), projects };
+    recordUpgradeAssessment(ctx, graph, result);
+    return result;
+  });
   return flags.json ? output(report, { json: true }) : output(render(report));
 }

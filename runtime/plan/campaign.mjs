@@ -24,6 +24,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { gitHead } from '../state/runs.mjs';
 import { conventionReport, forbiddenCommand, guidanceDigests, guidanceForScope, loadGuidance, protectedByGuidance, scopeHits } from '../core/guidance.mjs';
 import { digest } from '../core/canonical.mjs';
+import { upgradeDrafts } from './upgrade.mjs';
 import { coveragePrerequisite } from './coverage.mjs';
 import { generateObligations } from './obligations.mjs';
 
@@ -76,6 +77,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     sources: draft.sources ?? [],
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),
+    ...(draft.upgrade && { upgrade: draft.upgrade }),
     ...(draft.surfaces ? { surfaces: draft.surfaces } : {}),
     ...(draft.infra ? { infra: draft.infra } : {}),
     ...(draft.declared_risk ? { declared_risk: draft.declared_risk } : {}),
@@ -207,15 +209,19 @@ export function createCampaign(ctx, request) {
   return result;
 }
 
-function storeCampaign(ctx, { config, actor, objective, scope = [], constraints = [], decomposition, findings, proposal }) {
-  if (!objective || objective.length < 5) throw new UnknotError('UK_SCHEMA_INVALID', 'a campaign needs an objective');
+function storeCampaign(ctx, { config, actor, objective, scope = [], constraints = [], decomposition, findings, proposal, fromUpgrade }) {
+  if ((objective || !fromUpgrade) && (objective?.length ?? 0) < 5) throw new UnknotError('UK_SCHEMA_INVALID', 'a campaign needs an objective');
   let plan;
-  if (decomposition) plan = draftsFromDecomposition(ctx, decomposition);
+  if (fromUpgrade) {
+    const upgrade = upgradeDrafts(ctx, typeof fromUpgrade === 'string' ? fromUpgrade : undefined);
+    objective ||= 'Upgrade assessed projects to ' + upgrade.target;
+    plan = { drafts: upgrade.drafts, alternatives: ['retain_and_document', 'retarget_projects'], selected: 'retarget_projects' };
+  } else if (decomposition) plan = draftsFromDecomposition(ctx, decomposition);
   else if (findings?.length) plan = draftsFromFindings(ctx, findings);
   else if (proposal) {
     if (!Array.isArray(proposal.slices) || !proposal.slices.length) throw new UnknotError('UK_SCHEMA_INVALID', 'proposal.slices must be a non-empty array');
     plan = { drafts: proposal.slices, alternatives: ['retain_and_document', ...(proposal.alternatives ?? [])], selected: proposal.selected ?? null, drivers: proposal.drivers ?? [] };
-  } else throw new UnknotError('UK_SCHEMA_INVALID', 'give a source: --from DEC-xxxx, --findings F-xxxx,... or --proposal file.json');
+  } else throw new UnknotError('UK_SCHEMA_INVALID', 'give a source: --from DEC-xxxx, --findings F-xxxx,..., --proposal file.json or --from-upgrade');
   if (!plan.drafts.length) {
     throw new UnknotError('UK_POLICY_DENIED', 'the selected treatment is retain: there is nothing to change; record the decision with /unknot:accept instead', { details: { selected: plan.selected } });
   }
@@ -226,6 +232,7 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
   const report = JSON.parse(ctx.store.meta('coverage_report') ?? 'null');
   const coverage = !plan.characterizationPlanned && report?.commit === baseline && report.expires_at > at ? report : null;
   const preparations = new Map();
+  const projectSlices = new Map();
   const slices = [];
   // Drafts are sequential unless they say otherwise: each depends on the one before. Under
   // apply.allowed_kinds an applicable slice skips plan-only ones, which can never be accepted (#217).
@@ -234,7 +241,9 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
   for (const draft of plan.drafts) {
     const applicable = !planOnlyReason(ctx, { kind: 'code', ...draft }, config);
     const implicit = applicable ? previousApplicable : previous;
-    const preconditions = draft.preconditions ?? (implicit ? [implicit] : []);
+    const preconditions = fromUpgrade
+      ? draft.upgrade.references.map((ref) => projectSlices.get(ref))
+      : draft.preconditions ?? (implicit ? [implicit] : []);
     const preparation = coveragePrerequisite(ctx, coverage, draft);
     let dependency;
     if (preparation) {
@@ -249,6 +258,7 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
     }
     const s = createSlice(ctx, { config, campaignId: id, draft: { ...draft, preconditions: dependency ? [...new Set([...preconditions, dependency.id])] : preconditions }, actor }, { persistFile: false });
     slices.push(s);
+    if (fromUpgrade) projectSlices.set(draft.upgrade.manifest, s.id);
     previous = s.id;
     if (applicable) previousApplicable = s.id;
   }

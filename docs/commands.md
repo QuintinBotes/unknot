@@ -154,6 +154,8 @@ API entries give a migration hint, evidence tier, and the file and line of each 
 
 The assessment reads declarations from mapped `.csproj` files and the nearest mapped `Directory.Build.props`, `Directory.Build.targets` and `Directory.Packages.props` for each project. Shared declarations carry their original path and line. A versionless package reference uses a central version when central management is explicitly enabled and exactly one unconditional declaration identifies the version. Conditional versions and custom imports leave the version unresolved. C# references come from mapped modules, including explicitly linked source files. Generated C# files named by literal project `Compile` items can contribute lexical API evidence. The report labels these locations as generated. Vendored files, MSBuild import evaluation and cross-file aliases are outside this assessment. Overall project compatibility remains `unknown`. A scoped map yields a scoped inventory. Re-run `map` after editing the solution.
 
+An assessment saves its target, project references and blocker summaries in the local store. After a whole-repository map and assessment, run `unknot plan --from-upgrade` to create one retarget slice per project. The planner uses the most recently assessed target, or an earlier assessment selected with `--target net8.0`.
+
 To check direct package references, supply a repository-relative local JSON export with `--package-metadata metadata.json`. Each row describes one exact NuGet package version and lists the framework monikers of all its managed reference or library assets. For example, an exporter inspecting the managed asset groups of a package can produce this document.
 
 ```json
@@ -299,6 +301,10 @@ For explicitly linked repositories in `workspace.repositories`. `add` and `remov
 Record a human decision. `reject --reason` says why: `wrong` (the finding is factually not a problem, a false positive), `not-worth` (true, but not worth doing) or `other`, the default. `reject` suppresses the finding for `--days` (default `suppression.default_reject_days`, 90). Decisions are appended to `.unknot/decisions.jsonl` and feed the [learning loop](learning.md). From a terminal they are attributed to you. From Claude Code they are accepted only inside a run started by you typing `/unknot:accept F-0001 ...` (or reject) with that finding id; an agent cannot record one on its own. `--json` supported.
 
 ### `unknot plan "<objective>" [--from DEC-xxxx | --findings F-1,F-2 | --proposal file.json] [--scope a,b]`
+
+With `--from-upgrade`, referenced projects come first. Each retarget slice depends on the slices for its direct project references. Independent projects can proceed separately. A cycle or an unresolved project reference prevents campaign creation. Each retarget declares its project file as a dependency change and carries proof obligations for the target, API compatibility, build and tests. Missing build or test commands require human evidence.
+
+`unknot next` names the API blockers holding a retarget slice, including when it also has pending project prerequisites. After a remediation slice lands, map the committed checkout and repeat the assessment for the same target. The retarget becomes eligible once the assessment clears its blockers and the normal prerequisites and approvals are satisfied. Changed project references require a new plan.
 
 Creates a campaign and its slices. Needs mode `plan` or higher. The runtime, not the planner, assigns each slice's risk, required approvers and proof obligations; a proposal can add obligations but not remove them. Every slice starts `AWAITING_APPROVAL`. `unknot plan show <CMP-id>` prints a campaign and its slices. `--json` supported.
 

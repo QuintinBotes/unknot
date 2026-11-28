@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `plan --from-upgrade` creates dependency-ordered retarget slices from a .NET assessment. Each slice retains build, test, API and dependency-change checks. `next` names open API blockers and a refreshed assessment releases the hold after remediation (#228).
+
 - .NET upgrade assessments cite generated C# files declared by literal compile items, including linked designer files (#228).
 
 - `upgrade assess --package-metadata <file>` checks direct package versions against local managed asset framework lists and cites the evidence for package blockers. The assessment includes shared build declarations and can resolve unconditional centrally managed versions (#228).
