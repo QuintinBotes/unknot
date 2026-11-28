@@ -45,3 +45,32 @@ test('the CLI imports coverage, explains its share and reports stale evidence', 
   assert.equal(past.share, null);
   assert.equal(past.stale, true);
 });
+
+const jacoco = '<?xml version="1.0"?><!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd"><report name="suite"><group name="first"><package name="org/shop"><class name="org/shop/Price" sourcefilename="Price.java"><method name="sum" line="90"/></class><sourcefile name="Price.java"><line nr="3" mi="2" ci="1"/><line nr="4" mi="4"/></sourcefile><sourcefile name="Shared.java"><line nr="1" ci="2"/></sourcefile></package></group><group name="second"><package name="org/shop"><sourcefile name="Price.java"><line nr="4" ci="2"/></sourcefile></package><package name=""><sourcefile name="Main.kt"><line nr="1" mi="1"/></sourcefile></package></group></report>';
+
+test('JaCoCo aggregates package-relative source lines and refuses ambiguous or missing paths', () => {
+  const options = { paths: new Set(['module/src/main/java/org/shop/Price.java', 'org/shop/Shared.java', 'sub/org/shop/Shared.java', 'src/Main.kt']), root: '/work' };
+  const report = readCoverage(jacoco, options);
+  assert.equal(report.format, 'jacoco');
+  assert.equal(report.unmatched, 1);
+  assert.deepEqual(report.files, [
+    { path: 'module/src/main/java/org/shop/Price.java', executable: [3, 4], covered: [3, 4] },
+    { path: 'src/Main.kt', executable: [1], covered: [] },
+  ]);
+  assert.equal(readCoverage(jacoco, { paths: new Set(), root: '/work' }).unmatched, 3);
+  assert.throws(() => readCoverage(jacoco.replace('ci="1"', 'ci="-1"'), options), /invalid coverage/);
+  assert.throws(() => readCoverage(jacoco.replace('org/shop', '../'), options), /invalid JaCoCo package/);
+});
+
+test('import coverage accepts a JaCoCo report with its tested commit and source', () => {
+  const p = K.makeProject({ files: { 'app/src/main/java/org/shop/Price.java': 'package org.shop;\nclass Price {}\n' } });
+  function cli(...args) {
+    const r = spawnSync(process.execPath, [join(K.REPO_ROOT, 'bin/unknot'), ...args, '--cwd', p.dir, '--json'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  }
+  cli('map');
+  writeFileSync(join(p.dir, 'jacoco.xml'), jacoco);
+  const report = cli('import', 'coverage', 'jacoco.xml', '--source', 'unit-tests', '--commit', p.commit);
+  assert.deepEqual([report.format, report.mapped, report.unmatched, report.commit], ['jacoco', 1, 2, p.commit]);
+});
