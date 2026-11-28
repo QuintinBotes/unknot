@@ -4,7 +4,7 @@ import * as K from '../helpers/kernel.mjs';
 import { mapRepository } from '../../runtime/graph/builder.mjs';
 import { classifyRisk } from '../../runtime/policy/risk.mjs';
 import { neededApprovals } from '../../runtime/apply/apply.mjs';
-import { laneProblems } from '../../runtime/policy/lanes.mjs';
+import { laneProblems, sliceStanding } from '../../runtime/policy/lanes.mjs';
 
 after(() => K.cleanup());
 
@@ -16,6 +16,9 @@ test('stored module evidence raises older slices even if their proposed surfaces
   const slice = { state: 'AWAITING_APPROVAL', risk: 'low', body };
   assert.deepEqual(neededApprovals(slice, config, ctx).roles, ['affected-owner', 'code-owner']);
   assert.ok(laneProblems(slice, config, ctx).some((p) => p.includes('affected-owner')));
+  const singleRole = { ...config, approvals: { ...config.approvals, medium: ['code-owner'] } };
+  assert.ok(laneProblems(slice, singleRole, ctx).includes('medium risk'));
+  assert.equal(sliceStanding(slice, singleRole, ctx).risk, 'medium');
   const risk = (s) => classifyRisk(s, { ctx, config, proven: { qualifies: true } }).risk;
   assert.equal(risk(body), 'medium');
   assert.equal(risk({ ...body, declared_risk: 'critical' }), 'critical');

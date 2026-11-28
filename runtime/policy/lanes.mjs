@@ -18,6 +18,7 @@ import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.
 import { isTestCode } from '../graph/census.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
+import { riskRank } from './defaults.mjs';
 import { modulePaths, weakEvidenceLine } from './evidence.mjs';
 import { planOnlyReason } from './kinds.mjs';
 import { provenDeletion } from './proven.mjs';
@@ -33,8 +34,10 @@ const neededFor = (slice, config, ctx) => requiredApprovals(classify(slice, conf
 export function laneProblems(slice, config, ctx = null) {
   const problems = [];
   if (slice.state !== 'AWAITING_APPROVAL') problems.push(`state ${slice.state}`);
-  if (slice.risk !== 'low') problems.push(`${slice.risk} risk`);
-  const needed = neededFor(slice, config, ctx);
+  const current = classify(slice, config, ctx);
+  const risk = riskRank(current.risk) > riskRank(slice.risk) ? current.risk : slice.risk;
+  if (risk !== 'low') problems.push(`${risk} risk`);
+  const needed = requiredApprovals(current, config);
   if (needed.roles.length !== 1 || needed.min_approvers > 1) problems.push(`needs ${needed.roles.join('+')} from ${needed.min_approvers} approver(s)`);
   const touched = protectedScope(ctx, slice.body.scope?.include ?? [], config);
   if (touched.length) problems.push(`protected paths ${touched.join(', ')}`);
@@ -65,7 +68,7 @@ export function sliceStanding(slice, config, ctx = null) {
   return {
     ...(proof && { proven_deletion: { qualifies: proof.qualifies, reasons: proof.reasons, problems: proof.problems } }),
     ...(planOnly && { plan_only: planOnly }),
-    risk: slice.risk,
+    risk: riskRank(c.risk) > riskRank(slice.risk) ? c.risk : slice.risk,
     risk_reasons: c.reasons.length ? c.reasons : ['no risk factor found'],
     approvals: needed,
     lane: problems.length ? { eligible: false, problems } : { eligible: true, problems: [] },
