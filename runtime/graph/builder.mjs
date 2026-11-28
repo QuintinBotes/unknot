@@ -27,6 +27,7 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
+import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
 import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
 import { encodeExtraction, extractionRows, readExtraction } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
@@ -1086,6 +1087,7 @@ function runDelta(store, runs, generation0) {
 export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   const { store } = ctx;
   packInlineObservations(store);
+  packEdgeEndpoints(store);
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
   const runs = factRuns(store, facts);
@@ -1133,7 +1135,7 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   let counts = null;
   try { counts = JSON.parse(store.meta(COUNTS) ?? 'null'); } catch { /* counted below */ }
   if (counts?.generation !== generation0) counts = null;
-  const count = (generation) => ({ generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edges').n });
+  const count = (generation) => ({ generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n });
   if (!changed) {
     store.tx(() => {
       commitEvidence?.();
@@ -1184,10 +1186,7 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
     "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, observed_at, observation_id, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
-  const getEdge = db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? AND dst = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const putEdge = db.prepare('INSERT OR REPLACE INTO edges(type, src, dst, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?)');
-  const delEdge = db.prepare('DELETE FROM edges WHERE src = ? AND type = ? AND dst = ?');
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
@@ -1226,21 +1225,23 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
       }
     }
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
+    const writer = edgeWriter(db);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
       const e = edges.get(eid);
       const [type, from, to] = e ? [e.type, e.from, e.to] : touchedEdges.get(eid);
-      const have = getEdge.get(from, type, to);
+      const have = writer.get(from, type, to);
       if (!e || !exists.get(e.from) || !exists.get(e.to)) {
-        if (have) { delEdge.run(from, type, to); delta.edges.push([type, from, to]); de--; }
+        if (have) { writer.delete(from, type, to); delta.edges.push([type, from, to]); de--; }
         continue;
       }
       const want = { type: e.type, src: e.from, dst: e.to, attrs: canonicalJSON(e.attrs), label: labelOf(e.sources), fact_ids: JSON.stringify(e.fact_ids.slice(0, 50)) };
-      if (!have || have.type !== want.type || have.src !== want.src || have.dst !== want.dst || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
-        putEdge.run(want.type, want.src, want.dst, want.attrs, want.label, want.fact_ids);
+      if (!have || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
+        writer.put(want);
         delta.edges.push([type, from, to]);
         if (!have) de++;
       }
     }
+    writer.prune();
     store.meta('generation', generation);
     runs.rows();
     store.meta(KEYS_STAMP, `${PROJECTION_VERSION}:${generation}`);
