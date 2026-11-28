@@ -485,3 +485,9 @@ approvers:
 ```
 
 Unknot never runs `terraform plan`, `apply` or `destroy`. Produce the saved plan JSON yourself (for example `terraform show -json plan.out > ops/plans/staging.plan.json`) and list it under `infrastructure.plans`. The broker allows only `version`, `validate`, `fmt`, `show`, `graph` and `providers` for `terraform` when Unknot drives it.
+
+## Campaign estimates
+
+`estimates` supplies the default heuristic for `status <campaign> --estimate`. All factors are printed with the result. The calculation uses `base_hours` (0.25), `hours_per_file` (0.1), `lines_per_hour` (200), `risk_step` (0.5 per risk level above low), `low_factor` (0.5) and `high_factor` (1.5). See [the formula and interpretation](learning.md#campaign-effort-estimates).
+
+Set `detectors.module.knowledge-concentration.enabled` to false to disable contributor aggregation and findings on the next map and diagnose. The detector options `min_commits` (10) and `max_effective` (1.25) select how much history is needed and the highest effective contributor count reported. Commit counts use `decomposition.history_days` and exclude changesets above `decomposition.max_changeset`.

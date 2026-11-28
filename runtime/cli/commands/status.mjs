@@ -1,5 +1,7 @@
 // /unknot:status — campaigns, slices, approvals, blockers and stale evidence.
 
+import { UnknotError } from '../../core/errors.mjs';
+import { estimateCampaign } from '../../learn/estimate.mjs';
 import { head } from '../../apply/git.mjs';
 import { checkoutNote, checkoutNotice } from '../../graph/checkout.mjs';
 import { reapprovalSlices, staleSlices } from '../../plan/staleness.mjs';
@@ -14,8 +16,22 @@ import { open } from './_shared.mjs';
 /** One line on the identifier-like string constants in the graph: how many, of which sub-kinds, and what was cut. */
 export const constantsLine = (c) => `Constants: ${c.nodes} identifier-like string nodes (${Object.entries(c.by_subkind).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}; sub-kinds inferred)${c.dropped_by_repo_cap ? `; ${c.dropped_by_repo_cap} more cut by the repository cap` : ''}${c.files_capped ? `; ${c.files_capped} file(s) cut by the per-file cap` : ''}`;
 
-export async function run({ flags }, { unknotOnPath } = {}) {
+export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   const { ctx, config, cfg } = open(flags, { readOnly: flags.read_only === true });
+  if (flags.estimate) {
+    if (positional.length !== 1) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot status <campaign> --estimate');
+    const [id] = positional;
+    if (!ctx.store.get('SELECT id FROM campaigns WHERE id = ?', id)) throw new UnknotError('UK_NOT_FOUND', `unknown campaign ${id}`);
+    const slices = ctx.store.all('SELECT body FROM slices WHERE campaign_id = ? ORDER BY id', id).map((s) => JSON.parse(s.body));
+    const report = estimateCampaign(id, slices, config.estimates);
+    if (flags.json) return output(report, { json: true });
+    return output([
+      `${id} · ${report.basis} · reviewer-hours`, report.formula,
+      Object.entries(report.factors).map(([key, value]) => `${key}=${value}`).join(', '),
+      ...report.slices.map((s) => `${s.id}  ${s.low}–${s.high} reviewer-hours (${s.planned_files} files, ${s.diff_line_budget}-line budget, ${s.risk} risk)`),
+      `Total: ${report.total.low}–${report.total.high} reviewer-hours`,
+    ].join('\n'));
+  }
   const now = new Date().toISOString();
   const run = activeRun(ctx.store);
   const mapped = ctx.store.meta('mapped_commit');

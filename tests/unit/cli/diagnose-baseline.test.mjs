@@ -241,3 +241,31 @@ test('a project below the repository root is compared at the same directory; a b
   const same = JSON.parse(unknot(svc, 'diagnose', '--baseline', 'HEAD', '--json').stdout);
   assert.deepEqual(cycles(same.findings), []);
 });
+
+test('SARIF exports the same new findings and fingerprints as JSON, including when the gate fails', () => {
+  const dir = fixture((d) => {
+    cyclePair(d, 'c', 'd');
+    writeFileSync(join(d, 'src/long.js'), `function work(n) {\n${'  n += 1;\n'.repeat(100)}  return n;\n}\nwork(0);\n`);
+  });
+  const args = ['diagnose', '--baseline', 'main', '--only', 'module,local'];
+  const expected = JSON.parse(unknot(dir, ...args, '--json').stdout).findings;
+  assert.deepEqual(expected.map((f) => f.kind).sort(), ['code.long-function', 'module.dependency-cycle']);
+  const report = unknot(dir, ...args, '--fail-on', 'new:high', '--format', 'sarif');
+  assert.equal(report.status, 1, report.stderr);
+  const log = JSON.parse(report.stdout);
+  assert.equal(log.version, '2.1.0');
+  const [run] = log.runs;
+  assert.deepEqual(run.tool.driver.rules.map((r) => r.id), expected.map((f) => f.kind));
+  assert.deepEqual(run.results.map((r) => r.partialFingerprints['unknotFinding/v1']), expected.map((f) => f.fingerprint));
+  for (const [i, r] of run.results.entries()) {
+    const f = expected[i];
+    assert.equal(r.ruleId, f.kind);
+    assert.equal(r.level, f.severity === 'high' ? 'error' : 'note');
+    assert.ok(r.message.text.includes(f.title) && r.message.text.includes(f.smallest_simplification));
+    const loc = r.locations[0].physicalLocation;
+    assert.equal(loc.artifactLocation.uri + ':' + loc.region.startLine, f.location);
+  }
+  const cut = JSON.parse(unknot(dir, ...args, '--format', 'sarif', '--limit', '1').stdout).runs[0];
+  assert.deepEqual(cut.results, run.results.slice(0, 1));
+  assert.equal(cut.properties.omittedResults, 1);
+});

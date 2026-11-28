@@ -788,7 +788,36 @@ const layerBypass = define({
   },
 });
 
+const knowledgeConcentration = define({
+  name: 'knowledge-concentration',
+  kinds: ['module.knowledge-concentration'],
+  needsHistory: true,
+  defaults: { min_commits: 10, max_effective: 1.25 },
+  run(graph, options) {
+    return sourceModules(graph).flatMap((m) => {
+      const { window_commits: commits, effective_contributors: effective, contributors } = m.attrs;
+      if (!(commits >= options.min_commits && effective <= options.max_effective)) return [];
+      return [draft({
+        kind: 'module.knowledge-concentration', key: m.id, scope: [m.path],
+        title: `Changes to ${m.path} are concentrated among ${effective.toFixed(2)} effective contributors`,
+        measurements: { 'contributors.effective': effective, 'contributors.count': contributors, 'module.churn': commits },
+        thresholds: { ...options, note: 'Heuristic over non-bulk commits in the configured history window.' },
+        evidence: [{ ref: m.id, label: 'observed', source_ref: m.path, summary: `${commits} commits, ${contributors} contributors; effective count is the inverse sum of squared commit shares.` }],
+        why_accidental: 'Concentrated change history may leave a team dependent on a single reviewer.',
+        essential_considerations: ['Commit authorship omits pairing, reviews and knowledge gained outside version control.'],
+        smallest_simplification: 'Have another maintainer review a representative change and record the module’s assumptions.',
+        invariants: ['The module’s behavior is preserved.'], risks: ['Commit shares can understate shared knowledge.'],
+        verification: ['Ask another maintainer to explain and review the change.'],
+        uncertainties: ['Commit concentration is a proxy for knowledge.'],
+        alternatives: [{ id: 'retain', summary: 'Retain the arrangement when other maintainers already understand the module.' }],
+        factors: { benefit: 2, evidence: 0.6, reversibility: 1, blast: 1, cost: 2, uncertainty: 3 }, patterns: [],
+      })];
+    });
+  },
+});
+
 export default [
+  knowledgeConcentration,
   dependencyCycle,
   unstableDependency,
   hubModule,

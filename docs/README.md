@@ -51,6 +51,7 @@ Start with the [top-level README](../README.md) for what Unknot is, how to insta
 | Page | Read it to |
 |---|---|
 | [spec.md](spec.md) | The product specification: goals and non-goals, architecture, security model, subsystems, acceptance scenarios |
+| [research/modernization-tools.md](research/modernization-tools.md) | Compare modernization tools and the language-independent gaps filed from the review |
 | [research/decomposition.md](research/decomposition.md) | The sources behind decomposition, with sourced claims separated from Unknot heuristics |
 
 The user documentation describes what the code in the same revision does. Where the code does less than the specification says, the user pages say so; the specification is the target, not a description of the current behaviour.

@@ -7,7 +7,22 @@ export const IMPACT = {
   'module.hub-module': { measure: 'module.fan_in × module.loc / 100: how many files a change can reach, times how much there is to change (in hundreds of lines, so it reads on the scale of a file count)', of: (m) => ((m['module.fan_in'] ?? 0) * (m['module.loc'] ?? 0)) / 100 },
 };
 
-export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size);
+/** The busiest file in a multi-file local finding supplies its churn. A measured quiet file has zero commits. */
+export function changeFrequency(scope, graph, history) {
+  if (!history?.window_measured) return { 'module.churn': null, 'module.last_change': null, 'module.churn_basis': history?.window_gap ?? history?.unmeasured ?? 'history unmeasured; rerun map' };
+  let commits = 0;
+  let latest = null;
+  for (const path of scope) {
+    const attrs = graph.node(`module:${path}`)?.attrs;
+    if (attrs?.window_commits > commits || (attrs?.window_commits === commits && (!latest || attrs.window_last_change > latest))) {
+      commits = attrs.window_commits;
+      latest = attrs.window_last_change;
+    }
+  }
+  return { 'module.churn': commits, 'module.last_change': latest, 'module.churn_multiplier': 1 + Math.min(1, Math.log2(1 + commits) / 6) };
+}
+
+export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size) * (f.measurements?.['module.churn_multiplier'] ?? 1);
 
 /** The priority scaled by the square root of impact, so a large subject outranks a cheap small one. */
 export const impactRank = (f) => f.priority.score * Math.sqrt(1 + impactOf(f));

@@ -33,7 +33,7 @@ import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { Graph } from './graph.mjs';
-import { churn, coChange, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
+import { churn, coChange, commitAuthors, contributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -42,7 +42,7 @@ const PARALLEL_THRESHOLD = 400;
 const MAX_FACTS_PER_FILE = 5000;
 const COMMIT_CHUNK = 5000;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
-const FAST_VERSION = 2; // 2: the graph no longer keeps clone fingerprints
+const FAST_VERSION = 3; // Windowed churn and contributor counts on modules.
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
@@ -274,7 +274,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // notice, which depends on the branch now, is worked out again.
   const evidenceStamp = evidenceStampOf(ctx, config);
   const fastKey = cen.files.every((f) => f.blob || !analysable(f)) ? digest({
-    v: FAST_VERSION, commit, history, scope: scopes.record, given: givenScope, configDigest,
+    v: FAST_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     imports: [loadImports(ctx.store), loadStatsImports(ctx.store), loadDeliveryImports(ctx.store)],
@@ -566,7 +566,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       // A clone deepened since the last map has the same HEAD: its shallow boundary is part of the key.
       const shallow = git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true'
         ? shallowBoundary(ctx.root) : null;
-      const hkey = digest({ commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
+      const hkey = digest({ version: FAST_VERSION, day: nowISO().slice(0, 10), concentration: collectContributors(config), commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
       const hc = ctx.store.meta('history:cache');
       let h = null;
       if (hc) {
@@ -731,6 +731,10 @@ function shallowBoundary(root) {
   }
 }
 
+function collectContributors(config) {
+  return config.detectors?.module?.enabled !== false && config.detectors?.['module.knowledge-concentration']?.enabled !== false;
+}
+
 function historyFacts(root, config, sourcePaths, shallow = null, known = new Map()) {
   const d = config.decomposition;
   const maxBuffer = 512 * 1024 * 1024;
@@ -745,7 +749,8 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     }
     return shas.map((s) => known.get(s)).filter(Boolean);
   };
-  let commits = log([`--since=${d.history_days} days ago`]);
+  const recent = log([`--since=${d.history_days} days ago`]);
+  let commits = recent;
   // A quiet repository has too few recent commits for co-change to say anything (an
   // unknown-repository test: 116 commits in a year, no pairs). Read the most recent
   // history_min_commits instead, and say so.
@@ -758,7 +763,7 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
       extended = true;
     }
   }
-  const pv = prov({ source_type: 'vcs', source_ref: 'git log', extractor: 'history@0.1.0', confidence: 'high' });
+  const pv = prov({ source_type: 'vcs', source_ref: 'git log', extractor: 'history@0.2.0', confidence: 'high' });
   const facts = [];
   // A shallow clone cut inside the window, or a history too short for any pair, measures nothing: its pairs would read as no coupling (#78).
   // A boundary commit older than the window start (a fetch with --shallow-since before it) leaves the window whole.
@@ -773,13 +778,34 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
   for (const p of unmeasured ? [] : cc.pairs) {
     facts.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
   }
+  // Keep the requested calendar window separate from the extended co-change window.
+  const window = recent.filter((c) => !boundary.has(c.sha) && new Set(c.files.map((f) => f.path)).size <= d.max_changeset
+    && c.files.some((f) => sourcePaths.has(f.path)));
+  const windowGap = unmeasured ?? (window.length < need ? `only ${window.length} eligible commits in the ${d.history_days}-day window` : null);
+  const activity = churn(windowGap ? [] : window);
+  let contributors = new Map();
+  if (!windowGap && collectContributors(config)) {
+    const missing = window.filter((c) => !c.author);
+    if (missing.length) {
+      const authors = commitAuthors(git(root, ['log', '--no-walk=unsorted', '--format=%H%x1f%ae', '--stdin'],
+        { maxBuffer, input: missing.map((c) => c.sha).join('\n') + '\n' }).stdout);
+      for (const c of missing) c.author = authors.get(c.sha);
+    }
+    contributors = contributorCounts(window);
+  }
   // A boundary commit lists every file as added: it is no change.
   for (const [path, c] of churn(commits.filter((c) => !boundary.has(c.sha)))) {
     if (!sourcePaths.has(path)) continue;
-    facts.push(nodeFact('module', path, { path, attrs: { churn_commits: c.commits, churn_lines: c.added + c.deleted, last_change: new Date(c.last_time * 1000).toISOString() } }, pv));
+    const w = activity.get(path);
+    const attrs = {
+      churn_commits: c.commits, churn_lines: c.added + c.deleted, last_change: new Date(c.last_time * 1000).toISOString(),
+      ...(w && { window_commits: w.commits, window_last_change: new Date(w.last_time * 1000).toISOString() }),
+      ...contributors.get(path),
+    };
+    facts.push(nodeFact('module', path, { path, attrs }, pv));
   }
   const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
-  return { facts, commits, stats: { commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
+  return { facts, commits, stats: { window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
 }
 
 const PLACEHOLDER_TYPE = (id) => {

@@ -78,6 +78,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     // defaults too so a partial adapter override cannot accidentally loosen them.
     scip: { run: false, languages: [], timeout_ms: 300000, memory_mb: 2048 },
   },
+  estimates: { base_hours: 0.25, hours_per_file: 0.1, lines_per_hour: 200, risk_step: 0.5, low_factor: 0.5, high_factor: 1.5 },
   detectors: {},
   // Severity for `diagnose --fail-on new:<severity>`: by kind, then by category, else medium.
   diagnose: { max_per_kind: 10, severity: { local: 'low', security: 'high', 'module.dependency-cycle': 'high', 'module.package-cycle': 'high', 'module.hub-module': 'high' } },

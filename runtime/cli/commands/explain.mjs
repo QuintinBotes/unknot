@@ -1,6 +1,9 @@
 // /unknot:explain <finding> — the ten questions of spec §1.1 for one finding, with the
 // provenance of every piece of evidence and the full pattern-fit reasoning.
 
+import { scopeCoverage } from '../../../adapters/quality/coverage.mjs';
+import { head } from '../../apply/git.mjs';
+import { nowISO } from '../../core/clock.mjs';
 import { getFinding } from '../../diagnose/engine.mjs';
 import { scopeSignals, globalSignals } from '../../diagnose/signals.mjs';
 import { Graph } from '../../graph/graph.mjs';
@@ -98,6 +101,9 @@ export async function run({ positional, flags }) {
     }
   });
   const decisions = ctx.store.all('SELECT decision, reason, rationale, actor, suppress_until, at FROM decisions WHERE fingerprint = ? ORDER BY at', f.fingerprint);
+  const report = JSON.parse(ctx.store.meta('coverage_report') ?? 'null');
+  const coverage = report && scopeCoverage(report, f.scope ?? [], head(ctx.root), nowISO());
+  const coverageNote = coverage && `Imported coverage: ${coverage.covered}/${coverage.executable} executable lines across ${coverage.measured_files} reported files in scope (${coverage.share === null ? 'unmeasured' : (100 * coverage.share).toFixed(1) + '%'}). Source ${coverage.source}, ${coverage.age_days.toFixed(1)} days old${coverage.stale ? ', stale' : ''}. Files absent from the report are unmeasured.`;
   const out = {
     id: f.id,
     status: f.status,
@@ -110,7 +116,8 @@ export async function run({ positional, flags }) {
     '7_verification': f.verification,
     '8_recovery': f.recovery,
     '9_approvers': { risk: f.risk, roles: f.approvers },
-    '10_uncertainty': f.uncertainties,
+    '10_uncertainty': coverage ? [...f.uncertainties, coverageNote] : f.uncertainties,
+    ...(coverage && { coverage }),
     alternatives: f.alternatives,
     pattern_fit: fit,
     priority: f.priority,
