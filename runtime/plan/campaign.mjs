@@ -40,7 +40,7 @@ function persistCampaignFile(ctx, body) {
 }
 
 /** Turn a draft (from any source) into a validated, stored slice in AWAITING_APPROVAL. */
-export function createSlice(ctx, { config, campaignId, draft, actor }) {
+export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true } = {}) {
   const kind = draft.kind ?? 'code';
   const prefix = kind === 'database' ? 'UK-DB' : kind === 'infrastructure' ? 'UK-INFRA' : 'UK';
   const id = ctx.store.nextId(prefix, 4);
@@ -126,7 +126,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }) {
     appendEvent(ctx, { type: 'slice.created', campaign_id: campaignId, slice_id: id, actor, payload: { risk: body.risk, risk_reasons: risk.reasons, approvals: needed, obligations: ids.length } });
     const row = ctx.store.get('SELECT * FROM slices WHERE id = ?', id);
     transitionSlice(ctx, { slice: row, to: 'AWAITING_APPROVAL', actor: 'runtime:planner', reason: 'planned; human approval of the exact plan is required before patching' });
-    persistSliceFile(ctx, { ...body, status: 'AWAITING_APPROVAL' });
+    if (persistFile) persistSliceFile(ctx, { ...body, status: 'AWAITING_APPROVAL' });
     return { ...body, status: 'AWAITING_APPROVAL', needed };
   });
 }
@@ -200,7 +200,14 @@ function draftsFromFindings(ctx, ids) {
  * Create a campaign.
  * @param {{objective: string, scope?: string[], constraints?: string[], decomposition?: string, findings?: string[], proposal?: object}} req
  */
-export function createCampaign(ctx, { config, actor, objective, scope = [], constraints = [], decomposition, findings, proposal }) {
+export function createCampaign(ctx, request) {
+  const result = ctx.store.tx(() => storeCampaign(ctx, request));
+  for (const { needed, ...body } of result.slices) persistSliceFile(ctx, body);
+  persistCampaignFile(ctx, result.campaign);
+  return result;
+}
+
+function storeCampaign(ctx, { config, actor, objective, scope = [], constraints = [], decomposition, findings, proposal }) {
   if (!objective || objective.length < 5) throw new UnknotError('UK_SCHEMA_INVALID', 'a campaign needs an objective');
   let plan;
   if (decomposition) plan = draftsFromDecomposition(ctx, decomposition);
@@ -234,13 +241,13 @@ export function createCampaign(ctx, { config, actor, objective, scope = [], cons
       const key = JSON.stringify(preparation.targets);
       dependency = preparations.get(key);
       if (!dependency) {
-        dependency = createSlice(ctx, { config, campaignId: id, draft: { ...preparation.draft, preconditions }, actor });
+        dependency = createSlice(ctx, { config, campaignId: id, draft: { ...preparation.draft, preconditions }, actor }, { persistFile: false });
         preparations.set(key, dependency);
         slices.push(dependency);
         if (!planOnlyReason(ctx, dependency, config)) previousApplicable = dependency.id;
       }
     }
-    const s = createSlice(ctx, { config, campaignId: id, draft: { ...draft, preconditions: dependency ? [...new Set([...preconditions, dependency.id])] : preconditions }, actor });
+    const s = createSlice(ctx, { config, campaignId: id, draft: { ...draft, preconditions: dependency ? [...new Set([...preconditions, dependency.id])] : preconditions }, actor }, { persistFile: false });
     slices.push(s);
     previous = s.id;
     if (applicable) previousApplicable = s.id;
@@ -267,6 +274,5 @@ export function createCampaign(ctx, { config, actor, objective, scope = [], cons
   if (!v.valid) throw new UnknotError('UK_SCHEMA_INVALID', `campaign invalid: ${v.errors[0].path} ${v.errors[0].message}`);
   ctx.store.insert('campaigns', { id, schema_version: '1.0', status: 'active', body, created_at: at, updated_at: at });
   appendEvent(ctx, { type: 'campaign.created', campaign_id: id, actor, payload: { objective, slices: body.slices, selected: plan.selected } });
-  persistCampaignFile(ctx, body);
   return { campaign: body, slices };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
@@ -37,6 +37,12 @@ test('a current import puts a test-only slice ahead of refactoring uncovered cod
   const repeated = createCampaign(p.ctx, { config, actor: 'model:main', objective: draft.objective, proposal: { slices: [draft, draft] } }).slices;
   assert.equal(repeated.length, 3);
   assert.deepEqual(repeated[2].preconditions, [repeated[1].id, repeated[0].id]);
+  // A rejected refactor must not leave its generated test slice in the queue or on disk.
+  const before = p.ctx.store.get('SELECT count(*) AS n FROM slices').n;
+  const stored = readdirSync(p.ctx.paths.slices).sort();
+  assert.throws(() => plan({ include: ['src/a.js'] }, { budgets: { max_changed_files: 0 }, changes: [{ path: 'src/a.js', operation: 'modify', description: 'Change pricing' }] }), /over max_changed_files/);
+  assert.equal(p.ctx.store.get('SELECT count(*) AS n FROM slices').n, before);
+  assert.deepEqual(readdirSync(p.ctx.paths.slices).sort(), stored);
   const report = JSON.parse(p.ctx.store.meta('coverage_report'));
   for (const changed of [{ ...report, expires_at: '2020-01-01T00:00:00Z' }, { ...report, commit: '0'.repeat(40) }]) {
     p.ctx.store.meta('coverage_report', JSON.stringify(changed));
