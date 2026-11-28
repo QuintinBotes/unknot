@@ -33,6 +33,7 @@ import { analysable, census, readEntry } from './census.mjs';
 import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
+import { emptyExtractions } from './empty-extractions.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -333,12 +334,23 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       return summary;
     }
   }
+  const empty = emptyExtractions(ctx.store, scope.length > 0);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
     const od = optionsDigest(adapter, config);
     // Facts depend on how the census classified the file (a test, a context file), not only on
     // its bytes: a file that becomes test code under a newer rule must be extracted again.
-    const keyOf = (f) => `${od}|${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
+    const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
+    const keyOf = (f) => od + '|' + kindOf(f);
+    const emptyCache = empty.forAdapter(adapter.id, od);
+    const legacyEmpty = [];
+    const migrateEmpty = () => {
+      if (!legacyEmpty.length) return;
+      ctx.store.tx(() => {
+        for (const f of legacyEmpty) emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+      });
+      legacyEmpty.length = 0;
+    };
     const options = config.adapters?.[adapter.id] ?? {};
     // Repository-level context files (kept outside the scope) go only to adapters that declare them.
     // `capabilities.sniff`: files of a glob that an adapter also reads when their first 4000 characters match.
@@ -363,8 +375,17 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           continue;
         }
       }
+      if (emptyCache.has(f.path, f.blob, kindOf(f))) {
+        addFacts(f.path, [], adapter.id);
+        stats.cached++;
+        continue;
+      }
       const hit = getIndex.get(f.path, adapter.id);
       if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
+        if (hit.facts === '[]') {
+          legacyEmpty.push(f);
+          if (legacyEmpty.length === COMMIT_CHUNK) migrateEmpty();
+        }
         addFacts(f.path, hit.facts === '[]' ? [] : JSON.parse(hit.facts), adapter.id);
         stats.cached++;
       } else {
@@ -373,6 +394,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.facts]);
       }
     }
+    migrateEmpty();
     if (run) {
       // A file read by several adapters is still one file read.
       const fresh = misses.filter((f) => !charged.has(f.path));
@@ -422,7 +444,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           const entry = filesByPath.get(r.path);
           if (entry && !entry.blob) entry.blob = r.blob;
           const text = canonicalJSON(facts);
-          if (!degraded) putIndex.run(r.path, adapter.id, adapter.version, keyOf(entry), r.blob ?? entry?.blob ?? 'unknown', text);
+          if (!degraded) {
+            const blob = r.blob ?? entry?.blob ?? 'unknown';
+            if (facts.length) {
+              emptyCache.clear(r.path);
+              putIndex.run(r.path, adapter.id, adapter.version, keyOf(entry), blob, text);
+            } else emptyCache.put(r.path, blob, kindOf(entry));
+          }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
           addFacts(r.path, JSON.parse(text), adapter.id);
           extractedPaths.add(r.path);

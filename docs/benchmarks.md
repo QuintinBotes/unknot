@@ -506,6 +506,25 @@ cache and in the merged nodes and edges, and only `DEFINES` and `REFERENCES` edg
 facts table) and its time and commit once per generation; and reclaiming the 1.1 GB of free pages an old
 store keeps needs a compaction step. Neither is done here.
 
+### Empty extraction results share a cache entry (#145)
+
+Several adapters can examine the same file and emit zero facts. On the 50k fixture, 193,281 such
+results now occupy 50,002 file entries. Each entry identifies the file contents and classification.
+An adapter version or option change invalidates that adapter's result. Older stores convert the
+entries as a changed map reuses them. SQLite can reuse freed pages in an existing database.
+
+One run per revision on 2026-11-28, Apple M5 Max, Node 26.13.1, using fresh stores and
+`node scripts/bench.mjs --sizes 50k --gate`:
+
+| Revision | Cold | No change | 10 changed | Store | Changed / no change | Store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before (`109c8f0`) | 107.82 s | 0.584 s | 7.71 s | 1,106 MiB | 13.19 | 47.38 |
+| Shared empty entries | 60.44 s | 0.593 s | 7.48 s | 1,076 MiB | 12.62 | 46.07 |
+
+Both changed maps extracted 60 adapter-file pairs and reused 299,946. Store size fell by 30.7 MiB.
+Machine load varied during the runs, so the timing difference needs replication. The changed-map
+target is 2× the unchanged time, and the store target is 3× the source tree.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
