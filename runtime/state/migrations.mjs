@@ -52,6 +52,9 @@ export const MIGRATIONS = [
   // Why a finding was rejected (#147): wrong, not-worth or other. Rows from before it have none and
   // count as other. Additive: older releases name their columns when they write decisions.
   { id: 5, name: 'decision-reason', breaks: false, up: (db) => { if (!db.prepare('PRAGMA table_info(decisions)').all().some((c) => c.name === 'reason')) db.exec('ALTER TABLE decisions ADD COLUMN reason TEXT'); } },
+  // Packed extraction results are written by map. Old runtimes would parse those
+  // bytes as JSON. Index the per-adapter scans without repacking a project on open.
+  { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)') },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

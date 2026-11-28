@@ -234,3 +234,28 @@ test('with history on, an incremental map through a deepen and a new commit equa
   assert.equal(next.history.commits, full.r.history.commits);
   assert.equal(next.history.co_change_pairs, full.r.history.co_change_pairs);
 });
+
+test('a changed map reuses and packs legacy extraction JSON while verification can read both representations', async () => {
+  const { readExtraction } = await import('../../../runtime/state/extraction-cache.mjs');
+  const { graphPair } = await import('../../../runtime/verify/checks.mjs');
+  const p = K.makeProject({ files: { ...files, 'src/long.js': Array.from({ length: 25 }, (_, i) => `export function café${i}() { return '測試'; }`).join('\n') } });
+  await map(p);
+  const query = "SELECT facts FROM file_index WHERE adapter='javascript' AND path='src/long.js'";
+  const packed = p.ctx.store.get(query).facts;
+  assert.ok(packed instanceof Uint8Array);
+  const expected = readExtraction(packed);
+  const json = JSON.stringify(expected);
+  p.ctx.store.run("UPDATE file_index SET facts=? WHERE adapter='javascript' AND path='src/long.js'", json);
+  const pair = () => graphPair(p.ctx, { config, worktree: p.dir, base: K.git(p.dir, 'rev-parse', 'HEAD'), changes: [] });
+  const symbols = (graph) => graph.before.nodes('function').map((n) => n.id).sort();
+  const before = symbols(await pair());
+  assert.ok(before.some((n) => n.includes('src/long.js')));
+  writeFileSync(join(p.dir, 'src/a.js'), 'export const a = 3;\n');
+  commit(p, 'one edit');
+  const mapped = await map(p);
+  assert.equal(mapped.adapters.javascript.extracted, 1);
+  const again = p.ctx.store.get(query).facts;
+  assert.ok(again instanceof Uint8Array && again.length < Buffer.byteLength(json));
+  assert.deepEqual(readExtraction(again), expected);
+  assert.deepEqual(symbols(await pair()), before);
+});
