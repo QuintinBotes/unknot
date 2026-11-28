@@ -147,7 +147,7 @@ Runs the detectors, ranks open findings, and reconciles them with earlier runs (
 | Flag | Meaning |
 |---|---|
 | `--objective "text"` | Boosts findings in categories the objective mentions (for example "database", "deployment coupling", "monolith"). |
-| `--format sarif` | Emit SARIF 2.1.0. The SARIF default and maximum are 5,000 ranked results. `runs[0].properties.omittedResults` records how many were cut. |
+| `--format sarif` | Emit SARIF 2.1.0. The SARIF default and maximum are 5,000 ranked results. `runs[0].properties.omittedResults` counts all omitted findings. Its `unlocatedResults` subset counts findings with no matching file in the checkout. Use JSON to inspect these findings. The quality gate evaluates every finding before export. |
 | `--only a,b` | Run only these detectors. |
 | `--limit N` | Rows to show (default 25). |
 | `--json` | Stats, detector errors and findings (the document below). |
@@ -175,6 +175,13 @@ In a `pull_request` job with `contents: read` and `security-events: write`, chec
   with:
     sarif_file: ${{ runner.temp }}/unknot.sarif
     category: unknot
+```
+
+To check the GitHub ingestion profile locally with Microsoft SARIF Multitool 5.9.0, inspect its validation report for errors.
+
+```sh
+sarif validate unknot.sarif --rule-kind Ghas --level 'Note;Warning;Error' --output validation.sarif
+jq -e 'all(.runs[].results[]?; .level != "error")' validation.sarif
 ```
 
 ### `unknot explain <F-id>`
