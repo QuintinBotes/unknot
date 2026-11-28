@@ -14,7 +14,7 @@ export const COMMANDS = {
   upgrade: 'Assess .NET project upgrade readiness from the stored map (assess --target <tfm>)',
   plan: 'Create or show a modernization campaign <objective>, or plan --from-upgrade',
   next: 'Select the smallest unblocked slice [campaign]',
-  apply: 'Patch one approved slice in a worktree <slice> (start|finish|replan|abandon)',
+  apply: 'Patch one approved slice in a worktree <slice> (start|finish|rebase|replan|abandon)',
   verify: 'Execute proof obligations <slice>',
   architecture: 'Emit C4 and topology views [scope]',
   database: 'Database ownership, schema, query and recovery analysis [scope]',

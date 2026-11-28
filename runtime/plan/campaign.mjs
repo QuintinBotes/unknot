@@ -42,8 +42,15 @@ function persistCampaignFile(ctx, body) {
   writeFileSync(join(ctx.paths.campaigns, `${body.id}.yaml`), stringifyYAML(body));
 }
 
+// A rebase creates another worktree and proof history in the same campaign. Persist the
+// two YAML projections after the caller's state transaction has committed, as createCampaign does.
+export function persistRevision(ctx, slice, campaign) {
+  persistSliceFile(ctx, slice);
+  persistCampaignFile(ctx, campaign);
+}
+
 /** Turn a draft (from any source) into a validated, stored slice in AWAITING_APPROVAL. */
-export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true } = {}) {
+export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true, proposedBy = actor } = {}) {
   const kind = draft.kind ?? 'code';
   const prefix = kind === 'database' ? 'UK-DB' : kind === 'infrastructure' ? 'UK-INFRA' : 'UK';
   const id = ctx.store.nextId(prefix, 4);
@@ -72,7 +79,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     status: 'PLANNED',
     owners: draft.owners ?? [],
     approvals: [],
-    proposed_by: actor,
+    proposed_by: proposedBy,
     sources: draft.sources ?? [],
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),

@@ -113,8 +113,10 @@ export function bindingStaleReasons(binding, current) {
  * Evaluate approvals for a stage against the current binding.
  * @returns {{satisfied: boolean, valid: object[], stale: {id: string, reasons: string[]}[], missing_roles: string[], approvers: number, needed: {roles: string[], min_approvers: number}}}
  */
-export function evaluateApprovals(ctx, { config, slice, current, needed }) {
-  const rows = ctx.store.all('SELECT * FROM approvals WHERE slice_id = ? AND stage = ? AND revoked_at IS NULL', slice.id, current.stage);
+export function evaluateApprovals(ctx, { config, slice, current, needed, inherited = null, requiredGrant = null }) {
+  const query = 'SELECT * FROM approvals WHERE slice_id = ? AND stage = ? AND revoked_at IS NULL';
+  const rows = ctx.store.all(query, slice.id, current.stage);
+  if (inherited) rows.push(...ctx.store.all(query, inherited.sliceId, current.stage));
   const valid = [];
   const stale = [];
   for (const r of rows) {
@@ -124,9 +126,11 @@ export function evaluateApprovals(ctx, { config, slice, current, needed }) {
     if (!reg) reasons.push('approver no longer registered');
     else if (!holdsRole(reg, r.role)) reasons.push('approver no longer holds the role');
     else if (!verifyText(reg.public_key, statement(binding, r.role, r.approver), r.signature)) reasons.push('signature does not verify');
-    reasons.push(...bindingStaleReasons(binding, current));
+    const carried = r.slice_id !== slice.id;
+    if ((carried || requiredGrant) && binding.transform_rebase !== (carried ? inherited.grant : requiredGrant)) reasons.push('approval covers only the original base');
+    reasons.push(...bindingStaleReasons(binding, carried ? inherited.binding : current));
     if (reasons.length) stale.push({ id: r.id, role: r.role, approver: r.approver, reasons });
-    else valid.push({ id: r.id, role: r.role, approver: r.approver });
+    else valid.push({ id: r.id, role: r.role, approver: r.approver, ...(carried && { from_slice: r.slice_id }) });
   }
   const covered = new Set(valid.map((v) => v.role));
   const missing = needed.roles.filter((role) => !covered.has(role));

@@ -106,6 +106,13 @@ These are real, and you should weigh them before pointing Unknot at a sensitive 
 
 **The human boundary rests on a terminal and a passphrase.** The commands that sign or change authority (`approve`, `approve --lane`, `lane approve|revoke`, `attest`, `keys generate`, `config accept`, `run end`, `policy keygen|sign`, `gc --shred`) require an interactive TTY, refuse when `CLAUDECODE` or `CLAUDE_CODE_ENTRYPOINT` is set, and read passphrases from `/dev/tty`. The environment-variable check is not evidence on its own (a process can unset variables), and a program that allocates a pseudo-terminal could satisfy the TTY check, so the hooks also refuse these verbs in the model's shell: all of them during a run, and `approve`, `keys`, `config accept`, `run end`, `policy sign` and `gc --shred` even when no run is active. The signing key is encrypted. The passphrase is the real barrier; an agent that cannot supply it cannot sign. Approver and policy-signing passphrases are your responsibility (minimum 8 and 12 characters respectively).
 
+A local approver can authorize a pinned transform on later commits with `--allow-transform-rebase`.
+The signed grant covers the plan, scope, tool pins and verification requirements. A successor on
+a descendant commit must reproduce its entire patch and satisfy its own obligations. Reusing a
+change signature requires every changed path to match the granted scope. The bundle identifies
+the source slice, commit and signed grants. Ordinary signatures and forge reviews are exact to
+the original revision.
+
 **Approval is only as good as the review.** The signature proves who approved which diff and plan. It does not prove they read the proof bundle. A lane makes this sharper: one signature covers the plans of several slices, which the agent then patches without asking. Its limits (deletion-only or tests-only patches, a size cap, low risk, no protected paths) bound what those patches can be, and each change is still accepted by a person, but read `unknot lane review` before `unknot approve --lane`.
 
 **Handoffs are reports.** An agent's handoff is validated and recorded, never obeyed. A hand-back through the `submit_handoff` tool is matched to the agent by its type, so one agent can file the report another was asked for.
