@@ -152,7 +152,21 @@ Run `unknot map` on the solution, then `unknot upgrade assess --target net8.0`. 
 
 API entries give a migration hint, evidence tier, and the file and line of each reference. For example, a classic `HttpContext.Current` use and its `using System.Web;` import appear together. Importing that namespace alone warrants review because it also contains portable APIs. The versioned rules cover classic ASP.NET, Windows Workflow Foundation, COM+, .NET Remoting, WCF server hosting and application-domain creation. [Microsoft porting guide](https://learn.microsoft.com/en-us/dotnet/core/porting/net-framework-tech-unavailable), [ASP.NET migration guidance](https://learn.microsoft.com/en-us/aspnet/core/migration/fx-to-core/inc/systemweb-adapters)
 
-The first milestone reads declarations directly from mapped `.csproj` files and checks lexical C# references from mapped modules, including explicitly linked source files. Generated and vendored files, MSBuild import evaluation, cross-file aliases and package compatibility are outside this assessment. Project and package compatibility remain `unknown`. A scoped map yields a scoped inventory. Re-run `map` after editing the solution.
+The assessment reads declarations from mapped `.csproj` files and the nearest mapped `Directory.Build.props`, `Directory.Build.targets` and `Directory.Packages.props` for each project. Shared declarations carry their original path and line. A versionless package reference uses a central version when central management is explicitly enabled and exactly one unconditional declaration identifies the version. Conditional versions and custom imports leave the version unresolved. C# references come from mapped modules, including explicitly linked source files. Generated and vendored files, MSBuild import evaluation and cross-file aliases are outside this assessment. Overall project compatibility remains `unknown`. A scoped map yields a scoped inventory. Re-run `map` after editing the solution.
+
+To check direct package references, supply a repository-relative local JSON export with `--package-metadata metadata.json`. Each row describes one exact NuGet package version and lists the framework monikers of all its managed reference or library assets. For example, an exporter inspecting the managed asset groups of a package can produce this document.
+
+```json
+{
+  "schema_version": 1,
+  "packages": [
+    { "id": "Legacy.Widget", "version": "1.2.3", "asset_frameworks": ["net48"] },
+    { "id": "Portable.Widget", "version": "2.0.0", "asset_frameworks": ["netstandard2.0"] }
+  ]
+}
+```
+
+For target `net8.0`, the first package produces a blocker with the declaration line and the corresponding JSON pointer. The second has a compatible managed asset. The comparison covers base .NET versions, .NET Standard, .NET Core, and explicit platform versions. An unrecognised framework, an ambiguous platform default, missing metadata, or an unresolved package version leaves the answer unknown unless another listed asset establishes compatibility. The report records the export's SHA-256. NuGet fallback, runtime behavior, native assets and transitive dependencies still require restore, build and test evidence. [NuGet framework compatibility](https://learn.microsoft.com/en-us/dotnet/standard/library-guidance/nuget-package-compatibility-rules), [NuGet fallback warning](https://learn.microsoft.com/en-us/nuget/reference/errors-and-warnings/nu1701)
 
 ### `unknot diagnose [scope...]`
 

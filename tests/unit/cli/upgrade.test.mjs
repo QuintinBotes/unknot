@@ -67,3 +67,79 @@ test('an unsupported target or subcommand gets an actionable usage error', () =>
     assert.match(JSON.parse(res.stdout).error.message, /target/);
   }
 });
+
+test('an offline versioned package inventory distinguishes supported assets, blockers and missing evidence', () => {
+  const deps = [
+    ['Old.Widget', '1.0.0', ['net48']], ['Portable.Widget', '2.0', ['netstandard2.0']],
+    ['Modern.Widget', '3.0.1', ['net6.0', 'net9.0']], ['Windows.Widget', '1.0', ['net8.0-windows']],
+    ['Unrecognized.Widget', '1.0', ['custom', 'net48']], ['Absent.Widget', '1.0', null],
+    ['Wrong.Version', '1.0.1', ['net8.0']], ['Floating.Version', '1.*', null],
+    ['Platform.Version', '1.0', ['net8.0-windows10.0.19041.0']], ['No.Managed.Assets', '1.0', []],
+  ];
+  const manifest = '<Project Sdk="Microsoft.NET.Sdk">\n' + deps.map(([name, version]) => '  <PackageReference Include="' + name + '" Version="' + version + '" />').join('\n') + '\n</Project>';
+  const packages = deps.filter((row) => row[2]).map(([id, version, asset_frameworks]) => ({
+    id: id.toLowerCase(), version: id === 'Wrong.Version' ? '1.0' : version, asset_frameworks,
+  }));
+  const document = { schema_version: 1, packages };
+  const p = K.makeProject({ files: { 'App.csproj': manifest, 'metadata.json': JSON.stringify(document),
+    'invalid.json': JSON.stringify({ ...document, packages: [packages[0], packages[0]] }) } });
+  json(p, 'map');
+  const assess = (target) => json(p, 'upgrade', 'assess', '--target', target, '--package-metadata', 'metadata.json');
+  const report = assess('net8.0');
+  assert.equal(report.package_metadata.path, 'metadata.json');
+  assert.match(report.package_metadata.sha256, /^[a-f0-9]{64}$/);
+  const project = report.projects[0];
+  assert.deepEqual(project.packages.map((r) => r.compatibility),
+    ['no-compatible-asset', 'compatible', 'compatible', 'no-compatible-asset', 'unknown', 'unknown', 'unknown', 'unknown', 'no-compatible-asset', 'unknown']);
+  assert.equal(project.compatibility, 'unknown');
+  assert.equal(project.blocker_counts.package, 3);
+  assert.deepEqual(project.blockers[0].evidence, [
+    { path: 'App.csproj', line: 2, kind: 'declaration' }, { path: 'metadata.json', pointer: '/packages/0', kind: 'metadata' },
+  ]);
+  assert.equal(assess('net8.0-windows').projects[0].packages[3].compatibility, 'compatible');
+  assert.equal(assess('net8.0-windows').projects[0].packages[8].compatibility, 'unknown');
+  assert.equal(assess('net8.0-windows10.0.22000.0').projects[0].packages[8].compatibility, 'compatible');
+  assert.equal(assess('net8.0-windows10.0.17763.0').projects[0].packages[8].compatibility, 'no-compatible-asset');
+  const text = cli(p, 'upgrade', 'assess', '--target', 'net8.0', '--package-metadata', 'metadata.json');
+  assert.equal(text.status, 0);
+  assert.match(text.stdout, /metadata.json#\/packages\/0/);
+  assert.match(text.stdout, /Portable.Widget 2.0 — compatible \(netstandard2.0\)/);
+  const invalid = cli(p, 'upgrade', 'assess', '--target', 'net8.0', '--package-metadata', 'invalid.json', '--json');
+  assert.notEqual(invalid.status, 0);
+  assert.match(JSON.parse(invalid.stdout).error.message, /Duplicate package version/);
+});
+
+test('nearest directory build files retain provenance and only unambiguous central versions select package evidence', () => {
+  const p = K.makeProject({ files: {
+    'Directory.Build.props': '<Project><TargetFramework>net48</TargetFramework></Project>',
+    'Directory.Build.targets': '<Project>\n<ItemGroup><PackageReference Include="Shared" Version="1.0"/></ItemGroup>\n</Project>',
+    'Directory.Packages.props': '<Project><PackageVersion Include="Portable" Version="9.0"/></Project>',
+    'src/Directory.Build.props': '<Project>\n<PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>\n</Project>',
+    'src/Directory.Packages.props': [
+      '<Project>', '<PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>',
+      '<ItemGroup><PackageVersion Include="PORTABLE" Version="2.0" /></ItemGroup>',
+      '<ItemGroup Condition="X"><PackageVersion Include="Conditional" Version="2.0" /></ItemGroup>', '</Project>',
+    ].join('\n'),
+    'src/App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk">\n<PackageReference Include="Portable" />\n<PackageReference Include="Conditional" />\n</Project>',
+    'src/Off/Off.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally><PackageReference Include="Portable"/></Project>',
+    'meta.json': JSON.stringify({ schema_version: 1, packages: [
+      { id: 'Portable', version: '2.0', asset_frameworks: ['net48'] },
+      { id: 'Shared', version: '1.0', asset_frameworks: ['netstandard2.0'] },
+      { id: 'Conditional', version: '2.0', asset_frameworks: ['netstandard2.0'] },
+    ] }),
+  } });
+  json(p, 'map');
+  const report = json(p, 'upgrade', 'assess', '--target', 'net8.0', '--package-metadata', 'meta.json');
+  const [app, off] = report.projects;
+  assert.deepEqual(app.frameworks, [{ value: 'netstandard2.0', line: 2, path: 'src/Directory.Build.props' }]);
+  assert.deepEqual(app.settings_files, ['src/Directory.Build.props', 'src/Directory.Packages.props', 'Directory.Build.targets']);
+  assert.deepEqual(app.packages.map((v) => [v.name, v.version, v.compatibility]), [
+    ['Portable', '2.0', 'no-compatible-asset'], ['Conditional', null, 'unknown'], ['Shared', '1.0', 'compatible'],
+  ]);
+  assert.deepEqual(app.blockers[0].evidence, [
+    { path: app.manifest, line: 2, kind: 'declaration' }, { path: 'src/Directory.Packages.props', line: 3, kind: 'version' },
+    { path: 'meta.json', pointer: '/packages/0', kind: 'metadata' },
+  ]);
+  assert.equal(app.packages[2].path, 'Directory.Build.targets');
+  assert.equal(off.packages[0].compatibility, 'unknown');
+});

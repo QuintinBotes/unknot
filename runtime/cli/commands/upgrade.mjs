@@ -1,24 +1,28 @@
 import { UnknotError } from '../../core/errors.mjs';
+import { projectDeclarations } from '../../graph/dotnet-declarations.mjs';
 import { DOTNET_RULES, RULESET_VERSION } from '../../graph/dotnet-upgrade-rules.mjs';
 import { LANGUAGE_IDS } from '../../graph/languages.mjs';
+import { packageCompatibility, packageMetadata } from '../../graph/dotnet-package-compatibility.mjs';
+import { readManifest } from '../local-evidence.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { output } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot upgrade assess --target <tfm> [--json] (run unknot map first)';
+export const USAGE = 'usage: unknot upgrade assess --target <tfm> [--package-metadata <file>] [--json] (run unknot map first)';
 const rules = new Map(DOTNET_RULES.map((r) => [r.symbol, r]));
 
-function projectReport(graph, project) {
+function projectReport(graph, project, target, metadata) {
   const manifest = project.path;
   const data = project.attrs.dotnet_project;
   if (!data) throw new UnknotError('UK_EVIDENCE_INCONCLUSIVE', 'Run unknot map to refresh the .NET project facts for ' + manifest);
+  const declarations = projectDeclarations(graph, project);
   const groups = new Map(), truncatedFiles = [];
   const add = (symbol, path, line, kind) => {
     if (!groups.has(symbol)) groups.set(symbol, []);
     groups.get(symbol).push({ path, line, kind });
   };
-  for (const assembly of data.assemblies) {
-    if (rules.has(assembly.name)) add(assembly.name, manifest, assembly.line, 'assembly');
+  for (const assembly of declarations.assemblies) {
+    if (rules.has(assembly.name)) add(assembly.name, assembly.path ?? manifest, assembly.line, 'assembly');
   }
   const owned = new Set(graph.children(project.id, 'module'));
   for (const path of project.attrs.compile_includes ?? []) {
@@ -45,10 +49,16 @@ function projectReport(graph, project) {
     if (matches.length) blockers.push({ ...info, evidence: matches });
     if (uncertain.length) review.push({ ...info, evidence: uncertain });
   }
+  const packages = declarations.packages.map((p) => ({ ...p, ...packageCompatibility(p, target, metadata) }));
+  for (const pkg of packages) {
+    if (pkg.compatibility === 'no-compatible-asset') blockers.push({ kind: 'package', package: pkg.name, version: pkg.version,
+      hint: 'Review a package release with a managed asset for ' + target + '.',
+      evidence: [{ path: pkg.path ?? manifest, line: pkg.line, kind: 'declaration' }, ...(pkg.version_source ? [{ ...pkg.version_source, kind: 'version' }] : []), { ...pkg.evidence, kind: 'metadata' }] });
+  }
   return {
     name: project.name, manifest, style: data.style, style_line: data.style_line,
-    frameworks: data.frameworks, packages: data.packages.map((p) => ({ ...p, compatibility: 'unknown' })),
-    blocker_counts: { api: blockers.filter((b) => b.kind === 'api').length, 'project-format': Number(data.style === 'legacy') },
+    frameworks: declarations.frameworks, settings_files: declarations.settings_files, packages,
+    blocker_counts: { package: blockers.filter((b) => b.kind === 'package').length, api: blockers.filter((b) => b.kind === 'api').length, 'project-format': Number(data.style === 'legacy') },
     mapped_csharp_files: [...owned].filter((n) => n.attrs.language === LANGUAGE_IDS.CSHARP).length,
     blockers, review, truncated_files: truncatedFiles.sort(), compatibility: 'unknown',
   };
@@ -61,17 +71,17 @@ function render(report) {
   for (const p of report.projects) {
     lines.push('', p.manifest + ' — ' + p.style + ', ' + (p.frameworks.map((f) => f.value).join(', ') || 'unknown framework'));
     lines.push('  Mapped C# files: ' + p.mapped_csharp_files);
-    lines.push('  Blockers: ' + p.blocker_counts.api + ' API, ' + p.blocker_counts['project-format'] + ' project format');
-    for (const dep of p.packages) lines.push('  Package ' + dep.name + (dep.version ? ' ' + dep.version : '') + ' — compatibility unknown (' + p.manifest + ':' + dep.line + ')');
+    lines.push('  Blockers: ' + p.blocker_counts.api + ' API, ' + p.blocker_counts.package + ' package, ' + p.blocker_counts['project-format'] + ' project format');
+    for (const dep of p.packages) lines.push('  Package ' + dep.name + (dep.version ? ' ' + dep.version : '') + ' — ' + dep.compatibility + (dep.asset_framework ? ' (' + dep.asset_framework + ')' : '') + ' (' + (dep.path ?? p.manifest) + ':' + dep.line + ')');
     for (const [label, rows] of [['Blocker', p.blockers], ['Review', p.review]]) {
       for (const row of rows) {
-        lines.push('  ' + label + ' — ' + (row.symbol ?? row.kind) + '. ' + row.hint);
-        for (const e of row.evidence) lines.push('    ' + e.path + ':' + e.line + ' (' + e.kind + ')');
+        lines.push('  ' + label + ' — ' + (row.symbol ?? row.package ?? row.kind) + '. ' + row.hint);
+        for (const e of row.evidence) lines.push('    ' + e.path + (e.pointer ? '#' + e.pointer : ':' + e.line) + ' (' + e.kind + ')');
       }
     }
     if (p.truncated_files.length) lines.push('  Evidence limit reached in ' + p.truncated_files.join(', '));
   }
-  lines.push('Generated and vendored sources are outside the stored source map. Package and overall project compatibility are unknown.');
+  lines.push('Generated and vendored sources are outside the stored source map. Overall project compatibility is unknown.');
   return lines.join('\n');
 }
 
@@ -83,10 +93,16 @@ export function run({ positional, flags }) {
   const { ctx } = open(flags, { readOnly: true });
   const mappedAt = ctx.store.meta('mapped_at');
   if (!mappedAt) throw new UnknotError('UK_EVIDENCE_INCONCLUSIVE', 'Run unknot map before assessing an upgrade.');
+  let metadata, source;
+  if (flags.package_metadata !== undefined) {
+    const file = readManifest(ctx, flags.package_metadata, { withDigest: true });
+    metadata = packageMetadata(file.value, file.rel);
+    source = { path: file.rel, sha256: file.digest };
+  }
   const graph = Graph.fromStore(ctx.store);
   const projects = graph.nodes('package').filter((p) => p.attrs.ecosystem === 'dotnet')
-    .sort((a, b) => a.path.localeCompare(b.path)).map((p) => projectReport(graph, p));
+    .sort((a, b) => a.path.localeCompare(b.path)).map((p) => projectReport(graph, p, flags.target, metadata));
   const report = { schema_version: 1, ruleset_version: RULESET_VERSION, target: flags.target, mapped_at: mappedAt,
-    mapped_commit: ctx.store.meta('mapped_commit') || null, scope: JSON.parse(ctx.store.meta('mapped_scopes') || 'null'), projects };
+    ...(source && { package_metadata: source }), mapped_commit: ctx.store.meta('mapped_commit') || null, scope: JSON.parse(ctx.store.meta('mapped_scopes') || 'null'), projects };
   return flags.json ? output(report, { json: true }) : output(render(report));
 }
