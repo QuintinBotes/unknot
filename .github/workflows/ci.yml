@@ -47,6 +47,19 @@ jobs:
         run: bwrap --ro-bind / / --unshare-net true && echo bwrap-ok
       - name: Unit, golden, adversarial and integration tests
         run: npm test
+      - name: Validate a fixture report against the OASIS SARIF schema
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
+        env:
+          UNKNOT_HOME: ${{ runner.temp }}/sarif-home
+        run: |
+          cp -R tests/fixtures/golden/layered-monolith "$RUNNER_TEMP/sarif-fixture"
+          node bin/unknot init --cwd "$RUNNER_TEMP/sarif-fixture"
+          node bin/unknot map --cwd "$RUNNER_TEMP/sarif-fixture"
+          node bin/unknot diagnose --cwd "$RUNNER_TEMP/sarif-fixture" --format sarif > "$RUNNER_TEMP/report.json"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json -o sarif-schema.json
+          echo 'ad6db49878699b091f3eeb765b6e29e92a34bad4da88664d000c923b549c3a25  sarif-schema.json' | sha256sum -c -
+          pipx run --spec jsonschema==4.23.0 jsonschema -i report.json sarif-schema.json
       - name: Benchmark smoke
         run: node scripts/bench.mjs --quick
       - name: Restore drill (also a release gate)

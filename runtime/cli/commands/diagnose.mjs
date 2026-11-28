@@ -1,6 +1,8 @@
 // /unknot:diagnose [scope] [--objective "..."|decompose|simplify|security] [--all] — rank simplification opportunities.
 // [--baseline <ref> [--fail-on new:<severity>]] — only the findings the tree adds to that base (#101).
 
+import { findingsSarif, SARIF_MAX_RESULTS } from '../../artifacts/sarif.mjs';
+import { git, listFiles } from '../../apply/git.mjs';
 import { baseCommit, baselineFindings } from '../../diagnose/baseline.mjs';
 import { diagnose, locationOf, SEVERITIES, severityOf } from '../../diagnose/engine.mjs';
 import { analysisGapLines } from '../../diagnose/analysis-coverage.mjs';
@@ -16,6 +18,12 @@ const DIAGNOSE_JSON_VERSION = '1.0';
 const BASE_UNMAPPED = 5;
 
 export async function run({ positional, flags }) {
+  const sarif = flags.format === 'sarif';
+  if (flags.format !== undefined && !sarif) throw new UnknotError('UK_SCHEMA_INVALID', '--format takes sarif');
+  const limit = Number(flags.limit ?? (sarif ? SARIF_MAX_RESULTS : 25));
+  if (sarif && (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '')) {
+    throw new UnknotError('UK_SCHEMA_INVALID', '--limit needs a non-negative integer');
+  }
   const { ctx, cfg, config, actor } = open(flags);
   const ref = flags.baseline === undefined ? null : String(flags.baseline);
   if (flags.baseline === true || ref === '') throw new UnknotError('UK_SCHEMA_INVALID', '--baseline needs a ref: --baseline <branch|tag|commit>');
@@ -52,7 +60,14 @@ export async function run({ positional, flags }) {
   const found = res.findings.filter((f) => !base?.fingerprints.has(f.fingerprint)).map((f) => ({ ...f, severity: severityOf(f, config), location: locationOf(f) }));
   const failed = failOn !== null ? found.some((f) => SEVERITIES.indexOf(f.severity) >= threshold) : null;
   const code = failed ? 1 : 0;
-  const limit = Number(flags.limit ?? 25);
+  if (sarif) {
+    const prefix = git(ctx.root, ['rev-parse', '--show-prefix'], { check: false });
+    output(findingsSarif(found, {
+      paths: prefix.status === 0 ? listFiles(ctx.root) : ctx.store.all('SELECT DISTINCT path FROM nodes WHERE path IS NOT NULL ORDER BY path').map((row) => row.path),
+      limit, prefix: prefix.status === 0 ? prefix.stdout.trimEnd() : '', redactPatterns: config.security?.redact_patterns,
+    }), { json: true });
+    return code;
+  }
   const named = res.objective ? { objective: res.objective, hidden: res.hidden, hidden_kinds: res.hidden_kinds } : {};
   if (flags.json) {
     const failures = base && { tree: tree.failure_count ?? 0, base: base.failures };
