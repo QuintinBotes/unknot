@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import * as K from '../../helpers/kernel.mjs';
+import { diagnose } from '../../../runtime/diagnose/engine.mjs';
+import { project } from '../../../runtime/graph/builder.mjs';
+import { nodeFact, edgeFact, prov } from '../../../runtime/graph/facts.mjs';
+
+after(() => K.cleanup());
+const rules = {
+  direction: { layers: ['src/Web', 'src/App', 'src/Infra'] },
+  storage: { forbid: { from: 'src/App/**', to: 'src/Infra' } },
+};
+const configText = (rules) => JSON.stringify({ version: 1, architecture: { rules } });
+
+test('diagnose reports the same forbidden import as graph edges and permits a downward layer dependency', () => {
+  const p = K.makeProject({ config: configText(rules), files: {
+    'src/Web/start.js': "import { work } from '../App/work.js';\nexport default work;\n",
+    'src/App/work.js': "// storage\nimport { save } from '../Infra/store.js';\nexport const work = save;\n",
+    'src/Infra/store.js': 'export const save = 1;\n',
+  } });
+  const run = (...args) => spawnSync(process.execPath, [join(K.REPO_ROOT, 'bin/unknot'), ...args,
+    '--cwd', p.dir, '--json'], { encoding: 'utf8' });
+  const cli = (...args) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  cli('map');
+  const [edge] = cli('graph', 'edges', 'IMPORTS', '--from', 'src/App', '--to', 'src/Infra', '--evidence');
+  assert.equal(edge.evidence[0].source_ref, 'src/App/work.js:2');
+  const findings = cli('diagnose').findings.filter((f) => f.kind === 'architecture.rule-violation');
+  assert.equal(findings.length, 1);
+  const [f] = findings;
+  const { rule, edge_type, from, to } = f.measurements;
+  assert.deepEqual([rule, edge_type, from, to], ['storage', edge.type, edge.src, edge.dst]);
+  assert.deepEqual([f.evidence[0].source_ref, f.evidence[0].label], [edge.evidence[0].source_ref, edge.label]);
+  assert.equal(f.confidence, 'high');
+
+  const gate = ['diagnose', '--only', 'architecture', '--baseline', p.commit, '--fail-on', 'new:medium'];
+  assert.equal(cli(...gate).findings.length, 0);
+  writeFileSync(join(p.dir, 'src/Infra/store.js'), "import '../Web/start.js';\nexport const save = 1;\n");
+  const changed = run(...gate);
+  assert.equal(changed.status, 1, changed.stdout + changed.stderr);
+  const newFindings = JSON.parse(changed.stdout).findings;
+  assert.deepEqual(newFindings.map((f) => [f.measurements.rule, f.location]), [['direction', 'src/Infra/store.js:1']]);
+
+  const extra = { forbid: { from: 'src/Web', to: 'src/App' } };
+  writeFileSync(join(p.ctx.paths.base, 'config.yaml'), configText({ storage: extra, second: extra }));
+  const effective = K.configMod.loadConfig(p.ctx).config.architecture.rules;
+  assert.deepEqual(effective, { ...rules, second: extra });
+  writeFileSync(join(p.ctx.paths.base, 'config.yaml'), configText({ invalid: { layers: [] } }));
+  assert.throws(() => K.configMod.loadConfig(p.ctx), /Invalid architecture rules/);
+});
+
+test('stored symbol edges lift to a build unit and namespace, with their original evidence and stable identity', async () => {
+  const p = K.makeProject();
+  const observed = prov({ source_type: 'ast', extractor: 'fixture', source_ref: 'infra/db.cs:1' });
+  const inferred = prov({ source_type: 'inference', extractor: 'fixture', source_ref: 'infra/db.cs:12' });
+  const facts = [
+    nodeFact('package', 'infra/db.csproj', { path: 'infra/db.csproj' }, observed),
+    nodeFact('module', 'infra/db.cs', { path: 'infra/db.cs' }, observed),
+    nodeFact('module', 'core/base.cs', { path: 'core/base.cs', attrs: { namespace: 'App.Core' } }, observed),
+    nodeFact('class', 'Db', { path: 'infra/db.cs' }, observed),
+    nodeFact('class', 'Base', { path: 'core/base.cs' }, observed),
+    edgeFact('CONTAINS', 'package:infra/db.csproj', 'module:infra/db.cs', {}, observed),
+    edgeFact('CONTAINS', 'module:infra/db.cs', 'class:Db', {}, observed),
+    edgeFact('CONTAINS', 'module:core/base.cs', 'class:Base', {}, observed),
+    edgeFact('EXTENDS', 'class:Db', 'class:Base', {}, inferred),
+  ];
+  project(p.ctx, facts, { commit: p.commit, observedAt: new Date().toISOString() });
+  const config = K.cfg({ architecture: { rules: { direction: { layers: ['ns:App', 'package:infra/db.csproj'] } } } });
+  const run = () => diagnose(p.ctx, { config, only: ['architecture'] });
+  const result = await run();
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.findings.length, 1);
+  const [f] = result.findings;
+  assert.equal(f.confidence, 'low');
+  assert.match(f.uncertainties.join(' '), /inferred/);
+  assert.deepEqual([f.evidence[0].source_ref, f.evidence[0].label], ['infra/db.cs:12', 'inferred']);
+  assert.equal((await run()).findings[0].fingerprint, f.fingerprint);
+});

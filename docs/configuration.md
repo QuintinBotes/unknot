@@ -175,6 +175,28 @@ A breach is recorded in the ledger and blocks the operation and the run. There i
 |---|---|---|
 | `publishes_api` | boolean, `true` | Whether the repository publishes a library API that outside consumers use. Unknot cannot tell, so a person decides when accepting the configuration; `init` proposes `true`. With `true`, a public member or a file that exports symbols in the derived public surface is never a proven deletion. With `false` ("public members are internal"), they do not disqualify; every other criterion still applies. An organization `true` overrides a repository `false`. |
 
+### `architecture.rules`
+
+Give each rule an id. A `forbid` rule disallows dependencies from its `from` selector to its `to` selector. A `layers` rule lists selectors from top to bottom. Dependencies may stay in one layer or point to a lower layer. The first matching selector assigns the layer. Endpoints outside the listed layers are unrestricted by that rule.
+
+```yaml
+architecture:
+  rules:
+    application-storage:
+      forbid:
+        from: src/App
+        to: src/Infra
+    dependency-direction:
+      layers:
+        - src/Web
+        - src/App
+        - src/Infra
+```
+
+Selectors accept repository paths, globs, namespace prefixes such as `ns:Shop.Orders`, and build-unit ids such as `package:src/Orders/Orders.csproj`. A build unit includes its member modules. Calls and inheritance between symbols count against their owning modules.
+
+Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. Removing a rule or replacing its definition requires `unknot config accept`.
+
 ### `quality`
 
 | Key | Type, default | Meaning |

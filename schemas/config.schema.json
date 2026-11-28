@@ -17,6 +17,38 @@
         "campaign"
       ]
     },
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rules": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_-]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "forbid": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["from", "to"],
+                "properties": {
+                  "from": { "$ref": "#/$defs/architectureSelector" },
+                  "to": { "$ref": "#/$defs/architectureSelector" }
+                }
+              },
+              "layers": {
+                "type": "array",
+                "minItems": 2,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/architectureSelector" }
+              }
+            },
+            "oneOf": [{ "required": ["forbid"] }, { "required": ["layers"] }]
+          }
+        }
+      }
+    },
     "scope": {
       "type": "object",
       "additionalProperties": false,
@@ -984,6 +1016,9 @@
         }
       }
     }
+  },
+  "$defs": {
+    "architectureSelector": { "type": "string", "pattern": "\\S" }
   },
   "required": [
     "version"

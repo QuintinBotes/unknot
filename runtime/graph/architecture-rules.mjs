@@ -1,0 +1,50 @@
+// Architecture rules operate on projected dependencies, independently of the adapter that emitted them.
+import { resolveScope } from '../core/scope.mjs';
+import { moduleOf } from '../decompose/affinity.mjs';
+
+const DEPENDENCIES = ['IMPORTS', 'CALLS', 'EXTENDS', 'IMPLEMENTS', 'INSTANTIATES', 'DEPENDS_ON'];
+
+function selected(graph, selector) {
+  const unit = graph.node(selector);
+  if (unit?.type === 'package') return new Set([unit.id, ...graph.children(unit.id, 'module').map((n) => n.id)]);
+  if (unit?.type === 'module') return new Set([unit.id]);
+  const result = resolveScope(graph, [selector]);
+  return result.all ? new Set() : result.ids;
+}
+
+function compileRule(rule, select) {
+  if (rule.forbid) {
+    const from = select(rule.forbid.from);
+    const to = select(rule.forbid.to);
+    return (src, dst) => from.has(src) && to.has(dst);
+  }
+  // The first matching layer owns the endpoint when selectors overlap.
+  const layer = new Map();
+  for (const [index, selector] of rule.layers.entries()) {
+    for (const id of select(selector)) if (!layer.has(id)) layer.set(id, index);
+  }
+  return (src, dst) => layer.get(src) > layer.get(dst);
+}
+
+export function architectureViolations(graph, rules = {}) {
+  const selections = new Map();
+  function select(selector) {
+    if (!selections.has(selector)) selections.set(selector, selected(graph, selector));
+    return selections.get(selector);
+  }
+  const checks = Object.entries(rules).map(([id, rule]) => [id, compileRule(rule, select)]);
+  if (!checks.length) return [];
+  const modules = new Map();
+  const endpoint = (id) => moduleOf(graph, id, modules) ?? id;
+  const violations = [];
+  for (const type of DEPENDENCIES) {
+    for (const edge of graph.edges(type)) {
+      const from = endpoint(edge.from);
+      const to = endpoint(edge.to);
+      for (const [id, violates] of checks) {
+        if (violates(from, to)) violations.push({ id, edge, from, to });
+      }
+    }
+  }
+  return violations;
+}
