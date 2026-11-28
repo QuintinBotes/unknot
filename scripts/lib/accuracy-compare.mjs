@@ -29,8 +29,8 @@ export function compareReports(previous, current) {
   const pRec = previous?.recall?.by_detector;
   const cRec = current.recall?.by_detector;
   return {
-    previous: previous ? { unknot: previous.unknot, generated: previous.generated } : null,
-    current: { unknot: current.unknot, generated: current.generated },
+    previous: previous ? { unknot: previous.unknot, generated: previous.generated, ...(previous.tier && { tier: previous.tier }) } : null,
+    current: { unknot: current.unknot, generated: current.generated, ...(current.tier && { tier: current.tier }) },
     finding_changes: findingChanges(previous, current),
     overall: {
       precision: row('Overall precision', pPrec?.overall?.precision ?? null, cPrec?.overall?.precision ?? null),
@@ -68,7 +68,9 @@ function fmtDelta(d) {
 /** Markdown for the comparison; a null previous says so instead of failing. */
 export function renderComparison(cmp) {
   if (!cmp.previous) return '## Change since the previous result\n\nNo previous result to compare with.\n';
-  const L = ['## Change since the previous result', '', `Previous: version ${cmp.previous.unknot}, ${cmp.previous.generated}. This run: version ${cmp.current.unknot}, ${cmp.current.generated}.`, '', '| | Before | After | Change |', '|---|---:|---:|---:|'];
+  const L = ['## Change since the previous result', '', `Previous: version ${cmp.previous.unknot}, ${cmp.previous.generated}. This run: version ${cmp.current.unknot}, ${cmp.current.generated}.`, ''];
+  if (cmp.previous.tier || cmp.current.tier) L.push(`Requested tiers: ${cmp.previous.tier ?? 'default'} → ${cmp.current.tier ?? 'default'}.`, '');
+  L.push('| | Before | After | Change |', '|---|---:|---:|---:|');
   for (const r of Object.values(cmp.overall)) L.push(`| ${r.name} | ${pct(r.before)} | ${pct(r.after)} | ${fmtDelta(r.delta)} |`);
   const table = (title, list) => {
     L.push('', `### ${title}`, '', '| Detector | Before | After | Change |', '|---|---:|---:|---:|');
@@ -113,7 +115,11 @@ export function checkExplanations(list) {
 
 /** Judges each detector's drop. previous may be null. Returns { ok, note, checks }. */
 export function gateReports(previous, current, explanations = [], limits = GATE) {
+  if ([previous, current].some((r) => r?.tier && r.repositories?.some((e) => e.skipped || e.error))) {
+    return { ok: false, note: 'A requested tier run is incomplete. Complete the measurement before judging a release.', checks: [] };
+  }
   if (!previous) return { ok: true, note: 'No previous release report to compare with; nothing to judge.', checks: [] };
+  if ((previous.tier ?? 'auto') !== (current.tier ?? 'auto')) return { ok: true, note: 'Different requested tiers; the release gate does not judge them.', checks: [] };
   if (corpusKey(previous) !== corpusKey(current)) {
     return { ok: true, note: 'The two reports were measured on a different corpus, seed or sample size; the gate does not judge them.', checks: [] };
   }

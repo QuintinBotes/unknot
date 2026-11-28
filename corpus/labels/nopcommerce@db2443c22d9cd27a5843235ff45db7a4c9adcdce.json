@@ -86,5 +86,25 @@
   "sha256:d198cfa3d2d87f3bd9bcf5983e0ace828c833bca00bd54fa5135b9617dc509e7": {
     "label": "true",
     "note": "public.billingaddress.js and public.shippingaddress.js are nopCommerce scripts with the same 109 lines at 99% similarity; one shared function would serve both."
+  },
+  "sha256:f93cc7f813e80772de35de2f69cc825a5aa64e7fc296cdf837d56df9cdb3640e": {
+    "label": "not-worth",
+    "note": "src/Presentation/Nop.Web.Framework/Nop.Web.Framework.csproj:26-28 explicitly references Core, Data and Services. The shared presentation library consumes those lower layers by design."
+  },
+  "sha256:914357dd037d13bad5e4164a6b7a88ca47b572af6b70f0dd976cac7041f53f2c": {
+    "label": "not-worth",
+    "note": "src/Libraries/Nop.Data/Migrations/NopUpdateMigrationAttribute.cs:8 derives from the data migration contract. Both Nop.Data data migrations and Web.Framework localization and settings migrations use it. Moving the attribute into the presentation layer would invert that dependency."
+  },
+  "sha256:c84a0e3c585063120faa12f71c3b97b9b43fc6c6acb8117be58e42acf033b8d6": {
+    "label": "not-worth",
+    "note": "src/Libraries/Nop.Core/Infrastructure/NopEngine.cs:13 implements IEngine. EngineContext.cs:27 accepts a replacement engine through that public interface, so a single built-in implementation is expected."
+  },
+  "sha256:cebd2ae2917936800b827d7678fe13eac5ed1290fa0de4a350ace8ec26d8f0ab": {
+    "label": "true",
+    "note": "src/Plugins/Nop.Plugin.Misc.WebApi.Frontend/Controllers/WebApiFrontendController.cs:16 declares the protected field and line 24 assigns it. Configure uses a permission attribute. No subclass or other read of this controller field appears in the pinned checkout."
+  },
+  "sha256:5c12c147fcbc84b22dd4488bbc6d16e897840ae2736cccb1cf069ea91ed5c5b1": {
+    "label": "not-worth",
+    "note": "src/Presentation/Nop.Web/Infrastructure/NopStartup.cs:64 registers PriceListModelFactory for IPriceListModelFactory. The admin PriceListController consumes that abstraction, so a single registered implementation is expected."
   }
 }
