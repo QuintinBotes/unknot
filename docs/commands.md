@@ -140,7 +140,7 @@ Loads delivery history (a JSON array, JSON Lines or CSV with a header; one row p
 
 ### `unknot import coverage <file>`
 
-`unknot import coverage <file> [--commit <full SHA>] [--source <label>]` reads LCOV or Cobertura after a map. Supply the tested revision for a CI export. An omitted revision uses the local HEAD at import. Use repository-relative paths or Cobertura source roots that identify mapped modules in this checkout. The summary counts unmatched paths. Repeated entries for one line count once, and any positive hit marks that line covered.
+`unknot import coverage <file> [--commit <full SHA>] [--source <label>]` reads LCOV, Cobertura or JaCoCo XML after a map. Supply the tested revision for a CI export. An omitted revision uses the local HEAD at import. Use repository-relative paths or Cobertura source roots that identify mapped modules in this checkout. JaCoCo package and source-file names must identify exactly one mapped path across all source roots. A JaCoCo line counts as covered when at least one instruction ran. The summary counts missing and ambiguous paths as unmatched. Repeated entries for one line count once, and any positive hit marks that line covered.
 
 When a refactor targets a file with unexecuted lines in a current coverage import, `plan` proposes a characterization-test slice as a prerequisite. It names the affected files and prefers tests already linked to them in the map. An expired report, a report for another revision, or a file absent from the report adds no prerequisite.
 
