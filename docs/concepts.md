@@ -76,13 +76,13 @@ Benefit, blast, cost and uncertainty are each scored 1 to 5 by the detector; evi
 
 | Kind | Impact |
 |---|---|
-| `module.dependency-cycle` | files in the cycle + edges that must be cut |
-| `module.package-cycle` | packages in the cycle |
-| `module.hub-module` | fan-in × size in hundreds of lines |
-| code-level findings (the `local` detectors) | number of distinct files × (1 + min(1, log₂(1 + commits) / 6)). The busiest scoped file supplies the count. |
+| `module.dependency-cycle` | (files in the cycle + edges that must be cut) × churn multiplier |
+| `module.package-cycle` | packages in the cycle × churn multiplier |
+| `module.hub-module` | fan-in × size in hundreds of lines × churn multiplier |
+| other module findings and code-level findings (the `local` detectors) | distinct files in scope × churn multiplier |
 | any other kind | distinct files in its scope |
 
-For local findings, `explain` shows `module.churn`, `module.last_change` and the applied multiplier. Counts cover the configured history window and exclude bulk commits. Missing or insufficient history leaves the original impact in force. A measured file with zero changes has a multiplier of one.
+The churn multiplier is 1 + min(1, log₂(1 + commits) / 6). The busiest scoped file supplies the count. For local and module findings, `explain` shows `module.churn`, `module.last_change` and the applied multiplier. Counts cover the configured history window and exclude bulk commits. Missing or insufficient history leaves the original impact in force. A measured file with zero changes has a multiplier of one.
 
 The `module.knowledge-concentration` detector uses the same window. Four equally frequent contributors give an effective count of four. One contributor gives one. The count is the reciprocal of the sum of squared commit shares. A quiet module also gets a finding when none of its recorded contributors committed anywhere in the repository during the window. This compares commit history at the current path with activity on the checked-out branch, including changes to documentation. Shallow or insufficient history leaves contributor coverage unmeasured. Both findings report aggregate counts. A slice touching either kind of module has at least medium risk and requires the configured medium-risk roles by default (code owner and affected owner). Pair programming and code reviews can distribute knowledge beyond the commit authors.
 
