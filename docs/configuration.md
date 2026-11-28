@@ -195,7 +195,7 @@ architecture:
 
 Selectors accept repository paths, globs, namespace prefixes such as `ns:Shop.Orders`, and build-unit ids such as `package:src/Orders/Orders.csproj`. A build unit includes its member modules. Calls and inheritance between symbols count against their owning modules.
 
-Use `allow-only` to limit outgoing dependencies from a component. Its own modules can still use each other. Use `accessible` to declare which parts of a component other components may depend on. An empty list makes the whole component private.
+Use `allow-only` to limit outgoing dependencies from a component. Its own modules can still use each other. Use `component` and `accessible` to declare which parts of a component other components may depend on. An empty list makes the whole component private.
 
 ```yaml
 architecture:

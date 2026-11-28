@@ -1,3 +1,4 @@
+import { architectureKey } from '../../graph/architecture-baseline.mjs';
 import { architectureViolations } from '../../graph/architecture-rules.mjs';
 
 function location(sourceRefs, edge, path) {
@@ -18,7 +19,7 @@ export default {
       const summary = edge.from + ' ' + edge.type + ' ' + edge.to;
       return {
         kind: 'architecture.rule-violation',
-        key: JSON.stringify([id, edge.type, edge.from, edge.to]),
+        key: architectureKey(id, edge),
         title: 'Architecture rule ' + id + ' disallows ' + summary,
         scope: paths,
         evidence: [{ ref: edge.id, label: edge.label, summary, source_ref: location(sourceRefs, edge, graph.node(from)?.path) }],

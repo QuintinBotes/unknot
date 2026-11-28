@@ -161,6 +161,7 @@
         ]
       }
     },
+    "baselined": { "type": "boolean", "description": "This rule violation is recorded in the committed architecture baseline." },
     "confidence": {
       "description": "How sure Unknot is of the finding as a whole, from the evidence it rests on (absent on findings stored before 0.3.3; set on every finding since #179).",
       "enum": ["low", "medium", "high"]

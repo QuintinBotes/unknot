@@ -223,6 +223,10 @@ Show the observed crossings between saved decomposition groups for each workflow
 
 Writes C4-style views, a style classification and (if the graph has one) a Structurizr DSL file to `.unknot/docs/architecture/` as Markdown. In `observe` mode it prints the pages and writes nothing. Flags: `--out <dir>` (inside the repository, not a credential path), `--max-nodes N` (default 60), `--container <id>`, `--json`. Fails with `UK_BASELINE_INVALID` if the graph is empty.
 
+### `unknot architecture rules freeze`
+
+Maps the current tree and writes the violations of `architecture.rules` to `.unknot/architecture-baseline.json` in a deterministic order. Run in plan mode or above. Review and commit the file. Subsequent diagnoses mark the recorded dependencies as `baselined`, including after line numbers move. The comparison with `--baseline <ref> --fail-on new:<severity>` excludes them. Re-run the freeze command to refresh the file after a deliberate change to the intended architecture.
+
 ### `unknot database [scope...]`, `unknot infrastructure [scope...]`, `unknot security [scope | slice-id]`
 
 Read-only reports built from the graph. `database`: engines, migrations by framework, tables and writers, shared-writer tables, hazardous migrations with lock forecasts, catalog evidence age, and required invariants (listed as declared or missing; Unknot never invents one). `infrastructure`: declared resources, state backends, imported plans, drift, public exposure, IAM wildcards, and which layers of the state hierarchy are present. `security`: the threat checklist from spec §16.1 with evidence or "none in graph", secret findings (kind and location only), privilege paths, trust boundaries; given a slice id, also that slice's security delta. All accept `--json`.
