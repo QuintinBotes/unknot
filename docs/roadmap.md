@@ -144,7 +144,11 @@ calls operation Y". The same fixture must pass in at least two language pairs.
 
 ## 3. Decision evidence from running systems, with freshness
 
-**Today.** Runtime and data evidence is imported from files you export:
+**Today.** `unknot import tempo` collects traces from an accepted Grafana Tempo origin. The
+broker checks each HTTPS GET against the network allowlist and request budget. Status shows
+when collection finished, when the evidence expires and whether coverage was partial. [#241]
+
+File imports cover:
 - OTLP, Jaeger and Zipkin traces;
 - call volumes, latency and errors per caller and callee (`unknot import runtime`, [#36]);
 - Prometheus text and HTTP API responses;
@@ -156,9 +160,6 @@ calls operation Y". The same fixture must pass in at least two language pairs.
 Facts carry their source, observation window and expiry. Decomposition reports the age of
 observed evidence. Expired runtime calls and shared transactions stay visible with a stale label
 and lower confidence. [Runtime evidence](runtime-evidence.md), [#239]
-
-**Next.** Add a read-only OTLP trace query through the broker with a host allowlist and
-recorded freshness. [#241]
 
 **Production grade.**
 
@@ -355,7 +356,8 @@ Unknot's own state, and every refusal message has a rule id, a reason and a next
    importer and brokered indexers ([#54]), the container and ORM rules, C# property injection ([#230]) and the nopCommerce tier comparison ([#233]).
 3. **Breadth:** item 2 (contracts across repositories), then item 3 (evidence connectors).
    *Done:* typed clients and workspace links ([#30]), cross-repository seams in decompose ([#44]),
-   file imports with expiry ([#36]). *Open:* [#234], [#236], [#239], [#241].
+   cross-repository version and HTTP-method mismatches ([#234], [#236]), file imports with
+   expiry ([#36]), freshness in decomposition ([#239]) and the Tempo trace connector ([#241]).
 4. **Organisation:** item 4 (forge approvals, CI verification, shared state). *Done:* draft pull
    requests, code-owner approvals and attested CI verification on GitHub ([#151], [#152], [#153]).
    *Open:* [#242], [#243].

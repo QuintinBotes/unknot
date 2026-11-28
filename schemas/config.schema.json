@@ -875,6 +875,23 @@
         }
       }
     },
+    "connectors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tempo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["origin", "token_env", "window"],
+          "properties": {
+            "origin": { "type": "string", "pattern": "^https://", "maxLength": 2048 },
+            "token_env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "maxLength": 128 },
+            "window": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "max_traces": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        }
+      }
+    },
     "network": {
       "type": "object",
       "additionalProperties": false,

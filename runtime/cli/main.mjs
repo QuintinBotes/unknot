@@ -7,7 +7,7 @@ import { currentActor, isHuman, parseArgs } from './util.mjs';
 export const COMMANDS = {
   init: 'Detect tools and propose .unknot/config.proposed.yaml',
   map: 'Build or refresh the system graph [scope]',
-  import: 'Import evidence from a file: runtime, database-stats, deliveries, dependencies or coverage',
+  import: 'Import evidence from Tempo or a file (runtime, database-stats, deliveries, dependencies or coverage)',
   diagnose: 'Find and rank simplification opportunities [scope] [--hotspots] [--format sarif]',
   explain: 'Evidence, uncertainty, alternatives and pattern fit for a finding <F-id>',
   decompose: 'Find decomposition boundaries and pick the least invasive treatment [scope]',
