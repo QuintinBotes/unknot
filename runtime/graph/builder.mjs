@@ -7,7 +7,6 @@
 
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { createHash } from 'node:crypto';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
@@ -37,6 +36,7 @@ import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
+import { linkFileCache } from './link-file-cache.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -52,7 +52,7 @@ const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 1;
+const LINK_STATE_VERSION = 2; // Per-file linker results are stored in compressed pages.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function optionsDigest(adapter, config) {
@@ -128,8 +128,8 @@ function censusCache(ctx) {
  * cache rows), and `save(data)` keeps new data, written only when the link succeeds (`commit`).
  * The state lives in one CAS blob per adapter (meta `link:<id>`), replaced and the old one dropped.
  * A linker that keeps something per file uses `files()` (path → what it kept, for the same state)
- * and `saveFiles(map)` (the files it linked again): rows of file_index under `<id>:link`, so a
- * large repository's state is never one string, and rows of deleted paths are removed.
+ * and `saveFiles(map)` (the files it linked again): rows of file_index under `<id>:link`, grouped into
+ * compressed pages. Removed paths are dropped on the next publication.
  */
 async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, staleRows }) {
   const { casDrop, casGet, casPut } = await import('../state/cas.mjs');
@@ -139,6 +139,7 @@ async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, s
     const f = filesByPath.get(path);
     return f ? `${f.blob}|${f.kind}|${f.is_test ? 1 : 0}|${f.context ? 1 : 0}` : '';
   };
+  let stamp = null;
   let stored = null;
   let prev = null;
   let sigs = null;
@@ -147,7 +148,8 @@ async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, s
   const load = () => {
     if (sigs) return;
     try {
-      stored = JSON.parse(ctx.store.meta(metaKey) ?? 'null');
+      stamp = ctx.store.meta(metaKey);
+      stored = JSON.parse(stamp ?? 'null');
       if (stored?.key === key) prev = JSON.parse(casGet(ctx, stored.ref).toString('utf8'));
     } catch {
       prev = null; // unreadable: link in full
@@ -161,21 +163,14 @@ async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, s
     }
   };
   const getRows = ctx.store.db.prepare("SELECT facts FROM file_index WHERE path = ? AND adapter NOT LIKE '%:%'");
+  const fileCache = linkFileCache(ctx.store, id, key);
   let next;
   let nextFiles = null;
   return {
     files() {
       load();
-      const kept = new Map();
-      if (!prev) return kept;
-      for (const r of ctx.store.iterate('SELECT path, facts FROM file_index WHERE adapter = ? AND config_digest = ?', `${id}:link`, key)) {
-        try {
-          kept.set(r.path, JSON.parse(inflateRawSync(r.facts)));
-        } catch {
-          // an unreadable row: that file is linked again
-        }
-      }
-      return kept;
+      if (!prev) return new Map();
+      return fileCache.read(metaKey, stamp);
     },
     saveFiles(entries) { nextFiles = entries; },
     get changed() {
@@ -195,18 +190,14 @@ async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, s
     async commit() {
       if (next === undefined) return;
       load();
-      if (nextFiles) {
-        const put = ctx.store.db.prepare("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, '1', ?, '', ?)");
-        const drop = ctx.store.db.prepare('DELETE FROM file_index WHERE path = ? AND adapter = ?');
-        ctx.store.tx(() => {
-          // Deflated: what a file looked up repeats across files and compresses about tenfold.
-          for (const [path, data] of nextFiles) put.run(path, `${id}:link`, key, deflateRawSync(JSON.stringify(data)));
-          for (const path of Object.keys(prev?.sigs ?? {})) if (!(path in sigs)) drop.run(path, `${id}:link`);
-        });
-      }
-      const ref = casPut(ctx, JSON.stringify({ sigs, data: next }), { mediaType: 'application/json', label });
-      ctx.store.meta(metaKey, JSON.stringify({ key, ref }));
-      if (stored?.ref && stored.ref !== ref) casDrop(ctx, stored.ref, label);
+      const ref = ctx.store.tx(() => {
+        if (ctx.store.meta(metaKey) !== stamp) return null; // a different map published while this one linked
+        if (nextFiles) fileCache.write(nextFiles, sigs);
+        const ref = casPut(ctx, JSON.stringify({ sigs, data: next }), { mediaType: 'application/json', label });
+        ctx.store.meta(metaKey, JSON.stringify({ key, ref }));
+        return ref;
+      });
+      if (ref && stored?.ref && stored.ref !== ref) casDrop(ctx, stored.ref, label);
     },
   };
 }

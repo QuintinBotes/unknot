@@ -568,6 +568,19 @@ ID after conversion found zero differences. With both databases compacted, the f
 833 MiB to 784 MiB. Existing stores reuse the freed pages on later writes. This comparison
 measures the SQLite database alone, while the store-to-tree gate measures the entire store.
 
+### Grouped per-file linker results (#145)
+
+A ten-file edit in the 50k fixture relinks 19 of 24,900 generic modules. To determine which
+modules can reuse their results, the linker reads the prior lookups for all of them. Previously
+this required 24,900 SQLite rows and one inflate per row. The same cached results now occupy
+390 compressed pages. Rewriting an existing page and publishing the linker's input signatures
+share one transaction. A missing or unreadable page causes its files to be linked again.
+
+The old cache held 8,604,835 compressed bytes on the ten-file revert. The grouped cache held
+5,152,026 bytes, including the source paths in the compressed data. These figures cover the
+generic linker's payload only. The first changed map after an upgrade rebuilds the linker cache.
+Subsequent ten-file remaps relinked 19 generic modules and 10 quality modules.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
