@@ -88,7 +88,10 @@ test('explain renders the ten answers, path-and-line evidence, and alternatives 
 test('explain --json keeps the previous raw finding output', () => {
   const result = explain('--json');
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {
+  const { yearly_interest, ...answers } = JSON.parse(result.stdout);
+  assert.equal(yearly_interest.basis, 'yearly review heuristic');
+  assert.deepEqual([yearly_interest.low, yearly_interest.high, yearly_interest.reason], [null, null, 'history window unmeasured']);
+  assert.deepEqual(answers, {
     id: finding.id,
     status: finding.status,
     '1_what': finding.title,

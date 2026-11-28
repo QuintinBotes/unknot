@@ -1,7 +1,7 @@
 // /unknot:status — campaigns, slices, approvals, blockers and stale evidence.
 
 import { UnknotError } from '../../core/errors.mjs';
-import { estimateCampaign } from '../../learn/estimate.mjs';
+import { estimateCampaign, settledRatios } from '../../learn/estimate.mjs';
 import { head } from '../../apply/git.mjs';
 import { checkoutNote, checkoutNotice } from '../../graph/checkout.mjs';
 import { reapprovalSlices, staleSlices } from '../../plan/staleness.mjs';
@@ -23,10 +23,12 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
     const [id] = positional;
     if (!ctx.store.get('SELECT id FROM campaigns WHERE id = ?', id)) throw new UnknotError('UK_NOT_FOUND', `unknown campaign ${id}`);
     const slices = ctx.store.all('SELECT body FROM slices WHERE campaign_id = ? ORDER BY id', id).map((s) => JSON.parse(s.body));
-    const report = estimateCampaign(id, slices, config.estimates);
+    const ratios = settledRatios(ctx.store, new Set(slices.map((s) => s.id)), config.estimates);
+    const report = estimateCampaign(id, slices, config.estimates, ratios);
     if (flags.json) return output(report, { json: true });
     return output([
       `${id} · ${report.basis} · reviewer-hours`, report.formula,
+      ...(report.caveat ? [report.caveat, `Local scale: ${report.scale}`] : []),
       Object.entries(report.factors).map(([key, value]) => `${key}=${value}`).join(', '),
       ...report.slices.map((s) => `${s.id}  ${s.low}–${s.high} reviewer-hours (${s.planned_files} files, ${s.diff_line_budget}-line budget, ${s.risk} risk)`),
       `Total: ${report.total.low}–${report.total.high} reviewer-hours`,

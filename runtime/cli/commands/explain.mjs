@@ -1,6 +1,7 @@
 // /unknot:explain <finding> — the ten questions of spec §1.1 for one finding, with the
 // provenance of every piece of evidence and the full pattern-fit reasoning.
 
+import { yearlyInterest } from '../../learn/estimate.mjs';
 import { scopeCoverage } from '../../../adapters/quality/coverage.mjs';
 import { head } from '../../apply/git.mjs';
 import { nowISO } from '../../core/clock.mjs';
@@ -77,6 +78,10 @@ export function renderExplain(out) {
   lines.push('', 'Alternatives', bullets(out.alternatives.map((alternative) => `${alternative.id}: ${alternative.summary}`)));
   if (out.pattern_fit.length) lines.push('', 'Pattern fit', bullets(out.pattern_fit.map((fit) => `${fit.id}: ${fit.fit}${fit.reasons?.length ? ` (${fit.reasons.join('; ')})` : ''}`)));
   lines.push('', `Priority: ${out.priority.score}`);
+  if (out.yearly_interest) {
+    const y = out.yearly_interest;
+    lines.push('', y.basis, y.formula, y.low === null ? 'Unmeasured: ' + y.reason : `${y.low}–${y.high} ${y.unit}`);
+  }
   if (Object.keys(out.measurements).length) lines.push('', 'Measurements', fields(out.measurements));
   if (Object.keys(out.thresholds).length) lines.push('', 'Thresholds', fields(out.thresholds));
   if (out.decisions.length) lines.push('', 'Earlier decisions', bullets(out.decisions.map((decision) => `${decision.decision}${decision.decision === 'reject' ? ` (${decision.reason ?? 'other'})` : ''}: ${decision.rationale} (${decision.actor}, ${decision.at})`)));
@@ -107,6 +112,7 @@ export async function run({ positional, flags }) {
   const out = {
     id: f.id,
     status: f.status,
+    yearly_interest: yearlyInterest(f, g, JSON.parse(ctx.store.meta('mapped_history') ?? 'null'), config.estimates),
     '1_what': f.title,
     '2_evidence': evidence,
     '3_why_accidental': { argument: f.why_accidental, essential_considerations: f.essential_considerations },

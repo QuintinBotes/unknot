@@ -180,3 +180,15 @@ describe('the no-driver notice (issue #94)', () => {
     assert.match(skill, /relay[^.]*before the (results|records)/i);
   });
 });
+
+test('compare reads the run and membership emitted by a scoped decompose command', async () => {
+  const run = JSON.parse((await cli('shop/**', '--target', 'backend', '--json', '--full')).out);
+  const [from, to] = run.details;
+  const scenario = { version: 1, run_id: from.run_id, graph_generation: from.graph_generation, from: from.id, to: to.id, member: from.candidate.modules[0] };
+  writeFileSync(join(r.dir, 'move.json'), JSON.stringify(scenario));
+  const { out } = await cli('compare', 'move.json', '--json');
+  const report = JSON.parse(out);
+  assert.deepEqual(report.moved, [scenario.member]);
+  assert.equal(report.groups[0].before.cohesion, from.candidate.metrics['boundary.cohesion']);
+  assert.ok(report.groups[0].after.cohesion < report.groups[0].before.cohesion);
+});

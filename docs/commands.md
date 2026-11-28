@@ -202,6 +202,10 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | `--dry-run` | Compute and print; write no records and allocate no ids. |
 | `--json`, `--full` | JSON summary; `--full` adds per-recommendation details. |
 
+### `unknot decompose compare <scenario.json> [--json]`
+
+Preview a move between two saved groups from one decomposition run. Each group gets before, after and delta values for incoming imports, outgoing imports, shared table writers and cohesion. [Scenario format and evidence](decomposition.md#compare-a-proposed-move)
+
 ### `unknot decompose workflows <manifest.json> [--json]`
 
 Show the observed crossings between saved decomposition groups for each workflow sample. The report includes the source, observation window, graph generation, and the position of each crossing or gap. [Workflow manifest and example](runtime-evidence.md#workflow-samples)
@@ -243,7 +247,7 @@ Lists, shows or evaluates pattern cards against signals you supply. `fit` return
 
 ### `unknot status`
 
-`unknot status <campaign> --estimate [--json]` reports a reviewer-hour range using the planned files, diff budget and risk of every slice. The [estimate documentation](learning.md#campaign-effort-estimates) gives a worked example.
+`unknot status <campaign> --estimate [--json]` reports a reviewer-hour range using the planned files, diff budget and risk of every slice. With five usable settled slices outside the campaign, the range also reflects local apply-to-accept elapsed time. The [estimate documentation](learning.md#campaign-effort-estimates) gives a worked example.
 
 Mode, config acceptance, the active run, whether the graph is stale relative to `HEAD`, finding counts, campaigns, slices, blockers (blocked, `NEEDS_REPLAN`, `VERIFICATION_FAILED`), slices awaiting approval (not those `apply` would refuse on `apply.allowed_kinds` or weak evidence: they are listed with the reason under "Not offered for approval", and in `for_you.held`), open obligations and stale evidence (expired runtime facts, expired approvals). Flags: `--json`; `--read-only` opens the store read-only and writes nothing to the project (no migration, keys or `.gitignore`), as the campaign panel does.
 
