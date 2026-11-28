@@ -101,6 +101,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "transform_max_changed_files": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Optional file-count limit for a pinned transform. Defaults to max_changed_files."
+        },
         "max_changed_files": {
           "type": [
             "number",

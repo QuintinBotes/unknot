@@ -6,7 +6,9 @@ import * as K from '../helpers/kernel.mjs';
 import { createCampaign } from '../../runtime/plan/campaign.mjs';
 import { approvalStatus, currentBinding, finishApply, loadSlice, startApply } from '../../runtime/apply/apply.mjs';
 import { planTransform, transformPatch } from '../../runtime/apply/transform.mjs';
-import { emitProofBundle } from '../../runtime/verify/bundle.mjs';
+import { verifySlice } from '../../runtime/verify/verify.mjs';
+import { sliceDiffLimits } from '../../runtime/policy/budget.mjs';
+import { applyOrgPolicy } from '../../runtime/policy/merge.mjs';
 
 after(K.cleanup);
 const actor = 'model:planner';
@@ -51,22 +53,31 @@ test('a changed script or a patch outside the approved transform scope cannot be
   assert.equal(readFileSync(join(p.dir, 'src/a.js'), 'utf8'), 'export const a = 1;\n');
 });
 
-test('approved apply runs the configured script once, binds its staged output, and includes the execution in the bundle', { skip: !hasSandbox }, async () => {
-  const p = K.makeProject({ files: { 'rewrite.mjs': recipe } });
-  const config = configFor();
+async function approveTransform(p, config, args, approver) {
   const pass = 'transform test passphrase';
-  config.approvers = { alice: { roles: ['code-owner', 'affected-owner'], public_key: K.keys.generateApproverKey('alice', pass) } };
+  config.approvers = { [approver]: { roles: ['code-owner', 'affected-owner'], public_key: K.keys.generateApproverKey(approver, pass) } };
   const cfg = { config, digest: K.canonical.digest(config) };
   const { slices } = createCampaign(p.ctx, { config, actor, objective: 'Rename a constant', proposal: {
-    slices: [{ objective: 'Rename a constant', scope: { include: ['src/**'] }, transform: proposal(['src/a.js']) }] } });
+    slices: [{ objective: 'Rename a constant', scope: { include: ['src/**'] }, transform: proposal(args) }] } });
   const sliceId = slices[0].id;
   const slice = loadSlice(p.ctx, sliceId);
   const run = K.runs.startRun(p.ctx, { command: 'apply', actor, config, configDigest: cfg.digest, slice_id: sliceId });
   const opts = { cfg, run, sliceId, actor };
   await assert.rejects(startApply(p.ctx, opts), { code: 'UK_APPROVAL_REQUIRED' });
   const binding = currentBinding(p.ctx, slice, 'plan', { cfg, commit: p.commit });
-  for (const role of slice.body.approvals) K.approvals.recordApproval(p.ctx, { config, slice, binding, role, approver: 'alice', privateKey: K.keys.loadApproverKey('alice', pass) });
+  for (const role of slice.body.approvals) K.approvals.recordApproval(p.ctx, { config, slice, binding, role, approver, privateKey: K.keys.loadApproverKey(approver, pass) });
   assert.ok(approvalStatus(p.ctx, slice, 'plan', { cfg, commit: p.commit }).satisfied);
+  return { opts, binding };
+}
+
+test('independent verification names a manual edit and proves the restored patch', { skip: !hasSandbox }, async () => {
+  const source = 'const a = 1;\nexport default 1;\n';
+  const p = K.makeProject({ files: { 'rewrite.mjs': recipe, 'src/a.js': source, 'package.json': '{"type":"module"}',
+    'test/constant.mjs': "import result from '../src/a.js'; import assert from 'node:assert/strict'; assert.equal(result, 1);" } });
+  const config = configFor();
+  config.commands.test_unit = [process.execPath, 'test/constant.mjs'];
+  const { opts, binding } = await approveTransform(p, config, ['src/a.js'], 'alice');
+  const { run } = opts;
   const started = await startApply(p.ctx, opts);
   assert.equal(started.transform.verdict, 'pass');
   assert.equal((await startApply(p.ctx, opts)).resumed, true);
@@ -75,16 +86,39 @@ test('approved apply runs the configured script once, binds its staged output, a
   const produced = readFileSync(file, 'utf8');
   assert.match(produced, /const answer/);
   writeFileSync(file, produced + '// extra edit\n');
-  await assert.rejects(finishApply(p.ctx, opts), /differ from the executed transform/);
+  assert.equal((await finishApply(p.ctx, opts)).produced_by, 'modified-after-transform');
+  const failed = await verifySlice(p.ctx, opts);
+  assert.equal(failed.state, 'VERIFICATION_FAILED');
+  const mismatch = failed.results.find((o) => o.kind === 'transform-reproducible');
+  assert.equal(mismatch.verdict, 'fail');
+  assert.match(mismatch.detail, /src\/a\.js/);
+  await startApply(p.ctx, opts);
   writeFileSync(file, produced);
   const finished = await finishApply(p.ctx, opts);
   assert.equal(finished.produced_by, 'transform');
   assert.equal(finished.diff_hash, started.transform.diff_hash);
-  await emitProofBundle(p.ctx, { cfg, run, slice: loadSlice(p.ctx, sliceId), all: [] });
+  const verified = await verifySlice(p.ctx, opts);
+  assert.equal(verified.state, 'REVIEW_READY', JSON.stringify(verified));
   const proof = JSON.parse(readFileSync(join(p.ctx.paths.runs, run.id, 'transform.json')));
   assert.equal(proof.execution, started.transform.id);
   assert.deepEqual(proof.transform, binding.transform);
-  assert.equal(readFileSync(join(p.dir, 'src/a.js'), 'utf8'), 'export const a = 1;\n');
+  assert.equal(proof.reproducibility.verdict, 'pass');
+  assert.equal(proof.reproducibility.replayed_diff_hash, finished.diff_hash);
+  assert.notEqual(proof.execution, proof.reproducibility.execution);
+  assert.deepEqual(proof.reproducibility.differing_paths, []);
+  const log = readFileSync(join(p.ctx.paths.runs, run.id, 'command-log.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(log.find((entry) => entry.id === proof.reproducibility.execution)?.kind, 'transform-replay');
+  assert.equal(readFileSync(join(p.dir, 'src/a.js'), 'utf8'), source);
+});
+
+test('a recipe that embeds its temporary worktree path fails independent replay', { skip: !hasSandbox }, async () => {
+  const p = K.makeProject({ files: { 'rewrite.mjs': "import {appendFileSync} from 'node:fs'; appendFileSync('src/b.js', '// ' + process.cwd());" } });
+  const { opts } = await approveTransform(p, configFor(), [], 'chris');
+  await startApply(p.ctx, opts);
+  assert.equal((await finishApply(p.ctx, opts)).produced_by, 'transform');
+  const verified = await verifySlice(p.ctx, opts);
+  assert.equal(verified.state, 'VERIFICATION_FAILED');
+  assert.match(verified.results.find((o) => o.kind === 'transform-reproducible').detail, /src\/b\.js/);
 });
 
 test('the broker requires the approved tool and refuses network for a transform', async () => {
@@ -129,12 +163,13 @@ for (const name of readdirSync('src')) {
   if (before.includes('legacyApi()')) writeFileSync(path, before.replaceAll('legacyApi()', 'modernApi()'));
 }`;
   const contents = [
-    ['js', 'export const run = () => legacyApi();'],
+    ['js', 'const legacyApi = () => 7, modernApi = () => 7; export const run = () => legacyApi();'],
     ['cs', 'class Sample { int Run() => legacyApi(); }'],
     ['py', 'def run(): return legacyApi()'],
     ['go', 'package main\nfunc run() { legacyApi() }'],
   ];
-  const files = { 'rewrite.mjs': rewrite };
+  const files = { 'rewrite.mjs': rewrite, 'package.json': '{"type":"module"}',
+    'test/sample.mjs': "import {run} from '../src/sample0.js'; import assert from 'node:assert/strict'; assert.equal(run(), 7);" };
   for (let i = 0; i < 30; i++) {
     const [ext, source] = contents[i % contents.length];
     files['src/sample' + i + '.' + ext] = source + '\n';
@@ -145,8 +180,29 @@ for (const name of readdirSync('src')) {
   const slice = { id: 'UK-0001', body: { transform, scope: { include: ['src/**'], exclude: [] } } };
   const run = K.startTestRun(p, { command: 'apply' }).run;
   await assert.rejects(transformPatch(p.ctx, { config, base: p.commit, run, slice }), { code: 'UK_BUDGET_EXCEEDED' });
-  config.limits.max_changed_files = 30;
-  const patch = await transformPatch(p.ctx, { config, base: p.commit, run, slice });
+  K.runs.endRun(p.ctx, run.id);
+  config.limits.transform_max_changed_files = 30;
+  config.commands.test_unit = [process.execPath, 'test/sample.mjs'];
+  const { opts } = await approveTransform(p, config, [], 'bob');
+  await startApply(p.ctx, opts);
+  const patch = await finishApply(p.ctx, opts);
   assert.equal(patch.files.length, 30);
   for (const [ext] of contents) assert.ok(patch.files.some((f) => f.endsWith('.' + ext)));
+  const verified = await verifySlice(p.ctx, opts);
+  assert.equal(verified.state, 'REVIEW_READY', JSON.stringify(verified));
+  for (const kind of ['transform-reproducible', 'diff-budget', 'parse', 'unit', 'api-compatibility', 'no-new-cycles']) {
+    assert.equal(verified.results.find((o) => o.kind === kind)?.verdict, 'pass', kind);
+  }
+});
+
+test('transform budgets respect accepted and organizational caps and leave ordinary slices at their existing cap', () => {
+  const config = configFor();
+  const requested = { transform_max_changed_files: 30, max_changed_files: 12 };
+  const accepted = { ...config, limits: { ...config.limits, ...requested } };
+  const fileCap = (limits, body = { transform: {} }) => sliceDiffLimits(limits, body).max_changed_files;
+  assert.equal(fileCap(accepted.limits), 30);
+  assert.equal(fileCap(accepted.limits, {}), 12);
+  assert.equal(fileCap(accepted.limits, { transform: {}, budgets: { max_changed_files: 5 } }), 5);
+  assert.equal(fileCap(applyOrgPolicy(accepted, { limits: { max_changed_files: 10 } }).config.limits), 10);
+  assert.equal(fileCap(applyOrgPolicy(config, { limits: requested }, { unruledKeys: 'ignore' }).config.limits), 12);
 });

@@ -4,7 +4,7 @@
 // passphrase. The signature binds the exact plan or diff (spec §20).
 
 import { approvalStatus, assertPatchKinds, currentBinding, loadSlice, neededApprovals } from '../../apply/apply.mjs';
-import { assertArchitectureEvidence } from '../../verify/verify.mjs';
+import { assertArchitectureEvidence, assertTransformEvidence } from '../../verify/verify.mjs';
 import { head } from '../../apply/git.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
@@ -31,6 +31,7 @@ export async function accept(ctx, cfg, slice, status, approver) {
   // A list narrowed after the patch was made still holds: this is the one way to ACCEPTED (#149).
   await assertPatchKinds(ctx, { config: cfg.config, slice });
   assertArchitectureEvidence(ctx, slice, cfg.config);
+  assertTransformEvidence(ctx, slice, cfg.config);
   // Reviews that counted are recorded when a person accepts on them, never by a status read.
   if (status.forge) (await import('../../policy/forge.mjs')).recordForgeApprovals(ctx, slice, status.forge);
   transitionSlice(ctx, { slice, to: 'ACCEPTED', actor: `human:${approver}`, reason: 'change approved', guards: [() => ({ ok: status.satisfied, id: 'approval.change' })] });

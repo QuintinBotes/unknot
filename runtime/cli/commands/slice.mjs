@@ -3,6 +3,7 @@
 // the read-only way to look at it, since shell commands into .unknot/ are denied.
 // `unknot slice patching [path...]` — the slices in PATCHING, and which paths their scope holds back.
 
+import { sliceDiffLimits } from '../../policy/budget.mjs';
 import { relative, resolve } from 'node:path';
 import { ERROR_CLASSES, UnknotError } from '../../core/errors.mjs';
 import { openProject } from '../../context.mjs';
@@ -87,7 +88,7 @@ function judge(ctx, config, run, slices, paths, flags) {
 }
 
 function budgetLeft(config, s) {
-  const limits = { ...config.limits, ...(s.body.budgets ?? {}) };
+  const limits = sliceDiffLimits(config.limits, s.body);
   const budget = { max_changed_files: limits.max_changed_files ?? null, max_diff_lines: limits.max_diff_lines ?? null };
   if (!s.worktree) return budget;
   try {

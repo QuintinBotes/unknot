@@ -152,6 +152,7 @@ Any other name can be run by hand with `unknot exec <name> [args]`. If an obliga
 | Key | Default | Meaning |
 |---|---|---|
 | `max_changed_files` | 12 | Files a slice may change. |
+| `transform_max_changed_files` | inherits `max_changed_files` | File count for a pinned transform. Accept this setting to give a transform a different budget. The line limit still applies. |
 | `max_diff_lines` | 500 | Added plus removed lines a slice may change. |
 | `max_runtime_minutes` | 30 | Timeout for each brokered command. |
 | `max_network_requests` | 0 | 0 disables network for the model and for brokered commands. |

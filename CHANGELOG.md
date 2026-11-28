@@ -8,7 +8,7 @@ All notable changes are documented here. The format follows
 
 ### Added
 
-- A slice proposal can name a pinned rewrite command. The plan approval covers its arguments, scope and tool digests. Apply runs it offline in a worktree and the proof bundle identifies the execution that produced the patch (#237).
+- A slice proposal can name a pinned rewrite command. The plan approval covers its arguments, scope and tool digests. Apply runs it offline in a worktree and the proof bundle identifies the execution that produced the patch. Verification independently reproduces the patch and lists differing paths. Accepted configurations can set a separate transform file-count limit (#237).
 
 - `plan --from-upgrade` creates dependency-ordered retarget slices from a .NET assessment. Each slice retains build, test, API and dependency-change checks. `next` names open API blockers and a refreshed assessment releases the hold after remediation (#228).
 
