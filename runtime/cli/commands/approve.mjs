@@ -115,6 +115,11 @@ export async function run({ positional, flags }) {
     `Risk: ${slice.risk}; required roles: ${needed.roles.join(', ')}${needed.roles.includes('any-approver') ? ' (a proven deletion: any registered approver)' : ''}`,
     `Scope: ${slice.body.scope.include.join(', ')}`,
     stage === 'plan' ? `Baseline commit: ${commit}` : `Diff: ${slice.diff_hash} (review .unknot/runs/*/diff.patch and the proof bundle first)`,
+    ...(binding.transform ? [
+      `Transform ${binding.transform.command} in ${binding.transform.scope}: ${JSON.stringify(binding.transform.argv)}`,
+      `Executable: ${binding.transform.executable.path} ${binding.transform.executable.digest}`,
+      ...binding.transform.inputs.map((pin) => `Input: ${JSON.stringify(binding.transform.argv[pin.index])} ${pin.digest}`),
+    ] : []),
     `Policy digest: ${cfg.digest}`,
     `Expires: ${binding.expires_at}`,
     ...(stage === 'change' ? await forgeLines(ctx, cfg, slice) : []),

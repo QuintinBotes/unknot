@@ -24,6 +24,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { gitHead } from '../state/runs.mjs';
 import { conventionReport, forbiddenCommand, guidanceDigests, guidanceForScope, loadGuidance, protectedByGuidance, scopeHits } from '../core/guidance.mjs';
 import { digest } from '../core/canonical.mjs';
+import { planTransform } from '../apply/transform.mjs';
 import { upgradeDrafts } from './upgrade.mjs';
 import { coveragePrerequisite } from './coverage.mjs';
 import { generateObligations } from './obligations.mjs';
@@ -77,6 +78,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     sources: draft.sources ?? [],
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),
+    ...(draft.transform !== undefined && { transform: planTransform(ctx.root, config, draft.transform) }),
     ...(draft.upgrade && { upgrade: draft.upgrade }),
     ...(draft.surfaces ? { surfaces: draft.surfaces } : {}),
     ...(draft.infra ? { infra: draft.infra } : {}),

@@ -30,6 +30,7 @@ export function bindingFor({ slice, stage, commit, policyDigest, diffHash = null
     slice_id: slice.id,
     slice_version: slice.body.version ?? 1,
     slice_digest: sliceDigest(slice.body),
+    ...(slice.body.transform && { transform: slice.body.transform }),
     diff_hash: diffHash,
     plan_hash: planHash,
     state_serial: stateSerial,
@@ -101,6 +102,7 @@ const BOUND_FIELDS = ['commit', 'slice_id', 'slice_version', 'slice_digest', 'di
 /** Why a bound approval no longer matches the current binding; empty when it still does. */
 export function bindingStaleReasons(binding, current) {
   const reasons = [];
+  if ((binding.transform || current.transform) && canonicalJSON(binding.transform ?? null) !== canonicalJSON(current.transform ?? null)) reasons.push('transform changed');
   for (const f of BOUND_FIELDS) if ((binding[f] ?? null) !== (current[f] ?? null)) reasons.push(`${f} changed`);
   for (const file of conventionChanges(binding.guidance_digests, current.guidance_digests)) reasons.push(`conventions changed (${file})`);
   if (!(new Date(binding.expires_at) > now())) reasons.push('expired');

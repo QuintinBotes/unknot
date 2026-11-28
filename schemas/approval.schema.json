@@ -105,6 +105,9 @@
               }
             ]
           }
+        },
+        "transform": {
+          "$ref": "slice.schema.json#/properties/transform"
         }
       },
       "required": [

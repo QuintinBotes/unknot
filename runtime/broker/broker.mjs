@@ -6,7 +6,7 @@
 import { forbiddenAtRoot } from '../core/guidance.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, appendFileSync, constants, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve as resolvePath } from 'node:path';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
@@ -208,6 +208,13 @@ export function which(file, pathEnv = process.env.PATH ?? '') {
   return null;
 }
 
+/** Resolve a pinned program exactly as a child in this worktree would, including relative PATH entries. */
+export function transformExecutable(cwd, name) {
+  if (name.includes('/')) return which(resolvePath(cwd, name));
+  const path = (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((dir) => resolvePath(cwd, dir)).join(delimiter);
+  return which(name, path);
+}
+
 /** The environment a brokered process sees: enough to run toolchains, no credentials. */
 export function minimalEnv({ tmp, home = homedir(), extra = {} } = {}) {
   const keep = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'SHELL', 'USER', 'LOGNAME', 'JAVA_HOME', 'GOPATH', 'GOROOT', 'CARGO_HOME', 'RUSTUP_HOME', 'PYENV_ROOT', 'NVM_DIR', 'VOLTA_HOME', 'PNPM_HOME', 'VIRTUAL_ENV',
@@ -243,6 +250,7 @@ export function minimalEnv({ tmp, home = homedir(), extra = {} } = {}) {
  * @param {number} [req.memoryMb]
  * @param {string|Buffer} [req.input] stdin
  * @param {object} [req.config] effective config (sandbox requirement, redaction)
+ * @param {object} [req.transform] the named command, arguments and executable pin in the approved slice
  * @param {string} [req.obligation] obligation id, for the evidence record
  * @param {string} [req.sliceId]
  * @param {string} [req.diffHash]
@@ -253,16 +261,17 @@ export async function brokerExec(ctx, req) {
   if (!Array.isArray(argv) || argv.length === 0 || argv.some((a) => typeof a !== 'string' || a.includes('\0'))) {
     throw new UnknotError('UK_POLICY_DENIED', 'argv must be a non-empty array of strings without NUL bytes');
   }
+  const transform = origin === 'transform';
   if (origin === 'internal') {
     const why = checkInternalArgv(argv);
     if (why) throw new UnknotError('UK_POLICY_DENIED', why, { details: { argv } });
-  } else if (origin !== 'configured') {
+  } else if (origin !== 'configured' && !transform) {
     throw new UnknotError('UK_POLICY_DENIED', `unknown command origin ${origin}`);
   }
   if ((config?.forbid_executables ?? []).includes(basename(argv[0]))) {
     throw new UnknotError('UK_POLICY_DENIED', `${basename(argv[0])} is forbidden by organization policy`);
   }
-  if (origin === 'configured') {
+  if (origin === 'configured' || transform) {
     // The repository's guidance can forbid a command shape here; it can never allow one.
     let rule = null;
     try {
@@ -272,12 +281,24 @@ export async function brokerExec(ctx, req) {
   }
   const realCwd = realpathLenient(cwd);
   if (!isInside(realpathLenient(ctx.root), realCwd)) throw new UnknotError('UK_SCOPE_VIOLATION', `cwd ${cwd} is outside the project`);
-  const writeAccess = origin === 'internal' ? indexerWritable(ctx, argv, writable) : { writable, strictWritable: false };
+  if (transform && (network || !isInside(realpathLenient(ctx.paths.worktrees), realCwd) || realCwd === realpathLenient(ctx.paths.worktrees) || !req.transform?.executable?.digest)) {
+    throw new UnknotError('UK_POLICY_DENIED', 'transforms require a pinned executable in an isolated offline worktree');
+  }
+  if (transform) {
+    const named = config?.commands?.[req.transform.command];
+    if (!Array.isArray(named) || !Array.isArray(req.transform.args) || canonicalJSON([...named, ...req.transform.args]) !== canonicalJSON(argv)) {
+      throw new UnknotError('UK_POLICY_DENIED', 'transform arguments must match the named configured command and approved arguments');
+    }
+  }
+  let writeAccess = { writable, strictWritable: false };
+  if (transform) writeAccess = { writable: [realCwd], strictWritable: true };
+  if (origin === 'internal') writeAccess = indexerWritable(ctx, argv, writable);
   if (network && (config?.limits?.max_network_requests ?? 0) === 0) {
     throw new UnknotError('UK_POLICY_DENIED', 'network is disabled for this project', { details: { policy: 'limits.max_network_requests' } });
   }
   const sandboxKind = detectSandbox();
-  const requireSandbox = sandboxRequired(config);
+  const requireSandbox = transform || sandboxRequired(config);
+  if (sandboxKind === 'none' && transform) throw new UnknotError('UK_SANDBOX_REQUIRED', 'a transform requires an OS sandbox');
   if (sandboxKind === 'none' && requireSandbox) {
     throw new UnknotError('UK_SANDBOX_REQUIRED', `no OS sandbox is available, and mode ${config?.mode ?? '(unknown)'} runs repository commands only inside one: ${sandboxInstallHint()}. To run unsandboxed anyway, a person sets security.require_os_sandbox: false and runs \`unknot config accept\` in a terminal`, {
       details: { policy: 'security.require_os_sandbox', mode: config?.mode ?? null, platform: process.platform, argv },
@@ -285,7 +306,10 @@ export async function brokerExec(ctx, req) {
   }
   if (run) charge(ctx, run, 'commands', 1);
 
-  const resolved = which(argv[0].includes('/') ? resolvePath(cwd, argv[0]) : argv[0], process.env.PATH);
+  const resolved = transform ? transformExecutable(realCwd, argv[0]) : which(argv[0].includes('/') ? resolvePath(cwd, argv[0]) : argv[0], process.env.PATH);
+  if (transform && (!resolved || digest(readFileSync(resolved)) !== req.transform.executable.digest)) {
+    throw new UnknotError('UK_APPROVAL_REQUIRED', 'transform executable no longer matches the approved digest');
+  }
   if (origin === 'internal' && resolved && isInside(realpathLenient(ctx.root), realpathLenient(resolved))) {
     throw new UnknotError('UK_POLICY_DENIED', `${argv[0]} resolves inside the repository (${resolved}); the runtime does not execute repository-supplied tools`);
   }
@@ -294,17 +318,21 @@ export async function brokerExec(ctx, req) {
   // under TMPDIR behave differently when it sits inside another repository (dogfood
   // round 3: circuit-breaker's suite failed only under Unknot for this reason).
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  const tmp = mkdtempSync(join(tmpdir(), `unknot-${(run?.id ?? 'adhoc').replace(/[^a-z0-9-]/gi, '')}-`));
+  const tmp = mkdtempSync(join(transform ? realCwd : tmpdir(), `unknot-${(run?.id ?? 'adhoc').replace(/[^a-z0-9-]/gi, '')}-`));
   const wt = /^(.*\/\.unknot\/worktrees\/[^/]+)(\/|$)/.exec(realCwd);
   const rootFiles = wt ? trackedRootFiles(ctx.root) : [];
   // SCIP indexers get precisely their one fresh output file. The command log is appended by
   // the broker after the child exits, and indexers do not receive a writable temp directory.
   const childWritable = writeAccess.strictWritable ? writeAccess.writable : [...writeAccess.writable, runDir, tmp];
-  const wrapped = wrap(argv, { kind: sandboxKind, writable: childWritable, sockets: childWritable, hideRoot: ctx.root, rootFiles, cwd: realCwd, network, loopback: config?.security?.sandbox_loopback === true, requireSandbox, strictWritable: writeAccess.strictWritable });
+  const wrapped = wrap(transform ? [resolved, ...argv.slice(1)] : argv, {
+    kind: sandboxKind, writable: childWritable, sockets: transform ? [] : childWritable,
+    hideRoot: ctx.root, rootFiles, cwd: realCwd, network, loopback: !transform && config?.security?.sandbox_loopback === true,
+    requireSandbox, strictWritable: writeAccess.strictWritable,
+  });
   const unsandboxed = unsandboxedBuildProblem(argv, writeAccess, wrapped.sandbox);
   if (unsandboxed) throw new UnknotError('UK_POLICY_DENIED', unsandboxed, { details: { argv } });
   // Unsandboxed, nothing hides ~/.ssh or ~/.aws: the command gets an empty private HOME instead.
-  const home = wrapped.sandbox === 'none' ? join(tmp, 'home') : undefined;
+  const home = transform || wrapped.sandbox === 'none' ? join(tmp, 'home') : undefined;
   if (home) mkdirSync(home, { mode: 0o700 });
   const env = minimalEnv({ tmp, home });
   // In a slice worktree, editable Python installs must resolve to the worktree's code.
