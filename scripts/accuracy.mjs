@@ -231,7 +231,12 @@ for (const r of repos) {
     entry.map_status = a.map.status;
     entry.findings = a.findings.length;
     entry.detector_errors = a.detectorErrors;
+    entry.coverage = a.map.coverage;
+    if (a.map.scip?.coverage) entry.scip_coverage = a.map.scip.coverage;
     const labels = readLabels(r);
+    entry.finding_inventory = a.findings.map(({ fingerprint, kind, title, scope }) => ({
+      fingerprint, kind, title, path: scope[0] ?? null, label: labels[fingerprint] ?? null,
+    })).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
     const { picked, strata } = stratifiedSample(a.findings, sampleSize);
     entry.strata = strata;
     entry.sample = picked.length;
@@ -285,6 +290,11 @@ function markdown(rep) {
   for (const e of rep.repositories) {
     if (e.error) L.push(`| ${e.name} | ${e.language} | | | | | | failed: ${e.error} |`);
     else L.push(`| ${e.name} | ${e.language} | ${e.files} | ${e.findings} | ${(e.map_ms / 1000).toFixed(0)}s | ${(e.diagnose_ms / 1000).toFixed(0)}s | ${e.sample} | ${e.precision.unlabelled} |`);
+  }
+  L.push('', '## Parse quality by language', '', '| Repository | Language | Files | Indexed by SCIP | Parse quality (files) |', '|---|---|---:|---:|---|');
+  for (const e of rep.repositories) for (const c of e.coverage ?? []) {
+    const counts = c.qualities ?? { [c.quality]: c.files };
+    L.push(`| ${e.name} | ${c.language} | ${c.files} | ${counts.semantic ?? 0} | ${Object.entries(counts).map(([quality, count]) => quality + ' (' + count + ')').join(', ')} |`);
   }
   const prec = (title, rows) => {
     L.push('', `## ${title}`, '', '| | Labelled | True | Wrong | Not worth | Unlabelled | Precision | Factual |', '|---|---:|---:|---:|---:|---:|---:|---:|');

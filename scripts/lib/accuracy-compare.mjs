@@ -31,6 +31,7 @@ export function compareReports(previous, current) {
   return {
     previous: previous ? { unknot: previous.unknot, generated: previous.generated } : null,
     current: { unknot: current.unknot, generated: current.generated },
+    finding_changes: findingChanges(previous, current),
     overall: {
       precision: row('Overall precision', pPrec?.overall?.precision ?? null, cPrec?.overall?.precision ?? null),
       factual: row('Overall factual accuracy', pPrec?.overall?.factual ?? null, cPrec?.overall?.factual ?? null),
@@ -40,6 +41,23 @@ export function compareReports(previous, current) {
     factual: rows(pPrec?.by_detector, cPrec?.by_detector, (v) => v?.factual ?? null),
     recall: rows(pRec, cRec, recallRate),
   };
+}
+
+// Compare every emitted fingerprint, before sampling. Only the same checkout identifies
+// a meaningful change in what the tools detected. Older reports lack an inventory.
+function findingChanges(previous, current) {
+  const changes = [];
+  for (const repo of current.repositories ?? []) {
+    const before = previous?.repositories?.find((r) => r.name === repo.name && r.sha === repo.sha);
+    if (!before?.finding_inventory || !repo.finding_inventory || before.error || repo.error) continue;
+    const previousIds = new Set(before.finding_inventory.map((f) => f.fingerprint));
+    const currentIds = new Set(repo.finding_inventory.map((f) => f.fingerprint));
+    changes.push({ name: repo.name, sha: repo.sha,
+      previous_only: before.finding_inventory.filter((f) => !currentIds.has(f.fingerprint)),
+      current_only: repo.finding_inventory.filter((f) => !previousIds.has(f.fingerprint)),
+    });
+  }
+  return changes;
 }
 
 function fmtDelta(d) {
@@ -59,6 +77,18 @@ export function renderComparison(cmp) {
   table('Precision by detector', cmp.precision);
   table('Factual accuracy by detector', cmp.factual);
   if (cmp.recall.length) table('Seeded recall by detector', cmp.recall);
+  for (const repo of cmp.finding_changes) {
+    L.push('', `### Findings unique to either run of ${repo.name} at ${repo.sha.slice(0, 12)}`, '',
+      `Previous only: ${repo.previous_only.length}. Current only: ${repo.current_only.length}.`);
+    for (const [label, findings] of [['Previous', repo.previous_only], ['Current', repo.current_only]]) {
+      if (!findings.length) continue;
+      L.push('', '<details>', `<summary>${label} run only (${findings.length})</summary>`, '');
+      const lines = findings.map((f) => `${f.fingerprint}  ${f.label ?? 'unlabelled'}  ${f.kind}  ${f.path ?? 'no source path'}  ${f.title}`);
+      const escaped = lines.join('\n').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      L.push('<pre>' + escaped + '</pre>');
+      L.push('', '</details>');
+    }
+  }
   return `${L.join('\n')}\n`;
 }
 
