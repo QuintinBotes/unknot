@@ -13,6 +13,11 @@ import { TEMPO_KEY, tempoSnapshot } from '../../../runtime/graph/tempo-import.mj
 
 const exec = promisify(execFile);
 const data = JSON.parse(readFileSync(new URL('../../fixtures/runtime/traces.otlp.json', import.meta.url), 'utf8'));
+// The base64 encodings of these two trace IDs differ only in case.
+for (const r of data.resourceSpans) for (const g of r.scopeSpans) for (const s of g.spans) {
+  if (s.traceId.endsWith('1')) s.traceId = '04' + '00'.repeat(15);
+  if (s.traceId.endsWith('2')) s.traceId = '6c' + '00'.repeat(15);
+}
 const ids = [...new Set(data.resourceSpans.flatMap((r) => r.scopeSpans.flatMap((g) => g.spans.map((s) => s.traceId))))].slice(0, 2);
 const forTrace = (id) => data.resourceSpans.map((r) => ({ ...r, scopeSpans: r.scopeSpans.map((g) => ({ ...g, spans: g.spans.filter((s) => s.traceId === id) })) }));
 
@@ -35,7 +40,11 @@ test('Tempo uses accepted policy for every HTTPS GET and publishes only OTLP-der
       return res.end();
     }
     if (url.pathname === '/api/search') return res.end(JSON.stringify({ traces: behavior === 'empty' ? [] : ids.map((traceID) => ({ traceID })) }));
-    res.end(JSON.stringify({ trace: { resourceSpans: forTrace(url.pathname.split('/').pop()) }, status: behavior === 'partial' ? 'PARTIAL' : 'COMPLETE' }));
+    const resourceSpans = structuredClone(forTrace(url.pathname.split('/').pop()));
+    for (const r of resourceSpans) for (const g of r.scopeSpans) for (const s of g.spans) {
+      for (const k of ['traceId', 'spanId', 'parentSpanId']) if (s[k]) s[k] = Buffer.from(s[k], 'hex').toString('base64');
+    }
+    res.end(JSON.stringify({ trace: { resourceSpans }, status: behavior === 'partial' ? 'PARTIAL' : 'COMPLETE' }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -52,8 +61,8 @@ test('Tempo uses accepted policy for every HTTPS GET and publishes only OTLP-der
     writeFileSync(p.ctx.paths.config, text);
     if (accept) K.configMod.recordAcceptedConfig(p.ctx, text, 'human:test');
   };
-  const cli = async (args, options = {}) => {
-    const { stdout } = await exec(process.execPath, [join(K.REPO_ROOT, 'bin/unknot'), ...args, '--cwd', p.dir, '--json'], {
+  const cli = async (args, options = {}, project = p) => {
+    const { stdout } = await exec(process.execPath, [join(K.REPO_ROOT, 'bin/unknot'), ...args, '--cwd', project.dir, '--json'], {
       env: { ...process.env, TEMPO_FIXTURE_TOKEN: token, NODE_EXTRA_CA_CERTS: cert, ...options },
     });
     return JSON.parse(stdout);
@@ -98,6 +107,13 @@ test('Tempo uses accepted policy for every HTTPS GET and publishes only OTLP-der
   const normalized = stored.facts.map((f) => ({ ...f, provenance: { ...f.provenance, source_ref: f.provenance.source_ref.replace(report.source + '#', 'reference#') } }));
   assert.deepEqual(normalized, [...expected]);
   assert.equal(p.ctx.store.get("SELECT count(*) AS n FROM facts WHERE source_ref LIKE ?", report.source + '#%').n, expected.length);
+  const file = K.makeProject({
+    files: { 'reference.json': JSON.stringify({ resourceSpans: ids.flatMap(forTrace) }) },
+    config: JSON.stringify({ version: 1, mode: 'plan', evidence: { traces: ['reference.json'] } }),
+  });
+  await cli(['map'], {}, file);
+  const projection = (project, source) => project.ctx.store.all("SELECT kind,subject,predicate,object,attrs,confidence FROM facts WHERE source_ref LIKE ? ORDER BY kind,subject,predicate,object,attrs,confidence", source + '#%');
+  assert.deepEqual(projection(p, report.source), projection(file, 'reference.json'));
   const status = (await cli(['status'])).tempo;
   assert.equal(status.collected_at, report.collected_at);
   assert.equal(status.expires_at, expected[0].attrs.expires_at);

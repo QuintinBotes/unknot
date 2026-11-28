@@ -572,6 +572,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
   }
+  if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
   const owners = loaded.filter((a) => a.canonicalId).map((a) => [a.canonicalId, config.adapters?.[a.id] ?? {}]);
@@ -603,7 +604,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     stats.dependencies = external.reports;
     for (const r of external.reports) notes.push(`Dependency evidence from ${r.producer}: ${r.status}, ${r.observations} observations mapped from ${r.declared_observations} supplied. Missing edges are unknown.`);
   }
-  if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
   const imports = loadImports(ctx.store);
   if (imports.length) {

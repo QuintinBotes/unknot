@@ -43,6 +43,24 @@ async function getJSON(url, token, remaining, ca) {
   } finally { response.destroy(); }
 }
 
+// Tempo's protobuf JSON may encode IDs as case-sensitive base64. OTLP JSON uses hex.
+function otlpId(value, bytes) {
+  if (typeof value !== 'string' || value.length !== Math.ceil(bytes / 3) * 4) return value;
+  const decoded = Buffer.from(value, 'base64');
+  return decoded.length === bytes && decoded.toString('base64') === value ? decoded.toString('hex') : value;
+}
+
+function decodeResource(resource) {
+  for (const group of resource?.scopeSpans ?? resource?.instrumentationLibrarySpans ?? []) {
+    for (const span of group.spans ?? []) {
+      span.traceId = otlpId(span.traceId, 16);
+      span.spanId = otlpId(span.spanId, 8);
+      if (span.parentSpanId) span.parentSpanId = otlpId(span.parentSpanId, 8);
+    }
+  }
+  return resource;
+}
+
 export async function queryTempo(ctx, run, configDigest) {
   const accepted = () => {
     const cfg = loadConfig(ctx);
@@ -91,7 +109,7 @@ export async function queryTempo(ctx, run, configDigest) {
     if (typeof hit?.traceID !== 'string' || !/^[0-9a-f]{1,32}$/i.test(hit.traceID)) throw failed('Tempo returned an invalid trace ID');
     ids.add(hit.traceID.toLowerCase());
   }
-  const partialJobs = search.metrics?.completedJobs != null && search.metrics.totalJobs > search.metrics.completedJobs;
+  const partialJobs = search.metrics?.completedJobs != null && Number(search.metrics.totalJobs) > Number(search.metrics.completedJobs);
   let partial = hits.length >= max || partialJobs;
   const resourceSpans = [];
   for (const id of [...ids].sort()) {
@@ -100,7 +118,9 @@ export async function queryTempo(ctx, run, configDigest) {
     if (!Array.isArray(resources)) throw failed('Tempo returned an invalid OTLP trace');
     if ((result.status != null && ![0, 'COMPLETE'].includes(result.status)) ||
         (result.pruneStatus != null && ![0, 'NOT_PRUNED'].includes(result.pruneStatus))) partial = true;
-    for (const resource of resources) resourceSpans.push(resource);
+    try {
+      for (const resource of resources) resourceSpans.push(decodeResource(resource));
+    } catch { throw failed('Tempo returned an invalid OTLP resource'); }
   }
   return { source: 'tempo:' + origin.host, window, collected_at: nowISO(), partial, traces: ids.size, resourceSpans };
 }
