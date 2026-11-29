@@ -134,6 +134,21 @@ describe('glob', () => {
       for (const p of ['src/a.js', './src/a.js', 'lib/x/y.cs', 'README.md', 'docs/a.md']) assert.equal(m(p), matchAny(p, list), `${p} ${JSON.stringify(list)}`);
     }
   });
+
+  test('filename alternatives and full-path patterns select the same paths as individual globs', () => {
+    const patterns = ['./**/*.{Ts,{JS,cs}}', '**/Makefile', '**/name?.*', '**/*', '**/a{,b}',
+      '**/[.-0]secret', '**/{sub/**,top}', 'top/*', '*.md', '**/unclosed{a',
+      ...Array.from({ length: 66 }, (_, i) => `**/file${i}`)];
+    const paths = ['', '.', './', 'x/', 'Makefile', './sub/MAKEFILE', 'dir/.Ts', 'sub/名.js',
+      'dir/a', 'dir/ab', 'name\n.cs', 'dir/one\ntwo/x.js', 'dir/one.js\n', '/secret',
+      'dir//secret', 'dir/sub/deep/path', './top/x', 'top', 'a/b.MD', 'dir/unclosed{a', 'a/b/file65'];
+    for (const nocase of [true, false]) {
+      for (const list of [...patterns.map((p) => [p]), patterns.filter((p) => p !== '**/*')]) {
+        const matches = matcher(list, { nocase });
+        for (const path of paths) assert.equal(matches(path), matchAny(path, list, { nocase }), JSON.stringify([path, list, nocase]));
+      }
+    }
+  });
 });
 
 describe('paths', () => {
