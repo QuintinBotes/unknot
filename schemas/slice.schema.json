@@ -494,6 +494,7 @@
         "BLOCKED_BASELINE",
         "BLOCKED_POLICY",
         "BLOCKED_UNCERTAINTY",
+        "SHARED_CONFLICT",
         "NEEDS_REPLAN",
         "VERIFICATION_FAILED",
         "ROLLED_BACK",

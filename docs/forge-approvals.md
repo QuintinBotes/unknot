@@ -42,16 +42,62 @@ Local Ed25519 keys stay, and stay the default: forge approval is opt-in per repo
 - **Lanes:** one approving review on a lane pull request that lists the covered slices and their plan digests stands in for the signed lane; change approvals stay per slice.
 - **Merge:** Unknot does not merge. The person merges, as they would any reviewed pull request.
 
-## Shared campaign state (later phase)
+## Shared campaign ledger
 
-Campaign state and the ledger move to a git ref in the repository (`refs/unknot/ledger`): an append-only log of signed events, one file per event named by its hash. Each actor signs with their own key (person, CI identity, or a session key bound to a forge identity). Concurrent appends merge without conflicts because events never change; the projection is rebuilt from the log in a deterministic order, and two events that change the same slice state from the same predecessor are reported as a conflict for a person to resolve. This needs its own design review before it is built.
+Phase 1 stores signed slice transitions on `refs/unknot/ledger`. Each event identifies the repository, enrolled roster, campaign, slice, signer and predecessor event hashes. A person publishes a transition that already passed the ordinary local workflow. A shared decision can block local work. Each checkout still needs its own approval bindings, worktree and verification evidence to apply a change.
+
+**Enroll the checkouts.** Agree on a repository identifier and exchange the public PEMs from the existing Ed25519 approver keys through a trusted channel. Save the same roster JSON for both checkouts. A writer can publish decisions. A human resolver can also settle conflicts.
+
+```json
+{
+  "repository": "payments",
+  "actors": [
+    { "name": "alice", "public_key": "<Alice's Ed25519 public PEM>", "role": "human-resolver" },
+    { "name": "bob", "public_key": "<Bob's Ed25519 public PEM>", "role": "writer" }
+  ]
+}
+```
+
+In the first checkout, run the following in a terminal. Verify the roster shown before confirming its digest. Share the returned empty root commit with the other operator through the same trusted channel.
+
+```sh
+unknot audit shared enroll roster.json new
+git push origin refs/unknot/ledger
+```
+
+In each additional checkout, fetch into a separate incoming ref. Supply the trusted root commit to enrollment. Each checkout pins its roster, root and last accepted local and remote commits outside the repository in its Unknot home.
+
+```sh
+git fetch origin +refs/unknot/ledger:refs/unknot/incoming
+unknot audit shared enroll roster.json <trusted-root-commit>
+unknot audit shared sync
+```
+
+**Publish and synchronize.** Use `unknot audit export` to find the hash of the signed local `state.transition` for the campaign and slice. Record successive transitions in order. Recording the same local event again returns its existing ID. Read the resulting projection with `unknot audit shared status --json`.
+
+```sh
+unknot audit shared record <campaign> <slice> <local-event-hash> --as alice
+git push origin refs/unknot/ledger
+git fetch origin +refs/unknot/ledger:refs/unknot/incoming
+unknot audit shared sync
+```
+
+If another writer pushed first, fetch and sync, then retry the ordinary fast-forward push. After a successful push, fetch and sync to checkpoint what the remote acknowledged. Git handles transport with the operator's credentials. Unknot reads local objects with its hardened Git runner. Sync verifies ancestry from the last observed remote checkpoint and checks that each new commit preserves the events in every parent. It rejects invalid events or rewritten history before publishing the candidate. The error report names rejected events. If a process stops between publication and SQLite commit, repeat sync to rebuild the projection. Ordinary project commands refuse a restored or interrupted projection that is behind the protected checkpoint.
+
+**Resolve a conflict.** Status lists the competing event hashes, actors and states. A matching local slice enters `SHARED_CONFLICT`, which blocks ordinary transitions and approvals. A registered human resolver reviews the decisions, chooses one of the heads and names all current heads in the signed resolution.
+
+```sh
+unknot audit shared resolve <campaign> <slice> <chosen-head> <head-a> <head-b> --as alice
+```
+
+Push and synchronize the resolution as above. A concurrently discovered branch keeps the slice conflicted. After resolution, a checkout can resume a matching locally verified decision. A different decision requires local replanning or preserves abandonment. Worktrees, evidence bundles and approval grants stay local in this phase.
 
 ## Phases
 
 1. Human-only rule extended to forge reviews (control 1). Small; ships first on its own.
 2. Draft pull request per slice, binding comment, reading and checking reviews (controls 2 to 4), `approvals.via`, role mapping, doctor checks (control 6). GitHub only. Done; see "As built" below.
 3. Attested CI evidence (control 5). Done; see "As built (phase 3)" below.
-4. Shared state in the repository.
+4. Shared state in the repository. Phase 1 implements the signed event ref, deterministic replay and conflict holds described above.
 5. A second forge behind the same interface, passing the same tests.
 
 Each phase gets an adversarial review before release.

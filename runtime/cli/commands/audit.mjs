@@ -8,7 +8,8 @@ import { open } from './_shared.mjs';
 
 export async function run({ positional, flags }) {
   const sub = positional[0] ?? 'verify';
-  const { ctx } = open(flags);
+  const { ctx } = open(flags, { sharedRecovery: sub === 'shared' && ['enroll', 'sync'].includes(positional[1]) });
+  if (sub === 'shared') return (await import('./shared-audit.mjs')).sharedAudit(ctx, positional.slice(1), flags);
   if (sub === 'verify' && flags.anchor !== undefined) {
     // An exported checkpoint is the trust root: neither the database nor UNKNOT_HOME is consulted for the key.
     const r = verifyAgainstAnchor(ctx.store, readCheckpoint(flags.anchor));
@@ -53,6 +54,6 @@ export async function run({ positional, flags }) {
     else process.stdout.write(`${lines.join('\n')}\n`);
     return 0;
   }
-  output('usage: unknot audit verify [--anchor checkpoint.json] | checkpoint [--out file] | export [--out file] [--after seq]');
+  output('usage: unknot audit verify [--anchor checkpoint.json] | checkpoint [--out file] | export [--out file] [--after seq] | shared enroll|status|record|sync|resolve');
   return 2;
 }

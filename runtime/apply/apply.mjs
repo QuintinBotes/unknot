@@ -79,6 +79,7 @@ function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
 }
 
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
+  if (slice.state === 'SHARED_CONFLICT') throw new UnknotError('UK_STATE_CONFLICT', 'resolve the competing shared ledger events for ' + slice.id + ' before checking approvals');
   const current = currentBinding(ctx, slice, stage, { cfg, commit, diffHash });
   const inherited = inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash });
   const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited });

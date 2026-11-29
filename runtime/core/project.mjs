@@ -7,6 +7,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import { sha256 } from './canonical.mjs';
 import { realpathLenient } from './paths.mjs';
 
 export const UNKNOT_DIR = '.unknot';
@@ -76,3 +77,10 @@ function isDir(p) {
     return false;
   }
 }
+
+/** Out-of-repository checkpoint for this checkout's enrolled shared campaign ledger. */
+export function sharedCheckpointPath(root) {
+  return join(unknotHome(), 'roots', sha256(realpathLenient(root)), 'shared-ledger.json');
+}
+
+export const SHARED_PROJECTION_CURSOR = 'shared_ledger_cursor_v1';
