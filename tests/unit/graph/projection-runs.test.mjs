@@ -94,3 +94,92 @@ test('each surviving fact retains the observation from its last change and unuse
   assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 0);
   ctx.store.close();
 });
+
+test('a repeated ID keeps the final observation when the stored digest already matches it', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-repeat-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-repeat-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1)], opts);
+    const mixed = [mod(1, {}, 'low'), mod(1)];
+    project(ctx, mixed, opts);
+    project(cold, mixed, opts);
+    assert.deepEqual(rows(ctx), rows(cold));
+    assert.equal(ctx.store.get("SELECT blob FROM file_index WHERE adapter='projection:copies'").blob, '-2');
+    project(ctx, [mod(1)], opts);
+    assert.equal(ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='projection:copies'").n, 0);
+    assert.equal(ctx.store.get("SELECT length(facts) AS bytes FROM file_index WHERE adapter='projection:keys'").bytes, 6);
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});
+
+test('a projection planned before a competing publication uses the committed generation and runs', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-project-race-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-project-race-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1)], opts);
+    const tx = ctx.store.tx.bind(ctx.store);
+    let intervened = false;
+    ctx.store.tx = (fn, options) => {
+      const result = tx(fn, options);
+      if (options?.deferred && !intervened) {
+        intervened = true;
+        project(ctx, [mod(4), mod(4), mod(5), imp(4, 5)], opts);
+      }
+      return result;
+    };
+    let publications = 0;
+    const final = [mod(3), mod(2), imp(2, 3)];
+    const r = project(ctx, final, { ...opts, commitEvidence() { publications++; } });
+    project(cold, final, opts);
+    assert.deepEqual(rows(ctx), rows(cold));
+    assert.equal(r.generation, 3);
+    assert.equal(publications, 1);
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});
+
+test('a colliding run prefix triggers full ID matching before deleting facts', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-prefix-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1), mod(2)], opts);
+    const [{ id: first }, { id: second }] = ctx.store.all('SELECT id FROM facts ORDER BY id');
+    // Stand in for a second 96-bit ID in the same 48-bit lookup range.
+    ctx.store.run('UPDATE fact_rows SET id=? WHERE id=?', first.slice(0, 14) + second.slice(14), second);
+    const result = project(ctx, [mod(3)], opts);
+    assert.equal(result.matched, 'store');
+    assert.deepEqual(ctx.store.all('SELECT subject FROM facts').map((r) => r.subject), ['module:m3.x']);
+  } finally {
+    ctx.store.close();
+  }
+});
+
+test('upgrading a full-key run preserves repeated observations on the first edit', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-legacy-run-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1), mod(1)], opts);
+    const { id, digest } = ctx.store.get('SELECT id, digest FROM facts');
+    const key = Buffer.concat([Buffer.from(id.slice(2), 'hex'), Buffer.from(digest, 'base64')]);
+    ctx.store.run("UPDATE file_index SET config_digest='1', facts=? WHERE adapter='projection:keys'", Buffer.concat([key, key]));
+    ctx.store.run("DELETE FROM file_index WHERE adapter='projection:copies'");
+    ctx.store.meta('projection:keys', '1:1');
+    const r = project(ctx, [mod(1)], opts);
+    assert.equal(r.matched, 'runs');
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT fact_ids FROM nodes').fact_ids), [id]);
+    assert.equal(ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='projection:copies'").n, 0);
+    // Losing both old metadata sets still permits recovery from the projected graph.
+    project(ctx, [mod(1), mod(1)], opts);
+    ctx.store.run("DELETE FROM file_index WHERE adapter IN ('projection:copies','projection:keys')");
+    assert.equal(project(ctx, [mod(1)], opts).matched, 'store');
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT fact_ids FROM nodes').fact_ids), [id]);
+  } finally {
+    ctx.store.close();
+  }
+});
