@@ -8,7 +8,7 @@ export function factsView(attrs = 'f.attrs', sharedSources = false, sharedObject
   const source = (name) => sharedSources ? `coalesce(p.${name}, f.${name}) AS ${name}` : `f.${name}`;
   const list = (name) => sharedSources ? `CASE WHEN f.source_profile IS NULL THEN f.${name} ELSE '[]' END AS ${name}` : `f.${name}`;
   const select = (object, join) => `SELECT f.id, f.generation, f.kind, f.subject, f.predicate, ${object} AS object,
-      ${attrs}, ${source('source_type')}, ${sourceRef} AS source_ref, ${source('extractor')},
+      ${attrs} AS attrs, ${source('source_type')}, ${sourceRef} AS source_ref, ${source('extractor')},
       CASE WHEN f.observation_id IS NULL THEN f.observed_at ELSE
         (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) END AS observed_at,
       CASE WHEN f.observation_id IS NULL THEN f.commit_sha ELSE

@@ -4,7 +4,7 @@
 import { factsView } from './fact-observations.mjs';
 import { packFactRows } from './fact-row-packing.mjs';
 
-export const NODE_ATTRS_SQL = 'CASE WHEN f.node_attrs=1 THEN (SELECT attrs FROM nodes WHERE id=f.subject) ELSE f.attrs END AS attrs';
+export const NODE_ATTRS_SQL = 'CASE WHEN f.node_attrs=1 THEN (SELECT attrs FROM nodes WHERE id=f.subject) ELSE f.attrs END';
 const PENDING = 'facts:share-node-attrs';
 export const MIN_NODE_ATTR_BYTES = 64;
 
