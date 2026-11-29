@@ -28,6 +28,28 @@ export function underRoot(path, root) {
   return r === '.' || r === '' || path === r || path.startsWith(`${r}/`);
 }
 
+/** Index a fixed set of repository-relative directories for a link pass. Return
+ * enclosing roots from outermost to innermost, including the empty repository root. */
+export function enclosingRoots(directories) {
+  const cache = new Map();
+  const empty = [];
+  return (path) => {
+    if (!directories.size) return empty;
+    const end = path.lastIndexOf('/');
+    const parent = end < 0 ? '' : path.slice(0, end);
+    let roots = cache.get(parent);
+    if (roots) return roots;
+    roots = [];
+    if (directories.has('')) roots.push('');
+    for (let slash = path.indexOf('/'); slash >= 0; slash = path.indexOf('/', slash + 1)) {
+      const prefix = path.slice(0, slash);
+      if (prefix && directories.has(prefix)) roots.push(prefix);
+    }
+    cache.set(parent, roots);
+    return roots;
+  };
+}
+
 /**
  * Display names for units that may share one (#109): the name alone when it is unique, otherwise
  * the fewest trailing folders of the unit's directory that tell it apart (`billing/Api`), and the

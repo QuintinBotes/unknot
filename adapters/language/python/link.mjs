@@ -2,6 +2,7 @@
 // per-file facts, so it only does map lookups: import resolution against source roots,
 // call targets through import bindings, class inheritance, tests and package containment.
 
+import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
@@ -72,26 +73,31 @@ export function link(ctx) {
     roots.add(join(m.dir, 'src'));
   }
   for (const r of ctx.options?.roots ?? []) roots.add(cleanRoot(r));
-  const rootList = [...roots].sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
-  const index = new Map(); // dotted -> [{ path, root }]
+  const sourceRoots = enclosingRoots(roots);
+  const index = new Map(); // dotted -> first path, with an index by root only for ambiguous names
   const tops = new Set();
   for (const path of [...pyPaths].sort()) {
-    for (const root of rootList) {
-      if (root && !path.startsWith(`${root}/`)) continue;
+    for (const root of sourceRoots(path)) {
       const dotted = dottedName(root ? path.slice(root.length + 1) : path);
       if (!dotted) continue;
-      if (!index.has(dotted)) index.set(dotted, []);
-      index.get(dotted).push({ path, root });
+      const first = index.get(dotted);
+      if (!first) index.set(dotted, { path, root });
+      else if (first.root !== root) {
+        first.byRoot ??= new Map([[first.root, first.path]]);
+        if (!first.byRoot.has(root)) first.byRoot.set(root, path);
+      }
       tops.add(dotted.split('.')[0]);
     }
   }
   const resolveDotted = (dotted, importer) => {
-    const cands = index.get(dotted);
-    if (!cands) return null;
-    // Prefer the root that contains the importer: that is how the interpreter would see it.
-    let best = null;
-    for (const c of cands) if (!c.root || importer.startsWith(`${c.root}/`)) if (!best || c.root.length > best.root.length) best = c;
-    return (best ?? cands[0]).path;
+    const first = index.get(dotted);
+    if (!first?.byRoot) return first?.path ?? null;
+    const roots = sourceRoots(importer);
+    for (let i = roots.length - 1; i >= 0; i--) {
+      const hit = first.byRoot.get(roots[i]);
+      if (hit) return hit;
+    }
+    return first.path;
   };
   // A dotted module name is the normal, observed resolution. A bare name can additionally
   // match a sibling when a script runs from that directory; that generic rule is inferred,
@@ -356,9 +362,9 @@ export function link(ctx) {
     const cur = byDir.get(m.dir);
     if (!cur || rank[m.kind] < rank[cur.kind]) byDir.set(m.dir, m);
   }
-  const dirs = [...byDir.keys()].sort((a, b) => b.length - a.length);
+  const packageRoots = enclosingRoots(byDir);
   for (const path of orderedModules) {
-    const dir = dirs.find((d) => !d || path.startsWith(`${d}/`));
+    const dir = packageRoots(path).at(-1);
     if (dir === undefined) continue;
     emit(edgeFact('CONTAINS', byDir.get(dir).packageId, `module:${path}`, {}, pvFor(path, 1)));
   }
@@ -368,8 +374,7 @@ export function link(ctx) {
     for (const ref of mod.attrs?.dotted_strings ?? []) {
       const parts = ref.split('.');
       for (let n = parts.length; n >= 2; n--) {
-        const hits = index.get(parts.slice(0, n).join('.'));
-        const target = hits?.[0]?.path;
+        const target = index.get(parts.slice(0, n).join('.'))?.path;
         if (target && target !== path) {
           emit(edgeFact('REFERENCES', `module:${path}`, `module:${target}`, { via: 'dotted string' }, prov({ source_type: 'ast', source_ref: `${path}:1`, extractor: EXTRACTOR, confidence: 'medium' })));
           break;
