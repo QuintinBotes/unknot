@@ -5,6 +5,7 @@
 // Failure is explicit (spec §22.2): a file an adapter could not process is listed, and the
 // map reports `partial` rather than pretending to be complete.
 
+import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { readFileSync, statSync } from 'node:fs';
@@ -558,30 +559,23 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const { key, ref, stats: st } = JSON.parse(hc);
         if (key === hkey) {
           try {
-            h = { facts: JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')), stats: { ...st, commits_read: 0, cached: true } };
+            h = { facts: readHistoryCache(ctx, ref), stats: { ...st, commits_read: 0, cached: true } };
           } catch {
             h = null;
           }
         }
       }
       if (!h) {
-        const { casDrop, casGet, casPut } = await import('../state/cas.mjs');
         // A commit never changes: each one's parsed changes are kept by sha, so a new commit costs
         // reading that commit, not the whole window again. Only the window's commits are kept.
         const kc = ctx.store.meta('history:commits');
         const prev = kc ? JSON.parse(kc) : null;
         let known = new Map();
         if (prev?.v === COMMITS_VERSION) {
-          try { known = new Map(JSON.parse(casGet(ctx, prev.ref).toString('utf8')).map((c) => [c.sha, c])); } catch { /* read them again */ }
+          try { known = new Map(readHistoryCache(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
         }
         h = historyFacts(ctx.root, config, sources, shallow, known);
-        const ref = casPut(ctx, JSON.stringify(h.facts), { mediaType: 'application/json', label: 'history' });
-        ctx.store.meta('history:cache', JSON.stringify({ key: hkey, ref, stats: h.stats }));
-        if (hc && JSON.parse(hc).ref !== ref) casDrop(ctx, JSON.parse(hc).ref, 'history');
-        // Without the author hash: co-change and churn do not read it, so the store need not keep it.
-        const cref = casPut(ctx, JSON.stringify(h.commits.filter((c) => !(shallow ?? []).includes(c.sha)).map(({ sha, time, files }) => ({ sha, time, files }))), { mediaType: 'application/json', label: 'history.commits' });
-        ctx.store.meta('history:commits', JSON.stringify({ v: COMMITS_VERSION, ref: cref }));
-        if (prev?.ref && prev.ref !== cref) casDrop(ctx, prev.ref, 'history.commits');
+        saveHistoryCache(ctx, { key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc });
       }
       pushAll(global, h.facts);
       historyStats = h.stats;
