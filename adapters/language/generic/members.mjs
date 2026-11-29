@@ -325,6 +325,11 @@ export function dropMemberAttrs(a) {
  * there an access with an unresolved receiver can only be a member of a type in scope, so it is a use.
  */
 export function memberReach(files, typeNames, bareOf, inScope = () => true, scopePrivate = () => false) {
+  // Members that are held only by an injected declaration: which other files touch each name, and through what?
+  const candidates = new Set();
+  for (const { attrs: a } of files) for (const ms of Object.values(a.decl_public ?? {})) for (const m of ms) candidates.add(m);
+  if (!candidates.size) return () => null;
+
   const add = (m, k, v) => {
     if (!m.has(k)) m.set(k, []);
     m.get(k).push(v);
@@ -349,15 +354,10 @@ export function memberReach(files, typeNames, bareOf, inScope = () => true, scop
   };
   const related = (r, d) => !d || r === d || anc(r).has(d) || anc(d).has(r);
 
-  // Members that are held only by an injected declaration: which other files touch each name, and through what?
-  const candidates = new Set();
-  for (const { attrs: a } of files) for (const ms of Object.values(a.decl_public ?? {})) for (const m of ms) candidates.add(m);
   const touchedBy = new Map();
-  if (candidates.size) {
-    for (const { path, attrs: a } of files) {
-      for (const n of Object.keys(a.acc ?? {})) if (candidates.has(n)) add(touchedBy, n, { path, recvs: Object.keys(a.acc[n]).sort() });
-      if (bareOf(a)) for (const n of a.words ?? []) if (candidates.has(n) && !typeNames.has(n)) add(touchedBy, n, { path, bare: a.types ?? [] });
-    }
+  for (const { path, attrs: a } of files) {
+    for (const n of Object.keys(a.acc ?? {})) if (candidates.has(n)) add(touchedBy, n, { path, recvs: Object.keys(a.acc[n]).sort() });
+    if (bareOf(a)) for (const n of a.words ?? []) if (candidates.has(n) && !typeNames.has(n)) add(touchedBy, n, { path, bare: a.types ?? [] });
   }
   /**
    * 'typed', 'name-only' or null: how another file reaches `member`, declared by `owner` in `path`.

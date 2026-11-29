@@ -92,10 +92,10 @@ export function linkFacts(ctx) {
       agg.line = Math.min(agg.line, imp.line);
     }
   }
-  // The unused-member analysis is below (it needs the bindings); its verdict is read here.
-  const memberVerdict = new Map(); // from|to -> { attrs, semantic }
+  // Preserve import order for both the IMPORTS and TESTS observations.
+  const sortedImports = [...importEdges.values()].sort((a, b) => cmp(a.from, b.from) || cmp(a.to, b.to));
   const semanticOnly = [];
-  for (const agg of [...importEdges.values()].sort((a, b) => cmp(a.from, b.from) || cmp(a.to, b.to))) {
+  for (const agg of sortedImports) {
     const kinds = KIND_ORDER.filter((k) => agg.kinds.has(k));
     const attrs = { names: [...agg.names].sort(), kind: kinds[0], line: agg.line };
     if (kinds.length > 1) attrs.kinds = kinds;
@@ -196,10 +196,15 @@ export function linkFacts(ctx) {
   // ---- unused members ----------------------------------------------------------
   // A type held only through a member nothing reads (members.mjs): every name a file imports from a
   // module must be such a type, and the import must bind names (not run the module for its effects).
-  {
+  const memberPaths = new Set(paths.filter((path) => {
+    const a = mods.get(path);
+    return ctx.semantic?.get(path) || (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.refs && a.decl_only);
+  }));
+  if (memberPaths.size) {
     const syn = MEMBER_SYNTAX[LANGUAGE_IDS.TYPESCRIPT];
     const aggsOf = new Map();
-    for (const agg of importEdges.values()) if (agg.internal) (aggsOf.get(agg.path) ?? aggsOf.set(agg.path, []).get(agg.path)).push(agg);
+    for (const agg of sortedImports) if (agg.internal && memberPaths.has(agg.path)) (aggsOf.get(agg.path) ?? aggsOf.set(agg.path, []).get(agg.path)).push(agg);
+    // A candidate can be used in any file, including one with no candidate of its own.
     const files = [];
     const typeNames = new Set();
     for (const path of paths) {
@@ -208,12 +213,12 @@ export function linkFacts(ctx) {
       for (const f of byFile.get(path)) if (f.kind === 'node' && (f.type === 'class' || f.type === 'interface')) typeNames.add(f.name.split('.').pop());
     }
     const reach = memberReach(files, typeNames, () => false);
-    for (const path of paths) {
+    for (const path of memberPaths) {
       const a = mods.get(path);
       const aggs = aggsOf.get(path) ?? [];
       const sem = ctx.semantic?.get(path) ?? null;
       const found = new Map(); // module path -> what the file's members say
-      if (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.refs && !sem) {
+      if (!sem) {
         const bare = new Set();
         for (const imp of a.imports) {
           const r = resolvedImports.get(path)?.get(imp.specifier);
@@ -225,7 +230,7 @@ export function linkFacts(ctx) {
           if (to === path) continue;
           let h = found.get(to);
           if (!h) found.set(to, (h = { spec: local, decl: !bare.has(to), members: new Set(), pub: new Set() }));
-          if (local in (a.decl_only ?? {})) {
+          if (Object.hasOwn(a.decl_only, local)) {
             for (const m of a.decl_only[local].split(', ')) h.members.add(m);
             for (const m of a.decl_public?.[local] ?? []) h.pub.add(m);
           } else h.decl = false;
@@ -238,19 +243,17 @@ export function linkFacts(ctx) {
         items.push({ to, line: agg.line, attrs: h ? declaredEdge(path, h, a.public_owners ?? {}, reach, syn).attrs : {}, agg });
       }
       for (const e of withSemantic(sem, items)) {
-        if (e.agg) memberVerdict.set(`${e.agg.from}|${e.agg.to}`, { attrs: e.attrs, semantic: e.semantic });
-        else semanticOnly.push({ path, e });
+        if (e.agg) {
+          Object.assign(e.agg.attrs, e.attrs);
+          e.agg.semantic = e.semantic;
+        } else semanticOnly.push({ path, e });
       }
     }
-    for (const a of mods.values()) dropMemberAttrs(a);
   }
+  for (const a of mods.values()) dropMemberAttrs(a);
 
-  for (const agg of [...importEdges.values()].sort((a, b) => cmp(a.from, b.from) || cmp(a.to, b.to))) {
-    const v = memberVerdict.get(`${agg.from}|${agg.to}`);
-    const attrs = v ? { ...agg.attrs, ...v.attrs } : agg.attrs;
-    delete attrs.spec;
-    delete attrs.via;
-    out.push(edgeFact('IMPORTS', agg.from, agg.to, attrs, v?.semantic
+  for (const agg of sortedImports) {
+    out.push(edgeFact('IMPORTS', agg.from, agg.to, agg.attrs, agg.semantic
       ? prov({ source_type: 'lsp', source_ref: `${agg.path}:${agg.line}`, extractor: EXTRACTOR, confidence: 'high' })
       : P(agg.path, agg.line, agg.via === 'relative' || !agg.internal ? 'high' : 'medium')));
   }
@@ -307,7 +310,7 @@ export function linkFacts(ctx) {
 
   // ---- tests -------------------------------------------------------------------
 
-  for (const agg2 of [...importEdges.values()].sort((a, b) => cmp(a.from, b.from) || cmp(a.to, b.to))) {
+  for (const agg2 of sortedImports) {
     if (!agg2.internal || !mods.get(agg2.path)?.is_test) continue;
     const target = agg2.to.slice('module:'.length);
     if (mods.get(target)?.is_test) continue;

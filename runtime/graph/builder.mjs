@@ -5,6 +5,7 @@
 // Failure is explicit (spec §22.2): a file an adapter could not process is listed, and the
 // map reports `partial` rather than pretending to be complete.
 
+import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { readFileSync, statSync } from 'node:fs';
@@ -27,6 +28,8 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
+import { packEdgeEvidence } from '../state/edge-evidence.mjs';
+import { packFactObjects } from '../state/fact-objects.mjs';
 import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
 import { factSourceWriter, packFactSources } from '../state/fact-source-profiles.mjs';
 import { MIN_NODE_ATTR_BYTES, packNodeFactAttributes } from '../state/node-fact-attributes.mjs';
@@ -557,30 +560,23 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const { key, ref, stats: st } = JSON.parse(hc);
         if (key === hkey) {
           try {
-            h = { facts: JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')), stats: { ...st, commits_read: 0, cached: true } };
+            h = { facts: readHistoryCache(ctx, ref), stats: { ...st, commits_read: 0, cached: true } };
           } catch {
             h = null;
           }
         }
       }
       if (!h) {
-        const { casDrop, casGet, casPut } = await import('../state/cas.mjs');
         // A commit never changes: each one's parsed changes are kept by sha, so a new commit costs
         // reading that commit, not the whole window again. Only the window's commits are kept.
         const kc = ctx.store.meta('history:commits');
         const prev = kc ? JSON.parse(kc) : null;
         let known = new Map();
         if (prev?.v === COMMITS_VERSION) {
-          try { known = new Map(JSON.parse(casGet(ctx, prev.ref).toString('utf8')).map((c) => [c.sha, c])); } catch { /* read them again */ }
+          try { known = new Map(readHistoryCache(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
         }
         h = historyFacts(ctx.root, config, sources, shallow, known);
-        const ref = casPut(ctx, JSON.stringify(h.facts), { mediaType: 'application/json', label: 'history' });
-        ctx.store.meta('history:cache', JSON.stringify({ key: hkey, ref, stats: h.stats }));
-        if (hc && JSON.parse(hc).ref !== ref) casDrop(ctx, JSON.parse(hc).ref, 'history');
-        // Without the author hash: co-change and churn do not read it, so the store need not keep it.
-        const cref = casPut(ctx, JSON.stringify(h.commits.filter((c) => !(shallow ?? []).includes(c.sha)).map(({ sha, time, files }) => ({ sha, time, files }))), { mediaType: 'application/json', label: 'history.commits' });
-        ctx.store.meta('history:commits', JSON.stringify({ v: COMMITS_VERSION, ref: cref }));
-        if (prev?.ref && prev.ref !== cref) casDrop(ctx, prev.ref, 'history.commits');
+        saveHistoryCache(ctx, { key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc });
       }
       pushAll(global, h.facts);
       historyStats = h.stats;
@@ -841,6 +837,8 @@ export function project(ctx, facts, options) {
   packNodeFactAttributes(store);
   packFactSources(store);
   packEdgeEndpoints(store);
+  packEdgeEvidence(store);
+  packFactObjects(store);
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, facts, options);
   // Run IDs, duplicate counts and digests must all describe one generation.
@@ -929,7 +927,7 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
   }
   const db = store.db;
   const insertFact = db.prepare(
-    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, node_attrs, source_ref, observation_id, observed_at, source_profile, source_type, extractor, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, object_key, attrs, node_attrs, source_ref, observation_id, observed_at, source_profile, source_type, extractor, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
@@ -967,20 +965,6 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
         if (!have) dn++;
       }
     }
-    for (const i of fresh) {
-      const f = facts[i];
-      const key = runs.key(i);
-      const id = key.slice(0, ID_LEN);
-      const sig = key.slice(ID_LEN);
-      const p = f.provenance;
-      const attrs = canonicalJSON(f.attrs ?? {});
-      const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
-      const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
-        && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
-      // `path` repeats the head of `source_ref` and no query reads it (#145).
-      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, shared ? null : attrs, shared ? 1 : 0, p.source_ref ?? null, observation, ...sourceFields(p), null, f.attrs?.expires_at ?? null, sig);
-    }
-    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
     const writer = edgeWriter(db);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
@@ -998,6 +982,24 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
         if (!have) de++;
       }
     }
+    for (const i of fresh) {
+      const f = facts[i];
+      const key = runs.key(i);
+      const id = key.slice(0, ID_LEN);
+      const sig = key.slice(ID_LEN);
+      const p = f.provenance;
+      const attrs = canonicalJSON(f.attrs ?? {});
+      const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
+      const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
+        && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
+      // An edge with a missing endpoint can still have evidence. Keep its target
+      // inline when the graph has no dictionary entry for that name.
+      const object = f.kind === 'edge' ? f.to : null;
+      const objectKey = object == null ? null : writer.findName(object) ?? null;
+      // `path` repeats the head of `source_ref` and no query reads it (#145).
+      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey, shared ? null : attrs, shared ? 1 : 0, p.source_ref ?? null, observation, ...sourceFields(p), null, f.attrs?.expires_at ?? null, sig);
+    }
+    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     writer.prune();
     store.meta('generation', generation);
     runs.save(generation);

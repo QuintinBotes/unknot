@@ -4,7 +4,7 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
 import { linkStates } from '../../../runtime/graph/link-state.mjs';
-import { casGet } from '../../../runtime/state/cas.mjs';
+import { casGet, casPut } from '../../../runtime/state/cas.mjs';
 
 after(() => K.cleanup());
 
@@ -75,4 +75,30 @@ test('a later linker can publish its snapshot after another map has retired the 
   publish(olderMap('two'), {});
   assert.equal(meta('two').inputs, previous);
   assert.deepEqual(state([['a', 'old']])('two').changed, new Set());
+});
+
+test('a large raw JSON linker publication is reused and replaced by a compressed artifact', () => {
+  const { ctx, state, meta } = setup();
+  const read = () => state([['a', 'old']])('one');
+  publish(read(), {});
+  const payload = { names: Array(1000).fill('same-name') };
+  const raw = JSON.stringify({ adapter: 'one', data: payload });
+  const old = casPut(ctx, raw, { label: 'link.one', mediaType: 'application/json' });
+  ctx.store.meta('link:one', JSON.stringify({ ...meta('one'), ref: old }));
+  const upgrading = read();
+  assert.deepEqual(upgrading.previous, payload);
+  assert.equal(upgrading.changed.size, 0);
+  publish(upgrading, payload);
+  const bytes = casGet(ctx, meta('one').ref);
+  assert.equal(bytes.readUInt16BE(), 0x1f8b);
+  assert.ok(bytes.length < Buffer.byteLength(raw));
+  const hit = read();
+  assert.deepEqual(hit.previous, payload);
+  const ref = meta('one').ref;
+  publish(hit, payload);
+  assert.equal(meta('one').ref, ref);
+  publish(read(), { names: ['changed', ...payload.names] });
+  assert.notEqual(meta('one').ref, ref);
+  assert.equal(read().previous.names[0], 'changed');
+  assert.equal(ctx.store.get('SELECT digest FROM artifacts WHERE digest=?', old), null);
 });

@@ -124,7 +124,7 @@ export function link(ctx) {
 
   // --- imports: bindings, IMPORTS edges, external dependencies ---------------------------
   const bindings = new Map(); // path -> Map<name, { path, symbol }>
-  const importedModules = new Map(); // path -> Set<target path>
+  const importedModules = new Map(); // test path -> sorted import targets
   for (const path of orderedModules) {
     const mod = modules.get(path);
     const bind = new Map();
@@ -203,27 +203,29 @@ export function link(ctx) {
       else if (target && !imp.names.length) internal(target.path, imp.line, null, target.inferred);
     }
 
-    importedModules.set(path, new Set(targets.keys()));
     const moduleId = `module:${path}`;
     // A type held only through a member nothing reads (members.mjs): every name imported from a
     // module must be such a type, and nothing may import it for its effects or by `*`.
     const sem = ctx.semantic?.get(path) ?? null;
     const found = new Map(); // target path -> what the file's members say
-    if (a.refs && !sem) {
+    if (a.refs && a.decl_only && !sem) {
       const bound = new Map();
       for (const [local, b] of bind) {
         if (b.path === path) continue;
         bound.set(b.path, (bound.get(b.path) ?? 0) + 1);
         let h = found.get(b.path);
         if (!h) found.set(b.path, (h = { spec: local, decl: true, members: new Set(), pub: new Set() }));
-        if (b.symbol && local in (a.decl_only ?? {})) {
+        if (b.symbol && Object.hasOwn(a.decl_only, local)) {
           for (const m of a.decl_only[local].split(', ')) h.members.add(m);
-          for (const m of a.decl_public?.[local] ?? []) h.pub.add(m);
+          if (a.decl_public && Object.hasOwn(a.decl_public, local)) {
+            for (const m of a.decl_public[local]) h.pub.add(m);
+          }
         } else h.decl = false;
       }
       for (const [target, t] of targets) if (found.has(target) && bound.get(target) !== t.names.length) found.get(target).decl = false;
     }
     const sorted = [...targets].sort((x, y) => (x[0] < y[0] ? -1 : 1));
+    if (a.is_test) importedModules.set(path, sorted.map(([target]) => target));
     const items = sorted.map(([target, t]) => ({
       to: target,
       line: t.line,
@@ -231,8 +233,12 @@ export function link(ctx) {
       inferred: t.inferred,
     }));
     for (const e of withSemantic(sem, items)) {
-      const { spec, via, ...rest } = e.attrs;
-      emit(edgeFact('IMPORTS', moduleId, `module:${e.to}`, via === 'type' ? { names: [spec].filter(Boolean), line: e.line, ...rest } : e.attrs, e.semantic
+      let attrs = e.attrs;
+      if (attrs.via === 'type') {
+        const { spec, via, ...rest } = attrs;
+        attrs = { names: [spec].filter(Boolean), line: e.line, ...rest };
+      }
+      emit(edgeFact('IMPORTS', moduleId, `module:${e.to}`, attrs, e.semantic
         ? prov({ source_type: 'lsp', source_ref: `${path}:${e.line}`, extractor: EXTRACTOR, confidence: 'high' })
         : e.inferred ? inferredPv(path, e.line) : pvFor(path, e.line)));
     }
@@ -348,7 +354,7 @@ export function link(ctx) {
   // --- TESTS ---------------------------------------------------------------------------
   for (const [path, mod] of modules) {
     if (!mod.attrs.is_test) continue;
-    for (const target of [...(importedModules.get(path) ?? [])].sort()) {
+    for (const target of importedModules.get(path)) {
       if (modules.get(target)?.attrs.is_test) continue;
       emit(edgeFact('TESTS', `module:${path}`, `module:${target}`, {}, pvFor(path, 1)));
     }

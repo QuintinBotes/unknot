@@ -1,3 +1,5 @@
+import { edgeEvidenceWriter } from './edge-evidence.mjs';
+
 // A populated store keeps serving its existing edges until projection first needs to write.
 // The rebuild and the switch to the text-facing view commit together.
 const PENDING = 'edges:pack-endpoints';
@@ -63,7 +65,7 @@ export function edgeWriter(db) {
   const lookup = db.prepare('SELECT n FROM edge_names WHERE name=?');
   const insert = db.prepare('INSERT INTO edge_names(name) VALUES(?)');
   const get = db.prepare('SELECT attrs,label,fact_ids FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
-  const put = db.prepare('INSERT OR REPLACE INTO edge_rows(src_key,type,dst_key,attrs,label,fact_ids) VALUES(?,?,?,?,?,?)');
+  const put = edgeEvidenceWriter(db);
   const drop = db.prepare('DELETE FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
   const prune = db.prepare(`DELETE FROM edge_names WHERE n=? AND ${unused}`);
   const key = (name, create) => {
@@ -76,11 +78,12 @@ export function edgeWriter(db) {
     return n;
   };
   return {
+    findName(name) { return key(name, false); },
     get(src, type, dst) {
       const a = key(src, false), b = key(dst, false);
       return a == null || b == null ? undefined : get.get(a, type, b);
     },
-    put(e) { put.run(key(e.src, true), e.type, key(e.dst, true), e.attrs, e.label, e.fact_ids); },
+    put(e) { put(key(e.src, true), key(e.dst, true), e); },
     delete(src, type, dst) {
       const a = key(src, false), b = key(dst, false);
       drop.run(a, type, b);

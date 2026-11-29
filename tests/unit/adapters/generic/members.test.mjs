@@ -165,6 +165,13 @@ const T_LEDGER = 'export class Ledger {\n  repo: unknown;\n}\n';
 const tService = (body, head = 'private readonly repo: OrderRepo') => `import { OrderRepo } from './repo';\n\nexport class OrderService {\n  constructor(${head}) {}\n\n  place(): void {\n    ${body}\n  }\n}\n`;
 const T = { 'src/repo.ts': T_REPO, 'src/ledger.ts': T_LEDGER };
 
+test('TypeScript: a binding named toString is an ordinary import alongside a declaration-only dependency', () => {
+  const service = "import { helper as toString } from './helper';\n" + tService('toString();');
+  const g = build({ ...T, 'src/helper.ts': 'export function helper() {}', 'src/orders.ts': service });
+  assert.equal(g.edge('src/orders.ts', 'src/repo.ts').declared_only, true);
+  assert.equal(g.edge('src/orders.ts', 'src/helper.ts').declared_only, undefined);
+});
+
 test('TypeScript: a constructor parameter property that is never read is declared-only', () => {
   const g = build({ ...T, 'src/orders.ts': tService('') });
   const e = g.edge('src/orders.ts', 'src/repo.ts');
