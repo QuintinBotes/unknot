@@ -4,7 +4,7 @@
 
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { matchAny } from '../../../runtime/core/glob.mjs';
+import { matcher } from '../../../runtime/core/glob.mjs';
 import { LANGUAGE_IDS, extensionsFor } from '../../../runtime/graph/languages.mjs';
 
 export const OUTPUT = '{output}';
@@ -204,7 +204,7 @@ function selected(entry, requested) {
 /** The project-marker row selection used by the runner. */
 export function indexersForPaths(paths, options = {}) {
   const requested = requestedLanguages(options);
-  return INDEXERS.filter((entry) => paths.some((path) => matchAny(path, entry.markers)) && selected(entry, requested));
+  return INDEXERS.filter((entry) => selected(entry, requested) && paths.some(matcher(entry.markers)));
 }
 
 /** Rows whose source languages occur in repository paths, narrowed by adapters.scip.languages. */
@@ -217,7 +217,7 @@ export function indexersForSourcePaths(paths, options = {}) {
 /** The first project marker for a registry row that exists in repository paths, or null. */
 export function projectMarker(entry, paths) {
   if (!INDEXERS.includes(entry)) throw new TypeError('unknown SCIP indexer row');
-  return entry.markers.find((marker) => paths.some((path) => matchAny(path, [marker]))) ?? null;
+  return entry.markers.find((marker) => paths.some(matcher([marker]))) ?? null;
 }
 
 /** Source-language ids that this row has a chance to cover in the supplied census entries. */
