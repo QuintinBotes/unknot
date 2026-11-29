@@ -3,6 +3,7 @@
 // recompute on every map. Resolution is by name and path (no type information), so call
 // and inheritance edges are marked confidence 'medium'.
 
+import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
@@ -340,18 +341,13 @@ export function linkFacts(ctx) {
 
   // ---- packages ----------------------------------------------------------------
 
-  const byDirLen = [...packages].sort((a, b) => b.dir.length - a.dir.length || cmp(a.path, b.path));
-  const pkgFor = new Map();
-  function nearestPackage(path) {
-    const d = dirOf(path);
-    if (pkgFor.has(d)) return pkgFor.get(d);
-    const hit = byDirLen.find((p) => p.dir === '' || d === p.dir || d.startsWith(`${p.dir}/`)) ?? null;
-    pkgFor.set(d, hit);
-    return hit;
-  }
+  const packageDirs = new Map();
+  // Packages are already in manifest path order. Keep that tie-break within a directory.
+  for (const pkg of packages) if (!packageDirs.has(pkg.dir)) packageDirs.set(pkg.dir, pkg);
+  const packageRoots = enclosingRoots(packageDirs);
   for (const path of paths) {
     if (!mods.has(path)) continue;
-    const pkg = nearestPackage(path);
+    const pkg = packageDirs.get(packageRoots(path).at(-1));
     if (pkg) out.push(edgeFact('CONTAINS', pkg.id, `module:${path}`, {}, P(pkg.path, 1)));
   }
   // Files named by path in code (spawned scripts, workers): the module starts them, so they
