@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
+import { packEdgeEvidence } from '../../../runtime/state/edge-evidence.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 
 after(() => K.cleanup());
@@ -22,6 +23,9 @@ test('full and filtered traversals keep SQLite edge ID order across a packed-sto
   };
   const full = snapshot(null), filtered = snapshot(['CALLS', 'A|B']);
   packEdgeEndpoints(store);
+  assert.deepEqual(snapshot(null), full);
+  assert.deepEqual(snapshot(['CALLS', 'A|B']), filtered);
+  packEdgeEvidence(store);
   assert.deepEqual(snapshot(null), full);
   assert.deepEqual(snapshot(['CALLS', 'A|B']), filtered);
   assert.equal(Graph.fromStore(store, { edgeTypes: [] }).edgeMap.size, 0);

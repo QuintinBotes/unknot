@@ -28,6 +28,7 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
+import { packEdgeEvidence } from '../state/edge-evidence.mjs';
 import { packFactObjects } from '../state/fact-objects.mjs';
 import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
 import { factSourceWriter, packFactSources } from '../state/fact-source-profiles.mjs';
@@ -836,6 +837,7 @@ export function project(ctx, facts, options) {
   packNodeFactAttributes(store);
   packFactSources(store);
   packEdgeEndpoints(store);
+  packEdgeEvidence(store);
   packFactObjects(store);
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, facts, options);
