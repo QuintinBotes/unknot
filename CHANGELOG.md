@@ -146,6 +146,8 @@ All notable changes are documented here. The format follows
 
 ### Migration notes
 
+- Migration 11 shares repeated fact provenance across extractors and languages (#145). Existing stores convert in batches during projection. Releases supporting schema 9 can continue to read and write facts.
+
 - Migration 10 stores a single copy of matching attributes for a node and its sole source fact (#145). A map converts existing rows in resumable batches. Releases supporting schema 9 can still read and write the store.
 
 - Store schema 9 groups small per-file extraction results into compressed pages (#145). Existing cache entries remain readable on open. A changed map converts eligible entries as it reuses them. SQLite reclaims a page for reuse when its final member moves or is deleted. Older releases refuse writable access to the upgraded store.

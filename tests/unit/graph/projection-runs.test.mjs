@@ -242,3 +242,30 @@ test('single-source attributes stay with their original fact when other evidence
     ctx.store.close();
   }
 });
+
+test('projection preserves custom extractors and explicit evidence after the source dictionary fills', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-source-profiles-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-11-01' };
+  const source = (i) => prov({ source_type: 'ast', source_ref: 'sample:1', confidence: 'high',
+    extractor: i === 0 ? '測'.repeat(200) : 'custom:' + i,
+    scope: i === 1 ? ['group'] : [], contradicts: i === 2 ? ['previous'] : [] });
+  const facts = Array.from({ length: 305 }, (_, i) => nodeFact('module', String(i), {}, source(i)));
+  const check = () => {
+    const rows = ctx.store.all('SELECT subject,extractor,source_type,confidence,scope,contradicts FROM facts');
+    assert.equal(rows.length, facts.length);
+    for (const row of rows) {
+      const p = source(Number(row.subject.slice('module:'.length)));
+      assert.deepEqual([row.extractor,row.source_type,row.confidence,JSON.parse(row.scope),JSON.parse(row.contradicts)],
+        [p.extractor,p.source_type,p.confidence,p.scope,p.contradicts]);
+    }
+  };
+  try {
+    project(ctx, facts, opts);
+    check();
+    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_source_profiles').n, 256);
+    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_rows WHERE source_profile IS NULL').n, 49);
+    facts.shift();
+    project(ctx, facts, opts);
+    check();
+  } finally { ctx.store.close(); }
+});
