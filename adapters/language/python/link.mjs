@@ -1,7 +1,8 @@
-// Cross-file linking for the Python adapter. Recomputed on every map from the cached
-// per-file facts, so it only does map lookups: import resolution against source roots,
+// Cross-file linking for the Python adapter. Import bindings depend on the source
+// layout and a module's imports. Later phases use the current facts to resolve
 // call targets through import bindings, class inheritance, tests and package containment.
 
+import { pythonImports } from './imports.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
@@ -9,8 +10,6 @@ import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/g
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
-import { DIST_ALIASES, STDLIB, normalizeDist } from './stdlib.mjs';
-import { resolveFlatSiblingImport } from '../generic/imports.mjs';
 import { MEMBER_SYNTAX } from '../generic/member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberReach, withSemantic } from '../generic/members.mjs';
 
@@ -18,17 +17,7 @@ const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 const join = (dir, rest) => (dir ? `${dir}/${rest}` : rest);
 const cleanRoot = (r) => String(r).replace(/\\/g, '/').replace(/^\.?\/+|\/+$/g, '').replace(/^\.$/, '');
 const PYTHON_EXTENSIONS = extensionsFor([LANGUAGE_IDS.PYTHON]);
-const pythonExtension = (path) => PYTHON_EXTENSIONS.find((extension) => path.endsWith(extension)) ?? null;
 const pythonPath = (base) => `${base}${PYTHON_EXTENSIONS[0]}`;
-
-/** Dotted module name of a file relative to a source root, or null when not importable. */
-function dottedName(rel) {
-  const extension = pythonExtension(rel);
-  const parts = (extension ? rel.slice(0, -extension.length) : rel).split('/');
-  if (parts[parts.length - 1] === '__init__') parts.pop();
-  if (!parts.length || parts.some((s) => !/^[A-Za-z_]\w*$/.test(s))) return null;
-  return parts.join('.');
-}
 
 /**
  * @param {{files: Map<string,object>, factsByFile: Map<string,object[]>, options?: object}} ctx
@@ -73,48 +62,7 @@ export function link(ctx) {
     roots.add(join(m.dir, 'src'));
   }
   for (const r of ctx.options?.roots ?? []) roots.add(cleanRoot(r));
-  const sourceRoots = enclosingRoots(roots);
-  const index = new Map(); // dotted -> first path, with an index by root only for ambiguous names
-  const tops = new Set();
-  for (const path of [...pyPaths].sort()) {
-    for (const root of sourceRoots(path)) {
-      const dotted = dottedName(root ? path.slice(root.length + 1) : path);
-      if (!dotted) continue;
-      const first = index.get(dotted);
-      if (!first) index.set(dotted, { path, root });
-      else if (first.root !== root) {
-        first.byRoot ??= new Map([[first.root, first.path]]);
-        if (!first.byRoot.has(root)) first.byRoot.set(root, path);
-      }
-      tops.add(dotted.split('.')[0]);
-    }
-  }
-  const resolveDotted = (dotted, importer) => {
-    const first = index.get(dotted);
-    if (!first?.byRoot) return first?.path ?? null;
-    const roots = sourceRoots(importer);
-    for (let i = roots.length - 1; i >= 0; i--) {
-      const hit = first.byRoot.get(roots[i]);
-      if (hit) return hit;
-    }
-    return first.path;
-  };
-  // A dotted module name is the normal, observed resolution. A bare name can additionally
-  // match a sibling when a script runs from that directory; that generic rule is inferred,
-  // and never for a standard-library name (`from collections import ...` beside collections.py).
-  const resolveAbsolute = (language, dotted, importer) => {
-    const path = resolveDotted(dotted, importer);
-    if (path) return { path, inferred: false };
-    return STDLIB.has(dotted) ? null : resolveFlatSiblingImport(language, importer, dotted, pyPaths);
-  };
-  const tryRel = (dir, parts) => {
-    const base = join(dir, parts.join('/'));
-    const stems = parts.length ? [base, `${base}/__init__`] : [join(dir, '__init__')];
-    for (const cand of stems.flatMap((stem) => PYTHON_EXTENSIONS.map((extension) => `${stem}${extension}`))) {
-      if (pyPaths.has(cand)) return cand;
-    }
-    return null;
-  };
+  const imports = pythonImports(ctx.incremental, pyPaths, roots);
 
   const lowQuality = (path) => modules.get(path)?.attrs.parse_quality === 'lexical';
   const pvFor = (path, line, confidence = 'high') => (lowQuality(path)
@@ -126,83 +74,10 @@ export function link(ctx) {
   const bindings = new Map(); // path -> Map<name, { path, symbol }>
   const importedModules = new Map(); // test path -> sorted import targets
   for (const path of orderedModules) {
-    const mod = modules.get(path);
-    const bind = new Map();
+    const a = modules.get(path).attrs;
+    const { bind: names, targets, externals } = imports.forModule(path, a);
+    const bind = new Map(names);
     bindings.set(path, bind);
-    const targets = new Map(); // target path -> { names, line }
-    const externals = new Map(); // dependency id -> { top, line, stdlib }
-    const a = mod.attrs;
-    let cur = {};
-    const internal = (target, line, name, inferred = false) => {
-      if (target === path) return;
-      const t = targets.get(target) ?? { names: [], line, lazy: true, typeOnly: true, inferred: true };
-      t.lazy = t.lazy && Boolean(cur.lazy || cur.type_only);
-      t.typeOnly = t.typeOnly && Boolean(cur.type_only);
-      t.inferred = t.inferred && Boolean(inferred);
-      if (name) t.names.push(name);
-      targets.set(target, t);
-    };
-    const external = (top, line) => {
-      if (!top) return;
-      const stdlib = STDLIB.has(top);
-      const id = stdlib ? `dependency:python:${top}` : `dependency:${normalizeDist(DIST_ALIASES[top] ?? top)}`;
-      if (!externals.has(id)) externals.set(id, { top, line, stdlib });
-    };
-
-    for (const imp of mod.attrs.imports ?? []) {
-      cur = imp;
-      const parts = imp.module ? imp.module.split('.') : [];
-      if (imp.level > 0) {
-        let dir = dirOf(path);
-        for (let k = 1; k < imp.level && dir !== null; k++) dir = dir.includes('/') ? dirOf(dir) : dir === '' ? null : '';
-        if (dir === null) continue;
-        const target = parts.length ? tryRel(dir, parts) : tryRel(dir, []);
-        for (const n of imp.names) {
-          if (n.name === '*') { if (target) internal(target, imp.line, '*'); continue; }
-          const local = n.as ?? n.name;
-          const sub = tryRel(dir, [...parts, n.name]);
-          if (sub) { bind.set(local, { path: sub, symbol: null }); internal(sub, imp.line, n.name); } else if (target) {
-            bind.set(local, { path: target, symbol: n.name });
-            internal(target, imp.line, n.name);
-          }
-        }
-        if (!imp.names.length && target) internal(target, imp.line);
-        continue;
-      }
-      if (imp.kind === 'import') {
-        let resolvedLen = 0;
-        let resolved = null;
-        for (let len = parts.length; len > 0; len--) {
-          resolved = resolveAbsolute(a.language, parts.slice(0, len).join('.'), path);
-          if (resolved) { resolvedLen = len; break; }
-        }
-        if (!resolved) { if (!tops.has(parts[0])) external(parts[0], imp.line); continue; }
-        internal(resolved.path, imp.line, null, resolved.inferred);
-        if (imp.as && resolvedLen === parts.length) bind.set(imp.as, { path: resolved.path, symbol: null });
-        else if (!imp.as) {
-          for (let len = 1; len <= resolvedLen; len++) {
-            const p = resolveAbsolute(a.language, parts.slice(0, len).join('.'), path);
-            if (p) bind.set(parts.slice(0, len).join('.'), { path: p.path, symbol: null });
-          }
-        }
-        continue;
-      }
-      // from <absolute> import names
-      const target = resolveAbsolute(a.language, imp.module, path);
-      let any = Boolean(target);
-      for (const n of imp.names) {
-        if (n.name === '*') { if (target) internal(target.path, imp.line, '*', target.inferred); continue; }
-        const local = n.as ?? n.name;
-        const sub = resolveAbsolute(a.language, `${imp.module}.${n.name}`, path);
-        if (sub) { bind.set(local, { path: sub.path, symbol: null }); internal(sub.path, imp.line, n.name, sub.inferred); any = true; } else if (target) {
-          bind.set(local, { path: target.path, symbol: n.name });
-          internal(target.path, imp.line, n.name, target.inferred);
-        }
-      }
-      if (!any && !tops.has(parts[0])) external(parts[0], imp.line);
-      else if (target && !imp.names.length) internal(target.path, imp.line, null, target.inferred);
-    }
-
     const moduleId = `module:${path}`;
     // A type held only through a member nothing reads (members.mjs): every name imported from a
     // module must be such a type, and nothing may import it for its effects or by `*`.
@@ -224,9 +99,8 @@ export function link(ctx) {
       }
       for (const [target, t] of targets) if (found.has(target) && bound.get(target) !== t.names.length) found.get(target).decl = false;
     }
-    const sorted = [...targets].sort((x, y) => (x[0] < y[0] ? -1 : 1));
-    if (a.is_test) importedModules.set(path, sorted.map(([target]) => target));
-    const items = sorted.map(([target, t]) => ({
+    if (a.is_test) importedModules.set(path, targets.map(([target]) => target));
+    const items = targets.map(([target, t]) => ({
       to: target,
       line: t.line,
       attrs: { names: [...new Set(t.names)].sort(), line: t.line, ...(t.lazy && { lazy: true }), ...(t.typeOnly && { type_only: true }), ...(t.inferred && { inferred: true, via: 'flat-sibling' }), ...(found.has(target) && declaredEdge(path, found.get(target), a.public_owners ?? {}, reach, MEMBER_SYNTAX.python).attrs) },
@@ -243,7 +117,7 @@ export function link(ctx) {
         : e.inferred ? inferredPv(path, e.line) : pvFor(path, e.line)));
     }
     dropMemberAttrs(a);
-    for (const [id, e] of [...externals].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    for (const [id, e] of externals) {
       emit(nodeFact('dependency', id.slice('dependency:'.length), {
         name: id.slice('dependency:'.length),
         attrs: { ecosystem: e.stdlib ? 'python-stdlib' : 'pypi' },
@@ -380,7 +254,7 @@ export function link(ctx) {
     for (const ref of mod.attrs?.dotted_strings ?? []) {
       const parts = ref.split('.');
       for (let n = parts.length; n >= 2; n--) {
-        const target = index.get(parts.slice(0, n).join('.'))?.path;
+        const target = imports.firstPath(parts.slice(0, n).join('.'));
         if (target && target !== path) {
           emit(edgeFact('REFERENCES', `module:${path}`, `module:${target}`, { via: 'dotted string' }, prov({ source_type: 'ast', source_ref: `${path}:1`, extractor: EXTRACTOR, confidence: 'medium' })));
           break;
@@ -390,5 +264,6 @@ export function link(ctx) {
   }
   const source = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
   for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
+  imports.finish(ctx.stats);
   return out;
 }

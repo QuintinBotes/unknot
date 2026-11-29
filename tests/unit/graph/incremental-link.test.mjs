@@ -253,3 +253,29 @@ test('editing a renamed type again after a failed link invalidates imports from 
   assert.equal(target(p), target(cold));
   assert.deepEqual(dump(p.ctx), dump(cold.ctx));
 });
+
+test('Python reuses import bindings across body edits and resolves them again when the layout changes', async () => {
+  const files = {
+    'consumer.py': 'from provider import fetch\nfrom optional import extra\ndef run():\n    return fetch() + extra()\n',
+    'provider.py': 'def fetch():\n    return 1\ndef other():\n    return 2\n',
+  };
+  const p = K.makeProject({ files });
+  const first = await map(p);
+  assert.deepEqual(first.link.python, { imports_resolved: 2, modules: 2 });
+  const step = stepper(p, files);
+  const body = await step('rename a called function', (f) => { f['provider.py'] = f['provider.py'].replace('def fetch', 'def fetch_new'); });
+  assert.equal(body.link.python.imports_resolved, 0);
+  const edit = await step('rebind an import', (f) => { f['consumer.py'] = f['consumer.py'].replace('import fetch', 'import other as fetch'); });
+  assert.equal(edit.link.python.imports_resolved, 1);
+  const added = await step('previously external module added', (f) => { f['optional.py'] = 'def extra():\n    return 3\n'; });
+  assert.equal(added.link.python.imports_resolved, 3);
+  p.ctx.store.run("DELETE FROM file_index WHERE adapter='python:link'");
+  const missing = await step('missing cache pages', (f) => { f['provider.py'] += '\n# edit\n'; });
+  assert.equal(missing.link.python.imports_resolved, 3);
+  const removed = await step('remove all Python modules', (f) => {
+    for (const path of Object.keys(f)) { rmSync(join(p.dir, path)); delete f[path]; }
+    f['entry.js'] = 'export const version = 1;\n';
+  });
+  assert.equal(removed.link?.python, undefined);
+  assert.equal(p.ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='python:link'").n, 0);
+});
