@@ -55,7 +55,7 @@ const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 3; // Linker results reference a shared input signature snapshot.
+const LINK_STATE_VERSION = 4; // Clone results include their boilerplate fingerprints.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function optionsDigest(adapter, config) {
@@ -208,7 +208,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
   const fastKey = cen.files.every((f) => f.blob || (!analysable(f) && !generatedInputs.has(f.path))) ? digest({
-    v: FAST_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
+    v: FAST_VERSION, linkVersion: LINK_STATE_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
