@@ -123,8 +123,31 @@ export function matchAny(path, patterns, opts) {
 
 /** `matchAny` with the patterns compiled once, for testing many paths against one list. */
 export function matcher(patterns, opts) {
-  const res = (patterns ?? []).map((pat) => globToRegExp(pat, opts));
-  return (path) => res.some((re) => re.test(path.replace(/^\.\//, '')));
+  if (!patterns?.length) return () => false;
+  const paths = [];
+  const alternatives = [];
+  for (const pattern of patterns) {
+    const re = globToRegExp(pattern, opts);
+    // Only a filename glob after **/ is independent of its directories.
+    // A character class can include the separator through a range.
+    const name = /^(?:\.\/)?\*\*\/([a-zA-Z0-9_.*+{},?-]+)$/.exec(pattern)?.[1];
+    if (name && !name.includes('**')) alternatives.push(translate(name));
+    else paths.push(re);
+  }
+  // Bound the size of each compiled expression when users supply long lists.
+  const names = [];
+  for (let i = 0; i < alternatives.length; i += 32) {
+    const group = alternatives.slice(i, i + 32).join('|');
+    names.push(new RegExp(`^(?:${group})$`, opts?.nocase ? 'si' : 's'));
+  }
+  return (path) => {
+    const p = path.startsWith('./') ? path.slice(2) : path;
+    if (names.length) {
+      const name = p.slice(p.lastIndexOf('/') + 1);
+      if (names.some((re) => re.test(name))) return true;
+    }
+    return paths.some((re) => re.test(p));
+  };
 }
 
 /** Include/exclude scope test. Empty include means everything. Exclude always wins. */
