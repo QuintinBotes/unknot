@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
-import { packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
+import { packNodeFactAttributes } from '../../../runtime/state/node-fact-attributes.mjs';
+import { factsView, packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
@@ -14,9 +15,15 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const tmp = () => mkTmp(join(tmpdir(), 'uk-mig-'));
 const meta = (db, k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value;
 
-// Recreate the schema-6 fact table in a fresh test store, as it existed before the SQL view.
+function restoreNodeFactSchema9(db) {
+  db.exec('DROP VIEW facts; DROP TRIGGER node_attrs_delete; DROP TRIGGER node_attrs_update; DROP TRIGGER node_attrs_replace; ALTER TABLE fact_rows DROP COLUMN node_attrs;');
+  db.exec(factsView());
+}
+
 function restoreInlineFacts(db) {
-  db.exec('DROP VIEW facts; DROP INDEX facts_observation; ALTER TABLE fact_rows DROP COLUMN observation_id; ALTER TABLE fact_rows RENAME TO facts; DROP TABLE fact_observations;');
+  restoreNodeFactSchema9(db);
+  db.exec('DROP VIEW facts');
+  db.exec('DROP INDEX facts_observation; ALTER TABLE fact_rows DROP COLUMN observation_id; ALTER TABLE fact_rows RENAME TO facts; DROP TABLE fact_observations;');
 }
 
 test('a fresh store records the schema version and applied names', () => {
@@ -348,4 +355,49 @@ test('schema 9 opens a schema 8 extraction cache without rewriting legacy result
   assert.deepEqual({ ...upgraded.get("SELECT facts,extraction_page FROM file_index WHERE adapter='test'") }, { facts: '[1]', extraction_page: null });
   assert.throws(() => runMigrations(upgraded.db, { ddl: '', migrations: older }), /schema 9 is newer/);
   upgraded.close();
+});
+
+test('schema 10 shares eligible legacy attributes in resumable chunks and schema 9 can still write', () => {
+  const file = join(tmp(), 's.db');
+  const old = new Store(file);
+  const previous = MIGRATIONS.filter((m) => m.id <= 9);
+  restoreNodeFactSchema9(old.db);
+  old.meta('migrations', JSON.stringify(previous.map((m) => m.name)));
+  old.meta('schema_applied', '9');
+  const attrs = JSON.stringify({ text: '名'.repeat(100) });
+  old.tx(() => {
+    const add = old.db.prepare("INSERT INTO fact_rows(id,generation,kind,subject,attrs,source_type,extractor,observed_at,confidence) VALUES(?,1,'node',?,?,'ast','test','then','high')");
+    const node = old.db.prepare("INSERT INTO nodes(id,type,attrs,label,fact_ids) VALUES(?,'module',?,'observed',?)");
+    for (let i = 0; i < 5003; i++) {
+      const id = 'F-' + i;
+      add.run(id, 'module:' + i, attrs);
+      node.run('module:' + i, i === 2 ? '{}' : attrs, i === 1 ? 'invalid' : JSON.stringify([id]));
+    }
+  });
+  const query = 'SELECT * FROM facts ORDER BY id';
+  const original = old.all(query);
+  old.close();
+  const upgraded = new Store(file);
+  try {
+    const shared = () => upgraded.get('SELECT count(*) AS n FROM fact_rows WHERE node_attrs=1').n;
+    assert.equal(shared(), 0);
+    upgraded.db.exec("CREATE TRIGGER interrupt_share BEFORE UPDATE OF node_attrs ON fact_rows WHEN OLD.id='F-0' BEGIN SELECT RAISE(ABORT,'interrupted sharing'); END");
+    assert.throws(() => packNodeFactAttributes(upgraded), /interrupted sharing/);
+    assert.equal(shared(), 5000);
+    assert.deepEqual(upgraded.all(query), original);
+    upgraded.db.exec('DROP TRIGGER interrupt_share');
+    packNodeFactAttributes(upgraded);
+    assert.equal(shared(), 5001);
+    assert.equal(upgraded.meta('facts:share-node-attrs'), null);
+    assert.deepEqual(upgraded.all(query), original);
+    runMigrations(upgraded.db, { ddl: '', migrations: previous });
+    upgraded.run("UPDATE nodes SET attrs='{}' WHERE id='module:0'");
+    assert.deepEqual(upgraded.all(query), original);
+    upgraded.migrate();
+    assert.equal(upgraded.meta('schema_version'), '9');
+    assert.equal(upgraded.meta('schema_applied'), '10');
+    assert.equal(shared(), 5000);
+  } finally {
+    upgraded.close();
+  }
 });

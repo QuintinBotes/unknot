@@ -2,6 +2,17 @@
 // carry the time and commit inline until the next projection converts them.
 const CURSOR = 'facts:inline-through';
 
+export function factsView(attrs = 'f.attrs') {
+  return `CREATE VIEW facts AS SELECT f.id, f.generation, f.kind, f.subject, f.predicate, f.object,
+      ${attrs}, f.source_type, f.source_ref, f.extractor,
+      CASE WHEN f.observation_id IS NULL THEN f.observed_at ELSE
+        (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) END AS observed_at,
+      CASE WHEN f.observation_id IS NULL THEN f.commit_sha ELSE
+        (SELECT commit_sha FROM fact_observations WHERE id=f.observation_id) END AS commit_sha,
+      f.confidence, f.scope, f.contradicts, f.path, f.expires_at, f.digest
+      FROM fact_rows f;`;
+}
+
 export function migrateFactObservations(db) {
   if (db.prepare("SELECT type FROM sqlite_master WHERE name='facts'").get()?.type === 'view') return;
   db.exec(`
@@ -13,14 +24,7 @@ export function migrateFactObservations(db) {
     ALTER TABLE fact_rows ADD COLUMN observation_id INTEGER;
     CREATE INDEX IF NOT EXISTS facts_object ON fact_rows(object);
     CREATE INDEX facts_observation ON fact_rows(observation_id) WHERE observation_id IS NOT NULL;
-    CREATE VIEW facts AS SELECT f.id, f.generation, f.kind, f.subject, f.predicate, f.object,
-      f.attrs, f.source_type, f.source_ref, f.extractor,
-      CASE WHEN f.observation_id IS NULL THEN f.observed_at ELSE
-        (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) END AS observed_at,
-      CASE WHEN f.observation_id IS NULL THEN f.commit_sha ELSE
-        (SELECT commit_sha FROM fact_observations WHERE id=f.observation_id) END AS commit_sha,
-      f.confidence, f.scope, f.contradicts, f.path, f.expires_at, f.digest
-      FROM fact_rows f;
+    ${factsView()}
     INSERT INTO meta(key,value) SELECT 'facts:inline-through', CAST(max(rowid) AS TEXT)
       FROM fact_rows HAVING max(rowid) IS NOT NULL;
   `);

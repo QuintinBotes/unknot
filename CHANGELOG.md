@@ -146,6 +146,8 @@ All notable changes are documented here. The format follows
 
 ### Migration notes
 
+- Migration 10 stores a single copy of matching attributes for a node and its sole source fact (#145). A map converts existing rows in resumable batches. Releases supporting schema 9 can still read and write the store.
+
 - Store schema 9 groups small per-file extraction results into compressed pages (#145). Existing cache entries remain readable on open. A changed map converts eligible entries as it reuses them. SQLite reclaims a page for reuse when its final member moves or is deleted. Older releases refuse writable access to the upgraded store.
 - Store schema 8 stores each graph endpoint name once (#145). Existing projects keep serving graph reads on open. The first map that projects edges rebuilds the edge table and its reverse index in one transaction. Allow temporary disk space for both layouts during the rebuild. SQLite reuses the freed pages on subsequent writes. Older releases refuse writable access after migration.
 - Store schema 7 shares observation timestamps and commit IDs among mapped facts (#145). Existing evidence stays readable during the upgrade. The next map that projects facts converts older rows in resumable batches. On a large project that map takes longer, and SQLite retains the freed pages for reuse. Older releases refuse writable access to the upgraded store. Reload plugins or restart a session if its older hooks are delaying the migration.
