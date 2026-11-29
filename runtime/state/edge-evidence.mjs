@@ -3,10 +3,10 @@
 const PENDING = 'edges:pack-evidence';
 const columns = 'src_key,type,dst_key,attrs,label';
 const oldKey = 'src_key=OLD.src_key AND type=OLD.type AND dst_key=OLD.dst_key';
-const decoded = `CASE WHEN single_id IS NULL THEN fact_ids ELSE '["f-'||lower(hex(single_id))||'"]' END`;
+export const EDGE_FACT_IDS_SQL = `CASE WHEN single_id IS NULL THEN fact_ids ELSE '["f-'||lower(hex(single_id))||'"]' END`;
 
 export function edgeRowsView(attrs = 'attrs') {
-  return `CREATE VIEW edge_rows AS SELECT src_key,type,dst_key,${attrs} AS attrs,label,${decoded} AS fact_ids FROM edge_records;
+  return `CREATE VIEW edge_rows AS SELECT src_key,type,dst_key,${attrs} AS attrs,label,${EDGE_FACT_IDS_SQL} AS fact_ids FROM edge_records;
       CREATE TRIGGER edge_rows_insert INSTEAD OF INSERT ON edge_rows BEGIN
         INSERT INTO edge_records(${columns},fact_ids)
           VALUES(NEW.src_key,NEW.type,NEW.dst_key,NEW.attrs,NEW.label,NEW.fact_ids);
