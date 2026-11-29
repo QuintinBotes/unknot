@@ -1,16 +1,20 @@
 // The public facts relation keeps its provenance columns. Rows written before schema 7
 // carry the time and commit inline until the next projection converts them.
+import { packFactRows } from './fact-row-packing.mjs';
+
 const CURSOR = 'facts:inline-through';
 
-export function factsView(attrs = 'f.attrs') {
+export function factsView(attrs = 'f.attrs', sharedSources = false) {
+  const source = (name) => sharedSources ? `coalesce(p.${name}, f.${name}) AS ${name}` : `f.${name}`;
+  const list = (name) => sharedSources ? `CASE WHEN f.source_profile IS NULL THEN f.${name} ELSE '[]' END AS ${name}` : `f.${name}`;
   return `CREATE VIEW facts AS SELECT f.id, f.generation, f.kind, f.subject, f.predicate, f.object,
-      ${attrs}, f.source_type, f.source_ref, f.extractor,
+      ${attrs}, ${source('source_type')}, f.source_ref, ${source('extractor')},
       CASE WHEN f.observation_id IS NULL THEN f.observed_at ELSE
         (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) END AS observed_at,
       CASE WHEN f.observation_id IS NULL THEN f.commit_sha ELSE
         (SELECT commit_sha FROM fact_observations WHERE id=f.observation_id) END AS commit_sha,
-      f.confidence, f.scope, f.contradicts, f.path, f.expires_at, f.digest
-      FROM fact_rows f;`;
+      ${source('confidence')}, ${list('scope')}, ${list('contradicts')}, f.path, f.expires_at, f.digest
+      FROM fact_rows f${sharedSources ? ' LEFT JOIN fact_source_profiles p ON p.id=f.source_profile' : ''};`;
 }
 
 export function migrateFactObservations(db) {
@@ -33,29 +37,16 @@ export function migrateFactObservations(db) {
 // Runs only when a map reaches projection. Each transaction converts up to 5,000 old
 // rows and advances the cursor atomically, so a later map can resume an interrupted upgrade.
 export function packInlineObservations(store) {
-  if (store.meta(CURSOR) == null) return;
-  const db = store.db;
-  const first = db.prepare('SELECT min(rowid) AS first FROM (SELECT rowid FROM fact_rows WHERE rowid <= ? ORDER BY rowid DESC LIMIT 5000)');
-  first.setReadBigInts(true);
-  const advance = db.prepare(`INSERT INTO meta(key,value) SELECT ?,CAST(max(rowid) AS TEXT)
-    FROM fact_rows WHERE rowid < ? HAVING max(rowid) IS NOT NULL`);
-  const gather = db.prepare(`INSERT OR IGNORE INTO fact_observations(observed_at,commit_sha)
-    SELECT DISTINCT observed_at,commit_sha FROM fact_rows WHERE rowid BETWEEN ? AND ? AND observation_id IS NULL`);
-  const pack = db.prepare(`UPDATE fact_rows SET observation_id=(SELECT id FROM fact_observations o
-    WHERE o.observed_at=fact_rows.observed_at AND o.commit_sha IS fact_rows.commit_sha), observed_at='', commit_sha=NULL
-    WHERE rowid BETWEEN ? AND ? AND observation_id IS NULL`);
-  let pending = true;
-  while (pending) pending = store.tx(() => {
-    const cursor = store.meta(CURSOR);
-    if (cursor == null) return false;
-    const high = BigInt(cursor);
-    const low = first.get(high).first;
-    if (low != null) {
+  packFactRows(store, CURSOR, (db) => {
+    const gather = db.prepare(`INSERT OR IGNORE INTO fact_observations(observed_at,commit_sha)
+      SELECT DISTINCT observed_at,commit_sha FROM fact_rows WHERE rowid BETWEEN ? AND ? AND observation_id IS NULL`);
+    const pack = db.prepare(`UPDATE fact_rows SET observation_id=(SELECT id FROM fact_observations o
+      WHERE o.observed_at=fact_rows.observed_at AND o.commit_sha IS fact_rows.commit_sha), observed_at='', commit_sha=NULL
+      WHERE rowid BETWEEN ? AND ? AND observation_id IS NULL`);
+    return (low, high) => {
       gather.run(low, high);
       pack.run(low, high);
-    }
-    store.run('DELETE FROM meta WHERE key=?', CURSOR);
-    return low != null && advance.run(CURSOR, low).changes > 0;
+    };
   });
 }
 

@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
-import { packNodeFactAttributes } from '../../../runtime/state/node-fact-attributes.mjs';
+import { packFactSources } from '../../../runtime/state/fact-source-profiles.mjs';
+import { NODE_ATTRS_SQL, packNodeFactAttributes } from '../../../runtime/state/node-fact-attributes.mjs';
 import { factsView, packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
@@ -15,7 +16,13 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const tmp = () => mkTmp(join(tmpdir(), 'uk-mig-'));
 const meta = (db, k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value;
 
+function restoreSourceSchema10(db) {
+  db.exec('DROP VIEW facts; ALTER TABLE fact_rows DROP COLUMN source_profile; DROP TABLE fact_source_profiles');
+  db.exec(factsView(NODE_ATTRS_SQL));
+}
+
 function restoreNodeFactSchema9(db) {
+  restoreSourceSchema10(db);
   db.exec('DROP VIEW facts; DROP TRIGGER node_attrs_delete; DROP TRIGGER node_attrs_update; DROP TRIGGER node_attrs_replace; ALTER TABLE fact_rows DROP COLUMN node_attrs;');
   db.exec(factsView());
 }
@@ -395,9 +402,50 @@ test('schema 10 shares eligible legacy attributes in resumable chunks and schema
     assert.deepEqual(upgraded.all(query), original);
     upgraded.migrate();
     assert.equal(upgraded.meta('schema_version'), '9');
-    assert.equal(upgraded.meta('schema_applied'), '10');
+    assert.equal(upgraded.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
     assert.equal(shared(), 5000);
   } finally {
     upgraded.close();
   }
+});
+
+test('legacy source profiles resume conversion and retain explicit scope, contradictions and missing values', () => {
+  const file = join(tmp(), 's.db');
+  const old = new Store(file);
+  const previous = MIGRATIONS.filter((m) => m.id <= 10);
+  restoreSourceSchema10(old.db);
+  old.meta('migrations', JSON.stringify(previous.map((m) => m.name)));
+  old.meta('schema_applied', '10');
+  const insert = old.db.prepare("INSERT INTO fact_rows(id,generation,kind,subject,source_type,extractor,confidence,scope,contradicts,observed_at) VALUES(?,1,'node','module:x','ast','測試','high',?,?,'then')");
+  old.tx(() => {
+    for (let i = 0; i < 5005; i++) insert.run(String(i), i === 1 ? null : i === 2 ? ' [ ]' : '[]', i === 3 ? '["F"]' : '[]');
+  });
+  const sql = 'SELECT * FROM facts ORDER BY id';
+  const original = old.all(sql);
+  old.close();
+  const upgraded = new Store(file);
+  try {
+    assert.deepEqual(upgraded.all(sql), original);
+    const packed = () => upgraded.get('SELECT count(*) AS n FROM fact_rows WHERE source_profile IS NOT NULL').n;
+    assert.equal(packed(), 0, 'opening defers conversion');
+    upgraded.db.exec("CREATE TRIGGER interrupt_profile BEFORE UPDATE OF source_profile ON fact_rows WHEN OLD.id='0' BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+    assert.throws(() => packFactSources(upgraded), /interrupted/);
+    assert.equal(packed(), 5000);
+    assert.deepEqual(upgraded.all(sql), original);
+    upgraded.db.exec('DROP TRIGGER interrupt_profile');
+    packFactSources(upgraded);
+    assert.equal(packed(), 5002);
+    assert.equal(upgraded.meta('facts:pack-source-profiles'), null);
+    assert.equal(upgraded.get('SELECT count(*) AS n FROM fact_source_profiles').n, 1);
+    upgraded.db.exec('PRAGMA recursive_triggers=OFF');
+    assert.throws(() => upgraded.run("UPDATE fact_source_profiles SET extractor='new'"), /immutable/);
+    assert.throws(() => upgraded.run('DELETE FROM fact_source_profiles'), /immutable/);
+    assert.throws(() => upgraded.run('INSERT OR REPLACE INTO fact_source_profiles SELECT id+1,source_type,extractor,confidence FROM fact_source_profiles'), /immutable/);
+    runMigrations(upgraded.db, { ddl: '', migrations: previous });
+    assert.deepEqual(upgraded.all(sql), original);
+    upgraded.run("INSERT OR REPLACE INTO fact_rows(id,generation,kind,subject,source_type,extractor,confidence,observed_at) VALUES('0',2,'node','module:a','config','older release','medium','now')");
+    upgraded.migrate();
+    const changed = upgraded.get("SELECT extractor,source_type,confidence,scope FROM facts WHERE id='0'");
+    assert.deepEqual({ ...changed }, { extractor: 'older release', source_type: 'config', confidence: 'medium', scope: null });
+  } finally { upgraded.close(); }
 });
