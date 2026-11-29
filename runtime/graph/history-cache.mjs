@@ -1,5 +1,6 @@
 import { casDrop } from '../state/cas.mjs';
 import { encodeCacheJSON, putCacheJSON } from './cache-json.mjs';
+export { readCacheJSON as readHistoryCache } from './cache-json.mjs';
 
 export function saveHistoryCache(ctx, { key, history, shallow, version, priorFacts, priorCommits }) {
   const facts = encodeCacheJSON(history.facts);

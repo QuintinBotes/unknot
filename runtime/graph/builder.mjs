@@ -5,8 +5,7 @@
 // Failure is explicit (spec §22.2): a file an adapter could not process is listed, and the
 // map reports `partial` rather than pretending to be complete.
 
-import { saveHistoryCache } from './history-cache.mjs';
-import { readCacheJSON } from './cache-json.mjs';
+import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { readFileSync, statSync } from 'node:fs';
@@ -560,7 +559,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const { key, ref, stats: st } = JSON.parse(hc);
         if (key === hkey) {
           try {
-            h = { facts: readCacheJSON(ctx, ref), stats: { ...st, commits_read: 0, cached: true } };
+            h = { facts: readHistoryCache(ctx, ref), stats: { ...st, commits_read: 0, cached: true } };
           } catch {
             h = null;
           }
@@ -573,7 +572,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const prev = kc ? JSON.parse(kc) : null;
         let known = new Map();
         if (prev?.v === COMMITS_VERSION) {
-          try { known = new Map(readCacheJSON(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
+          try { known = new Map(readHistoryCache(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
         }
         h = historyFacts(ctx.root, config, sources, shallow, known);
         saveHistoryCache(ctx, { key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc });

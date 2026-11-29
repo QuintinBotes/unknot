@@ -9,8 +9,7 @@ import { tmpdir } from 'node:os';
 import { mkTmp } from '../../helpers/tmp.mjs';
 import * as K from '../../helpers/kernel.mjs';
 import { encodeExtraction, readExtraction } from '../../../runtime/state/extraction-cache.mjs';
-import { saveHistoryCache } from '../../../runtime/graph/history-cache.mjs';
-import { readCacheJSON } from '../../../runtime/graph/cache-json.mjs';
+import { readHistoryCache, saveHistoryCache } from '../../../runtime/graph/history-cache.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 
@@ -166,7 +165,7 @@ test('a new commit reads only that commit from git, and the history equals one r
   const legacy = [];
   for (const [key, label] of [['history:cache', 'history'], ['history:commits', 'history.commits']]) {
     const meta = JSON.parse(p.ctx.store.meta(key));
-    const json = JSON.stringify(readCacheJSON(p.ctx, meta.ref));
+    const json = JSON.stringify(readHistoryCache(p.ctx, meta.ref));
     const ref = casPut(p.ctx, json, { mediaType: 'application/json', label });
     legacy.push(ref);
     p.ctx.store.meta(key, JSON.stringify({ ...meta, ref }));
@@ -180,7 +179,7 @@ test('a new commit reads only that commit from git, and the history equals one r
   assert.ok(next.history.co_change_pairs > 0);
   const ref = JSON.parse(p.ctx.store.meta('history:cache')).ref;
   assert.equal(p.ctx.store.get('SELECT media_type FROM artifacts WHERE digest=?', ref).media_type, 'application/gzip');
-  assert.ok(casGet(p.ctx, ref).length < Buffer.byteLength(JSON.stringify(readCacheJSON(p.ctx, ref))));
+  assert.ok(casGet(p.ctx, ref).length < Buffer.byteLength(JSON.stringify(readHistoryCache(p.ctx, ref))));
   for (const old of legacy) assert.equal(p.ctx.store.get('SELECT digest FROM artifacts WHERE digest=?', old), null);
   const incremental = historyOf(p.ctx);
 
@@ -202,15 +201,15 @@ test('a failed or superseded history publication preserves the last complete cac
   ctx.store.db.exec("CREATE TRIGGER stop_history BEFORE INSERT ON meta WHEN NEW.key='history:commits' BEGIN SELECT RAISE(ABORT,'interrupted'); END");
   assert.throws(() => publish(first, 'second'), /interrupted/);
   assert.deepEqual(snapshot(), first);
-  assert.deepEqual(readCacheJSON(ctx, JSON.parse(first.priorFacts).ref), history('first').facts);
-  assert.deepEqual(readCacheJSON(ctx, JSON.parse(first.priorCommits).ref), history('first').commits);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(first.priorFacts).ref), history('first').facts);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(first.priorCommits).ref), history('first').commits);
   ctx.store.db.exec('DROP TRIGGER stop_history');
   publish(first, 'second');
   const second = snapshot();
   publish(first, 'stale');
   assert.deepEqual(snapshot(), second);
-  assert.deepEqual(readCacheJSON(ctx, JSON.parse(second.priorFacts).ref), history('second').facts);
-  assert.deepEqual(readCacheJSON(ctx, JSON.parse(second.priorCommits).ref), history('second').commits);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(second.priorFacts).ref), history('second').facts);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(second.priorCommits).ref), history('second').commits);
 });
 
 test('dropping one adapter\'s previous blob keeps a blob another adapter still references', async () => {
@@ -229,7 +228,7 @@ test('dropping one adapter\'s previous blob keeps a blob another adapter still r
 // A shallow clone, mapped, deepened and mapped again, against a full read of the same state (#88).
 const hconfig = K.cfg({ mode: 'plan', decomposition: { min_shared_commits: 1 } });
 const hmap = (ctx) => mapRepository(ctx, { config: hconfig, configDigest: 'd' });
-const historyOf = (ctx) => readCacheJSON(ctx, JSON.parse(ctx.store.meta('history:cache')).ref);
+const historyOf = (ctx) => readHistoryCache(ctx, JSON.parse(ctx.store.meta('history:cache')).ref);
 const fullRead = async (ctx) => {
   for (const k of ['history:commits', 'history:cache', 'map:last']) ctx.store.meta(k, '');
   const r = await hmap(ctx);
