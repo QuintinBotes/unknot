@@ -15,7 +15,7 @@ const supplementary = /[\u{10000}-\u{10ffff}]/u;
 // dictionary once and sort within each leading segment of the edge ID. Segments end
 // at the first "|" so even a type containing that character is ordered correctly.
 export function* storedEdges(store, nodes, types) {
-  if (types || !store.get?.("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='edge_rows'")) {
+  if (types || !store.get?.("SELECT 1 AS present FROM sqlite_master WHERE name='edge_rows' AND type IN ('table','view')")) {
     const only = types ? ` WHERE type IN (${types.map(() => '?').join(', ')})` : '';
     for (const r of store.iterate(`SELECT * FROM edges${only} ORDER BY id,src,type,dst`, ...(types ?? []))) {
       yield { id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) };
