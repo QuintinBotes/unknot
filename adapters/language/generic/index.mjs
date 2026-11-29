@@ -6,6 +6,7 @@
 // imports are medium confidence, per-function metrics and ORM guesses are low, and every
 // module says `parse_quality: 'lexical'`. Nothing here opens files or runs code.
 
+import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
@@ -15,9 +16,9 @@ import { dotnetProject } from './dotnet-project.mjs';
 import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo, normPath } from './frameworks.mjs';
-import { ormAccess, tableFacts } from '../orm-maps.mjs';
+import { tableFacts } from '../orm-maps.mjs';
 import { propertyWiring } from '../di-ops.mjs';
-import { clientFacts, routeGroupAttrs, routeGroups, serverInterfaces } from '../http-ops.mjs';
+import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
@@ -921,9 +922,8 @@ function link(ctx) {
     push(nodeFact(parts[0].type, key, { name, attrs: { language: parts[0].attrs.language, partial: true, files, members } }, prov_(files[0], parts[0].attrs.start_line ?? 1)));
   }
 
-  routeGroups(ctx.factsByFile, 'generic@', normPath);
-  for (const f of ormAccess(ctx.factsByFile, 'generic@', (p, line, c = 'medium') => prov_(p, line, c, 'inference'))) push(f);
-  for (const f of serverInterfaces(ctx.factsByFile, 'generic@', (p, line) => prov_(p, line, 'medium', 'inference'))) push(f);
+  const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
+  for (const f of linkFrameworks(ctx.factsByFile, 'generic@', normPath, source, source)) push(f);
 
   // --- packages ---------------------------------------------------------------------
   for (const path of sortedMods) {

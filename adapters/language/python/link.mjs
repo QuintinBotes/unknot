@@ -2,11 +2,10 @@
 // per-file facts, so it only does map lookups: import resolution against source roots,
 // call targets through import bindings, class inheritance, tests and package containment.
 
+import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
-import { routeGroups, serverInterfaces } from '../http-ops.mjs';
-import { ormAccess } from '../orm-maps.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
 import { DIST_ALIASES, STDLIB, normalizeDist } from './stdlib.mjs';
@@ -47,24 +46,19 @@ export function link(ctx) {
 
   // --- index python modules, symbols and manifests -----------------------------------
   const modules = new Map(); // path -> module fact
-  const symbols = new Map(); // path -> Map<qual, nodeId>
-  const nodeIds = new Set();
+  const classNames = new Set();
   const manifests = []; // { path, dir, kind, packageId }
   for (const [path, facts] of factsByFile) {
     for (const f of facts) {
       if (f.kind !== 'node') continue;
-      nodeIds.add(f.id);
+      if (f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
       if (f.type === 'module' && f.attrs.language === LANGUAGE_IDS.PYTHON) modules.set(path, f);
-      else if (f.type === 'function' || f.type === 'method' || f.type === 'class') {
-        if (!symbols.has(path)) symbols.set(path, new Map());
-        symbols.get(path).set(f.id.slice(f.id.indexOf('#') + 1), f.id);
-      } else if (f.type === 'package' && MANIFEST_RE.test(path)) {
+      else if (f.type === 'package' && MANIFEST_RE.test(path)) {
         manifests.push({ path, dir: dirOf(path), kind: manifestKind(path), packageId: f.id });
       }
     }
   }
-  const classNames = new Set();
-  for (const facts of factsByFile.values()) for (const f of facts) if (f.kind === 'node' && f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
+  const orderedModules = [...modules.keys()].sort();
   const memberFiles = [...modules].filter(([, m]) => m.attrs.acc).map(([path, m]) => ({ path, attrs: m.attrs }));
   const reach = memberReach(memberFiles, classNames, () => false);
   const pyPaths = new Set([...modules.keys()]);
@@ -125,7 +119,8 @@ export function link(ctx) {
   // --- imports: bindings, IMPORTS edges, external dependencies ---------------------------
   const bindings = new Map(); // path -> Map<name, { path, symbol }>
   const importedModules = new Map(); // path -> Set<target path>
-  for (const [path, mod] of [...modules].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+  for (const path of orderedModules) {
+    const mod = modules.get(path);
     const bind = new Map();
     bindings.set(path, bind);
     const targets = new Map(); // target path -> { names, line }
@@ -257,10 +252,25 @@ export function link(ctx) {
   }
 
   // --- name resolution -----------------------------------------------------------------
-  const lookup = (path, qual) => symbols.get(path)?.get(qual) ?? null;
+  // Imports can target census paths without a Python module fact. Build each target's
+  // symbol index from all its extractors the first time name resolution needs it.
+  const symbols = new Map();
+  const symbolsOf = (path) => {
+    if (!symbols.has(path)) {
+      const names = new Map();
+      for (const f of factsByFile.get(path) ?? []) {
+        if (f.kind === 'node' && (f.type === 'function' || f.type === 'method' || f.type === 'class')) {
+          names.set(f.id.slice(f.id.indexOf('#') + 1), f.id);
+        }
+      }
+      symbols.set(path, names);
+    }
+    return symbols.get(path);
+  };
+  const lookup = (path, qual) => symbolsOf(path).get(qual) ?? null;
   /** Where a dotted name used in `path` points: { path, qual } or null. */
   const resolveName = (path, name) => {
-    if (symbols.get(path)?.has(name)) return { path, qual: name };
+    if (symbolsOf(path).has(name)) return { path, qual: name };
     const bind = bindings.get(path);
     if (!bind) return null;
     const parts = name.split('.');
@@ -296,9 +306,8 @@ export function link(ctx) {
   };
 
   // --- CALLS, EXTENDS, Django view exposure --------------------------------------------
-  for (const [path, facts] of [...factsByFile].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (!modules.has(path)) continue;
-    for (const f of facts) {
+  for (const path of orderedModules) {
+    for (const f of factsByFile.get(path)) {
       if (f.kind === 'node' && (f.type === 'function' || f.type === 'method')) {
         const cls = f.attrs.class;
         for (const call of f.attrs.calls ?? []) {
@@ -348,7 +357,7 @@ export function link(ctx) {
     if (!cur || rank[m.kind] < rank[cur.kind]) byDir.set(m.dir, m);
   }
   const dirs = [...byDir.keys()].sort((a, b) => b.length - a.length);
-  for (const path of [...modules.keys()].sort()) {
+  for (const path of orderedModules) {
     const dir = dirs.find((d) => !d || path.startsWith(`${d}/`));
     if (dir === undefined) continue;
     emit(edgeFact('CONTAINS', byDir.get(dir).packageId, `module:${path}`, {}, pvFor(path, 1)));
@@ -368,8 +377,7 @@ export function link(ctx) {
       }
     }
   }
-  routeGroups(ctx.factsByFile, 'python@', normalizeRoute);
-  for (const f of ormAccess(ctx.factsByFile, 'python@', (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' }), { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
-  for (const f of serverInterfaces(ctx.factsByFile, 'python@', (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' }))) emit(f);
+  const source = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
+  for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
   return out;
 }
