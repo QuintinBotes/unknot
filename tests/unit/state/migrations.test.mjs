@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
+import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
 import { packFactSources } from '../../../runtime/state/fact-source-profiles.mjs';
 import { NODE_ATTRS_SQL, packNodeFactAttributes } from '../../../runtime/state/node-fact-attributes.mjs';
 import { factsView, packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
@@ -448,4 +449,34 @@ test('legacy source profiles resume conversion and retain explicit scope, contra
     const changed = upgraded.get("SELECT extractor,source_type,confidence,scope FROM facts WHERE id='0'");
     assert.deepEqual({ ...changed }, { extractor: 'older release', source_type: 'config', confidence: 'medium', scope: null });
   } finally { upgraded.close(); }
+});
+
+test('legacy edge evidence stays readable while target sharing is interrupted and resumed', () => {
+  const file = join(tmp(), 's.db');
+  const store = new Store(file);
+  try {
+    packEdgeEndpoints(store);
+    store.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES('source','IMPORTS','target','{}','observed','[]')");
+    const add = store.db.prepare("INSERT INTO fact_rows(id,generation,kind,subject,predicate,object,source_type,extractor,confidence,observed_at) VALUES(?,1,'edge','source','IMPORTS',?,'ast','test','high','then')");
+    store.tx(() => {
+      for (let i = 0; i < 5003; i++) add.run(String(i), i === 1 ? 'missing' : 'target');
+    });
+    const query = 'SELECT * FROM facts ORDER BY id';
+    const original = store.all(query);
+    store.db.exec("CREATE TRIGGER stop_pack BEFORE UPDATE ON fact_rows WHEN OLD.id='0' BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+    assert.throws(() => packFactObjects(store), /interrupted/);
+    const count = () => store.get('SELECT count(*) AS n FROM fact_rows WHERE object_key IS NOT NULL').n;
+    assert.equal(count(), 5000);
+    assert.deepEqual(store.all(query), original);
+    store.db.exec('DROP TRIGGER stop_pack');
+    packFactObjects(store);
+    assert.equal(count(), 5002);
+    assert.equal(store.meta('facts:pack-objects'), null);
+    assert.deepEqual(store.all(query), original);
+    runMigrations(store.db, { ddl: '', migrations: MIGRATIONS.filter((m) => m.id <= 11) });
+    add.run('older-runtime', 'inline');
+    store.migrate();
+    assert.equal(store.get("SELECT object FROM facts WHERE id='older-runtime'").object, 'inline');
+    assert.deepEqual(store.all('SELECT * FROM facts WHERE object=? ORDER BY id', 'target'), original.filter((r) => r.object === 'target'));
+  } finally { store.close(); }
 });

@@ -269,3 +269,37 @@ test('projection preserves custom extractors and explicit evidence after the sou
     check();
   } finally { ctx.store.close(); }
 });
+
+test('edge evidence keeps its target after pruning, renaming or replacing a dictionary row', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-fact-object-')), { create: true });
+  const { store } = ctx;
+  const target = 'module:名|🪢';
+  const opts = { commit: 'c', observedAt: 'then' };
+  const facts = [edgeFact('IMPORTS', 'module:source', target, {}, at('source')),
+    edgeFact('IMPORTS', 'module:source', 'absent', {}, at('source'))];
+  const query = 'SELECT * FROM facts WHERE object=?';
+  try {
+    project(ctx, facts, opts);
+    const evidence = store.all(query, target);
+    assert.equal(evidence.length, 1);
+    assert.equal(store.get("SELECT object FROM fact_rows WHERE object_key IS NULL").object, 'absent');
+    const plan = store.all('EXPLAIN QUERY PLAN ' + query, target).map((r) => r.detail).join('\n');
+    assert.match(plan, /USING INDEX facts_object \(object=/);
+    assert.match(plan, /USING INDEX facts_object_key \(object_key=/);
+    store.db.exec('PRAGMA recursive_triggers=OFF');
+    for (const change of [
+      () => store.run('DELETE FROM edges WHERE dst=?', target),
+      () => store.run("UPDATE edge_names SET name='renamed' WHERE name=?", target),
+      () => store.run('UPDATE edge_names SET rowid=n+30 WHERE name=?', target),
+      () => store.run("INSERT OR REPLACE INTO edge_names(n,name) SELECT n,'replaced' FROM edge_names WHERE name=?", target),
+      () => store.run("INSERT OR REPLACE INTO edge_names(name) VALUES(?)", target),
+    ]) {
+      store.db.exec('SAVEPOINT change_target');
+      change();
+      assert.deepEqual(store.all(query, target), evidence);
+      assert.equal(store.get('SELECT object,object_key FROM fact_rows WHERE id=?', evidence[0].id).object, target);
+      store.db.exec('ROLLBACK TO change_target; RELEASE change_target');
+    }
+    assert.equal(store.get('SELECT object FROM fact_rows WHERE id=?', evidence[0].id).object, null);
+  } finally { store.close(); }
+});

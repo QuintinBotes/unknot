@@ -181,7 +181,7 @@ function factRuns(store, facts) {
 // or an ID or prefix is ambiguous.
 function matchStore(store, runs, facts, recoverCounts) {
   const stored = new Map();
-  for (const r of store.iterate('SELECT id, digest FROM facts')) stored.set(r.id, r.digest);
+  for (const r of store.iterate('SELECT id, digest FROM fact_rows')) stored.set(r.id, r.digest);
   const last = new Map();
   const duplicates = new Map();
   for (let i = 0; i < facts.length; i++) {
@@ -289,7 +289,7 @@ function runDelta(store, runs) {
   for (let i = 0; i < wanted.length; i += 512) {
     // Fact IDs use lowercase hexadecimal. Each range uses the primary-key index.
     const matches = store.all(`SELECT p.value AS prefix, f.id, f.digest, d.blob AS copies
-      FROM json_each(?) p CROSS JOIN facts f
+      FROM json_each(?) p CROSS JOIN fact_rows f
       LEFT JOIN file_index d ON d.path=f.id AND d.adapter=? AND d.config_digest=?
       WHERE f.id >= p.value AND f.id < p.value || 'g'`,
       JSON.stringify(wanted.slice(i, i + 512)), DUPLICATES, RUN_FORMAT);

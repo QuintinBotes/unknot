@@ -4,17 +4,22 @@ import { packFactRows } from './fact-row-packing.mjs';
 
 const CURSOR = 'facts:inline-through';
 
-export function factsView(attrs = 'f.attrs', sharedSources = false) {
+export function factsView(attrs = 'f.attrs', sharedSources = false, sharedObjects = false) {
   const source = (name) => sharedSources ? `coalesce(p.${name}, f.${name}) AS ${name}` : `f.${name}`;
   const list = (name) => sharedSources ? `CASE WHEN f.source_profile IS NULL THEN f.${name} ELSE '[]' END AS ${name}` : `f.${name}`;
-  return `CREATE VIEW facts AS SELECT f.id, f.generation, f.kind, f.subject, f.predicate, f.object,
+  const select = (object, join) => `SELECT f.id, f.generation, f.kind, f.subject, f.predicate, ${object} AS object,
       ${attrs}, ${source('source_type')}, f.source_ref, ${source('extractor')},
       CASE WHEN f.observation_id IS NULL THEN f.observed_at ELSE
         (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) END AS observed_at,
       CASE WHEN f.observation_id IS NULL THEN f.commit_sha ELSE
         (SELECT commit_sha FROM fact_observations WHERE id=f.observation_id) END AS commit_sha,
       ${source('confidence')}, ${list('scope')}, ${list('contradicts')}, f.path, f.expires_at, f.digest
-      FROM fact_rows f${sharedSources ? ' LEFT JOIN fact_source_profiles p ON p.id=f.source_profile' : ''};`;
+      FROM fact_rows f${sharedSources ? ' LEFT JOIN fact_source_profiles p ON p.id=f.source_profile' : ''}${join}`;
+  const rows = sharedObjects
+    ? select('f.object', ' WHERE f.object_key IS NULL') + ' UNION ALL ' +
+      select('o.name', ' JOIN edge_names o ON o.n=f.object_key')
+    : select('f.object', '');
+  return `CREATE VIEW facts AS ${rows};`;
 }
 
 export function migrateFactObservations(db) {
