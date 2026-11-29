@@ -8,7 +8,7 @@
 
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
-import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
+import { canonicalJSON, sha256 } from '../../../runtime/core/canonical.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
 import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
@@ -402,6 +402,14 @@ function declares(facts, path) {
   return { keys: new Map([...keys].map(([k, v]) => [k, canonicalJSON(v)])), shape: canonicalJSON(shape) };
 }
 
+// Most files outside this adapter publish no declarations. Keep checksums only for
+// contributors. A manifest can change any lookup, even when it stays a manifest.
+function declarationStamp(d) {
+  if (!d) return 'manifest';
+  if (!d.keys.size && d.shape === '[]') return undefined;
+  return sha256(canonicalJSON([d.shape, Object.fromEntries(d.keys)]));
+}
+
 /**
  * The kept per-file link results that still hold (path → result), or null to link every file:
  * no saved state, a SCIP index in play, or a change to what no key covers. A key is dirty when a
@@ -409,17 +417,31 @@ function declares(facts, path) {
  */
 function reusable(ctx, mods) {
   const inc = ctx.incremental;
-  // shortcut: a SCIP index decides per file what the link reads; with one, every file is linked. Key the index's verdicts per file to lift it.
-  if (!inc?.changed || !inc.previous || ctx.semantic?.size) return null;
+  if (!inc) return null;
+  const prior = inc.previous?.declarations;
+  const changed = prior ? inc.changed : null;
+  const declarations = Object.assign(Object.create(null), changed && prior);
   const dirty = new Set();
-  for (const path of inc.changed) {
+  let selective = Boolean(changed && !ctx.semantic?.size);
+  for (const path of changed ?? ctx.factsByFile.keys()) {
     const now = declares(ctx.factsByFile.get(path) ?? [], path);
+    const stamp = declarationStamp(now);
+    const previous = declarations[path];
+    if (stamp === undefined) delete declarations[path];
+    else declarations[path] = stamp;
+    if (!selective) continue;
+    if (!now || previous === 'manifest') { selective = false; continue; }
+    if (stamp === previous) continue;
+    // A failed map may have overwritten an extraction row without publishing
+    // these link results. Only diff old declarations from the same publication.
     const old = declares(inc.previousFacts(path), path);
-    if (!now || !old || now.shape !== old.shape) return null;
+    if (!old || declarationStamp(old) !== previous || old.shape !== now.shape) { selective = false; continue; }
     for (const k of new Set([...now.keys.keys(), ...old.keys.keys()])) if (now.keys.get(k) !== old.keys.get(k)) dirty.add(k);
     // A module that came or went changes what a scan over every path finds.
     if (now.keys.has(`mod:${path}`) !== old.keys.has(`mod:${path}`)) dirty.add('scan');
   }
+  inc.save({ declarations });
+  if (!selective) return null;
   const out = new Map();
   for (const [path, kept] of inc.files()) {
     if (!inc.changed.has(path) && mods.has(path) && !kept.reads.some((k) => dirty.has(k))) out.set(path, { ...kept, facts: kept.facts.map((e) => unpack(e, path)) });
@@ -757,7 +779,6 @@ function link(ctx) {
   }
   if (ctx.incremental) {
     ctx.incremental.saveFiles(linkedNow);
-    ctx.incremental.save({});
     if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked, modules: sortedMods.length };
   }
   function linkOne(path) {
