@@ -31,7 +31,7 @@ export function linkFileCache(store, id, key) {
     },
 
     // The caller publishes the linker's state and these pages in the same transaction.
-    write(updates, files) {
+    write(updates, signatures) {
       const changed = new Map(updates);
       const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
       if (!pages) {
@@ -42,7 +42,7 @@ export function linkFileCache(store, id, key) {
         const dirty = pages.filter((page) => {
           let rewrite = !page.packed;
           for (const path of page.paths) {
-            if (added.delete(path) || !files.has(path)) rewrite = true;
+            if (added.delete(path) || !Object.hasOwn(signatures, path)) rewrite = true;
           }
           return rewrite;
         });
@@ -56,7 +56,7 @@ export function linkFileCache(store, id, key) {
           if (!page.packed) continue;
           // Read the stored values again here. A linker can mutate the copy returned by read().
           for (const [path, data] of JSON.parse(inflateRawSync(page.packed))) {
-            if (!updates.has(path) && files.has(path)) changed.set(path, data);
+            if (!updates.has(path) && Object.hasOwn(signatures, path)) changed.set(path, data);
           }
         }
       }

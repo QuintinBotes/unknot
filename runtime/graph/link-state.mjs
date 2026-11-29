@@ -83,7 +83,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         const data = encodeCacheJSON({ adapter: id, data: next });
         const published = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
-          if (nextFiles) fileCache.write(nextFiles, perFile);
+          if (nextFiles) fileCache.write(nextFiles, inputs());
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = trackChanges ? casPut(ctx, packed, { label: INPUTS_LABEL }) : null;
