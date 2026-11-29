@@ -14,10 +14,12 @@ export const ID_LEN = 26; // `f-` and 24 hex digits (facts.mjs factId)
 // current facts always get their complete content-derived IDs.
 export const KEYS_STAMP = 'projection:keys';
 const DUPLICATES = 'projection:copies';
+const ORDER = 'projection:order';
 const RUN_FORMAT = 'prefix48:' + PROJECTION_VERSION;
 const PREFIX_BYTES = 6;
 const prefixOf = (id) => id.slice(0, 2 + PREFIX_BYTES * 2);
-const stampOf = (generation, groups, observations) => [RUN_FORMAT, generation, groups, observations].join(':');
+const stampOf = (generation, groups, observations, order) => [RUN_FORMAT, generation, groups, observations, order].join(':');
+const orderDigest = (hashes) => createHash('sha256').update(hashes.join('')).digest('base64');
 const RUN_CAP = 256;
 const fnv = (s) => {
   let h = 2166136261;
@@ -71,10 +73,10 @@ export function compactPriorRuns(store) {
       }
       set.run(short, RUN_FORMAT, r.path, KEYS_STAMP);
     }
-    store.run('DELETE FROM file_index WHERE adapter=?', DUPLICATES);
+    store.run('DELETE FROM file_index WHERE adapter IN (?,?)', DUPLICATES, ORDER);
     const put = store.db.prepare("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,'')");
     for (const [id, n] of duplicates) put.run(id, DUPLICATES, RUN_FORMAT, String(n));
-    store.meta(KEYS_STAMP, stampOf(store.meta('generation'), old.length, occurrences));
+    store.meta(KEYS_STAMP, stampOf(store.meta('generation'), old.length, occurrences, 'legacy'));
   });
 }
 
@@ -133,6 +135,21 @@ function factRuns(store, facts) {
     prev = anchor;
   }
   if (facts.length) close(start, facts.length);
+  const hashes = runs.map((r) => r.h);
+  const order = orderDigest(hashes);
+  const priorOrder = store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter=? AND config_digest=?", ORDER, RUN_FORMAT);
+  function oldHashes() {
+    if (!(priorOrder?.facts instanceof Uint8Array) || priorOrder.facts.length % 4) return null;
+    const bytes = Buffer.from(priorOrder.facts.buffer, priorOrder.facts.byteOffset, priorOrder.facts.length);
+    const dictionary = [...before.keys()].sort();
+    const old = [];
+    for (let i = 0; i < bytes.length; i += 4) {
+      const h = dictionary[bytes.readUInt32LE(i)];
+      if (!h) return null;
+      old.push(h);
+    }
+    return orderDigest(old) === priorOrder.blob ? old : null;
+  }
   const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)");
   const drop = store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
   function rows(duplicates, full) {
@@ -144,13 +161,20 @@ function factRuns(store, facts) {
     }
     for (const h of before.keys()) if (!copies.has(h)) drop.run(h, KEYS_STAMP);
     store.run('DELETE FROM file_index WHERE adapter=? AND config_digest!=?', KEYS_STAMP, RUN_FORMAT);
+    if (full || priorOrder?.blob !== order) {
+      const positions = new Map([...copies.keys()].sort().map((h, i) => [h, i]));
+      const bytes = Buffer.allocUnsafe(hashes.length * 4);
+      for (const [i, h] of hashes.entries()) bytes.writeUInt32LE(positions.get(h), i * 4);
+      put.run('', ORDER, RUN_FORMAT, order, bytes);
+    }
     if (full) store.run('DELETE FROM file_index WHERE adapter=?', DUPLICATES);
     for (const [id, n] of duplicates) {
       if (Math.abs(n) > 1) put.run(id, DUPLICATES, RUN_FORMAT, String(n), '');
       else drop.run(id, DUPLICATES);
     }
   }
-  return { key, runs, copies, before, priorOccurrences, prefixesOf, get hashed() { return hashed; }, rows };
+  return { key, runs, copies, before, priorOccurrences, hashes, oldHashes, order, priorOrder: priorOrder?.blob ?? 'legacy',
+    prefixesOf, get hashed() { return hashed; }, rows };
 }
 
 // Reconcile against the fact table when prior run membership is unavailable
@@ -186,17 +210,43 @@ function matchStore(store, runs, facts, recoverCounts) {
   // merged from a different number of identical observations.
   const recount = new Set(duplicates.keys());
   for (const r of store.iterate('SELECT path FROM file_index WHERE adapter=?', DUPLICATES)) recount.add(r.path);
-  if (recoverCounts) {
-    // Older stores can lack occurrence metadata. A previously repeated fact
-    // can now occur just once with the same ID and digest. Recheck its merge.
-    // The public list is capped at 50, so a full list cannot rule out repeats.
-    for (const row of store.iterate(`SELECT fact_ids FROM nodes WHERE instr(fact_ids, ',') > 0
-      UNION ALL SELECT fact_ids FROM edge_rows WHERE instr(fact_ids, ',') > 0`)) {
-      const ids = JSON.parse(row.fact_ids);
-      if (ids.length >= 50 || new Set(ids).size !== ids.length) recount.add(ids[0]);
+  if (recoverCounts) includeMerged(store, recount);
+  return { fresh, staleIds, recount: [...recount], duplicates };
+}
+
+// The first supporting fact identifies the aggregate. Its contributor list
+// can be truncated, so replay every multi-observation merge when order is unknown.
+function includeMerged(store, recount) {
+  for (const row of store.iterate(`SELECT json_extract(fact_ids,'$[0]') AS id FROM nodes WHERE instr(fact_ids, ',') > 0
+    UNION ALL SELECT json_extract(fact_ids,'$[0]') FROM edge_rows WHERE instr(fact_ids, ',') > 0`)) {
+    recount.add(row.id);
+  }
+}
+
+// Compare the order of surviving observations. An identical run is one token;
+// only changed runs expand into prefixes. IDs whose counts differ already
+// have their aggregates replayed by the delta. Ambiguous removed prefixes
+// take the full comparison before this check.
+function sameSurvivorOrder(runs, removed, added) {
+  if (runs.priorOrder === runs.order) return true;
+  const old = runs.oldHashes();
+  if (!old) return false;
+  function* tokens(hashes) {
+    for (const h of hashes) {
+      if (runs.copies.get(h) === runs.before.get(h)?.count) {
+        yield h;
+      } else {
+        const buf = runs.prefixesOf(h);
+        for (let i = 0; i < buf.length; i += PREFIX_BYTES) {
+          const prefix = 'f-' + buf.toString('hex', i, i + PREFIX_BYTES);
+          if (removed.get(prefix) === added.get(prefix)) yield prefix;
+        }
+      }
     }
   }
-  return { fresh, staleIds, recount: [...recount], duplicates };
+  const previous = tokens(old);
+  for (const token of tokens(runs.hashes)) if (previous.next().value !== token) return false;
+  return previous.next().done;
 }
 
 function runDelta(store, runs) {
@@ -215,6 +265,7 @@ function runDelta(store, runs) {
       removed.set(prefix, (removed.get(prefix) ?? 0) + old.count);
     }
   }
+  const added = new Map();
   for (const r of runs.runs) {
     if (runs.copies.get(r.h) === runs.before.get(r.h)?.count) continue;
     for (let i = r.start; i < r.end; i++) {
@@ -222,6 +273,8 @@ function runDelta(store, runs) {
       const e = entry(key.slice(0, ID_LEN));
       const sig = key.slice(ID_LEN);
       if (e.sig !== null && e.sig !== sig) return null;
+      const prefix = prefixOf(key);
+      added.set(prefix, (added.get(prefix) ?? 0) + 1);
       e.sig = sig;
       e.at.push(i);
     }
@@ -268,19 +321,27 @@ function runDelta(store, runs) {
     else if (!e.at.length) recount.push(id);
     for (const at of e.at) fresh.push(at);
   }
+  if (!sameSurvivorOrder(runs, removed, added)) {
+    // A reordered pair of conflicting signatures can also change the fact
+    // row itself. The full comparison writes those observations in order.
+    if (store.get("SELECT 1 FROM file_index WHERE adapter=? AND CAST(blob AS INTEGER)<0 LIMIT 1", DUPLICATES)) return null;
+    const merged = new Set(recount);
+    includeMerged(store, merged);
+    return { fresh: fresh.sort((a, b) => a - b), staleIds, recount: [...merged], duplicates };
+  }
   return { fresh: fresh.sort((a, b) => a - b), staleIds, recount, duplicates };
 }
 
 export function projectionChanges(store, facts, generation, stamp) {
   const runs = factRuns(store, facts);
-  const stamped = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences);
+  const stamped = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder);
   const delta = stamped && runDelta(store, runs);
-  const { fresh, staleIds, recount, duplicates } = delta || matchStore(store, runs, facts, generation !== null && !stamped);
+  const { fresh, staleIds, recount, duplicates } = delta || matchStore(store, runs, facts, generation !== null);
   return {
     fresh, staleIds, recount, key: runs.key, get hashed() { return runs.hashed; }, matched: delta ? 'runs' : 'store',
     save(nextGeneration) {
       runs.rows(duplicates, !delta);
-      store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, facts.length));
+      store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, facts.length, runs.order));
     },
   };
 }

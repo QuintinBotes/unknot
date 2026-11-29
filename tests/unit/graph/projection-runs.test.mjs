@@ -183,3 +183,24 @@ test('upgrading a full-key run preserves repeated observations on the first edit
     ctx.store.close();
   }
 });
+
+test('reordering observations keeps the attribute precedence and fact order of a cold projection', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-merge-order-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-merge-order-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    // One edited run, then two complete 256-fact runs swapped without changing their contents.
+    for (const size of [1, 256]) {
+      const a = Array.from({ length: size }, (_, i) => mod(1, { value: i }));
+      const b = Array.from({ length: size }, (_, i) => mod(1, { value: -i - 1 }));
+      project(ctx, [...a, ...b], opts);
+      project(ctx, [...b, ...a], opts);
+      project(cold, [], opts);
+      project(cold, [...b, ...a], opts);
+      assert.deepEqual(rows(ctx), rows(cold));
+    }
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});

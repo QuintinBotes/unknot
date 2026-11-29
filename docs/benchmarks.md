@@ -670,7 +670,9 @@ changes add no persisted state.
 
 On the edited 50k fixture, the saved runs for 893,357 facts used 21,440,568
 bytes for IDs and signatures. Six-byte ID prefixes bring the payload to
-5,360,142 bytes. The fact table retains the full IDs and signatures. A changed
+5,360,142 bytes. The order of the 33,956 runs takes another 135,824 bytes
+so that reordering evidence can update a merged attribute. The fact table
+retains the full IDs and signatures. A changed
 run uses the primary-key index to find the prior facts. If a removed prefix
 matches more than one ID, projection compares the complete fact set.
 
