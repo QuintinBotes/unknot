@@ -307,3 +307,19 @@ test('a module named by dotted path in settings is referenced (fresh-audit regre
   assert.ok(facts.some((f) => f.type === 'REFERENCES' && f.from === 'module:config/settings.py' && f.to === 'module:apps/core/authentication.py'));
   }
 });
+
+test('Python calls resolve symbols supplied by another extractor for a census-only target module', () => {
+  const py = { extractor: 'python@test' };
+  const files = new Map([['app.py', {}], ['models.py', {}]]);
+  const factsByFile = new Map([
+    ['app.py', [
+      { kind: 'node', id: 'module:app.py', type: 'module', attrs: { language: 'python', imports: [
+        { kind: 'from', module: 'models', level: 0, names: [{ name: 'save' }], line: 1 },
+      ] }, provenance: py },
+      { kind: 'node', id: 'function:app.py#run', type: 'function', name: 'run', attrs: { calls: ['save'], start_line: 2 }, provenance: py },
+    ]],
+    ['models.py', [{ kind: 'node', id: 'function:models.py#save', type: 'function', name: 'save', attrs: {}, provenance: { extractor: 'other@test' } }]],
+  ]);
+  const facts = adapter.link({ files, factsByFile });
+  assert.ok(facts.some((f) => f.type === 'CALLS' && f.to === 'function:models.py#save'));
+});

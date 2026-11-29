@@ -653,6 +653,19 @@ and 1.73 s. On schema 8 they took 2.26, 2.46 and 2.26 s. All eight maps reused
 299,946 entries and extracted 60. A separate cold map of the final commit agreed on
 the facts, nodes, edges and derived rows.
 
+### Framework evidence and symbol lookups during linking (#145)
+
+On the 50k fixture, the JavaScript, Python and generic linkers together spent about
+290 ms per changed map scanning for route groups, ORM relationships and implemented
+HTTP interfaces. The fixture contained no matching framework evidence. Each adapter
+now checks once which of those passes have work. An active pass still sees declarations
+in every file. Python also builds a file's symbol lookup table on first use.
+
+Across four alternating ten-file edits on copies of the same warm store, median time
+in the link phase fell from 2.070 s to 1.791 s. Median JavaScript linker time fell
+from 445 to 350 ms, Python from 336 to 204 ms and generic from 725 to 576 ms. These
+changes add no persisted state.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
