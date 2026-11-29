@@ -12,6 +12,7 @@
 // correctly (every migration states it). `always: true` re-runs it on every open (only for
 // statements that are cheap and idempotent).
 
+import { migrateNodeFactAttributes } from './node-fact-attributes.mjs';
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
 import { migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
@@ -65,6 +66,7 @@ export const MIGRATIONS = [
   { id: 7, name: 'shared-fact-observations', breaks: true, up: migrateFactObservations },
   { id: 8, name: 'compact-edge-endpoints', breaks: true, up: scheduleEdgePacking },
   { id: 9, name: 'grouped-extraction-results', breaks: true, up: migrateExtractionPages },
+  { id: 10, name: 'shared-node-fact-attributes', breaks: false, up: migrateNodeFactAttributes },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

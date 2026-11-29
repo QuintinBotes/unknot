@@ -28,6 +28,7 @@ import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
+import { MIN_NODE_ATTR_BYTES, packNodeFactAttributes } from '../state/node-fact-attributes.mjs';
 import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
 import { extractionBatch, extractionJSON, extractionRows } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
@@ -836,6 +837,7 @@ const labelOf = (sources) => {
 export function project(ctx, facts, options) {
   const { store } = ctx;
   packInlineObservations(store);
+  packNodeFactAttributes(store);
   packEdgeEndpoints(store);
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, facts, options);
@@ -925,10 +927,11 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
   }
   const db = store.db;
   const insertFact = db.prepare(
-    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, observed_at, observation_id, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, node_attrs, source_type, source_ref, extractor, observed_at, observation_id, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const shareKeptFact = db.prepare("UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id=? AND kind='node' AND subject=? AND attrs=?");
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
@@ -938,16 +941,6 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
     const observation = fresh.length ? observationId(db, observedAt, commit) : null;
     const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ?');
     for (const id of staleIds) delFact.run(id);
-    for (const i of fresh) {
-      const f = facts[i];
-      const key = runs.key(i);
-      const id = key.slice(0, ID_LEN);
-      const sig = key.slice(ID_LEN);
-      const p = f.provenance;
-      // `path` is left empty: no query reads it, and it repeats the head of `source_ref` (#145).
-      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, canonicalJSON(f.attrs ?? {}), p.source_type, p.source_ref ?? null, p.extractor, observation, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), null, f.attrs?.expires_at ?? null, sig);
-    }
-    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     // Nodes: a touched id, or an endpoint of a touched edge, may now be real, a placeholder, or gone.
     const ofNode = (id) => {
       const n = nodes.get(id);
@@ -962,10 +955,29 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
         if (have) { store.run('DELETE FROM nodes WHERE id = ?', id); delta.nodes.set(id, [have, null]); dn--; }
       } else if (!have || have.type !== want.type || have.name !== want.name || have.path !== want.path || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
         putNode.run(id, want.type, want.name, want.path, want.attrs, want.label, want.fact_ids);
+        // Losing another source may make a previously inline, surviving fact shareable.
+        const sources = nodes.get(id)?.fact_ids;
+        if (have && sources?.length === 1 && Buffer.byteLength(want.attrs) >= MIN_NODE_ATTR_BYTES) {
+          shareKeptFact.run(sources[0], id, want.attrs);
+        }
         delta.nodes.set(id, [have ?? null, want]);
         if (!have) dn++;
       }
     }
+    for (const i of fresh) {
+      const f = facts[i];
+      const key = runs.key(i);
+      const id = key.slice(0, ID_LEN);
+      const sig = key.slice(ID_LEN);
+      const p = f.provenance;
+      const attrs = canonicalJSON(f.attrs ?? {});
+      const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
+      const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
+        && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
+      // `path` repeats the head of `source_ref` and no query reads it (#145).
+      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, shared ? null : attrs, shared ? 1 : 0, p.source_type, p.source_ref ?? null, p.extractor, observation, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), null, f.attrs?.expires_at ?? null, sig);
+    }
+    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
     const writer = edgeWriter(db);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {

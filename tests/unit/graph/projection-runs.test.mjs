@@ -205,3 +205,40 @@ test('reordering observations keeps the attribute precedence and fact order of a
     cold.store.close();
   }
 });
+
+test('single-source attributes stay with their original fact when other evidence changes the node', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-node-attrs-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-11-01' };
+  const attrs = { description: '測試🪢'.repeat(50) };
+  const first = mod(1, attrs);
+  const second = nodeFact('module', 'm1.x', { attrs: { extra: true } }, at('other.x'));
+  const facts = () => ctx.store.all('SELECT id, attrs, observed_at FROM facts ORDER BY id');
+  try {
+    project(ctx, [first], opts);
+    const [original] = facts();
+    assert.equal(original.attrs, JSON.stringify(attrs));
+    assert.deepEqual({ ...ctx.store.get('SELECT attrs,node_attrs FROM fact_rows') }, { attrs: null, node_attrs: 1 });
+    project(ctx, [first, second], { ...opts, observedAt: '2026-11-02' });
+    assert.deepEqual(facts().find((f) => f.id === original.id), original);
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT attrs FROM nodes').attrs), { ...attrs, extra: true });
+    project(ctx, [first], opts);
+    assert.deepEqual(facts(), [original]);
+    assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1, 'the surviving source shares its attributes again');
+    // A raw SQLite writer can replace a node without running its delete trigger.
+    ctx.store.db.exec('PRAGMA recursive_triggers=OFF');
+    for (const sql of [
+      "INSERT OR REPLACE INTO nodes SELECT id,type,name,path,'{}',label,'[]' FROM nodes",
+      "UPDATE nodes SET attrs='{}',fact_ids='a non-JSON legacy value'",
+      "DELETE FROM nodes",
+      "INSERT OR REPLACE INTO nodes(rowid,id,type,attrs,label,fact_ids) SELECT rowid,'replacement','module','{}',label,'[]' FROM nodes",
+    ]) {
+      project(ctx, [], opts);
+      project(ctx, [first], opts);
+      assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1);
+      ctx.store.run(sql);
+      assert.deepEqual(facts(), [original]);
+    }
+  } finally {
+    ctx.store.close();
+  }
+});
