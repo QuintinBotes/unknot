@@ -55,7 +55,7 @@ const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 4; // Clone results include their boilerplate fingerprints.
+const LINK_STATE_VERSION = 5; // Generic results bind the declarations used for reuse.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function optionsDigest(adapter, config) {

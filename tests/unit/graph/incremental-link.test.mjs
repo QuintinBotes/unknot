@@ -9,6 +9,7 @@ import { after, test } from 'node:test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
+import generic from '../../../adapters/language/generic/index.mjs';
 import quality from '../../../adapters/quality/index.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 
@@ -217,5 +218,38 @@ test('retrying a failed clone link restores matches when an edit takes fingerpri
   await run(cold);
   assert.equal(cloneCount(cold), 20);
   assert.equal(cloneCount(p), cloneCount(cold));
+  assert.deepEqual(dump(p.ctx), dump(cold.ctx));
+});
+
+test('editing a renamed type again after a failed link invalidates imports from the last successful map', async () => {
+  const files = {
+    'Repo.java': 'package com.x;\npublic class Repo { public int value() { return 10; } }\n',
+    'Use.java': 'package com.y;\nimport com.x.Repo;\npublic class Use { private Repo service; }\n',
+  };
+  const p = K.makeProject({ files });
+  let interrupted = false;
+  const adapter = { ...generic, link(ctx) {
+    if (interrupted) throw new Error('interrupted generic linking');
+    return generic.link(ctx);
+  } };
+  const run = (project) => mapRepository(project.ctx, { config, configDigest: 'd', history: false, adapters: [adapter] });
+  const target = (project) => project.ctx.store.get("SELECT dst FROM edges WHERE type='IMPORTS' AND src='module:Use.java'").dst;
+  const edit = (from, to) => {
+    files['Repo.java'] = files['Repo.java'].replace(from, to);
+    write(p.dir, 'Repo.java', files['Repo.java']);
+    K.git(p.dir, 'commit', '-qam', 'edit declaration');
+  };
+  await run(p);
+  assert.equal(target(p), 'module:Repo.java');
+  edit('class Repo', 'class Data');
+  interrupted = true;
+  assert.equal((await run(p)).failure_count, 1);
+  edit('return 10', 'return 11');
+  interrupted = false;
+  await run(p);
+  const cold = K.makeProject({ files });
+  await run(cold);
+  assert.equal(target(cold), 'dependency:com.x');
+  assert.equal(target(p), target(cold));
   assert.deepEqual(dump(p.ctx), dump(cold.ctx));
 });
