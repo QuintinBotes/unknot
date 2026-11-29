@@ -76,6 +76,7 @@ export function edgeWriter(db) {
     return n;
   };
   return {
+    findName(name) { return key(name, false); },
     get(src, type, dst) {
       const a = key(src, false), b = key(dst, false);
       return a == null || b == null ? undefined : get.get(a, type, b);
