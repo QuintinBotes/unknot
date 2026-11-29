@@ -4,8 +4,11 @@
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
 import { readExtraction, storedExtractions } from '../state/extraction-cache.mjs';
+import { cacheJSONBytes, packCacheJSON, putCacheJSON } from './cache-json.mjs';
 import { linkFileCache } from './link-file-cache.mjs';
 
+// Bound the extra memory retained until publication when a linker can reuse a compressed state.
+const MAX_REUSE_BYTES = 8 * 1024 * 1024;
 const INPUTS_LABEL = 'link.inputs.v3';
 const compress = { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } };
 
@@ -43,6 +46,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
     const label = `link.${id}`;
     const fileCache = linkFileCache(store, id, key);
     let loaded = false, stamp, stored, previous = null, changed = null;
+    let reusable;
     function load() {
       if (loaded) return;
       loaded = true;
@@ -50,10 +54,13 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       try {
         stored = JSON.parse(stamp ?? 'null');
         if (stored?.key !== key) return;
-        const state = JSON.parse(casGet(ctx, stored.ref));
+        const bytes = casGet(ctx, stored.ref);
+        const json = cacheJSONBytes(bytes);
+        const state = JSON.parse(json.toString('utf8'));
         if (state.adapter !== id) return;
         changed = changedSince(stored.inputs);
         previous = state.data;
+        if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
     let next, nextFiles;
@@ -76,13 +83,15 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (next === undefined) return;
         load();
         packed ??= brotliCompressSync(Buffer.from(JSON.stringify(inputs())), compress);
+        const json = Buffer.from(JSON.stringify({ adapter: id, data: next }));
+        const data = reusable?.json.equals(json) ? reusable.bytes : packCacheJSON(json);
         const published = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
           if (nextFiles) fileCache.write(nextFiles, inputs());
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
-          const ref = casPut(ctx, JSON.stringify({ adapter: id, data: next }), { mediaType: 'application/json', label });
+          const ref = putCacheJSON(ctx, data, label);
           store.meta(metaKey, JSON.stringify({ key, ref, inputs: inputRef }));
           return { ref, inputRef };
         });
