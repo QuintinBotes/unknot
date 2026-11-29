@@ -12,6 +12,7 @@ import { assertArtifact, validateArtifact } from '../core/schema.mjs';
 import { stringifyYAML } from '../core/yaml.mjs';
 import { getFinding } from '../diagnose/engine.mjs';
 import { topoOrder } from '../graph/algorithms.mjs';
+import { sliceDiffLimits } from '../policy/budget.mjs';
 import { sliceDigest } from '../policy/approvals.mjs';
 import { riskRank } from '../policy/defaults.mjs';
 import { sliceEvidence } from '../policy/evidence.mjs';
@@ -24,6 +25,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { gitHead } from '../state/runs.mjs';
 import { conventionReport, forbiddenCommand, guidanceDigests, guidanceForScope, loadGuidance, protectedByGuidance, scopeHits } from '../core/guidance.mjs';
 import { digest } from '../core/canonical.mjs';
+import { planTransform } from '../apply/transform.mjs';
 import { upgradeDrafts } from './upgrade.mjs';
 import { coveragePrerequisite } from './coverage.mjs';
 import { generateObligations } from './obligations.mjs';
@@ -40,17 +42,21 @@ function persistCampaignFile(ctx, body) {
   writeFileSync(join(ctx.paths.campaigns, `${body.id}.yaml`), stringifyYAML(body));
 }
 
+// A rebase creates another worktree and proof history in the same campaign. Persist the
+// two YAML projections after the caller's state transaction has committed, as createCampaign does.
+export function persistRevision(ctx, slice, campaign) {
+  persistSliceFile(ctx, slice);
+  persistCampaignFile(ctx, campaign);
+}
+
 /** Turn a draft (from any source) into a validated, stored slice in AWAITING_APPROVAL. */
-export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true } = {}) {
+export function createSlice(ctx, { config, campaignId, draft, actor }, { persistFile = true, proposedBy = actor } = {}) {
   const kind = draft.kind ?? 'code';
   const prefix = kind === 'database' ? 'UK-DB' : kind === 'infrastructure' ? 'UK-INFRA' : 'UK';
   const id = ctx.store.nextId(prefix, 4);
-  const budgets = {
-    max_changed_files: Math.min(draft.budgets?.max_changed_files ?? config.limits.max_changed_files, config.limits.max_changed_files),
-    max_diff_lines: Math.min(draft.budgets?.max_diff_lines ?? config.limits.max_diff_lines, config.limits.max_diff_lines),
-  };
-  const changes = (draft.changes ?? []).slice(0, 200);
-  if (changes.length > budgets.max_changed_files) {
+  const budgets = sliceDiffLimits(config.limits, draft);
+  const changes = draft.transform ? draft.changes ?? [] : (draft.changes ?? []).slice(0, 200);
+  if (budgets.max_changed_files != null && changes.length > budgets.max_changed_files) {
     throw new UnknotError('UK_BUDGET_EXCEEDED', `slice "${draft.objective}" plans ${changes.length} file changes, over max_changed_files ${budgets.max_changed_files}; split it`, { details: { changes: changes.length } });
   }
   const body = {
@@ -73,10 +79,11 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     status: 'PLANNED',
     owners: draft.owners ?? [],
     approvals: [],
-    proposed_by: actor,
+    proposed_by: proposedBy,
     sources: draft.sources ?? [],
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),
+    ...(draft.transform !== undefined && { transform: planTransform(ctx.root, config, draft.transform) }),
     ...(draft.upgrade && { upgrade: draft.upgrade }),
     ...(draft.surfaces ? { surfaces: draft.surfaces } : {}),
     ...(draft.infra ? { infra: draft.infra } : {}),

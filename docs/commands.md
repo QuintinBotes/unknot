@@ -308,6 +308,39 @@ With `--from-upgrade`, referenced projects come first. Each retarget slice depen
 
 Creates a campaign and its slices. Needs mode `plan` or higher. The runtime, not the planner, assigns each slice's risk, required approvers and proof obligations; a proposal can add obligations but not remove them. Every slice starts `AWAITING_APPROVAL`. `unknot plan show <CMP-id>` prints a campaign and its slices. `--json` supported.
 
+A proposal slice can name a configured rewrite tool and the paths it may change. For example,
+with `commands.rename_api` set to `["node", "tools/rename-api.mjs"]`, add this field to the slice:
+
+```json
+{ "transform": { "command": "rename_api", "args": ["oldName", "newName"], "scope": "src/**" } }
+```
+
+The approval prompt shows the full argument vector, the executable's SHA-256 digest, and the
+digests of regular files named as individual arguments, including the script. Use repository-relative
+paths for scripts in the project. The slice's usual scope and budgets also apply.
+`apply start` runs the command in a fresh worktree at the approved commit, with an OS sandbox,
+network disabled, and a private temporary directory inside that worktree. It copies the resulting
+patch into the slice worktree after checking the changed paths. Review that patch and run
+`apply finish`. A changed tool needs a new plan. `verify` reruns the command in a fresh worktree from the same commit.
+If the staged patch differs, verification names the affected files. On success, the proof bundle
+records both hashes and the replay verdict in `transform.json`. Earlier transform plans need a new
+plan approval to include this check. Set `limits.transform_max_changed_files` in the accepted
+configuration to allow larger rewrites. The line budget and all other proof obligations still apply.
+
+For a transform that should run again when the base advances, a person can add
+`--allow-transform-rebase` to a local plan approval. After a new commit, run
+`unknot apply <slice> rebase`. It creates a successor slice in the same campaign and prints
+its ID. The original branch, proof, and existing campaign prerequisites keep their original
+slice IDs. Retrying on the same commit resumes
+the same successor. The successor runs the baseline tests, pinned command, replay, and all
+other obligations on the new commit.
+
+A person can also add the flag when approving the original change. The successor can reuse
+that signed change approval after verification if every changed path fits the approved scope
+and the signer, role, expiry, policy, guidance, plan, and recipe still match. A change
+signature issued without this flag covers its original diff. Forge reviews remain bound to
+their reviewed head. A changed recipe or new verification requirement needs a fresh plan.
+
 ### `unknot next [campaign]`
 
 Selects the smallest unblocked, highest-value slice and says why; lists other ready slices and blocked ones. A slice `unknot apply` would refuse is never selected: one whose kinds `apply.allowed_kinds` refuses is listed as `Plan-only` (`plan_only`), and one whose scope was mostly read lexically without `evidence.allow_weak` for its campaign as `Waits on evidence` (`waits_on_evidence`, with `ways_forward`). A blocked slice whose dependency is held that way gets a line `<slice> waits on <dependency> (<reason>)` (`blocked[].held_by`). `--json` supported.
@@ -336,7 +369,7 @@ Approves the changes of every slice of a lane that is `REVIEW_READY`, one change
 
 A lane is one signed plan approval for the low-risk slices of a campaign: low risk, one required role, no protected paths (judged by every brace alternative and the module paths a scope glob matches), and evidence apply accepts (not mostly read lexically, unless `evidence.allow_weak` lists the campaign). `approve` lists what it covers and what it leaves out, then signs it; inside it the agent applies and verifies covered slices without asking per slice (`/unknot:lane`), and `apply finish` refuses a patch that is not deletion-only or test-only within the caps (defaults: both kinds, 5 files, 60 lines, never above the configured limits). `status` shows each lane, whether it is still valid and the state of its slices; `review` prints the diffs of its slices that are ready for review. A replanned slice, a configuration change, expiry or `revoke` ends coverage. See [security-model.md](security-model.md#approvals).
 
-### `unknot apply <slice> [start | finish | replan | abandon] [--reason "..."]`
+### `unknot apply <slice> [start | finish | rebase | replan | abandon] [--reason "..."]`
 
 - `start` (default): needs mode `assist` or higher, no uncommitted changes to tracked files in the main checkout (untracked files and `.unknot/` are ignored), satisfied preconditions, and a fully approved plan. A plan approval is bound to the commit at `HEAD` when you approved, so a new commit between `approve` and `apply` makes it stale and you approve again. Creates the worktree and branch from the approved commit, runs `commands.test_unit` there as a baseline (it must pass; with none configured, behaviour preservation will need human attestation), and moves the slice to `PATCHING`. Edits are then confined to that worktree and the slice scope by the hooks.
 - `finish`: stages the patch, enforces the diff budget, binds the diff hash, moves to `VERIFYING`. Commits made for a slice skip the repository's git hooks; its pre-commit, husky and lefthook checks are proof obligations instead ([security-model.md](security-model.md#runs-and-slices)).

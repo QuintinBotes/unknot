@@ -13,7 +13,7 @@ import { UnknotError } from '../core/errors.mjs';
 import { guidanceDigests } from '../core/guidance.mjs';
 import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
-import { checkDiffBudget } from '../policy/budget.mjs';
+import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
@@ -24,17 +24,26 @@ import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
+import { digest } from '../core/canonical.mjs';
+import { applyTransform } from './transform.mjs';
+import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
 import { head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
+
+function assertSharedDecision(slice) {
+  if (slice.state === 'BLOCKED_SHARED_CONFLICT') throw new UnknotError('UK_STATE_CONFLICT', 'resolve the competing shared ledger events for ' + slice.id + ' before acting on this slice');
+}
 
 export function loadSlice(ctx, id) {
   const row = ctx.store.get('SELECT * FROM slices WHERE id = ?', id);
   if (!row) throw new UnknotError('UK_NOT_FOUND', `no slice ${id}`);
+  assertSharedDecision(row);
   return { ...row, body: JSON.parse(row.body) };
 }
 
-export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null }) {
-  return bindingFor({
+export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null, allowTransformRebase = false }) {
+  assertSharedDecision(slice);
+  const binding = bindingFor({
     slice,
     stage,
     commit,
@@ -46,6 +55,8 @@ export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null
     expiry: cfg.config.approvals.expiry,
     guidanceDigests: guidanceDigests(ctx.root, slice.body),
   });
+  if (allowTransformRebase && slice.body.transform && ['plan', 'change'].includes(stage)) binding.transform_rebase = transformGrant(ctx, slice);
+  return binding;
 }
 
 export function neededApprovals(slice, config, ctx = null) {
@@ -53,9 +64,30 @@ export function neededApprovals(slice, config, ctx = null) {
   return requiredApprovals(classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven }), config);
 }
 
+function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
+  if (!slice.body.transform || stage === 'rollback') return null;
+  const origin = rebaseOrigin(ctx, slice.id);
+  if (!origin || origin.base !== commit || !descendant(ctx.root, origin.approved_base, commit) || transformGrant(ctx, slice) !== origin.grant) return null;
+  const source = loadSlice(ctx, origin.source);
+  if (source.campaign_id !== slice.campaign_id || ['ABANDONED', 'ROLLED_BACK', 'NEEDS_REPLAN'].includes(source.state) || transformGrant(ctx, source) !== origin.grant) return null;
+  const base = { cfg, commit: origin.approved_base };
+  if (stage === 'change') {
+    if (slice.state !== 'REVIEW_READY' || diffHash !== slice.diff_hash || !patchWithinGrant(slice)) return null;
+    const plan = evaluateApprovals(ctx, { config: cfg.config, slice: source, current: currentBinding(ctx, source, 'plan', base),
+      requiredGrant: origin.grant, needed: neededApprovals(source, cfg.config, ctx) });
+    if (!plan.satisfied) return null;
+    const change = origin.change_source && origin.change_source !== source.id ? loadSlice(ctx, origin.change_source) : source;
+    if (change.state !== 'ACCEPTED' || !change.diff_hash || change.campaign_id !== slice.campaign_id ||
+        transformGrant(ctx, change) !== origin.grant || !descendant(ctx.root, change.baseline_commit, commit)) return null;
+    return { sliceId: change.id, grant: origin.grant, binding: currentBinding(ctx, change, stage, { cfg, commit: change.baseline_commit, diffHash: change.diff_hash }) };
+  }
+  return { sliceId: source.id, grant: origin.grant, binding: currentBinding(ctx, source, stage, base) };
+}
+
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
   const current = currentBinding(ctx, slice, stage, { cfg, commit, diffHash });
-  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx) });
+  const inherited = inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash });
+  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited });
   return withForge(ctx, status, { config: cfg.config, slice, current });
 }
 
@@ -148,19 +180,19 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
       throw new UnknotError('UK_BASELINE_INVALID', `baseline ${unit.join(' ')} does not pass before any change (exit ${r.record.exit_code}); fix the baseline first${hint ? `. ${hint}` : ''}`, { slice_id: sliceId, details: { evidence: r.record.id, stderr: r.stderrTail.slice(-1500), ...(hint && { hint }) } });
     }
   }
-  transitionSlice(ctx, {
-    slice,
-    to: 'PATCHING',
-    actor,
-    reason: 'approved plan; worktree created',
-    run_id: run.id,
-    guards: [guard],
-    extra: { worktree: wt.path, branch: wt.branch, baseline_commit: commit },
+  const transform = slice.body.transform ? await applyTransform(ctx, { config, slice, base: commit, run, worktree: wt.path }) : null;
+  ctx.store.tx(() => {
+    transitionSlice(ctx, {
+      slice, to: 'PATCHING', actor, reason: 'approved plan; worktree created', run_id: run.id, guards: [guard],
+      extra: { worktree: wt.path, branch: wt.branch, baseline_commit: commit },
+    });
+    if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
+      record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
   appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null } });
-  return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline };
+  return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };
 }
 
 /** Whether the staged patch removes public surface, by the same API check verify runs. */
@@ -193,6 +225,16 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
+  let provenance = null;
+  if (slice.body.transform) {
+    const execution = ctx.store.get(`SELECT id,diff_hash FROM evidence WHERE slice_id=? AND verdict='pass'
+      AND json_extract(record,'$.kind')='transform' AND json_extract(record,'$.baseline')=?
+      AND json_extract(record,'$.transform_digest')=? ORDER BY at DESC LIMIT 1`,
+      sliceId, slice.baseline_commit, digest(slice.body.transform));
+    if (!execution) throw new UnknotError('UK_STATE_CONFLICT', 'no recorded transform execution for this plan and base');
+    provenance = { produced_by: execution.diff_hash === staged.diff_hash ? 'transform' : 'modified-after-transform',
+      execution: execution.id, transform_diff_hash: execution.diff_hash };
+  }
   if (Object.keys(cfg.config.architecture?.rules ?? {}).length) {
     const { pruneArchitectureBaseline } = await import('../verify/architecture-rules.mjs');
     if (await pruneArchitectureBaseline(ctx, cfg.config, slice, staged)) staged = stagePatch(slice.worktree, slice.baseline_commit);
@@ -201,7 +243,7 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   // Budget and lane fit are measured on what was staged against the baseline: that is what is
   // hashed and approved, whatever the worktree's own history says.
   const stat = stagedStat(slice.worktree, slice.baseline_commit);
-  const budget = checkDiffBudget({ ...cfg.config.limits, ...slice.body.budgets }, stat);
+  const budget = checkDiffBudget(sliceDiffLimits(cfg.config.limits, slice.body), stat);
   await assertPatchKinds(ctx, { config: cfg.config, slice, stat });
   // Under a lane the patch itself must fit: only deletions or only tests, within its caps.
   const lane = laneOfSlice(ctx, sliceId);
@@ -236,8 +278,8 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   }
   // Any previous verification described a different diff.
   ctx.store.run("UPDATE proof_obligations SET status = 'open', evidence_id = NULL, version = version + 1 WHERE slice_id = ? AND requires_human = 0", sliceId);
-  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref } });
-  return { diff_hash, files, stat, ...(proven.lost && { proven_deletion_lost: proven.problems }) };
+  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref, ...provenance } });
+  return { diff_hash, files, stat, ...provenance, ...(proven.lost && { proven_deletion_lost: proven.problems }) };
 }
 
 export function replan(ctx, { run, sliceId, actor, reason }) {

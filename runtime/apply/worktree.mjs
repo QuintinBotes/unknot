@@ -71,15 +71,19 @@ export function createWorktree(ctx, sliceId, baseCommit) {
     git(ctx.root, ['worktree', 'add', path, branch]);
   }
   else git(ctx.root, ['worktree', 'add', '-b', branch, path, baseCommit]);
+  return { path, branch, head: head(path), reused: false, linked: linkDependencies(ctx.root, path) };
+}
+
+export function linkDependencies(root, path) {
   const linked = [];
-  for (const rel of findDependencyDirs(ctx.root)) {
+  for (const rel of findDependencyDirs(root)) {
     const target = join(path, rel);
     if (!existsSync(target) && existsSync(join(path, rel, '..'))) {
-      symlinkSync(join(ctx.root, rel), target, 'dir');
+      symlinkSync(join(root, rel), target, 'dir');
       linked.push(rel);
     }
   }
-  return { path, branch, head: head(path), reused: false, linked };
+  return linked;
 }
 
 export function removeWorktree(ctx, sliceId, { deleteBranch = false } = {}) {
@@ -147,6 +151,16 @@ export function diffStat(path) {
  */
 export function stagePatch(path, baseCommit) {
   git(path, ['add', '-A', '--', '.', ...excludes(path)]);
+  return stagedPatch(path, baseCommit);
+}
+
+export function hasUnstagedChanges(path) {
+  const paths = ['--', '.', ...excludes(path)];
+  return git(path, ['diff', '--quiet', ...paths], { check: false }).status !== 0 ||
+    Boolean(git(path, ['ls-files', '--others', '--exclude-standard', '-z', ...paths]).stdout);
+}
+
+export function stagedPatch(path, baseCommit) {
   const patch = git(path, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--full-index', baseCommit]).stdout;
   return { patch, diff_hash: `sha256:${sha256(patch)}`, files: git(path, ['diff', '--cached', '--name-only', baseCommit]).stdout.split('\n').filter(Boolean) };
 }

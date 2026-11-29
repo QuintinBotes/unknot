@@ -153,13 +153,13 @@ function tryJson(text) {
 }
 
 /**
- * Detect the format and return a lazy span stream plus metadata that is complete only
+ * Read export text or a decoded OTLP document and return a lazy span stream plus metadata that is complete only
  * after the stream has been consumed (`truncated` flips when the span cap is reached).
  */
 export function parseTraces(text, { maxSpans = MAX_SPANS } = {}) {
   const meta = { format: 'unknown', truncated: false, emitted: 0 };
   let source;
-  const doc = tryJson(text);
+  const doc = typeof text === 'string' ? tryJson(text) : text;
   if (doc && !Array.isArray(doc) && doc.resourceSpans) { meta.format = 'otlp-json'; source = otlpRequest(doc); }
   else if (doc && !Array.isArray(doc) && Array.isArray(doc.data)) { meta.format = 'jaeger-json'; source = jaeger(doc); }
   else if (Array.isArray(doc)) { meta.format = 'zipkin-v2-json'; source = zipkin(doc); }

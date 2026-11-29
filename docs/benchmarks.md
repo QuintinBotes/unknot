@@ -506,6 +506,186 @@ cache and in the merged nodes and edges, and only `DEFINES` and `REFERENCES` edg
 facts table) and its time and commit once per generation; and reclaiming the 1.1 GB of free pages an old
 store keeps needs a compaction step. Neither is done here.
 
+### Empty extraction results share a cache entry (#145)
+
+Several adapters can examine the same file and emit zero facts. On the 50k fixture, 193,281 such
+results now occupy 50,002 file entries. Each entry identifies the file contents and classification.
+An adapter version or option change invalidates that adapter's result. Older stores convert the
+entries as a changed map reuses them. SQLite can reuse freed pages in an existing database.
+
+One run per revision on 2026-11-28, Apple M5 Max, Node 26.13.1, using fresh stores and
+`node scripts/bench.mjs --sizes 50k --gate`:
+
+| Revision | Cold | No change | 10 changed | Store | Changed / no change | Store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before (`109c8f0`) | 107.82 s | 0.584 s | 7.71 s | 1,106 MiB | 13.19 | 47.38 |
+| Shared empty entries | 60.44 s | 0.593 s | 7.48 s | 1,076 MiB | 12.62 | 46.07 |
+
+Both changed maps extracted 60 adapter-file pairs and reused 299,946. Store size fell by 30.7 MiB.
+Machine load varied during the runs, so the timing difference needs replication. The changed-map
+target is 2× the unchanged time, and the store target is 3× the source tree.
+
+### Compressed per-file extraction results (#145)
+
+All adapters share the same cache encoding. Unknot compresses a nonempty extraction result
+between 1 KiB and 16 MiB when compression saves space. Small results stay as JSON. An index on
+the adapter column lets SQLite look up the census, linker and projection entries for one adapter.
+
+The fresh-store benchmark used an Apple M5 Max, Node 26.13.1 and
+`node scripts/bench.mjs --sizes 50k --gate` on 2026-11-28. The baseline is the shared-empty-entry
+run above. Timings are one run per revision.
+
+| Revision | Cold | No change | 10 changed | Whole store | Changed / no change | Store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 60.44 s | 0.593 s | 7.48 s | 1,076 MiB | 12.62 | 46.07 |
+| Compressed extraction results | 53.29 s | 0.501 s | 6.22 s | 906 MiB | 12.42 | 38.83 |
+
+The no-change gate passed. The ten-file map still exceeded the 2× target and the whole store
+exceeded the 3× tree-size target.
+
+On the same 50k fixture, we restored the SQLite store and its corresponding linker cache before
+each trial and reverted the same ten-file change three times per revision. The median changed
+map took 15.36 s on `95b0ef6` and 14.11 s with compression. The individual timings ranged
+from 7.72 to 16.65 s across both builds. That spread prevents a reliable speedup claim.
+Each changed map reused 299,946 adapter-file results, extracted 60 and relinked 19 generic
+modules and 10 quality modules.
+
+Opening a copy of the old database built the index in 1.35 s and left all extraction results
+as JSON. The first changed map on another copy took 17.33 s while
+converting eligible entries. After compaction the resulting database contained 64,647 compressed entries and occupied 833 MiB, down from
+1,003 MiB on the same revision of the fixture. An upgrade leaves freed SQLite pages available
+for future writes. The mapper does not run a full compaction.
+
+### Shared observation timestamps and commits (#145)
+
+The 50k fixture held 893,337 facts with two distinct observation timestamp and commit pairs.
+Schema 7 stores each pair once. An unchanged fact keeps the observation from its last change,
+including when another fact changes in the same map.
+
+On a copy of the schema 6 benchmark database, opening the store left all facts inline. The
+next projection converts up to 5,000 rows per transaction. Comparing all 18 columns by fact
+ID after conversion found zero differences. With both databases compacted, the file fell from
+833 MiB to 784 MiB. Existing stores reuse the freed pages on later writes. This comparison
+measures the SQLite database alone, while the store-to-tree gate measures the entire store.
+
+### Grouped per-file linker results (#145)
+
+A ten-file edit in the 50k fixture relinks 19 of 24,900 generic modules. To determine which
+modules can reuse their results, the linker reads the prior lookups for all of them. Previously
+this required 24,900 SQLite rows and one inflate per row. The same cached results now occupy
+390 compressed pages. Rewriting an existing page and publishing the linker's input signatures
+share one transaction. A missing or unreadable page causes its files to be linked again.
+
+The old cache held 8,604,835 compressed bytes on the ten-file revert. The grouped cache held
+5,152,026 bytes, including the source paths in the compressed data. These figures cover the
+generic linker's payload only. The first changed map after an upgrade rebuilds the linker cache.
+Subsequent ten-file remaps relinked 19 generic modules and 10 quality modules.
+
+### Batched extraction-cache reads (#145)
+
+On a changed map the mapper reads positive extraction results from every participating adapter.
+A read-only test queried the same 106,725 rows from the compacted 50k database and checked the
+same total payload and metadata length on every pass. Individual lookups took 0.79–0.89 s in
+three trials. Groups of 64 took 0.24–0.26 s. This test measured lookups alone and excluded JSON
+decoding, linking and projection.
+
+The mapper skips known empty results before querying SQLite and consumes the remaining rows in
+census order. Up to 64 KiB of payload per ordinary result fits in the prefetched batch. Larger
+results are read one at a time with their current cache metadata. This bounds the extra buffered
+payloads at 4 MiB and keeps existing stores readable.
+
+On two copies of the same warm 50k store, four ten-file remaps alternately applied and reverted
+the same edit. Extraction, including cache reads, took 3.76, 2.88, 3.57 and 3.17 s on the parent.
+With batching it took 3.12, 2.53, 2.83 and 2.77 s. Every map reused 299,946 entries and extracted
+60. Median total map time was 9.78 s on the parent and 8.70 s with batching on a shared machine.
+
+### Compression of smaller extraction results (#145)
+
+On the 50k fixture, sampling every sixth positive row per adapter produced 17,790 entries.
+Lowering the compression threshold from 1,024 to 256 bytes and using DEFLATE level 5 reduced
+the sample from 14,186,550 to 10,956,257 stored bytes. Encoding took 296 ms versus 152–175 ms
+at the previous settings. Decoding and parsing recovered the same 72,341 facts.
+
+The fresh 50k store used 869,137,515 bytes, down from 891,538,471 bytes, a reduction of
+21.4 MiB. The encoding remains readable by versions that support compressed extraction rows.
+Already compressed entries keep their bytes. A subsequent cache hit can compress a previously
+plain result that meets the new threshold. Results above 16 MiB stay in plain JSON.
+
+### Storing each graph endpoint name once (#145)
+
+The 50k fixture had 597,823 edges referencing 195,502 distinct names. In a copy of its warm
+schema 7 store, the edge table and reverse index occupied 150.7 MiB. After migration, the
+edge rows, name dictionary and both indexes occupied 93.2 MiB in SQLite pages. Opening the
+copy took 2 ms. The first projection's edge rebuild took 2.62 s. A comparison of all seven
+public edge columns found the same rows and row count before and after conversion. Existing
+database files retain freed pages for reuse.
+
+Three alternating warm graph reads per layout on the same fixture gave median full graph load
+times of 2.14 s before and 2.06 s after conversion. Peak process memory rose from 712 to
+755 MiB. Filtering to four types (585,393 edges) took 2.17 s before and 2.37 s after conversion.
+Both reads produced identical ordered edge digests in each layout. Forward and reverse endpoint
+queries retain indexed plans, with extra lookups to resolve the names.
+
+### Sharing incremental linker inputs (#145)
+
+On the generated 50k fixture, the generic and quality linkers each saved the same
+4,136,030 bytes of input signatures for 50,002 paths. Their linker-specific JSON
+occupied 2 bytes and 51,708 bytes respectively. A shared Brotli snapshot at quality 1
+held the signatures in 1,322,466 bytes. On this machine encoding took 9–12 ms and
+decoding, parsing and counting the entries took 14–15 ms across three runs.
+
+Each linker retains the snapshot from its own last successful publication. On a
+changed map, linkers starting from the same snapshot share the file comparison.
+The first changed map after upgrading rebuilds the older linker caches.
+
+### Grouping per-file extraction results (#145)
+
+On the 50k fixture, 106,725 positive cache entries held 428,722 extracted facts. Their
+individual payloads occupied 65,772,718 bytes. Schema 9 packs nearby results from the
+same adapter into pages of at most 64 files and 256 KiB of input JSON. Each file keeps
+its own version, configuration and blob checks. The fixture used 1,706 pages with
+20,470,799 compressed bytes, plus the per-file references and remaining individual rows.
+
+During four alternating ten-file edits to copies of a warm 50k store, the first schema
+9 map converted older entries during cache replay. Extraction took 3.49 s on that map
+and 2.62 s with schema 8. The next three schema 9 extraction phases took 1.91, 1.70
+and 1.73 s. On schema 8 they took 2.26, 2.46 and 2.26 s. All eight maps reused
+299,946 entries and extracted 60. A separate cold map of the final commit agreed on
+the facts, nodes, edges and derived rows.
+
+### Framework evidence and symbol lookups during linking (#145)
+
+On the 50k fixture, the JavaScript, Python and generic linkers together spent about
+290 ms per changed map scanning for route groups, ORM relationships and implemented
+HTTP interfaces. The fixture contained no matching framework evidence. Each adapter
+now checks once which of those passes have work. An active pass still sees declarations
+in every file. Python also builds a file's symbol lookup table on first use.
+
+Across four alternating ten-file edits on copies of the same warm store, median time
+in the link phase fell from 2.070 s to 1.791 s. Median JavaScript linker time fell
+from 445 to 350 ms, Python from 336 to 204 ms and generic from 725 to 576 ms. These
+changes add no persisted state.
+
+The same fixture produced 86,538 calls that could supply arguments to route
+helpers, across 42,900 modules. It contained zero grouped endpoints. In this
+case each adapter discards the temporary call and mount attributes during
+linking and skips the cross-file route lookup. Repositories with grouped
+endpoints still resolve them against the repository's declarations.
+
+### Projection cache for changed runs (#145)
+
+On the edited 50k fixture, the saved runs for 893,357 facts used 21,440,568
+bytes for IDs and signatures. Six-byte ID prefixes bring the payload to
+5,360,142 bytes. The order of the 33,956 runs takes another 135,824 bytes
+so that reordering evidence can update a merged attribute. The fact table
+retains the full IDs and signatures. A changed
+run uses the primary-key index to find the prior facts. If a removed prefix
+matches more than one ID, projection compares the complete fact set.
+
+The cache also records the counts of repeated fact IDs. The 50k fixture had
+none. An existing store converts its full-key runs at the next projection.
+SQLite can reuse the released space for later writes.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

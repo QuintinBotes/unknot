@@ -71,3 +71,201 @@ test('a re-map finds new and stale facts from the runs a change reached, and sto
   step('stamped again', (l) => l.map((f) => (f.id === 'module:m13.x' ? mod(13, { n: 130 }) : f)), 'runs');
   ctx.store.close();
 });
+
+test('each surviving fact retains the observation from its last change and unused observations are removed', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-observations-')), { create: true });
+  const first = { observedAt: '2026-01-01', commit: null };
+  const next = { observedAt: '2026-01-02', commit: 'abc' };
+  project(ctx, [mod(1), mod(2)], first);
+  project(ctx, [mod(1), mod(3)], next);
+  const observations = () => ctx.store.all('SELECT subject, generation, observed_at, commit_sha FROM facts ORDER BY subject').map((r) => ({ ...r }));
+  const retained = { subject: 'module:m1.x', generation: 1, observed_at: first.observedAt, commit_sha: null };
+  const added = { subject: 'module:m3.x', generation: 2, observed_at: next.observedAt, commit_sha: 'abc' };
+  assert.deepEqual(observations(), [retained, added]);
+  ctx.store.db.exec("CREATE TRIGGER stop_publish BEFORE INSERT ON fact_rows BEGIN SELECT RAISE(ABORT,'interrupted projection'); END;");
+  assert.throws(() => project(ctx, [mod(4)], { observedAt: 'aborted', commit: 'other' }), /interrupted projection/);
+  assert.deepEqual(observations(), [retained, added]);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 2);
+  ctx.store.db.exec('DROP TRIGGER stop_publish');
+  project(ctx, [mod(3)], { observedAt: 'unused', commit: 'def' });
+  assert.deepEqual(observations(), [added]);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 1);
+  project(ctx, [], next);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 0);
+  ctx.store.close();
+});
+
+test('a repeated ID keeps the final observation when the stored digest already matches it', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-repeat-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-repeat-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1)], opts);
+    const mixed = [mod(1, {}, 'low'), mod(1)];
+    project(ctx, mixed, { ...opts, observedAt: '2026-01-02' });
+    assert.equal(ctx.store.get('SELECT observed_at FROM facts').observed_at, opts.observedAt);
+    project(cold, mixed, opts);
+    assert.deepEqual(rows(ctx), rows(cold));
+    assert.equal(ctx.store.get("SELECT blob FROM file_index WHERE adapter='projection:copies'").blob, '-2');
+    project(ctx, [mod(1)], opts);
+    assert.equal(ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='projection:copies'").n, 0);
+    assert.equal(ctx.store.get("SELECT length(facts) AS bytes FROM file_index WHERE adapter='projection:keys'").bytes, 6);
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});
+
+test('a projection planned before a competing publication uses the committed generation and runs', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-project-race-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-project-race-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1)], opts);
+    const tx = ctx.store.tx.bind(ctx.store);
+    let intervened = false;
+    ctx.store.tx = (fn, options) => {
+      const result = tx(fn, options);
+      if (options?.deferred && !intervened) {
+        intervened = true;
+        project(ctx, [mod(4), mod(4), mod(5), imp(4, 5)], opts);
+      }
+      return result;
+    };
+    let publications = 0;
+    const final = [mod(3), mod(2), imp(2, 3)];
+    const r = project(ctx, final, { ...opts, commitEvidence() { publications++; } });
+    project(cold, final, opts);
+    assert.deepEqual(rows(ctx), rows(cold));
+    assert.equal(r.generation, 3);
+    assert.equal(publications, 1);
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});
+
+test('a colliding run prefix triggers full ID matching before deleting facts', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-prefix-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1), mod(2)], opts);
+    const [{ id: first }, { id: second }] = ctx.store.all('SELECT id FROM facts ORDER BY id');
+    // Stand in for a second 96-bit ID in the same 48-bit lookup range.
+    ctx.store.run('UPDATE fact_rows SET id=? WHERE id=?', first.slice(0, 14) + second.slice(14), second);
+    const result = project(ctx, [mod(3)], opts);
+    assert.equal(result.matched, 'store');
+    assert.deepEqual(ctx.store.all('SELECT subject FROM facts').map((r) => r.subject), ['module:m3.x']);
+  } finally {
+    ctx.store.close();
+  }
+});
+
+test('upgrading a full-key run preserves repeated observations on the first edit', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-legacy-run-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    project(ctx, [mod(1), mod(1)], opts);
+    const { id, digest } = ctx.store.get('SELECT id, digest FROM facts');
+    const key = Buffer.concat([Buffer.from(id.slice(2), 'hex'), Buffer.from(digest, 'base64')]);
+    ctx.store.run("UPDATE file_index SET config_digest='1', facts=? WHERE adapter='projection:keys'", Buffer.concat([key, key]));
+    ctx.store.run("DELETE FROM file_index WHERE adapter='projection:copies'");
+    ctx.store.meta('projection:keys', '1:1');
+    const r = project(ctx, [mod(1)], opts);
+    assert.equal(r.matched, 'runs');
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT fact_ids FROM nodes').fact_ids), [id]);
+    assert.equal(ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='projection:copies'").n, 0);
+    // Losing both old metadata sets still permits recovery from the projected graph.
+    project(ctx, [mod(1), mod(1)], opts);
+    ctx.store.run("DELETE FROM file_index WHERE adapter IN ('projection:copies','projection:keys')");
+    assert.equal(project(ctx, [mod(1)], opts).matched, 'store');
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT fact_ids FROM nodes').fact_ids), [id]);
+  } finally {
+    ctx.store.close();
+  }
+});
+
+test('reordering observations keeps the attribute precedence and fact order of a cold projection', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-merge-order-')), { create: true });
+  const cold = openProject(mkTmp(join(tmpdir(), 'uk-merge-order-cold-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-01-01' };
+  try {
+    // One edited run, then two complete 256-fact runs swapped without changing their contents.
+    for (const size of [1, 256]) {
+      const a = Array.from({ length: size }, (_, i) => mod(1, { value: i }));
+      const b = Array.from({ length: size }, (_, i) => mod(1, { value: -i - 1 }));
+      project(ctx, [...a, ...b], opts);
+      project(ctx, [...b, ...a], opts);
+      project(cold, [], opts);
+      project(cold, [...b, ...a], opts);
+      assert.deepEqual(rows(ctx), rows(cold));
+    }
+  } finally {
+    ctx.store.close();
+    cold.store.close();
+  }
+});
+
+test('single-source attributes stay with their original fact when other evidence changes the node', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-node-attrs-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-11-01' };
+  const attrs = { description: '測試🪢'.repeat(50) };
+  const first = mod(1, attrs);
+  const second = nodeFact('module', 'm1.x', { attrs: { extra: true } }, at('other.x'));
+  const facts = () => ctx.store.all('SELECT id, attrs, observed_at FROM facts ORDER BY id');
+  try {
+    project(ctx, [first], opts);
+    const [original] = facts();
+    assert.equal(original.attrs, JSON.stringify(attrs));
+    assert.deepEqual({ ...ctx.store.get('SELECT attrs,node_attrs FROM fact_rows') }, { attrs: null, node_attrs: 1 });
+    project(ctx, [first, second], { ...opts, observedAt: '2026-11-02' });
+    assert.deepEqual(facts().find((f) => f.id === original.id), original);
+    assert.deepEqual(JSON.parse(ctx.store.get('SELECT attrs FROM nodes').attrs), { ...attrs, extra: true });
+    project(ctx, [first], opts);
+    assert.deepEqual(facts(), [original]);
+    assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1, 'the surviving source shares its attributes again');
+    // A raw SQLite writer can replace a node without running its delete trigger.
+    ctx.store.db.exec('PRAGMA recursive_triggers=OFF');
+    for (const sql of [
+      "INSERT OR REPLACE INTO nodes SELECT id,type,name,path,'{}',label,'[]' FROM nodes",
+      "UPDATE nodes SET attrs='{}',fact_ids='a non-JSON legacy value'",
+      "DELETE FROM nodes",
+      "INSERT OR REPLACE INTO nodes(rowid,id,type,attrs,label,fact_ids) SELECT rowid,'replacement','module','{}',label,'[]' FROM nodes",
+    ]) {
+      project(ctx, [], opts);
+      project(ctx, [first], opts);
+      assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1);
+      ctx.store.run(sql);
+      assert.deepEqual(facts(), [original]);
+    }
+  } finally {
+    ctx.store.close();
+  }
+});
+
+test('projection preserves custom extractors and explicit evidence after the source dictionary fills', () => {
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-source-profiles-')), { create: true });
+  const opts = { commit: 'c', observedAt: '2026-11-01' };
+  const source = (i) => prov({ source_type: 'ast', source_ref: 'sample:1', confidence: 'high',
+    extractor: i === 0 ? '測'.repeat(200) : 'custom:' + i,
+    scope: i === 1 ? ['group'] : [], contradicts: i === 2 ? ['previous'] : [] });
+  const facts = Array.from({ length: 305 }, (_, i) => nodeFact('module', String(i), {}, source(i)));
+  const check = () => {
+    const rows = ctx.store.all('SELECT subject,extractor,source_type,confidence,scope,contradicts FROM facts');
+    assert.equal(rows.length, facts.length);
+    for (const row of rows) {
+      const p = source(Number(row.subject.slice('module:'.length)));
+      assert.deepEqual([row.extractor,row.source_type,row.confidence,JSON.parse(row.scope),JSON.parse(row.contradicts)],
+        [p.extractor,p.source_type,p.confidence,p.scope,p.contradicts]);
+    }
+  };
+  try {
+    project(ctx, facts, opts);
+    check();
+    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_source_profiles').n, 256);
+    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_rows WHERE source_profile IS NULL').n, 49);
+    facts.shift();
+    project(ctx, facts, opts);
+    check();
+  } finally { ctx.store.close(); }
+});

@@ -6,13 +6,13 @@
 // map reports `partial` rather than pretending to be complete.
 
 import { checkoutNotice, checkoutState } from './checkout.mjs';
-import { createHash } from 'node:crypto';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { tempoSnapshot } from './tempo-import.mjs';
 import { matcher } from '../core/glob.mjs';
 import { parseScope } from '../core/scope.mjs';
 import { resolveScopes } from './mapped-scopes.mjs';
@@ -26,13 +26,20 @@ import { dependencySnapshot, eligibleDependencyFile, projectDependencies } from 
 import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-imports.mjs';
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
-import { charge } from '../policy/budget.mjs';
+import { charge, evidenceByteLimit } from '../policy/budget.mjs';
+import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
+import { factSourceWriter, packFactSources } from '../state/fact-source-profiles.mjs';
+import { MIN_NODE_ATTR_BYTES, packNodeFactAttributes } from '../state/node-fact-attributes.mjs';
+import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
+import { extractionBatch, extractionJSON, extractionRows } from '../state/extraction-cache.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
 import { templateLanguageIds } from './languages.mjs';
-import { assertFact, edgeFact, edgeId, factId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
+import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
+import { emptyExtractions } from './empty-extractions.mjs';
+import { linkStates } from './link-state.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -48,7 +55,7 @@ const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 1;
+const LINK_STATE_VERSION = 5; // Generic results bind the declarations used for reuse.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function optionsDigest(adapter, config) {
@@ -115,105 +122,13 @@ function censusCache(ctx) {
   };
 }
 
-/**
- * What a linker needs to re-link only what changed (#88, FR-001). `changed` is the set of paths whose
- * facts are not those the linker's saved state was computed from (extracted again by this map, or
- * added, deleted or reclassified since), or null when there is no usable state (first map, another
- * adapter set, options or configuration): then the linker links in full. `previous` is the data the
- * linker saved last time, `previousFacts(path)` the facts a changed path held before (from its old
- * cache rows), and `save(data)` keeps new data, written only when the link succeeds (`commit`).
- * The state lives in one CAS blob per adapter (meta `link:<id>`), replaced and the old one dropped.
- * A linker that keeps something per file uses `files()` (path → what it kept, for the same state)
- * and `saveFiles(map)` (the files it linked again): rows of file_index under `<id>:link`, so a
- * large repository's state is never one string, and rows of deleted paths are removed.
- */
-async function linkState(ctx, id, key, { perFile, filesByPath, extractedPaths, staleRows }) {
-  const { casDrop, casGet, casPut } = await import('../state/cas.mjs');
-  const metaKey = `link:${id}`;
-  const label = `link.${id}`;
-  const sigOf = (path) => {
-    const f = filesByPath.get(path);
-    return f ? `${f.blob}|${f.kind}|${f.is_test ? 1 : 0}|${f.context ? 1 : 0}` : '';
-  };
-  let stored = null;
-  let prev = null;
-  let sigs = null;
-  let changed = null;
-  // Worked out when a linker first asks: most linkers keep no state, and need not pay for it (#145).
-  const load = () => {
-    if (sigs) return;
-    try {
-      stored = JSON.parse(ctx.store.meta(metaKey) ?? 'null');
-      if (stored?.key === key) prev = JSON.parse(casGet(ctx, stored.ref).toString('utf8'));
-    } catch {
-      prev = null; // unreadable: link in full
-    }
-    sigs = {};
-    for (const path of perFile.keys()) sigs[path] = sigOf(path);
-    if (prev) {
-      changed = new Set(extractedPaths);
-      for (const [path, sig] of Object.entries(sigs)) if (prev.sigs[path] !== sig) changed.add(path);
-      for (const path of Object.keys(prev.sigs)) if (!(path in sigs)) changed.add(path);
-    }
-  };
-  const getRows = ctx.store.db.prepare("SELECT facts FROM file_index WHERE path = ? AND adapter NOT LIKE '%:%'");
-  let next;
-  let nextFiles = null;
-  return {
-    files() {
-      load();
-      const kept = new Map();
-      if (!prev) return kept;
-      for (const r of ctx.store.iterate('SELECT path, facts FROM file_index WHERE adapter = ? AND config_digest = ?', `${id}:link`, key)) {
-        try {
-          kept.set(r.path, JSON.parse(inflateRawSync(r.facts)));
-        } catch {
-          // an unreadable row: that file is linked again
-        }
-      }
-      return kept;
-    },
-    saveFiles(entries) { nextFiles = entries; },
-    get changed() {
-      load();
-      return changed;
-    },
-    get previous() {
-      load();
-      return prev?.data ?? null;
-    },
-    previousFacts(path) {
-      load();
-      const rows = staleRows.get(path) ?? (path in sigs ? [] : getRows.all(path).map((r) => r.facts));
-      return rows.flatMap((r) => JSON.parse(r));
-    },
-    save(data) { next = data; },
-    async commit() {
-      if (next === undefined) return;
-      load();
-      if (nextFiles) {
-        const put = ctx.store.db.prepare("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, '1', ?, '', ?)");
-        const drop = ctx.store.db.prepare('DELETE FROM file_index WHERE path = ? AND adapter = ?');
-        ctx.store.tx(() => {
-          // Deflated: what a file looked up repeats across files and compresses about tenfold.
-          for (const [path, data] of nextFiles) put.run(path, `${id}:link`, key, deflateRawSync(JSON.stringify(data)));
-          for (const path of Object.keys(prev?.sigs ?? {})) if (!(path in sigs)) drop.run(path, `${id}:link`);
-        });
-      }
-      const ref = casPut(ctx, JSON.stringify({ sigs, data: next }), { mediaType: 'application/json', label });
-      ctx.store.meta(metaKey, JSON.stringify({ key, ref }));
-      if (stored?.ref && stored.ref !== ref) casDrop(ctx, stored.ref, label);
-    },
-  };
-}
-
 /** Read an evidence file the user listed in config.evidence, refusing escapes and secrets. */
 function evidenceReader(ctx, config) {
   return (path) => {
     const { abs, rel } = resolveInside(ctx.root, path);
     if (isSecretPath(rel)) throw new UnknotError('UK_POLICY_DENIED', `${rel} is a credential path`);
     const size = statSync(abs).size;
-    const max = Math.max(config.limits.max_file_bytes ?? 0, 256 * 1024 * 1024);
+    const max = evidenceByteLimit(config);
     if (size > max) throw new UnknotError('UK_BUDGET_EXCEEDED', `${rel} is ${size} bytes, over ${max}`);
     return readFileSync(abs, 'utf8');
   };
@@ -223,7 +138,7 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null, tempoImport = null }) {
   const t0 = Date.now();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
@@ -248,11 +163,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   let degradedAny = false; // a degraded batch is retried by the next map, so that map is not skipped
   const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
-  const getIndex = ctx.store.db.prepare('SELECT blob, adapter_version, config_digest, facts FROM file_index WHERE path = ? AND adapter = ?');
-  const putIndex = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
+  const cachedRows = extractionRows(ctx.store.db);
 
   const moduleBy = new Map(); // path → adapter id that produced its module fact
-  const staleRows = new Map(); // path → facts (JSON) its cache rows held before this map re-extracted it
+  const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   const addFacts = (path, facts, adapterId) => {
     if (adapterId && !moduleBy.has(path) && facts.some((f) => f.kind === 'node' && f.type === 'module')) moduleBy.set(path, adapterId);
@@ -283,6 +197,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Nothing a map reads has changed since the last complete one (same commit, same bytes in every
   // file, same adapters, options, evidence and imports): its result stands. Only the checkout
   // notice, which depends on the branch now, is worked out again.
+  const tempo = tempoSnapshot(ctx.store, tempoImport);
   const dependencies = dependencySnapshot(ctx.store, dependencyImport);
   if (dependencyImport) {
     for (const path of dependencyImport.modules) {
@@ -293,15 +208,16 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
   const fastKey = cen.files.every((f) => f.blob || (!analysable(f) && !generatedInputs.has(f.path))) ? digest({
-    v: FAST_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
+    v: FAST_VERSION, linkVersion: LINK_STATE_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
+    ...(tempo.entry && { tempo: tempo.entry.digest }),
     imports: [loadImports(ctx.store), loadStatsImports(ctx.store), loadDeliveryImports(ctx.store)],
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
-  if (last && !dependencyImport) {
+  if (last && !dependencyImport && !tempoImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
       const checkout = checkoutState(ctx.root);
@@ -309,6 +225,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
       ctx.store.tx(() => {
         dependencies.commit();
+        tempo.commit();
         ctx.store.meta('mapped_commit', commit ?? '');
         ctx.store.meta('mapped_at', observedAt);
       });
@@ -333,12 +250,23 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       return summary;
     }
   }
+  const empty = emptyExtractions(ctx.store, scope.length > 0);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
     const od = optionsDigest(adapter, config);
     // Facts depend on how the census classified the file (a test, a context file), not only on
     // its bytes: a file that becomes test code under a newer rule must be extracted again.
-    const keyOf = (f) => `${od}|${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
+    const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
+    const keyOf = (f) => od + '|' + kindOf(f);
+    const emptyCache = empty.forAdapter(adapter.id, od);
+    const positives = extractionBatch(ctx.store, adapter.id);
+    const emptyHits = [];
+    const migrateEmpty = () => {
+      if (emptyHits.length) ctx.store.tx(() => {
+        for (const f of emptyHits) emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+      });
+      emptyHits.length = 0;
+    };
     const options = config.adapters?.[adapter.id] ?? {};
     // Repository-level context files (kept outside the scope) go only to adapters that declare them.
     // `capabilities.sniff`: files of a glob that an adapter also reads when their first 4000 characters match.
@@ -352,20 +280,36 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const readsContext = matcher(adapter.capabilities?.context_files);
     const files = cen.files.filter((f) => (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id));
     const misses = [];
-    let scanned = 0;
-    for (const f of files) {
-      onProgress?.(scanned++, files.length, `map ${adapter.id} files`);
-      if (!f.blob) {
-        try {
-          readEntry(ctx.root, f);
-        } catch (err) {
-          failures.push({ path: f.path, adapter: adapter.id, error: err.message });
+    function* filesToLookUp() {
+      let scanned = 0;
+      for (const f of files) {
+        onProgress?.(scanned++, files.length, `map ${adapter.id} files`);
+        if (!f.blob) {
+          try {
+            readEntry(ctx.root, f);
+          } catch (err) {
+            failures.push({ path: f.path, adapter: adapter.id, error: err.message });
+            continue;
+          }
+        }
+        if (emptyCache.has(f.path, f.blob, kindOf(f))) {
+          addFacts(f.path, [], adapter.id);
+          stats.cached++;
           continue;
         }
+        yield f;
       }
-      const hit = getIndex.get(f.path, adapter.id);
+    }
+    for (const [f, hit] of cachedRows(adapter.id, filesToLookUp())) {
       if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
-        addFacts(f.path, hit.facts === '[]' ? [] : JSON.parse(hit.facts), adapter.id);
+        const json = extractionJSON(hit.facts);
+        if (json === '[]') {
+          emptyHits.push(f);
+          if (emptyHits.length === COMMIT_CHUNK) migrateEmpty();
+        } else if (hit.extraction_page == null || hit.repackSlot !== undefined) {
+          positives.add({ path: f.path, version: adapter.version, config: keyOf(f), blob: f.blob, json, original: hit.repackSlot ?? hit.facts, page: hit.extraction_page });
+        }
+        addFacts(f.path, JSON.parse(json), adapter.id);
         stats.cached++;
       } else {
         misses.push(f);
@@ -373,6 +317,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.facts]);
       }
     }
+    migrateEmpty();
+    positives.flush();
     if (run) {
       // A file read by several adapters is still one file read.
       const fresh = misses.filter((f) => !charged.has(f.path));
@@ -422,13 +368,20 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           const entry = filesByPath.get(r.path);
           if (entry && !entry.blob) entry.blob = r.blob;
           const text = canonicalJSON(facts);
-          if (!degraded) putIndex.run(r.path, adapter.id, adapter.version, keyOf(entry), r.blob ?? entry?.blob ?? 'unknown', text);
+          if (!degraded) {
+            const blob = r.blob ?? entry?.blob ?? 'unknown';
+            if (facts.length) {
+              emptyCache.clear(r.path);
+              positives.add({ path: r.path, version: adapter.version, config: keyOf(entry), blob, json: text });
+            } else emptyCache.put(r.path, blob, kindOf(entry));
+          }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
           addFacts(r.path, JSON.parse(text), adapter.id);
           extractedPaths.add(r.path);
           stats.extracted++;
           extracted++;
         }
+        positives.flush();
       });
       onProgress?.(files.length - misses.length + extracted, files.length, `map ${adapter.id} files`);
     }
@@ -459,13 +412,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   const linkKey = digest({ v: LINK_STATE_VERSION, configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
+  const forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
   for (const adapter of loaded) {
     if (!adapter.link) continue;
-    const incremental = await linkState(ctx, adapter.id, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
+    const incremental = forAdapter(adapter.id);
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: perFile, options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
       pushAll(global, (linked ?? []).map(assertFact));
-      await incremental.commit();
+      incremental.commit();
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
@@ -526,6 +480,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
   }
+  if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
   const owners = loaded.filter((a) => a.canonicalId).map((a) => [a.canonicalId, config.adapters?.[a.id] ?? {}]);
@@ -659,7 +614,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stale = checkoutNotice(checkout, { expected: branchOk });
   if (stale) notes.push(stale);
   if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-  const projection = project(ctx, all, { commit, observedAt, commitEvidence: dependencies.commit });
+  const projection = project(ctx, all, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
   lap('projection_ms');
   ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
   // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
@@ -860,9 +815,8 @@ const PLACEHOLDER_TYPE = (id) => {
   return t !== 'constant' && NODE_TYPES.has(t) ? t : null; // a constant exists only if its adapter kept it (the cap)
 };
 
-// Bump when how facts merge into nodes and edges changes: stored rows are only trusted while
-// the fact signatures (which include this) match.
-const PROJECTION_VERSION = 1;
+// The node and edge counts of a generation (#145): counting a large graph's rows took seconds on every map.
+const COUNTS = 'projection:counts';
 
 const labelOf = (sources) => {
   if (sources.some((s) => s.contradicts?.length)) return 'contradicted';
@@ -871,165 +825,6 @@ const labelOf = (sources) => {
   kinds.delete('inference');
   return kinds.size >= 2 ? 'corroborated' : 'observed';
 };
-
-/** What a fact row holds beyond what its id (key, source, extractor, attrs) already pins down. */
-const sigOf = (f, p) => createHash('sha1').update(JSON.stringify([PROJECTION_VERSION, p.source_type, p.confidence, p.scope ?? [], p.contradicts ?? [], f.type, f.name ?? null, f.path ?? null])).digest('base64').slice(0, 16);
-const ID_LEN = 26; // `f-` and 24 hex digits (facts.mjs factId)
-
-// Kept fact keys (#145): file_index rows under this adapter, one per content of a run of facts, keyed by a
-// hash of the run's JSON and holding 24 bytes per fact (the 12 bytes of its id, then the 12 of its
-// signature), with the number of runs of that content in `blob`. Meta KEYS_STAMP names the generation whose
-// facts table the rows describe exactly.
-const KEYS_MEMO = 'projection:keys';
-const KEYS_STAMP = 'projection:keys';
-// The node and edge counts of a generation (#145): counting a large graph's rows took seconds on every map.
-const COUNTS = 'projection:counts';
-const RUN_CAP = 256;
-const fnv = (s) => {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b); // mixed: FNV's low bits barely differ between similar paths
-  return (h ^ (h >>> 13)) >>> 0;
-};
-const keyIn = (buf, o) => `f-${buf.toString('hex', o, o + 12)}${buf.toString('base64', o + 12, o + 24)}`;
-
-/**
- * Fact keys (id and signature, as `project` stores them) by runs. Both are a function of a fact's content
- * alone, so the facts are cut into runs at content-defined points (where the subject changes to one whose
- * hash ends in four zero bits) and a run whose JSON hashes as one did in the last map takes the keys worked
- * out then (`hit`): only the runs a change reached are hashed fact by fact. `key(i)` is fact i's key; `copies`
- * and `before` count the runs of each content now and in the last map; `dropped` lists the last map's rows
- * no run matched; `rows()` writes what brings the kept rows to these runs.
- */
-function factRuns(store, facts) {
-  const version = String(PROJECTION_VERSION);
-  const memo = new Map();
-  const before = new Map(); // hash → runs of it in the last map
-  for (const r of store.iterate('SELECT path, blob, facts FROM file_index WHERE adapter = ? AND config_digest = ?', KEYS_MEMO, version)) {
-    if (!(r.facts instanceof Uint8Array)) continue;
-    memo.set(r.path, Buffer.from(r.facts.buffer, r.facts.byteOffset, r.facts.length));
-    before.set(r.path, Number(r.blob) || 1);
-  }
-  const runOf = new Int32Array(facts.length);
-  const runs = []; // { start, end, h, buf, hit }
-  const keys = new Array(facts.length);
-  const copies = new Map(); // hash → runs of it now
-  let hashed = 0;
-  const close = (start, end) => {
-    const h = createHash('sha256').update(JSON.stringify(facts.slice(start, end))).digest('base64');
-    runOf.fill(runs.length, start, end);
-    copies.set(h, (copies.get(h) ?? 0) + 1);
-    const kept = before.has(h) ? memo.get(h) : null;
-    if (kept?.length === (end - start) * 24) {
-      runs.push({ start, end, h, buf: kept, hit: true });
-      return;
-    }
-    const buf = Buffer.alloc((end - start) * 24);
-    for (let i = start, o = 0; i < end; i++, o += 24) {
-      const f = facts[i];
-      const id = factId(f);
-      const sig = sigOf(f, f.provenance);
-      keys[i] = id + sig;
-      buf.write(id.slice(2), o, 'hex');
-      buf.write(sig, o + 12, 'base64');
-    }
-    hashed += end - start;
-    runs.push({ start, end, h, buf, hit: false });
-    memo.set(h, buf);
-  };
-  let start = 0;
-  let prev = null;
-  for (let i = 0; i < facts.length; i++) {
-    const f = facts[i];
-    const anchor = f.kind === 'node' ? f.id : f.from;
-    if (i > start && (i - start >= RUN_CAP || (anchor !== prev && (fnv(anchor) & 15) === 0))) {
-      close(start, i);
-      start = i;
-    }
-    prev = anchor;
-  }
-  if (facts.length) close(start, facts.length);
-  const key = (i) => keys[i] ?? (keys[i] = keyIn(runs[runOf[i]].buf, (i - runs[runOf[i]].start) * 24));
-  const dropped = [...before].filter(([h]) => !copies.has(h)).map(([h, n]) => ({ buf: memo.get(h), n }));
-  const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, '1', ?, ?, ?)");
-  const drop = store.db.prepare('DELETE FROM file_index WHERE path = ? AND adapter = ?');
-  const rows = () => {
-    for (const [h, n] of copies) if (n !== before.get(h)) put.run(h, KEYS_MEMO, version, String(n), memo.get(h));
-    for (const h of before.keys()) if (!copies.has(h)) drop.run(h, KEYS_MEMO);
-    store.run('DELETE FROM file_index WHERE adapter = ? AND config_digest != ?', KEYS_MEMO, version);
-  };
-  return { key, runs, copies, before, dropped, hashed, rows };
-}
-
-/**
- * Which facts are new and which stored ids are stale, from the runs alone, when the kept rows describe the
- * facts table exactly (the stamp names its generation): every stored fact is in a row of the last map, so
- * only the ids of runs hashed now, of rows dropped and of contents held by another number of runs than before
- * are looked at, and the other runs are scanned only for those. A fact held as often as before with the same
- * signature is unchanged; one held more or fewer times is written again, so the node or edge that merges its
- * copies is too. Null when the rows cannot tell (no stamp, or one of those ids with two signatures): `project`
- * then matches every fact with the store.
- */
-function runDelta(store, runs, generation0) {
-  if (store.meta(KEYS_STAMP) !== `${PROJECTION_VERSION}:${generation0}`) return null;
-  const ids = new Map(); // id → copies by signature now and before (outside the steady runs), in steady runs; indexes of its facts
-  const entry = (id) => ids.get(id) ?? ids.set(id, { now: new Map(), was: new Map(), kept: new Map(), at: [] }).get(id);
-  const bump = (m, sig, n = 1) => m.set(sig, (m.get(sig) ?? 0) + n);
-  const steady = (r) => r.hit && runs.copies.get(r.h) === runs.before.get(r.h);
-  const counted = new Set();
-  for (const r of runs.runs) {
-    if (steady(r)) continue;
-    for (let i = r.start; i < r.end; i++) {
-      const k = runs.key(i);
-      const e = entry(k.slice(0, ID_LEN));
-      bump(e.now, k.slice(ID_LEN));
-      e.at.push(i);
-    }
-    // A content held before by another number of runs: its copies then count as before.
-    if (r.hit && !counted.has(r.h)) {
-      counted.add(r.h);
-      for (let o = 0; o < r.buf.length; o += 24) {
-        const k = keyIn(r.buf, o);
-        bump(entry(k.slice(0, ID_LEN)).was, k.slice(ID_LEN), runs.before.get(r.h));
-      }
-    }
-  }
-  for (const { buf, n } of runs.dropped) {
-    for (let o = 0; o + 24 <= buf.length; o += 24) {
-      const k = keyIn(buf, o);
-      bump(entry(k.slice(0, ID_LEN)).was, k.slice(ID_LEN), n);
-    }
-  }
-  if (!ids.size) return { fresh: [], staleIds: [], recount: [] };
-  // A steady run rarely holds one of these ids: compare the first four bytes, then the whole key.
-  const prefixes = new Set([...ids.keys()].map((id) => parseInt(id.slice(2, 10), 16)));
-  for (const r of runs.runs) {
-    if (!steady(r)) continue;
-    for (let o = 0; o < r.buf.length; o += 24) {
-      if (!prefixes.has(r.buf.readUInt32BE(o))) continue;
-      const k = keyIn(r.buf, o);
-      const e = ids.get(k.slice(0, ID_LEN));
-      if (e) bump(e.kept, k.slice(ID_LEN));
-    }
-  }
-  const fresh = [];
-  const staleIds = [];
-  const recount = []; // stored ids whose number of copies changed only outside the runs looked at: their node or edge merges again
-  const sigs = (...ms) => new Set(ms.flatMap((m) => [...m.keys()]));
-  const total = (m) => [...m.values()].reduce((x, y) => x + y, 0);
-  for (const [id, e] of ids) {
-    const now = sigs(e.now, e.kept);
-    const was = sigs(e.was, e.kept);
-    if (now.size > 1 || was.size > 1) return null;
-    const [sigNow] = now;
-    const [sigWas] = was;
-    if (sigNow === sigWas && total(e.now) === total(e.was)) continue;
-    if (sigWas !== undefined && sigNow !== sigWas) staleIds.push(id);
-    else if (!e.at.length) recount.push(id);
-    for (const i of e.at) fresh.push(i);
-  }
-  return { fresh: fresh.sort((x, y) => x - y), staleIds, recount };
-}
 
 /**
  * Bring the facts, nodes and edges tables to this fact set, writing only what differs.
@@ -1040,31 +835,29 @@ function runDelta(store, runs, generation0) {
  * (spec §10.3): corroborated when independent source types agree, inferred when every source
  * is inference, contradicted when any fact declares a contradiction.
  */
-export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
+export function project(ctx, facts, options) {
   const { store } = ctx;
+  packInlineObservations(store);
+  packNodeFactAttributes(store);
+  packFactSources(store);
+  packEdgeEndpoints(store);
+  compactPriorRuns(store);
+  const prepare = () => prepareProjection(store, facts, options);
+  // Run IDs, duplicate counts and digests must all describe one generation.
+  // Plan under a read snapshot; another map can publish while we are planning.
+  const plan = store.tx(prepare, { deferred: true });
+  return store.tx(() => {
+    if (store.meta('generation') !== plan.gen0 || store.meta(KEYS_STAMP) !== plan.stamp) return prepare().publish();
+    return plan.publish();
+  });
+}
+
+function prepareProjection(store, facts, { commit, observedAt, commitEvidence }) {
+  const stamp = store.meta(KEYS_STAMP);
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
-  const runs = factRuns(store, facts);
-  const hashed = runs.hashed;
-  // Pass 1: which facts are new or changed, and which stored ones are stale. From the runs when they
-  // describe the facts table; otherwise by matching every fact's id and signature with the stored ones.
-  let { fresh, staleIds, recount = [] } = (gen0 != null && runDelta(store, runs, generation0)) || {};
-  const matched = fresh ? 'runs' : 'store';
-  if (!fresh) {
-    const stored = new Map(); // id + signature → whether this fact set holds it
-    for (const r of store.iterate("SELECT id || COALESCE(digest, '') AS k FROM facts")) stored.set(r.k, 0);
-    fresh = [];
-    for (let i = 0; i < facts.length; i++) {
-      const key = runs.key(i);
-      if (stored.has(key)) {
-        stored.set(key, 1);
-        continue;
-      }
-      fresh.push(i);
-    }
-    staleIds = [];
-    for (const [key, hit] of stored) if (!hit) staleIds.push(key.slice(0, ID_LEN));
-  }
+  const runs = projectionChanges(store, facts, gen0, stamp);
+  const { fresh, staleIds, recount, matched } = runs;
   const touchedNodes = new Set();
   const touchedEdges = new Map(); // edge id → [type, from, to]
   const ends = new Set(); // endpoints of touched edges: their placeholders may appear or go
@@ -1089,17 +882,16 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   let counts = null;
   try { counts = JSON.parse(store.meta(COUNTS) ?? 'null'); } catch { /* counted below */ }
   if (counts?.generation !== generation0) counts = null;
-  const count = (generation) => ({ generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edges').n });
+  const count = (generation) => ({ generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n });
   if (!changed) {
-    store.tx(() => {
+    return { gen0, stamp, publish() {
       commitEvidence?.();
-      runs.rows();
-      store.meta(KEYS_STAMP, `${PROJECTION_VERSION}:${generation0}`);
+      runs.save(generation0);
       if (!counts) store.meta(COUNTS, JSON.stringify((counts = count(generation0))));
       store.meta('mapped_commit', commit ?? '');
       store.meta('mapped_at', observedAt);
-    });
-    return { generation: generation0, changed: false, hashed, matched, nodes: counts.nodes, edges: counts.edges };
+      return { generation: generation0, changed: false, hashed: runs.hashed, matched, nodes: counts.nodes, edges: counts.edges };
+    } };
   }
   const generation = generation0 + 1;
 
@@ -1137,30 +929,21 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
   }
   const db = store.db;
   const insertFact = db.prepare(
-    'INSERT OR REPLACE INTO facts(id, generation, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, observed_at, commit_sha, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, attrs, node_attrs, source_ref, observation_id, observed_at, source_profile, source_type, extractor, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
-  const getEdge = db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? AND dst = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const putEdge = db.prepare('INSERT OR REPLACE INTO edges(type, src, dst, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?)');
-  const delEdge = db.prepare('DELETE FROM edges WHERE src = ? AND type = ? AND dst = ?');
+  const shareKeptFact = db.prepare("UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id=? AND kind='node' AND subject=? AND attrs=?");
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
   const delta = { nodes: new Map(), edges: [] }; // rows written or deleted (node id → [before, after]), for derived facts
-  store.tx(() => {
+  return { gen0, stamp, publish() {
     commitEvidence?.();
-    const delFact = db.prepare('DELETE FROM facts WHERE id = ?');
+    const observation = fresh.length ? observationId(db, observedAt, commit) : null;
+    const sourceFields = fresh.length ? factSourceWriter(db) : null;
+    const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ?');
     for (const id of staleIds) delFact.run(id);
-    for (const i of fresh) {
-      const f = facts[i];
-      const key = runs.key(i);
-      const id = key.slice(0, ID_LEN);
-      const sig = key.slice(ID_LEN);
-      const p = f.provenance;
-      // `path` is left empty: no query reads it, and it repeats the head of `source_ref` (#145).
-      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, canonicalJSON(f.attrs ?? {}), p.source_type, p.source_ref ?? null, p.extractor, observedAt, commit, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), null, f.attrs?.expires_at ?? null, sig);
-    }
     // Nodes: a touched id, or an endpoint of a touched edge, may now be real, a placeholder, or gone.
     const ofNode = (id) => {
       const n = nodes.get(id);
@@ -1175,35 +958,55 @@ export function project(ctx, facts, { commit, observedAt, commitEvidence }) {
         if (have) { store.run('DELETE FROM nodes WHERE id = ?', id); delta.nodes.set(id, [have, null]); dn--; }
       } else if (!have || have.type !== want.type || have.name !== want.name || have.path !== want.path || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
         putNode.run(id, want.type, want.name, want.path, want.attrs, want.label, want.fact_ids);
+        // Losing another source may make a previously inline, surviving fact shareable.
+        const sources = nodes.get(id)?.fact_ids;
+        if (have && sources?.length === 1 && Buffer.byteLength(want.attrs) >= MIN_NODE_ATTR_BYTES) {
+          shareKeptFact.run(sources[0], id, want.attrs);
+        }
         delta.nodes.set(id, [have ?? null, want]);
         if (!have) dn++;
       }
     }
+    for (const i of fresh) {
+      const f = facts[i];
+      const key = runs.key(i);
+      const id = key.slice(0, ID_LEN);
+      const sig = key.slice(ID_LEN);
+      const p = f.provenance;
+      const attrs = canonicalJSON(f.attrs ?? {});
+      const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
+      const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
+        && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
+      // `path` repeats the head of `source_ref` and no query reads it (#145).
+      insertFact.run(id, generation, f.kind, f.kind === 'node' ? f.id : f.from, f.kind === 'edge' ? f.type : null, f.kind === 'edge' ? f.to : null, shared ? null : attrs, shared ? 1 : 0, p.source_ref ?? null, observation, ...sourceFields(p), null, f.attrs?.expires_at ?? null, sig);
+    }
+    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
+    const writer = edgeWriter(db);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
       const e = edges.get(eid);
       const [type, from, to] = e ? [e.type, e.from, e.to] : touchedEdges.get(eid);
-      const have = getEdge.get(from, type, to);
+      const have = writer.get(from, type, to);
       if (!e || !exists.get(e.from) || !exists.get(e.to)) {
-        if (have) { delEdge.run(from, type, to); delta.edges.push([type, from, to]); de--; }
+        if (have) { writer.delete(from, type, to); delta.edges.push([type, from, to]); de--; }
         continue;
       }
       const want = { type: e.type, src: e.from, dst: e.to, attrs: canonicalJSON(e.attrs), label: labelOf(e.sources), fact_ids: JSON.stringify(e.fact_ids.slice(0, 50)) };
-      if (!have || have.type !== want.type || have.src !== want.src || have.dst !== want.dst || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
-        putEdge.run(want.type, want.src, want.dst, want.attrs, want.label, want.fact_ids);
+      if (!have || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
+        writer.put(want);
         delta.edges.push([type, from, to]);
         if (!have) de++;
       }
     }
+    writer.prune();
     store.meta('generation', generation);
-    runs.rows();
-    store.meta(KEYS_STAMP, `${PROJECTION_VERSION}:${generation}`);
+    runs.save(generation);
     counts = counts ? { generation, nodes: counts.nodes + dn, edges: counts.edges + de } : count(generation);
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
-  });
-  return { generation, from: gen0 == null ? null : generation0, delta, changed: true, hashed, matched, nodes: counts.nodes, edges: counts.edges };
+    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, hashed: runs.hashed, matched, nodes: counts.nodes, edges: counts.edges };
+  } };
 }
 
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */

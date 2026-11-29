@@ -4,12 +4,13 @@
 // passphrase. The signature binds the exact plan or diff (spec §20).
 
 import { approvalStatus, assertPatchKinds, currentBinding, loadSlice, neededApprovals } from '../../apply/apply.mjs';
-import { assertArchitectureEvidence } from '../../verify/verify.mjs';
+import { assertArchitectureEvidence, assertTransformEvidence } from '../../verify/verify.mjs';
 import { head } from '../../apply/git.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
 import { recordApproval } from '../../policy/approvals.mjs';
+import { appendEvent } from '../../state/ledger.mjs';
 import { transitionSlice } from '../../state/machine.mjs';
 import { output, prompt, requireHumanTTY } from '../util.mjs';
 import { open } from './_shared.mjs';
@@ -23,7 +24,7 @@ async function forgeLines(ctx, cfg, slice) {
 }
 
 /** Move a slice whose change approvals are complete to ACCEPTED (and commit in governed mode). */
-export async function accept(ctx, cfg, slice, status, approver) {
+export async function accept(ctx, cfg, slice, status, approver, { actor = `human:${approver}` } = {}) {
   // What is accepted must be what was reviewed: re-stage the worktree and compare the hash.
   const { stagePatch } = await import('../../apply/worktree.mjs');
   const now = stagePatch(slice.worktree, slice.baseline_commit).diff_hash;
@@ -31,9 +32,18 @@ export async function accept(ctx, cfg, slice, status, approver) {
   // A list narrowed after the patch was made still holds: this is the one way to ACCEPTED (#149).
   await assertPatchKinds(ctx, { config: cfg.config, slice });
   assertArchitectureEvidence(ctx, slice, cfg.config);
+  assertTransformEvidence(ctx, slice, cfg.config);
   // Reviews that counted are recorded when a person accepts on them, never by a status read.
   if (status.forge) (await import('../../policy/forge.mjs')).recordForgeApprovals(ctx, slice, status.forge);
-  transitionSlice(ctx, { slice, to: 'ACCEPTED', actor: `human:${approver}`, reason: 'change approved', guards: [() => ({ ok: status.satisfied, id: 'approval.change' })] });
+  const live = status.valid.some((v) => v.from_slice)
+    ? approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash })
+    : status;
+  ctx.store.tx(() => {
+    transitionSlice(ctx, { slice, to: 'ACCEPTED', actor, reason: 'change approved', guards: [() => ({ ok: live.satisfied, id: 'approval.change' })] });
+    const reused = live.valid.filter((v) => v.from_slice);
+    if (reused.length) appendEvent(ctx, { type: 'transform.approvals_reused', slice_id: slice.id, actor,
+      payload: { approvals: reused.map((v) => v.id), source: reused[0].from_slice, diff_hash: slice.diff_hash } });
+  });
   if (modeRank(cfg.config.mode) >= modeRank('governed')) {
     const { git } = await import('../../apply/git.mjs');
     git(slice.worktree, ['-c', `user.name=unknot`, '-c', 'user.email=unknot@localhost', 'commit', '-q', '-m', `${slice.id}: ${slice.body.objective}\n\nApproved: ${status.valid.map((v) => `${v.approver} (${v.role})`).join(', ')}\nDiff: ${slice.diff_hash}`]);
@@ -108,13 +118,19 @@ export async function run({ positional, flags }) {
   if (!role) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback]');
   const stage = flags.stage ?? (slice.state === 'REVIEW_READY' ? 'change' : slice.state === 'ACCEPTED' ? 'rollback' : 'plan');
   const commit = stage === 'plan' ? head(ctx.root) : slice.baseline_commit;
-  const binding = currentBinding(ctx, slice, stage, { cfg, commit, diffHash: stage === 'plan' ? null : slice.diff_hash });
+  const binding = currentBinding(ctx, slice, stage, { cfg, commit, diffHash: stage === 'plan' ? null : slice.diff_hash, allowTransformRebase: flags.allow_transform_rebase === true });
   output([
     `Approving ${sliceId} (${stage} stage) as ${approver} / ${role}`,
     `Objective: ${slice.body.objective}`,
     `Risk: ${slice.risk}; required roles: ${needed.roles.join(', ')}${needed.roles.includes('any-approver') ? ' (a proven deletion: any registered approver)' : ''}`,
     `Scope: ${slice.body.scope.include.join(', ')}`,
     stage === 'plan' ? `Baseline commit: ${commit}` : `Diff: ${slice.diff_hash} (review .unknot/runs/*/diff.patch and the proof bundle first)`,
+    ...(binding.transform ? [
+      `Transform ${binding.transform.command} in ${binding.transform.scope}: ${JSON.stringify(binding.transform.argv)}`,
+      `Executable: ${binding.transform.executable.path} ${binding.transform.executable.digest}`,
+      ...binding.transform.inputs.map((pin) => `Input: ${JSON.stringify(binding.transform.argv[pin.index])} ${pin.digest}`),
+    ] : []),
+    ...(binding.transform_rebase ? ['This signature also authorizes this pinned transform within the same scope on descendant commits after fresh verification.'] : []),
     `Policy digest: ${cfg.digest}`,
     `Expires: ${binding.expires_at}`,
     ...(stage === 'change' ? await forgeLines(ctx, cfg, slice) : []),

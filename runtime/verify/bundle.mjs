@@ -2,6 +2,7 @@
 // with a manifest of digests so the bundle can be checked later. Only applicable
 // artifacts are written.
 
+import { rebaseOrigin } from '../apply/transform-approval.mjs';
 import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJSON, sha256 } from '../core/canonical.mjs';
@@ -91,6 +92,18 @@ export async function emitProofBundle(ctx, { cfg, run, slice, all, pair = null, 
     }
   }
   const evidence = ctx.store.all('SELECT record FROM evidence WHERE slice_id = ? ORDER BY at', slice.id).map((r) => JSON.parse(r.record));
+  if (slice.body.transform) {
+    const finished = ctx.store.get("SELECT payload FROM events WHERE type='apply.finished' AND slice_id=? AND json_extract(payload,'$.diff_hash')=? ORDER BY seq DESC LIMIT 1", slice.id, slice.diff_hash);
+    const provenance = JSON.parse(finished?.payload ?? '{}');
+    const replayId = all.find((o) => o.kind === 'transform-reproducible')?.evidence_id;
+    const replay = evidence.find((record) => record.id === replayId && record.diff_hash === slice.diff_hash);
+    const origin = rebaseOrigin(ctx, slice.id);
+    const rebase = origin && { ...origin, signed_approvals: ctx.store.all(
+      "SELECT id, slice_id, stage, role, approver, key_fingerprint, binding, signature, revoked_at FROM approvals WHERE slice_id IN (?,?) AND json_extract(binding,'$.transform_rebase')=?",
+      origin.source, origin.change_source ?? origin.source, origin.grant).map((row) => ({ ...row, binding: JSON.parse(row.binding) })) };
+    put('transform.json', { ...(rebase && { rebase }), reproducibility: replay && { verdict: replay.verdict, detail: replay.detail, ...replay.transform_reproducible }, transform: slice.body.transform, baseline: slice.baseline_commit, diff_hash: slice.diff_hash,
+      produced_by: provenance.produced_by, execution: provenance.execution, transform_diff_hash: provenance.transform_diff_hash });
+  }
   const coverage = evidence.findLast((e) => e.diff_hash === slice.diff_hash && e.touched_coverage)?.touched_coverage;
   put('verification.json', { touched_coverage: coverage ?? { measured: false, reason: 'No touched-line coverage measurement for this diff' }, slice: slice.id, diff_hash: slice.diff_hash, obligations: all.map((o) => ({ id: o.id, kind: o.kind, status: o.status, evidence: o.evidence_id, human: Boolean(o.requires_human), description: o.body.description })) });
   put('command-log.jsonl', `${evidence.map(canonicalJSON).join('\n')}\n`);

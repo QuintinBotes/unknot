@@ -7,12 +7,11 @@ import { deriveTraceFacts } from './derive.mjs';
 import { deriveMetricFacts } from './metrics.mjs';
 import { deriveProfileFacts } from './profiles.mjs';
 import { deriveCatalogFacts } from './catalogs.mjs';
-import { MAX_FACTS_PER_FILE, MAX_SPANS, capFacts, ttlOf } from './util.mjs';
+import { capFacts, runtimeLimits, ttlOf } from './util.mjs';
 
 export { summarizeRuntime } from './summary.mjs';
 
 const YAML = /\.ya?ml$/i;
-const posInt = (v, d) => (Number.isInteger(v) && v > 0 ? v : d);
 
 export default {
   id: 'runtime',
@@ -30,8 +29,7 @@ export default {
     const options = ctx.options ?? {};
     const now = ctx.now ?? new Date().toISOString();
     const ttlDays = ttlOf(options);
-    const maxSpans = posInt(options.max_spans_per_file, MAX_SPANS);
-    const maxFacts = posInt(options.max_facts_per_file, MAX_FACTS_PER_FILE);
+    const { maxSpans, maxFacts } = runtimeLimits(options);
     const facts = [];
     const failures = [];
 

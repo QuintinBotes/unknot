@@ -11,7 +11,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { UnknotError } from '../core/errors.mjs';
 import { hooksSeen } from './hooks-seen.mjs';
-import { EDGES_DDL, LATEST_SCHEMA_VERSION, runMigrations } from './migrations.mjs';
+import { EDGES_TABLE, LATEST_SCHEMA_VERSION, runMigrations } from './migrations.mjs';
 
 // node:sqlite prints an ExperimentalWarning on load. Hooks and the MCP server share stderr
 // with Claude Code, so the one known warning is dropped and every other passes through.
@@ -53,13 +53,12 @@ CREATE TABLE IF NOT EXISTS facts (
   predicate TEXT, object TEXT, attrs TEXT, source_type TEXT NOT NULL, source_ref TEXT,
   extractor TEXT NOT NULL, observed_at TEXT NOT NULL, commit_sha TEXT, confidence TEXT NOT NULL,
   scope TEXT, contradicts TEXT, path TEXT, expires_at TEXT);
-CREATE INDEX IF NOT EXISTS facts_object ON facts(object);
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, path TEXT, attrs TEXT NOT NULL,
   label TEXT NOT NULL, fact_ids TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);
 CREATE INDEX IF NOT EXISTS nodes_path ON nodes(path);
-${EDGES_DDL}
+${EDGES_TABLE}
 CREATE TABLE IF NOT EXISTS findings (
   id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, schema_version TEXT NOT NULL,
   kind TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, priority REAL NOT NULL,
@@ -196,21 +195,22 @@ export class Store {
     }
   }
 
-  /** Run `fn` in a transaction (IMMEDIATE, so writers serialise up front). Nests by savepoint. */
-  tx(fn) {
+  /** Writers reserve the lock up front. A deferred reader shares a snapshot across statements. */
+  tx(fn, { deferred = false } = {}) {
     const outer = this.depth === 0;
     const sp = `sp${this.depth}`;
-    this.db.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+    const begin = deferred ? 'BEGIN' : 'BEGIN IMMEDIATE';
+    this.db.exec(outer ? begin : `SAVEPOINT ${sp}`);
     this.depth++;
     try {
       const result = fn(this);
-      this.depth--;
       this.db.exec(outer ? 'COMMIT' : `RELEASE ${sp}`);
       return result;
     } catch (err) {
-      this.depth--;
       this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
       throw err;
+    } finally {
+      this.depth--;
     }
   }
 

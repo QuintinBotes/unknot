@@ -307,3 +307,44 @@ test('a module named by dotted path in settings is referenced (fresh-audit regre
   assert.ok(facts.some((f) => f.type === 'REFERENCES' && f.from === 'module:config/settings.py' && f.to === 'module:apps/core/authentication.py'));
   }
 });
+
+test('Python calls resolve symbols supplied by another extractor for a census-only target module', () => {
+  const py = { extractor: 'python@test' };
+  const files = new Map([['app.py', {}], ['models.py', {}]]);
+  const factsByFile = new Map([
+    ['app.py', [
+      { kind: 'node', id: 'module:app.py', type: 'module', attrs: { language: 'python', imports: [
+        { kind: 'from', module: 'models', level: 0, names: [{ name: 'save' }], line: 1 },
+      ] }, provenance: py },
+      { kind: 'node', id: 'function:app.py#run', type: 'function', name: 'run', attrs: { calls: ['save'], start_line: 2 }, provenance: py },
+    ]],
+    ['models.py', [{ kind: 'node', id: 'function:models.py#save', type: 'function', name: 'save', attrs: {}, provenance: { extractor: 'other@test' } }]],
+  ]);
+  const facts = adapter.link({ files, factsByFile });
+  assert.ok(facts.some((f) => f.type === 'CALLS' && f.to === 'function:models.py#save'));
+});
+
+test('duplicate dotted names prefer the enclosing root, then the first candidate in path order', async () => {
+  const { linked } = await repo({
+    'pkg/pyproject.toml': '[project]\nname = "outer"\n',
+    'pkg/api.py': 'value = 1\n',
+    'pkg/src/api.py': 'value = 2\n',
+    'pkg/src/api/__init__.py': 'value = 3\n',
+    'pkg/src/sub/app.py': 'import api\n',
+    'pkg/other/app.py': 'import api\n',
+    'pkg2/pyproject.toml': '[project]\nname = "sibling"\n',
+    'pkg2/src/api.py': 'value = 4\n',
+    'pkg2/src/app.py': 'import api\n',
+    'pkg22/app.py': 'import api\n',
+  });
+  const imports = pairs(linked, 'IMPORTS');
+  assert.deepEqual(imports, [
+    'module:pkg/other/app.py -> module:pkg/api.py',
+    'module:pkg/src/sub/app.py -> module:pkg/src/api.py',
+    'module:pkg2/src/app.py -> module:pkg2/src/api.py',
+    'module:pkg22/app.py -> module:pkg/api.py',
+  ]);
+  const contains = pairs(linked, 'CONTAINS');
+  assert.ok(contains.some((e) => e.endsWith(' -> module:pkg/src/sub/app.py')));
+  assert.ok(!contains.some((e) => e.endsWith(' -> module:pkg22/app.py')));
+});

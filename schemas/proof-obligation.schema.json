@@ -75,7 +75,7 @@
         "api",
         "complexity",
         "infra-plan",
-        "architecture-rules", "touched-coverage", "upgrade-target"
+        "architecture-rules", "touched-coverage", "upgrade-target", "transform-reproducible"
       ],
       "description": "A runtime-executed check, when the obligation is not a configured command."
     },
@@ -129,7 +129,8 @@
         "api-compatibility",
         "no-new-cycles",
         "diff-budget",
-        "scope-check"
+        "scope-check",
+        "transform-reproducible"
       ]
     },
     "obligation": {
@@ -202,7 +203,7 @@
             "api",
             "complexity",
             "infra-plan",
-            "architecture-rules", "touched-coverage"
+            "architecture-rules", "touched-coverage", "transform-reproducible"
           ],
           "description": "A runtime-executed check, when the obligation is not a configured command."
         },

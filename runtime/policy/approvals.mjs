@@ -30,6 +30,7 @@ export function bindingFor({ slice, stage, commit, policyDigest, diffHash = null
     slice_id: slice.id,
     slice_version: slice.body.version ?? 1,
     slice_digest: sliceDigest(slice.body),
+    ...(slice.body.transform && { transform: slice.body.transform }),
     diff_hash: diffHash,
     plan_hash: planHash,
     state_serial: stateSerial,
@@ -101,6 +102,7 @@ const BOUND_FIELDS = ['commit', 'slice_id', 'slice_version', 'slice_digest', 'di
 /** Why a bound approval no longer matches the current binding; empty when it still does. */
 export function bindingStaleReasons(binding, current) {
   const reasons = [];
+  if ((binding.transform || current.transform) && canonicalJSON(binding.transform ?? null) !== canonicalJSON(current.transform ?? null)) reasons.push('transform changed');
   for (const f of BOUND_FIELDS) if ((binding[f] ?? null) !== (current[f] ?? null)) reasons.push(`${f} changed`);
   for (const file of conventionChanges(binding.guidance_digests, current.guidance_digests)) reasons.push(`conventions changed (${file})`);
   if (!(new Date(binding.expires_at) > now())) reasons.push('expired');
@@ -111,8 +113,10 @@ export function bindingStaleReasons(binding, current) {
  * Evaluate approvals for a stage against the current binding.
  * @returns {{satisfied: boolean, valid: object[], stale: {id: string, reasons: string[]}[], missing_roles: string[], approvers: number, needed: {roles: string[], min_approvers: number}}}
  */
-export function evaluateApprovals(ctx, { config, slice, current, needed }) {
-  const rows = ctx.store.all('SELECT * FROM approvals WHERE slice_id = ? AND stage = ? AND revoked_at IS NULL', slice.id, current.stage);
+export function evaluateApprovals(ctx, { config, slice, current, needed, inherited = null, requiredGrant = null }) {
+  const query = 'SELECT * FROM approvals WHERE slice_id = ? AND stage = ? AND revoked_at IS NULL';
+  const rows = ctx.store.all(query, slice.id, current.stage);
+  if (inherited) rows.push(...ctx.store.all(query, inherited.sliceId, current.stage));
   const valid = [];
   const stale = [];
   for (const r of rows) {
@@ -122,9 +126,11 @@ export function evaluateApprovals(ctx, { config, slice, current, needed }) {
     if (!reg) reasons.push('approver no longer registered');
     else if (!holdsRole(reg, r.role)) reasons.push('approver no longer holds the role');
     else if (!verifyText(reg.public_key, statement(binding, r.role, r.approver), r.signature)) reasons.push('signature does not verify');
-    reasons.push(...bindingStaleReasons(binding, current));
+    const carried = r.slice_id !== slice.id;
+    if ((carried || requiredGrant) && binding.transform_rebase !== (carried ? inherited.grant : requiredGrant)) reasons.push('approval covers only the original base');
+    reasons.push(...bindingStaleReasons(binding, carried ? inherited.binding : current));
     if (reasons.length) stale.push({ id: r.id, role: r.role, approver: r.approver, reasons });
-    else valid.push({ id: r.id, role: r.role, approver: r.approver });
+    else valid.push({ id: r.id, role: r.role, approver: r.approver, ...(carried && { from_slice: r.slice_id }) });
   }
   const covered = new Set(valid.map((v) => v.role));
   const missing = needed.roles.filter((role) => !covered.has(role));

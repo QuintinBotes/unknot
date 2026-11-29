@@ -3,6 +3,8 @@
 // (per-file cache plus fresh extraction of changed files, then every adapter's link), so
 // a difference between them is a difference the change made.
 
+import { storedExtractions } from '../state/extraction-cache.mjs';
+import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
 import { readFileSync } from 'node:fs';
@@ -17,7 +19,7 @@ import { diffStat } from '../apply/worktree.mjs';
 import { derivedFor, sccsOf } from '../graph/derived.mjs';
 import { languageOf } from '../graph/census.mjs';
 import { Graph } from '../graph/graph.mjs';
-import { checkDiffBudget } from '../policy/budget.mjs';
+import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { DEP_MANIFESTS } from '../policy/risk.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -60,10 +62,12 @@ export async function graphPair(ctx, { config, worktree, base, changes }) {
   const notes = [];
   if ((ctx.store.meta('mapped_commit') || null) !== base) notes.push(`the cached graph was mapped at ${ctx.store.meta('mapped_commit') || 'unknown'}, not the baseline ${base}; unchanged files use cached facts`);
   const cached = new Map();
-  // A row whose adapter has a colon is a builder cache (`<id>:uses`, `census:entry`), not facts.
-  for (const r of ctx.store.iterate("SELECT path, facts FROM file_index WHERE adapter NOT LIKE '%:%'")) {
-    cached.set(r.path, [...(cached.get(r.path) ?? []), ...JSON.parse(r.facts)]);
-  }
+  // Include files whose extractors produced no facts, including older individual empty rows.
+  ctx.store.tx(() => {
+    for (const [path, facts] of storedExtractions(ctx.store)) {
+      cached.set(path, [...(cached.get(path) ?? []), ...facts]);
+    }
+  }, { deferred: true });
   const touched = changes.filter((c) => !isSecretPath(c.path));
   const beforeFiles = touched.filter((c) => c.status !== 'A');
   const afterFiles = touched.filter((c) => c.status !== 'D');
@@ -111,6 +115,7 @@ const sccKey = (c) => [...c].sort().join('|');
 
 /** Each check returns {verdict: 'pass'|'fail'|'inconclusive', detail, data}. */
 export const CHECKS = {
+  'transform-reproducible': verifyTransform,
   'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
   'upgrade-target'({ slice, pair, changes }) {
@@ -148,7 +153,7 @@ export const CHECKS = {
   },
   'diff-budget'({ slice, config }) {
     const stat = diffStat(slice.worktree);
-    const v = checkDiffBudget({ ...config.limits, ...slice.body.budgets }, stat);
+    const v = checkDiffBudget(sliceDiffLimits(config.limits, slice.body), stat);
     return { verdict: v.ok ? 'pass' : 'fail', detail: v.ok ? `${stat.files} files, ${stat.lines} lines` : v.problems.join('; '), data: stat };
   },
   secrets({ patch, config }) {

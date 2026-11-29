@@ -10,6 +10,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
+import { queryTempo } from '../../broker/tempo.mjs';
+import { tempoEvidence, tempoSnapshot } from '../../graph/tempo-import.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { nowISO } from '../../core/clock.mjs';
 import { inputPath, readManifest } from '../local-evidence.mjs';
@@ -30,6 +32,7 @@ import { open } from './_shared.mjs';
 export const USAGE = `usage: unknot import runtime <file> [--source <label>] [--json]
        unknot import database-stats <file> [--format ${STATS_FORMATS.join('|')}] [--source <label>] [--window <w>] [--json]
        unknot import deliveries <file> [--source <label>] [--environment <name>] [--json]
+       unknot import tempo [--json]
        unknot import dependencies <manifest.json> [--json]
        unknot import coverage <file> [--commit <full SHA>] [--source <label>] [--json]
   file    CSV or JSON rows with the columns ${IMPORT_COLUMNS.join(', ')} (see docs/runtime-evidence.md)
@@ -47,6 +50,18 @@ const LISTED = 20;
 
 export async function run({ positional, flags }) {
   const [what, file, ...extra] = positional;
+  if (what === 'tempo' && !file && !extra.length) {
+    const { ctx, cfg, config, actor } = open(flags);
+    const report = await withRun(ctx, cfg, 'map', { actor }, async (run) => {
+      const previous = tempoSnapshot(ctx.store).entry?.digest ?? null;
+      const collection = await queryTempo(ctx, run, cfg.digest);
+      const entry = tempoEvidence(collection, config.adapters?.runtime);
+      const mapped = await mapRepository(ctx, { config, configDigest: cfg.digest, run, tempoImport: { previous, entry } });
+      return { ...entry.summary, generation: mapped.generation };
+    });
+    return flags.json ? output(report, { json: true })
+      : output(report.source + ' collected ' + report.traces + ' traces and ' + report.fact_count + ' facts' + (report.partial ? ' (partial coverage)' : '') + '. Evidence expires ' + report.expires_at + '.');
+  }
   if (what === 'dependencies' && file && !extra.length) {
     const { ctx, cfg, config, actor } = open(flags);
     const { value, rel, digest } = readManifest(ctx, file, { withDigest: true });

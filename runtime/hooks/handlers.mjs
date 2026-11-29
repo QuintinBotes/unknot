@@ -166,8 +166,8 @@ export async function onPostToolUse(event) {
   }
   if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(event.tool_name) && slice?.state === 'PATCHING' && slice.worktree) {
     const { diffStat } = await import('../apply/worktree.mjs');
-    const { checkDiffBudget } = await import('../policy/budget.mjs');
-    const limits = { ...config.limits, ...(slice.body.budgets ?? {}) };
+    const { checkDiffBudget, sliceDiffLimits } = await import('../policy/budget.mjs');
+    const limits = sliceDiffLimits(config.limits, slice.body);
     const stat = diffStat(slice.worktree);
     const verdict = checkDiffBudget(limits, stat);
     if (!verdict.ok) {

@@ -42,9 +42,9 @@ function summarise(durs, errors, count) {
 /**
  * @param {Iterable<object>} spanStream normalised spans (see traces.mjs)
  * @param {{truncated:boolean}} meta filled in by the parser as the stream is consumed
- * @param {{file:string, options:object, now:string, ttlDays:number}} env
+ * @param {{file:string, options:object, now:string, ttlDays:number, observedWindow?:object}} env
  */
-export function deriveTraceFacts(spanStream, meta, { file, options, now, ttlDays }) {
+export function deriveTraceFacts(spanStream, meta, { file, options, now, ttlDays, observedWindow }) {
   const traces = new Map(); // trace id -> Map(span key -> span)
   const dupes = new Map(); // service -> dropped duplicates
   let minStart = Infinity;
@@ -73,9 +73,9 @@ export function deriveTraceFacts(spanStream, meta, { file, options, now, ttlDays
     }
   }
 
-  const window = Number.isFinite(minStart)
+  const window = observedWindow ?? (Number.isFinite(minStart)
     ? { start: toIso(Math.floor(ms(minStart))), end: toIso(Math.ceil(ms(maxEnd))) }
-    : { start: now, end: now };
+    : { start: now, end: now });
   const st = stamper({ file, sourceType: 'trace', window, ttlDays });
 
   const svc = new Map(); // service -> aggregate

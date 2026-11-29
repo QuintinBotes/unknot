@@ -105,6 +105,14 @@
               }
             ]
           }
+        },
+        "transform_rebase": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Signed consent to apply the same plan and checks within scope on descendant commits."
+        },
+        "transform": {
+          "$ref": "slice.schema.json#/properties/transform"
         }
       },
       "required": [

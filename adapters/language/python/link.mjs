@@ -2,11 +2,11 @@
 // per-file facts, so it only does map lookups: import resolution against source roots,
 // call targets through import bindings, class inheritance, tests and package containment.
 
+import { enclosingRoots } from '../../../runtime/core/paths.mjs';
+import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
-import { routeGroups, serverInterfaces } from '../http-ops.mjs';
-import { ormAccess } from '../orm-maps.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
 import { DIST_ALIASES, STDLIB, normalizeDist } from './stdlib.mjs';
@@ -47,24 +47,19 @@ export function link(ctx) {
 
   // --- index python modules, symbols and manifests -----------------------------------
   const modules = new Map(); // path -> module fact
-  const symbols = new Map(); // path -> Map<qual, nodeId>
-  const nodeIds = new Set();
+  const classNames = new Set();
   const manifests = []; // { path, dir, kind, packageId }
   for (const [path, facts] of factsByFile) {
     for (const f of facts) {
       if (f.kind !== 'node') continue;
-      nodeIds.add(f.id);
+      if (f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
       if (f.type === 'module' && f.attrs.language === LANGUAGE_IDS.PYTHON) modules.set(path, f);
-      else if (f.type === 'function' || f.type === 'method' || f.type === 'class') {
-        if (!symbols.has(path)) symbols.set(path, new Map());
-        symbols.get(path).set(f.id.slice(f.id.indexOf('#') + 1), f.id);
-      } else if (f.type === 'package' && MANIFEST_RE.test(path)) {
+      else if (f.type === 'package' && MANIFEST_RE.test(path)) {
         manifests.push({ path, dir: dirOf(path), kind: manifestKind(path), packageId: f.id });
       }
     }
   }
-  const classNames = new Set();
-  for (const facts of factsByFile.values()) for (const f of facts) if (f.kind === 'node' && f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
+  const orderedModules = [...modules.keys()].sort();
   const memberFiles = [...modules].filter(([, m]) => m.attrs.acc).map(([path, m]) => ({ path, attrs: m.attrs }));
   const reach = memberReach(memberFiles, classNames, () => false);
   const pyPaths = new Set([...modules.keys()]);
@@ -78,26 +73,31 @@ export function link(ctx) {
     roots.add(join(m.dir, 'src'));
   }
   for (const r of ctx.options?.roots ?? []) roots.add(cleanRoot(r));
-  const rootList = [...roots].sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
-  const index = new Map(); // dotted -> [{ path, root }]
+  const sourceRoots = enclosingRoots(roots);
+  const index = new Map(); // dotted -> first path, with an index by root only for ambiguous names
   const tops = new Set();
   for (const path of [...pyPaths].sort()) {
-    for (const root of rootList) {
-      if (root && !path.startsWith(`${root}/`)) continue;
+    for (const root of sourceRoots(path)) {
       const dotted = dottedName(root ? path.slice(root.length + 1) : path);
       if (!dotted) continue;
-      if (!index.has(dotted)) index.set(dotted, []);
-      index.get(dotted).push({ path, root });
+      const first = index.get(dotted);
+      if (!first) index.set(dotted, { path, root });
+      else if (first.root !== root) {
+        first.byRoot ??= new Map([[first.root, first.path]]);
+        if (!first.byRoot.has(root)) first.byRoot.set(root, path);
+      }
       tops.add(dotted.split('.')[0]);
     }
   }
   const resolveDotted = (dotted, importer) => {
-    const cands = index.get(dotted);
-    if (!cands) return null;
-    // Prefer the root that contains the importer: that is how the interpreter would see it.
-    let best = null;
-    for (const c of cands) if (!c.root || importer.startsWith(`${c.root}/`)) if (!best || c.root.length > best.root.length) best = c;
-    return (best ?? cands[0]).path;
+    const first = index.get(dotted);
+    if (!first?.byRoot) return first?.path ?? null;
+    const roots = sourceRoots(importer);
+    for (let i = roots.length - 1; i >= 0; i--) {
+      const hit = first.byRoot.get(roots[i]);
+      if (hit) return hit;
+    }
+    return first.path;
   };
   // A dotted module name is the normal, observed resolution. A bare name can additionally
   // match a sibling when a script runs from that directory; that generic rule is inferred,
@@ -125,7 +125,8 @@ export function link(ctx) {
   // --- imports: bindings, IMPORTS edges, external dependencies ---------------------------
   const bindings = new Map(); // path -> Map<name, { path, symbol }>
   const importedModules = new Map(); // path -> Set<target path>
-  for (const [path, mod] of [...modules].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+  for (const path of orderedModules) {
+    const mod = modules.get(path);
     const bind = new Map();
     bindings.set(path, bind);
     const targets = new Map(); // target path -> { names, line }
@@ -257,10 +258,25 @@ export function link(ctx) {
   }
 
   // --- name resolution -----------------------------------------------------------------
-  const lookup = (path, qual) => symbols.get(path)?.get(qual) ?? null;
+  // Imports can target census paths without a Python module fact. Build each target's
+  // symbol index from all its extractors the first time name resolution needs it.
+  const symbols = new Map();
+  const symbolsOf = (path) => {
+    if (!symbols.has(path)) {
+      const names = new Map();
+      for (const f of factsByFile.get(path) ?? []) {
+        if (f.kind === 'node' && (f.type === 'function' || f.type === 'method' || f.type === 'class')) {
+          names.set(f.id.slice(f.id.indexOf('#') + 1), f.id);
+        }
+      }
+      symbols.set(path, names);
+    }
+    return symbols.get(path);
+  };
+  const lookup = (path, qual) => symbolsOf(path).get(qual) ?? null;
   /** Where a dotted name used in `path` points: { path, qual } or null. */
   const resolveName = (path, name) => {
-    if (symbols.get(path)?.has(name)) return { path, qual: name };
+    if (symbolsOf(path).has(name)) return { path, qual: name };
     const bind = bindings.get(path);
     if (!bind) return null;
     const parts = name.split('.');
@@ -296,9 +312,8 @@ export function link(ctx) {
   };
 
   // --- CALLS, EXTENDS, Django view exposure --------------------------------------------
-  for (const [path, facts] of [...factsByFile].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-    if (!modules.has(path)) continue;
-    for (const f of facts) {
+  for (const path of orderedModules) {
+    for (const f of factsByFile.get(path)) {
       if (f.kind === 'node' && (f.type === 'function' || f.type === 'method')) {
         const cls = f.attrs.class;
         for (const call of f.attrs.calls ?? []) {
@@ -347,9 +362,9 @@ export function link(ctx) {
     const cur = byDir.get(m.dir);
     if (!cur || rank[m.kind] < rank[cur.kind]) byDir.set(m.dir, m);
   }
-  const dirs = [...byDir.keys()].sort((a, b) => b.length - a.length);
-  for (const path of [...modules.keys()].sort()) {
-    const dir = dirs.find((d) => !d || path.startsWith(`${d}/`));
+  const packageRoots = enclosingRoots(byDir);
+  for (const path of orderedModules) {
+    const dir = packageRoots(path).at(-1);
     if (dir === undefined) continue;
     emit(edgeFact('CONTAINS', byDir.get(dir).packageId, `module:${path}`, {}, pvFor(path, 1)));
   }
@@ -359,8 +374,7 @@ export function link(ctx) {
     for (const ref of mod.attrs?.dotted_strings ?? []) {
       const parts = ref.split('.');
       for (let n = parts.length; n >= 2; n--) {
-        const hits = index.get(parts.slice(0, n).join('.'));
-        const target = hits?.[0]?.path;
+        const target = index.get(parts.slice(0, n).join('.'))?.path;
         if (target && target !== path) {
           emit(edgeFact('REFERENCES', `module:${path}`, `module:${target}`, { via: 'dotted string' }, prov({ source_type: 'ast', source_ref: `${path}:1`, extractor: EXTRACTOR, confidence: 'medium' })));
           break;
@@ -368,8 +382,7 @@ export function link(ctx) {
       }
     }
   }
-  routeGroups(ctx.factsByFile, 'python@', normalizeRoute);
-  for (const f of ormAccess(ctx.factsByFile, 'python@', (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' }), { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
-  for (const f of serverInterfaces(ctx.factsByFile, 'python@', (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' }))) emit(f);
+  const source = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
+  for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
   return out;
 }

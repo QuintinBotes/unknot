@@ -1,4 +1,4 @@
-// /unknot:apply <slice> [start|finish|replan|abandon]
+// /unknot:apply <slice> [start|finish|rebase|replan|abandon]
 
 import { abandon, finishApply, loadSlice, replan, startApply } from '../../apply/apply.mjs';
 import { guidanceForScope } from '../../core/guidance.mjs';
@@ -8,8 +8,20 @@ import { open } from './_shared.mjs';
 
 export async function run({ positional, flags }) {
   const [sliceId, sub = 'start'] = positional;
-  if (!sliceId) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot apply <slice> [start|finish|replan|abandon]');
+  if (!sliceId) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot apply <slice> [start|finish|rebase|replan|abandon]');
   const { ctx, cfg, actor } = open(flags);
+  if (sub === 'rebase') {
+    const { applyRebasedTransform, prepareTransformRebase } = await import('../../apply/rebase.mjs');
+    const revision = prepareTransformRebase(ctx, { cfg, sliceId, actor });
+    const result = await withRun(ctx, cfg, 'apply', { actor, slice_id: revision.slice }, (run) =>
+      applyRebasedTransform(ctx, { cfg, run, actor, revision }));
+    output(flags.json ? result : [
+      `Rebased ${result.source} at ${result.base} as ${result.slice} (${result.state}).`,
+      ...(result.verification?.results ?? []).filter((o) => o.verdict !== 'pass').map((o) => `${o.kind}: ${o.detail}`),
+      ...(result.state === 'REVIEW_READY' ? [`Review the proof bundle and approve the change for ${result.slice}.`] : []),
+    ].join('\n'), { json: flags.json });
+    return ['ACCEPTED', 'REVIEW_READY'].includes(result.state) ? 0 : 1;
+  }
   const res = await withRun(ctx, cfg, 'apply', { actor, slice_id: sliceId, persist: sub === 'start' }, async (r) => {
     if (sub === 'start') return startApply(ctx, { cfg, run: r, sliceId, actor });
     if (sub === 'finish') return finishApply(ctx, { cfg, run: r, sliceId, actor });
@@ -25,6 +37,7 @@ export async function run({ positional, flags }) {
       `${sliceId} is PATCHING in ${s.worktree} (branch ${s.branch}, baseline ${s.baseline_commit.slice(0, 12)}).`,
       `Objective: ${s.body.objective}`,
       `Allowed paths (inside the worktree): ${s.body.scope.include.join(', ')}${s.body.scope.exclude.length ? `; excluded: ${s.body.scope.exclude.join(', ')}` : ''}`,
+      ...(s.body.transform ? [`Transform ${s.body.transform.command} produced the patch. Review the worktree before running finish.`] : []),
       `Budget: ${s.body.budgets.max_changed_files} files, ${s.body.budgets.max_diff_lines} lines.`,
       res.baseline ? `Baseline check ${res.baseline.verdict} (${res.baseline.command.join(' ')}).` : 'No test_unit command configured: behaviour preservation will need human attestation.',
       ...(guide.files.length ? [

@@ -110,7 +110,8 @@ Durations are a number and a unit: `ms`, `s`, `m`, `h`, `d`, `w` (`72h`, `30d`).
 | `detectors` | map of id to options | `{}` | Per-detector options. `enabled: false` disables a detector. |
 | `decomposition` | map | see below | Monolith decomposition tuning and drivers. |
 | `mcp.allowed_servers` | list of strings | `[]` | Other MCP servers the model may call during a run. Unknot's own server is always allowed. |
-| `network.allowed_domains` | list of strings | `[]` | Domains `WebFetch` may reach (`*.example.com` allowed). Also needs `limits.max_network_requests` above 0. |
+| `connectors` | map | empty | Read-only evidence connectors enabled by accepted configuration. |
+| `network.allowed_domains` | list of strings | `[]` | Domains `WebFetch` and configured Tempo queries may reach (`*.example.com` allowed). Also needs `limits.max_network_requests` above 0. |
 | `telemetry` | map | see below | Opt-in telemetry. |
 | `retention` | map | see below | How long runs and cache are kept. |
 | `suppression.default_reject_days` | integer >= 1 | `90` | Days a rejected finding stays suppressed. |
@@ -152,6 +153,7 @@ Any other name can be run by hand with `unknot exec <name> [args]`. If an obliga
 | Key | Default | Meaning |
 |---|---|---|
 | `max_changed_files` | 12 | Files a slice may change. |
+| `transform_max_changed_files` | inherits `max_changed_files` | File count for a pinned transform. Accept this setting to give a transform a different budget. The line limit still applies. |
 | `max_diff_lines` | 500 | Added plus removed lines a slice may change. |
 | `max_runtime_minutes` | 30 | Timeout for each brokered command. |
 | `max_network_requests` | 0 | 0 disables network for the model and for brokered commands. |
@@ -342,6 +344,19 @@ approvals:
 ```
 
 `unknot init` proposes only `approvals: { expiry: '72h' }` and leaves approval roles to the built-in defaults above, so a proposal never starts looser. Read the proposal before accepting.
+
+### `connectors.tempo`
+
+`unknot import tempo` queries one accepted HTTPS origin. Each search and trace fetch consumes
+one network request. The hostname must appear in `network.allowed_domains`, and the effective
+`limits.max_network_requests` must be positive.
+
+| Key | Value |
+| --- | --- |
+| `connectors.tempo.origin` | HTTPS origin of the Tempo query frontend, including an optional port. |
+| `connectors.tempo.token_env` | Name of the environment variable holding a read-only bearer token. |
+| `connectors.tempo.window` | ISO start/end interval or duration such as `PT1H`, ending at collection time for a duration. |
+| `connectors.tempo.max_traces` | Search result limit from 1 to 1,000. Defaults to 20. Reaching it marks coverage partial. |
 
 ### `evidence`
 

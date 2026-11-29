@@ -12,15 +12,21 @@
 // correctly (every migration states it). `always: true` re-runs it on every open (only for
 // statements that are cheap and idempotent).
 
+import { migrateFactSources } from './fact-source-profiles.mjs';
+import { migrateNodeFactAttributes } from './node-fact-attributes.mjs';
+import { scheduleEdgePacking } from './edge-endpoints.mjs';
+import { migrateExtractionPages } from './extraction-pages.mjs';
+import { migrateFactObservations } from './fact-observations.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
 // Edges keyed by (src, type, dst) in the table itself: the text id is computed, not stored, and the
 // key doubles as the src index. The store's DDL and the `compact-edges` migration share it.
-export const EDGES_DDL = `CREATE TABLE IF NOT EXISTS edges (
+export const EDGES_TABLE = `CREATE TABLE IF NOT EXISTS edges (
   src TEXT NOT NULL, type TEXT NOT NULL, dst TEXT NOT NULL,
   attrs TEXT NOT NULL, label TEXT NOT NULL, fact_ids TEXT NOT NULL,
   id TEXT GENERATED ALWAYS AS (type || '|' || src || '|' || dst) VIRTUAL,
-  PRIMARY KEY (src, type, dst)) WITHOUT ROWID;
+  PRIMARY KEY (src, type, dst)) WITHOUT ROWID;`;
+export const EDGES_DDL = `${EDGES_TABLE}
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, type);`;
 
 export const MIGRATIONS = [
@@ -40,7 +46,10 @@ export const MIGRATIONS = [
     name: 'compact-edges',
     breaks: true,
     up: (db) => {
-      if (db.prepare('PRAGMA table_xinfo(edges)').all().some((c) => c.name === 'id' && c.hidden === 2)) return; // created compact
+      if (db.prepare('PRAGMA table_xinfo(edges)').all().some((c) => c.name === 'id' && c.hidden === 2)) {
+        db.exec('CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, type)');
+        return;
+      }
       db.exec('ALTER TABLE edges RENAME TO edges_v1; DROP INDEX IF EXISTS edges_src; DROP INDEX IF EXISTS edges_dst;');
       db.exec(EDGES_DDL);
       db.exec('INSERT OR IGNORE INTO edges(src, type, dst, attrs, label, fact_ids) SELECT src, type, dst, attrs, label, fact_ids FROM edges_v1; DROP TABLE edges_v1;');
@@ -52,6 +61,14 @@ export const MIGRATIONS = [
   // Why a finding was rejected (#147): wrong, not-worth or other. Rows from before it have none and
   // count as other. Additive: older releases name their columns when they write decisions.
   { id: 5, name: 'decision-reason', breaks: false, up: (db) => { if (!db.prepare('PRAGMA table_info(decisions)').all().some((c) => c.name === 'reason')) db.exec('ALTER TABLE decisions ADD COLUMN reason TEXT'); } },
+  // Packed extraction results are written by map. Old runtimes would parse those
+  // bytes as JSON. Index the per-adapter scans without repacking a project on open.
+  { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)') },
+  { id: 7, name: 'shared-fact-observations', breaks: true, up: migrateFactObservations },
+  { id: 8, name: 'compact-edge-endpoints', breaks: true, up: scheduleEdgePacking },
+  { id: 9, name: 'grouped-extraction-results', breaks: true, up: migrateExtractionPages },
+  { id: 10, name: 'shared-node-fact-attributes', breaks: false, up: migrateNodeFactAttributes },
+  { id: 11, name: 'shared-fact-sources', breaks: false, up: migrateFactSources },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;
