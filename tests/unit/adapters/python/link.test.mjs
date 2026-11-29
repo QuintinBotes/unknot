@@ -28,6 +28,17 @@ async function repo(files, exec = unsupportedExec, options = {}) {
 for (const mode of MODES) {
   const skip = mode.name === 'python3' && !hasPython ? 'python3 not available' : false;
 
+  test(`[${mode.name}] an ordinary Python import can use toString as its local alias`, { skip }, async () => {
+    const { linked } = await repo({
+      'dep.py': 'def run():\n    return 1\n',
+      'app.py': 'from dep import run as toString\ndef main():\n    return toString()\n',
+    }, mode.exec);
+    const [edge] = edges(linked, 'IMPORTS');
+    assert.equal(edge.to, 'module:dep.py');
+    assert.equal(edge.attrs.declared_only, undefined);
+    assert.ok(pairs(linked, 'CALLS').includes('function:app.py#main -> function:dep.py#run'));
+  });
+
   test(`[${mode.name}] src layout: absolute and relative imports resolve to modules`, { skip }, async () => {
     const m = await extractFixture('pkg_src', mode.exec);
     const linked = linkFacts(m);
