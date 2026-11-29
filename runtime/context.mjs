@@ -1,12 +1,12 @@
 // A project context: the root, its paths, its store and its keys, opened once per process.
 // Everything that touches project state takes one of these.
 
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomId } from './core/canonical.mjs';
 import { UnknotError } from './core/errors.mjs';
 import { auditPublicKeyPem, ensureProjectKeys } from './core/keys.mjs';
-import { findProjectRoot, isInitialized, projectPaths } from './core/project.mjs';
+import { findProjectRoot, isInitialized, projectPaths, sharedCheckpointPath, SHARED_PROJECTION_CURSOR } from './core/project.mjs';
 import { openStore } from './state/store.mjs';
 
 const STATE_GITIGNORE = `# Local Unknot state. Config, campaigns, slices, decisions and docs are meant to be committed.
@@ -20,9 +20,9 @@ config.proposed.yaml
 
 /**
  * @param {string} [cwd]
- * @param {{create?: boolean, readOnly?: boolean}} [opts]
+ * @param {{create?: boolean, readOnly?: boolean, sharedRecovery?: boolean}} [opts]
  */
-export function openProject(cwd = process.cwd(), { create = false, readOnly = false } = {}) {
+export function openProject(cwd = process.cwd(), { create = false, readOnly = false, sharedRecovery = false } = {}) {
   const root = findProjectRoot(cwd);
   const paths = projectPaths(root);
   if (!isInitialized(root)) {
@@ -41,6 +41,12 @@ export function openProject(cwd = process.cwd(), { create = false, readOnly = fa
     }
   }
   const store = openStore(paths.db, { readOnly: readOnly && existsSync(paths.db) });
+  if (!sharedRecovery) {
+    const checkpoint = sharedCheckpointPath(root);
+    if (existsSync(checkpoint) && JSON.parse(readFileSync(checkpoint, 'utf8')).local !== store.meta(SHARED_PROJECTION_CURSOR)) {
+      throw new UnknotError('UK_STATE_CONFLICT', 'the local slice projection is behind the enrolled ledger; run unknot audit shared sync before continuing');
+    }
+  }
   let projectId = store.meta('project_id');
   if (!projectId && !readOnly) {
     projectId = store.tx(() => store.meta('project_id') ?? store.meta('project_id', `p-${randomId(8)}`));
