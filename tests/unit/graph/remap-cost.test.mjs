@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { mkTmp } from '../../helpers/tmp.mjs';
 import * as K from '../../helpers/kernel.mjs';
 import { encodeExtraction, readExtraction } from '../../../runtime/state/extraction-cache.mjs';
+import { readHistoryCache, saveHistoryCache } from '../../../runtime/graph/history-cache.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 
@@ -147,7 +148,7 @@ test('clone fingerprints serve the link and are not stored; a re-map after edits
 });
 
 test('a new commit reads only that commit from git, and the history equals one read in full', async () => {
-  const { casGet } = await import('../../../runtime/state/cas.mjs');
+  const { casGet, casPut } = await import('../../../runtime/state/cas.mjs');
   const hconfig = K.cfg({ mode: 'plan', decomposition: { min_shared_commits: 1 } });
   const hmap = (p) => mapRepository(p.ctx, { config: hconfig, configDigest: 'd' });
   const p = K.makeProject({ files });
@@ -159,20 +160,56 @@ test('a new commit reads only that commit from git, and the history equals one r
   const first = await hmap(p);
   assert.equal(first.history.commits, 4);
   assert.equal(first.history.commits_read, 4);
+  // Restore the two legacy JSON artifacts before adding a commit. A project
+  // upgrading its mapper can still reuse its history and replace both blobs.
+  const legacy = [];
+  for (const [key, label] of [['history:cache', 'history'], ['history:commits', 'history.commits']]) {
+    const meta = JSON.parse(p.ctx.store.meta(key));
+    const json = JSON.stringify(readHistoryCache(p.ctx, meta.ref));
+    const ref = casPut(p.ctx, json, { mediaType: 'application/json', label });
+    legacy.push(ref);
+    p.ctx.store.meta(key, JSON.stringify({ ...meta, ref }));
+  }
+  p.ctx.store.meta('map:last', '');
+  assert.equal((await hmap(p)).history.cached, true);
   change(4);
   const next = await hmap(p);
   assert.equal(next.history.commits, 5);
   assert.equal(next.history.commits_read, 1, 'only the new commit is read');
   assert.ok(next.history.co_change_pairs > 0);
-  const historyFacts = () => casGet(p.ctx, JSON.parse(p.ctx.store.meta('history:cache')).ref).toString('utf8');
-  const incremental = historyFacts();
+  const ref = JSON.parse(p.ctx.store.meta('history:cache')).ref;
+  assert.equal(p.ctx.store.get('SELECT media_type FROM artifacts WHERE digest=?', ref).media_type, 'application/gzip');
+  assert.ok(casGet(p.ctx, ref).length < Buffer.byteLength(JSON.stringify(readHistoryCache(p.ctx, ref))));
+  for (const old of legacy) assert.equal(p.ctx.store.get('SELECT digest FROM artifacts WHERE digest=?', old), null);
+  const incremental = historyOf(p.ctx);
 
   // Without the per-commit cache every commit is read again: the same history, so the graph does not change.
   for (const k of ['history:commits', 'history:cache', 'map:last']) p.ctx.store.meta(k, '');
   const full = await hmap(p);
   assert.equal(full.history.commits_read, 5);
-  assert.equal(historyFacts(), incremental);
+  assert.deepEqual(historyOf(p.ctx), incremental);
   assert.equal(full.generation, next.generation);
+});
+
+test('a failed or superseded history publication preserves the last complete cache pair', () => {
+  const { ctx } = K.makeProject({ files });
+  const snapshot = () => ({ priorFacts: ctx.store.meta('history:cache'), priorCommits: ctx.store.meta('history:commits') });
+  const history = (path) => ({ facts: [{ path }], commits: [{ sha: 'c', time: 1, files: [{ path }] }], stats: {} });
+  const publish = (prior, key) => saveHistoryCache(ctx, { ...prior, key, history: history(key), version: 2 });
+  publish(snapshot(), 'first');
+  const first = snapshot();
+  ctx.store.db.exec("CREATE TRIGGER stop_history BEFORE INSERT ON meta WHEN NEW.key='history:commits' BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+  assert.throws(() => publish(first, 'second'), /interrupted/);
+  assert.deepEqual(snapshot(), first);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(first.priorFacts).ref), history('first').facts);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(first.priorCommits).ref), history('first').commits);
+  ctx.store.db.exec('DROP TRIGGER stop_history');
+  publish(first, 'second');
+  const second = snapshot();
+  publish(first, 'stale');
+  assert.deepEqual(snapshot(), second);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(second.priorFacts).ref), history('second').facts);
+  assert.deepEqual(readHistoryCache(ctx, JSON.parse(second.priorCommits).ref), history('second').commits);
 });
 
 test('dropping one adapter\'s previous blob keeps a blob another adapter still references', async () => {
@@ -191,11 +228,11 @@ test('dropping one adapter\'s previous blob keeps a blob another adapter still r
 // A shallow clone, mapped, deepened and mapped again, against a full read of the same state (#88).
 const hconfig = K.cfg({ mode: 'plan', decomposition: { min_shared_commits: 1 } });
 const hmap = (ctx) => mapRepository(ctx, { config: hconfig, configDigest: 'd' });
-const historyOf = async (ctx) => (await import('../../../runtime/state/cas.mjs')).casGet(ctx, JSON.parse(ctx.store.meta('history:cache')).ref).toString('utf8');
+const historyOf = (ctx) => readHistoryCache(ctx, JSON.parse(ctx.store.meta('history:cache')).ref);
 const fullRead = async (ctx) => {
   for (const k of ['history:commits', 'history:cache', 'map:last']) ctx.store.meta(k, '');
   const r = await hmap(ctx);
-  return { r, facts: await historyOf(ctx) };
+  return { r, facts: historyOf(ctx) };
 };
 
 async function shallowCloneOf(commits) {
@@ -216,9 +253,9 @@ test('a shallow boundary commit is not cached: after --unshallow the history equ
   K.git(c.dir, 'fetch', '-q', '--unshallow');
   const deep = await hmap(c.ctx);
   assert.equal(deep.history.unmeasured, undefined);
-  const incremental = await historyOf(c.ctx);
+  const incremental = historyOf(c.ctx);
   const full = await fullRead(c.ctx);
-  assert.equal(incremental, full.facts);
+  assert.deepEqual(incremental, full.facts);
   assert.equal(deep.history.co_change_pairs, full.r.history.co_change_pairs);
 });
 
@@ -230,9 +267,9 @@ test('with history on, an incremental map through a deepen and a new commit equa
   for (const f of ['src/a.js', 'src/b.js']) writeFileSync(join(c.dir, f), `${files[f]}// new\n`);
   commit({ dir: c.dir }, 'new');
   const next = await hmap(c.ctx);
-  const incremental = await historyOf(c.ctx);
+  const incremental = historyOf(c.ctx);
   const full = await fullRead(c.ctx);
-  assert.equal(incremental, full.facts);
+  assert.deepEqual(incremental, full.facts);
   assert.equal(next.history.commits, full.r.history.commits);
   assert.equal(next.history.co_change_pairs, full.r.history.co_change_pairs);
 });
