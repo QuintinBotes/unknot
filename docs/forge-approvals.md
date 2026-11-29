@@ -84,7 +84,7 @@ unknot audit shared sync
 
 If another writer pushed first, fetch and sync, then retry the ordinary fast-forward push. After a successful push, fetch and sync to checkpoint what the remote acknowledged. Git handles transport with the operator's credentials. Unknot reads local objects with its hardened Git runner. Sync verifies ancestry from the last observed remote checkpoint and checks that each new commit preserves the events in every parent. It rejects invalid events or rewritten history before publishing the candidate. The error report names rejected events. If a process stops between publication and SQLite commit, repeat sync to rebuild the projection. Ordinary project commands refuse a restored or interrupted projection that is behind the protected checkpoint.
 
-**Resolve a conflict.** Status lists the competing event hashes, actors and states. A matching local slice enters `SHARED_CONFLICT`, which blocks ordinary transitions and approvals. A registered human resolver reviews the decisions, chooses one of the heads and names all current heads in the signed resolution.
+**Resolve a conflict.** Status lists the competing event hashes, actors and states. A matching local slice enters `BLOCKED_SHARED_CONFLICT`, which blocks ordinary transitions and approvals. A registered human resolver reviews the decisions, chooses one of the heads and names all current heads in the signed resolution.
 
 ```sh
 unknot audit shared resolve <campaign> <slice> <chosen-head> <head-a> <head-b> --as alice

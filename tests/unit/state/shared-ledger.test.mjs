@@ -9,7 +9,7 @@ import { canonicalJSON, sha256 } from '../../../runtime/core/canonical.mjs';
 import { projectShared, sharedRoster, signSharedEvent } from '../../../runtime/state/shared-events.mjs';
 import { enrollShared, recordShared, sharedStatus, syncShared } from '../../../runtime/state/shared-ledger.mjs';
 import { INCOMING_REF, LEDGER_REF, appendSharedFile, readSharedFiles, refTip } from '../../../runtime/state/shared-ref.mjs';
-import { approvalStatus } from '../../../runtime/apply/apply.mjs';
+import { approvalStatus, loadSlice } from '../../../runtime/apply/apply.mjs';
 
 after(() => K.cleanup());
 
@@ -70,8 +70,9 @@ test('two clones publish, fetch, merge, hold decisions and resolve every competi
   fetch(b);
   assert.deepEqual(syncShared(b).slices, sharedStatus(a).slices);
   for (const ctx of [a, b]) {
-    assert.equal(K.loadSlice(ctx, slice).state, 'SHARED_CONFLICT');
+    assert.equal(K.loadSlice(ctx, slice).state, 'BLOCKED_SHARED_CONFLICT');
     assert.throws(() => ctx.store.run("UPDATE slices SET state='ACCEPTED' WHERE id=?", slice), /unresolved shared ledger/);
+    assert.throws(() => loadSlice(ctx, slice), /resolve the competing/);
     assert.throws(() => approvalStatus(ctx, K.loadSlice(ctx, slice), 'change', {}), /resolve the competing/);
   }
   const heads = [approve.id, abandon.id];

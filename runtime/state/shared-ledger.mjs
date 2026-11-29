@@ -11,7 +11,7 @@ import { appendEvent, verifyLedger } from './ledger.mjs';
 import { projectShared, sharedRoster, signSharedEvent } from './shared-events.mjs';
 import { advanceRef, appendSharedFile, createAnchor, INCOMING_REF, LEDGER_REF, mergeSharedTips, readSharedFiles, refTip, verifyAnchor, verifyExtension } from './shared-ref.mjs';
 
-const HOLD = 'SHARED_CONFLICT';
+const HOLD = 'BLOCKED_SHARED_CONFLICT';
 const refuse = (reason) => { throw new UnknotError('UK_STATE_CONFLICT', reason); };
 
 function enrolled(ctx) {
@@ -56,7 +56,7 @@ export function enrollShared(ctx, roster, checkpoint) {
         BEGIN SELECT RAISE(ABORT, 'unresolved shared ledger conflict'); END;
       CREATE TRIGGER IF NOT EXISTS shared_hold_update BEFORE UPDATE ON slices
         WHEN EXISTS (SELECT 1 FROM shared_holds WHERE campaign=OLD.campaign_id AND slice=OLD.id)
-          AND (NEW.state!='SHARED_CONFLICT' OR NEW.id!=OLD.id OR NEW.campaign_id IS NOT OLD.campaign_id)
+          AND (NEW.state!='BLOCKED_SHARED_CONFLICT' OR NEW.id!=OLD.id OR NEW.campaign_id IS NOT OLD.campaign_id)
         BEGIN SELECT RAISE(ABORT, 'unresolved shared ledger conflict'); END;
     `);
     return { repository: trust.roster.repository, roster: trust.id, anchor };

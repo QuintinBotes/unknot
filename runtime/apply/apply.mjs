@@ -30,13 +30,19 @@ import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './tr
 import { head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
+function assertSharedDecision(slice) {
+  if (slice.state === 'BLOCKED_SHARED_CONFLICT') throw new UnknotError('UK_STATE_CONFLICT', 'resolve the competing shared ledger events for ' + slice.id + ' before acting on this slice');
+}
+
 export function loadSlice(ctx, id) {
   const row = ctx.store.get('SELECT * FROM slices WHERE id = ?', id);
   if (!row) throw new UnknotError('UK_NOT_FOUND', `no slice ${id}`);
+  assertSharedDecision(row);
   return { ...row, body: JSON.parse(row.body) };
 }
 
 export function currentBinding(ctx, slice, stage, { cfg, commit, diffHash = null, allowTransformRebase = false }) {
+  assertSharedDecision(slice);
   const binding = bindingFor({
     slice,
     stage,
@@ -79,7 +85,6 @@ function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
 }
 
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
-  if (slice.state === 'SHARED_CONFLICT') throw new UnknotError('UK_STATE_CONFLICT', 'resolve the competing shared ledger events for ' + slice.id + ' before checking approvals');
   const current = currentBinding(ctx, slice, stage, { cfg, commit, diffHash });
   const inherited = inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash });
   const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited });
