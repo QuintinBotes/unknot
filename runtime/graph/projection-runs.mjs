@@ -30,10 +30,8 @@ const fnv = (s) => {
 
 // One fact row holds just one digest. Negative counts mark repeated IDs with
 // differing digests, which must be compared using all current observations.
-function addCopies(first, duplicates, id, digest, copies) {
-  const initial = first.get(id);
+function addCopies(duplicates, id, initial, digest, copies) {
   const previous = initial === undefined ? 0 : duplicates.get(id) ?? 1;
-  if (initial === undefined) first.set(id, digest);
   const count = Math.abs(previous) + copies;
   if (count > 1) {
     const mixed = previous < 0 || (initial !== undefined && digest !== initial);
@@ -69,7 +67,9 @@ export function compactPriorRuns(store) {
         if (!first) continue;
         const id = 'f-' + buf.toString('hex', o, o + 12);
         const sig = buf.toString('base64', o + 12, o + 24);
-        addCopies(first, duplicates, id, sig, Number(r.blob));
+        const initial = first.get(id);
+        addCopies(duplicates, id, initial, sig, Number(r.blob));
+        if (initial === undefined) first.set(id, sig);
       }
       set.run(short, RUN_FORMAT, r.path, KEYS_STAMP);
     }
@@ -182,30 +182,27 @@ function factRuns(store, facts) {
 function matchStore(store, runs, facts, recoverCounts) {
   const stored = new Map();
   for (const r of store.iterate('SELECT id, digest FROM facts')) stored.set(r.id, r.digest);
-  const seen = new Map();
+  const last = new Map();
   const duplicates = new Map();
-  const fresh = [];
   for (let i = 0; i < facts.length; i++) {
     const key = runs.key(i);
     const id = key.slice(0, ID_LEN);
-    const sig = key.slice(ID_LEN);
-    addCopies(seen, duplicates, id, sig, 1);
-    if (stored.get(id) !== sig) fresh.push(i);
+    const prior = last.get(id);
+    if (prior !== undefined) addCopies(duplicates, id, runs.key(prior).slice(ID_LEN), key.slice(ID_LEN), 1);
+    last.set(id, i);
   }
+  // Nodes and edges merge every observation. The fact table has one row per
+  // ID and a cold projection leaves the last observation in that row.
+  const fresh = [];
   const staleIds = [];
-  for (const [id, sig] of stored) {
-    if (seen.get(id) !== sig || duplicates.get(id) < 0) staleIds.push(id);
-  }
-  // Conflicting observations share one fact row. Write them in fact order so
-  // a previous digest matching the last observation cannot leave an earlier one in force.
-  if ([...duplicates.values()].some((n) => n < 0)) {
-    fresh.length = 0;
-    for (let i = 0; i < facts.length; i++) {
-      const key = runs.key(i);
-      const id = key.slice(0, ID_LEN);
-      if (duplicates.get(id) < 0 || stored.get(id) !== key.slice(ID_LEN)) fresh.push(i);
+  for (const [id, index] of last) {
+    if (stored.get(id) !== runs.key(index).slice(ID_LEN)) {
+      fresh.push(index);
+      if (stored.has(id)) staleIds.push(id);
     }
   }
+  for (const id of stored.keys()) if (!last.has(id)) staleIds.push(id);
+  fresh.sort((a, b) => a - b);
   // A store without a usable run stamp can still contain a node or edge
   // merged from a different number of identical observations.
   const recount = new Set(duplicates.keys());

@@ -102,7 +102,8 @@ test('a repeated ID keeps the final observation when the stored digest already m
   try {
     project(ctx, [mod(1)], opts);
     const mixed = [mod(1, {}, 'low'), mod(1)];
-    project(ctx, mixed, opts);
+    project(ctx, mixed, { ...opts, observedAt: '2026-01-02' });
+    assert.equal(ctx.store.get('SELECT observed_at FROM facts').observed_at, opts.observedAt);
     project(cold, mixed, opts);
     assert.deepEqual(rows(ctx), rows(cold));
     assert.equal(ctx.store.get("SELECT blob FROM file_index WHERE adapter='projection:copies'").blob, '-2');
