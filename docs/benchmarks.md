@@ -666,6 +666,20 @@ in the link phase fell from 2.070 s to 1.791 s. Median JavaScript linker time fe
 from 445 to 350 ms, Python from 336 to 204 ms and generic from 725 to 576 ms. These
 changes add no persisted state.
 
+### Projection cache for changed runs (#145)
+
+On the edited 50k fixture, the saved runs for 893,357 facts used 21,440,568
+bytes for IDs and signatures. Six-byte ID prefixes bring the payload to
+5,360,142 bytes. The order of the 33,956 runs takes another 135,824 bytes
+so that reordering evidence can update a merged attribute. The fact table
+retains the full IDs and signatures. A changed
+run uses the primary-key index to find the prior facts. If a removed prefix
+matches more than one ID, projection compares the complete fact set.
+
+The cache also records the counts of repeated fact IDs. The 50k fixture had
+none. An existing store converts its full-key runs at the next projection.
+SQLite can reuse the released space for later writes.
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit
