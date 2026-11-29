@@ -666,6 +666,12 @@ in the link phase fell from 2.070 s to 1.791 s. Median JavaScript linker time fe
 from 445 to 350 ms, Python from 336 to 204 ms and generic from 725 to 576 ms. These
 changes add no persisted state.
 
+The same fixture produced 86,538 calls that could supply arguments to route
+helpers, across 42,900 modules. It contained zero grouped endpoints. In this
+case each adapter discards the temporary call and mount attributes during
+linking and skips the cross-file route lookup. Repositories with grouped
+endpoints still resolve them against the repository's declarations.
+
 ### Projection cache for changed runs (#145)
 
 On the edited 50k fixture, the saved runs for 893,357 facts used 21,440,568

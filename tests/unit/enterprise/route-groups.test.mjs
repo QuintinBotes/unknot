@@ -26,6 +26,21 @@ const { Graph } = await import('../../../runtime/graph/graph.mjs');
 
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' });
 
+const { linkFrameworks } = await import('../../../adapters/language/framework-link.mjs');
+
+test('route inputs are consumed only for the current extractor when it has no grouped endpoint', () => {
+  const own = { route_calls: [{ fn: 'register' }], route_mounts: [], language: 'javascript' };
+  const other = { route_mounts: [{ name: 'other' }] };
+  const facts = new Map([['mixed', [
+    { kind: 'node', type: 'module', provenance: { extractor: 'javascript@1' }, attrs: own },
+    { kind: 'node', type: 'module', provenance: { extractor: 'python@1' }, attrs: other },
+    { kind: 'node', type: 'endpoint', provenance: { extractor: 'python@1' }, attrs: { route_group: { kind: 'export', name: 'other' } } },
+  ]]]);
+  assert.deepEqual([...linkFrameworks(facts, 'javascript@')], []);
+  assert.deepEqual(own, { language: 'javascript' });
+  assert.deepEqual(other, { route_mounts: [{ name: 'other' }] });
+});
+
 const ROUTES = ['GET /v1/orders/:id', 'POST /v1/orders'];
 
 const ROWS = [
