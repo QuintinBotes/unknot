@@ -273,45 +273,49 @@ export default {
       for (const x of facts) if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) delete x.attrs.fingerprints;
     }
 
+    // Once a fingerprint is boilerplate its occurrences cannot form pairs. Retain
+    // just the hash, however many times it occurs in this repository.
     const postings = new Map();
-    mods.forEach((m, mi) => m.fps.forEach((fp, fi) => {
-      const list = postings.get(fp[0]);
-      if (list) list.push([mi, fi]); else postings.set(fp[0], [[mi, fi]]);
+    const boilerplate = new Set();
+    mods.forEach((m, mi) => m.fps.forEach(([hash], fi) => {
+      if (boilerplate.has(hash)) return;
+      const list = postings.get(hash);
+      if (!list) postings.set(hash, [[mi, fi]]);
+      else if (list.length < MAX_POSTINGS) list.push([mi, fi]);
+      else {
+        postings.delete(hash);
+        boilerplate.add(hash);
+      }
     }));
 
-    // Incremental (#88, FR-001): a module's clones depend only on the modules it shares a hash with
-    // and on the size of those hashes' posting lists. A module sharing no hash, now or before, with
-    // a changed file, and whose last clones name none, keeps the clones it had; the hash is the
-    // symbol, the postings its reverse index.
+    // A retry can see newer extraction bytes than the last successful link.
+    // Take the old cutoff and old clone partners from that same publication.
     const inc = ctx.incremental;
-    const before = inc?.changed ? inc.previous : null;
-    let affected = null; // module indexes to compute; null: all
+    const prior = inc?.changed ? inc.previous : null;
+    const before = prior?.clones;
+    let affected = null;
     if (before) {
-      const index = new Map(mods.map((m, i) => [m.path, i]));
       affected = new Set();
-      // Per hash, the postings changed files hold now and held before: a list over MAX_POSTINGS on
-      // both sides pairs nobody, before or after, so its other members are not affected through it.
-      const now = new Map();
-      const was = new Map();
-      const bump = (m, hash) => m.set(hash, (m.get(hash) ?? 0) + 1);
-      for (const path of inc.changed) {
-        if (index.has(path)) affected.add(index.get(path));
-        for (const fp of mods[index.get(path)]?.fps ?? []) bump(now, fp[0]);
-        for (const f of inc.previousFacts(path)) if (f.kind === 'node' && f.provenance?.extractor === EXTRACTOR) for (const fp of f.attrs?.fingerprints ?? []) bump(was, fp[0]);
-      }
-      for (const hash of new Set([...now.keys(), ...was.keys()])) {
-        const list = postings.get(hash) ?? [];
-        const earlier = list.length - (now.get(hash) ?? 0) + (was.get(hash) ?? 0);
-        if (list.length <= MAX_POSTINGS || earlier <= MAX_POSTINGS) for (const [mi] of list) affected.add(mi);
-      }
-      for (const [path, fact] of Object.entries(before)) {
-        if (index.has(path) && fact.attrs.clones.some((c) => inc.changed.has(c.other))) affected.add(index.get(path));
-      }
+      const oldBoilerplate = new Set(prior.boilerplate);
+      const newlyCommon = new Set([...boilerplate].filter((hash) => !oldBoilerplate.has(hash)));
+      const addPeers = (hash) => {
+        for (const [mi] of postings.get(hash) ?? []) affected.add(mi);
+      };
+      for (const hash of oldBoilerplate) addPeers(hash); // newly eligible pairs among unchanged files
+      mods.forEach((m, mi) => {
+        if (inc.changed.has(m.path)) {
+          affected.add(mi);
+          for (const [hash] of m.fps) addPeers(hash);
+        } else if ((newlyCommon.size && m.fps.some(([hash]) => newlyCommon.has(hash)))
+          || (Object.hasOwn(before, m.path) && before[m.path].attrs.clones.some((c) => inc.changed.has(c.other)))) {
+          affected.add(mi);
+        }
+      });
     }
 
     const pairs = new Map(); // "i,j" -> Map of "fi,fj" -> [sa,ea,sb,eb]
     for (const list of postings.values()) {
-      if (list.length < 2 || list.length > MAX_POSTINGS) continue;
+      if (list.length < 2) continue;
       if (affected && !list.some(([mi]) => affected.has(mi))) continue;
       for (let x = 0; x < list.length; x++) {
         for (let y = x + 1; y < list.length; y++) {
@@ -352,11 +356,11 @@ export default {
     }
 
     const out = [];
-    const kept = {};
+    const kept = Object.create(null);
     for (let idx = 0; idx < mods.length; idx++) {
       const m = mods[idx];
       if (affected && !affected.has(idx)) {
-        if (before[m.path]) out.push((kept[m.path] = before[m.path]));
+        if (Object.hasOwn(before, m.path)) out.push((kept[m.path] = before[m.path]));
         continue;
       }
       if (!clones.has(idx)) continue;
@@ -367,7 +371,7 @@ export default {
         source_type: 'inference', source_ref: `${m.path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
       }))));
     }
-    inc?.save(kept);
+    inc?.save({ clones: kept, boilerplate: [...boilerplate] });
     if (inc) ctx.stats && ((ctx.stats.link ??= {}).quality = { relinked: affected ? affected.size : mods.length, modules: mods.length });
     return out;
   },
