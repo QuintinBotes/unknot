@@ -140,3 +140,25 @@ test('#125 item 1: a double of one interface says nothing about another interfac
   }
   assert.deepEqual(await flagged(timeFiles({ 'tests/Time.Tests/SchedulerTests.cs': moq(['new Mock<IClock>()', 'new Mock<IRng>()']) })), [], 'both mocked, in one file');
 });
+
+test('#345: Extensions folders of static classes are no plugin directories without a registry', async () => {
+  const stat = (ns, n) => cs(ns, `    public static class ${n}\n    {\n        public static int Twice(this int x) { return x * 2; }\n    }`);
+  const found = await styles({
+    'src/Lib/Jobs/Extensions/ServiceHttpClientUtils.cs': stat('Shop.Jobs', 'ServiceHttpClientUtils'),
+    'src/Lib/Jobs/Extensions/Attributes/RetryAttribute.cs': stat('Shop.Jobs', 'RetryAttribute'),
+    'src/Lib/Mail/Extensions/MailUtils.cs': stat('Shop.Mail', 'MailUtils'),
+  });
+  assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
+});
+
+test('#345: an unrelated job registry does not make Extensions folders plugins', async () => {
+  const stat = (ns, n, using = '') => cs(ns, `    public static class ${n}\n    {\n        public static int Twice(this int x) { return x * 2; }\n    }`, using);
+  const found = await styles({
+    'src/Core/Types.cs': cs('Shop.Core', '    public class Result\n    {\n    }'),
+    'src/Jobs/IJobRegistry.cs': cs('Shop.Jobs', '    public interface IJobRegistry\n    {\n    }'),
+    'src/Jobs/Extensions/FlagEnumJsonConverter.cs': stat('Shop.Jobs.Extensions', 'FlagEnumJsonConverter', 'using Shop.Core;\n'),
+    'src/Jobs/Extensions/ErrorResult.cs': stat('Shop.Jobs.Extensions', 'ErrorResult', 'using Shop.Core;\n'),
+    'src/Mail/Extensions/MailUtils.cs': stat('Shop.Mail.Extensions', 'MailUtils', 'using Shop.Core;\n'),
+  });
+  assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
+});
