@@ -298,7 +298,7 @@ export function machineDescription() {
   return { cpu: os.cpus()[0]?.model ?? 'unknown', cores: os.cpus().length, ram_gb: Math.round(os.totalmem() / 2 ** 30), platform: `${os.platform()} ${os.arch()}`, node: process.version };
 }
 
-const PHASES = ['census_ms', 'extraction_ms', 'link_ms', 'discovery_ms', 'history_ms', 'coverage_ms', 'projection_ms'];
+const PHASES = ['census_ms', 'extraction_ms', 'all_facts_ms', 'link_ms', 'discovery_ms', 'history_ms', 'coverage_ms', 'projection_ms'];
 
 export function toMarkdown(machine, results) {
   const sec = (ms) => (ms === undefined ? 'n/a' : `${(ms / 1000).toFixed(1)} s`);
@@ -318,8 +318,8 @@ export function toMarkdown(machine, results) {
     ...rows,
     '',
     ...(gateRows.length ? ['| Fixture | No change / cold | Changed / no change | Store / tree |', '| --- | ---: | ---: | ---: |', ...gateRows, ''] : []),
-    '| Run | Census | Extraction | Link | Discovery | History | Coverage | Projection |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Run | Census | Extraction | All facts | Link | Discovery | History | Coverage | Projection |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...phaseRows,
     '',
   ].join('\n');

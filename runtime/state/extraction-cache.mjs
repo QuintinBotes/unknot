@@ -35,42 +35,25 @@ export function* storedExtractions(store, path) {
   }
 }
 
-// Amortize SQLite's per-statement snapshot cost while replaying hits in census order.
-// The prefetched payloads occupy at most 4 MiB. Larger rows are fetched individually.
+// Validity metadata of cache hits in census order, batched to amortize SQLite's per-statement
+// snapshot cost. A paged row's `facts` is its slot: the page is read only when its facts are
+// (lazyExtractions). Unpaged payloads up to 64 KiB are prefetched; larger ones fetched alone.
 export function extractionRows(db) {
   const columns = 'blob, adapter_version, config_digest, extraction_page';
-  const member = pageReader(db);
   const single = db.prepare(`SELECT path, ${columns}, facts FROM file_index WHERE adapter=? AND path=?`);
   const batch = db.prepare(`SELECT path, ${columns},
-    CASE WHEN length(CAST(facts AS BLOB)) <= ? THEN facts END AS facts
+    CASE WHEN extraction_page IS NOT NULL OR length(CAST(facts AS BLOB)) <= ? THEN facts END AS facts
     FROM file_index WHERE adapter=? AND path IN (SELECT value FROM json_each(?))`);
-  function resolve(adapter, row) {
-    if (row?.extraction_page == null) return row;
-    let hit = member(row.extraction_page, row.facts);
-    // A writer may replace a member after the batch lookup and reclaim its page.
-    // Retry both the metadata and the page in one statement snapshot in that case.
-    if (!hit) {
-      const retry = db.prepare(`SELECT i.path,i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
-        (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id) AS live FROM file_index i
-        LEFT JOIN extraction_pages p ON p.id=i.extraction_page WHERE i.adapter=? AND i.path=?`).get(adapter, row.path);
-      if (!retry) return undefined;
-      const { payload, live, ...current } = retry;
-      row = current;
-      if (row.extraction_page == null) return row;
-      hit = member(row.extraction_page, row.facts, { payload, live });
-    }
-    return { ...row, ...(hit.sparse && { repackSlot: row.facts }), facts: hit.json };
-  }
   function* read(adapter, files) {
     if (files.length === 1) {
-      yield [files[0], resolve(adapter, single.get(adapter, files[0].path))];
+      yield [files[0], single.get(adapter, files[0].path)];
       return;
     }
     const paths = files.map((f) => f.path);
     const hits = new Map(batch.all(PREFETCH_ROW_BYTES, adapter, JSON.stringify(paths)).map((r) => [r.path, r]));
     for (const f of files) {
       const row = hits.get(f.path);
-      yield [f, resolve(adapter, row?.facts === null ? single.get(adapter, f.path) : row)];
+      yield [f, row?.facts === null ? single.get(adapter, f.path) : row];
     }
   }
   return function* (adapter, files) {
@@ -84,6 +67,90 @@ export function extractionRows(db) {
     }
     if (pending.length) yield* read(adapter, pending);
   };
+}
+
+/**
+ * The facts of each mapped file, decoded only when asked for (#145). `add` records, in adapter
+ * order, a part of a file's facts: `{ facts }` in memory, `{ json }`, or `{ row }`, a valid paged
+ * cache row whose page is read on demand. `prepare(path, facts)` runs once on a file's facts.
+ * `reads` counts what lazy reads decoded; `all` what allFileFacts did. A row another writer
+ * replaced is read again if its key is unchanged, else reported to `lost`. Members of sparse
+ * pages are listed in `repack`.
+ */
+export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}) {
+  const member = pageReader(db, () => reads.pages++);
+  const retry = db.prepare(`SELECT i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
+    (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id) AS live FROM file_index i
+    LEFT JOIN extraction_pages p ON p.id=i.extraction_page WHERE i.adapter=? AND i.path=?`);
+  const parts = new Map();
+  const loaded = new Map();
+  const owners = new Map(); // path → adapter of its first module fact
+  const repack = [];
+  let reads = { files: 0, facts: 0, pages: 0 }, all = null;
+  function text(path, adapter, row) {
+    let hit = member(row.extraction_page, row.facts);
+    if (!hit) {
+      // A writer may replace a member after the lookup and reclaim its page.
+      const { payload, live, ...now } = retry.get(adapter, path) ?? {};
+      if (now.blob !== row.blob || now.adapter_version !== row.adapter_version || now.config_digest !== row.config_digest) {
+        lost(path, adapter);
+        return '[]';
+      }
+      if (now.extraction_page == null) return extractionJSON(now.facts);
+      row = now;
+      hit = member(row.extraction_page, row.facts, { payload, live });
+    }
+    if (hit.sparse) repack.push({ adapter, path, version: row.adapter_version, config: row.config_digest, blob: row.blob, json: hit.json, original: row.facts, page: row.extraction_page });
+    return hit.json;
+  }
+  const decode = (path, p) => {
+    p.facts = JSON.parse(p.json ?? text(path, p.adapter, p.row));
+    p.json = p.row = undefined;
+    p.decoded = true;
+    reads.facts += p.facts.length;
+  };
+  const self = {
+    add(path, adapter, part) {
+      if (!parts.has(path)) parts.set(path, []);
+      if (part) parts.get(path).push({ adapter, ...part });
+    },
+    has: (path) => parts.has(path),
+    of(path) {
+      let facts = loaded.get(path);
+      if (facts) return facts;
+      facts = [];
+      const ps = parts.get(path) ?? [];
+      for (const p of ps) {
+        if (!p.facts) decode(path, p);
+        if (!owners.has(path) && p.facts.some((f) => f.kind === 'node' && f.type === 'module')) owners.set(path, p.adapter);
+        for (const f of p.facts) facts.push(f);
+      }
+      if (ps.some((p) => p.decoded)) reads.files++;
+      prepare(path, facts);
+      loaded.set(path, facts);
+      return facts;
+    },
+    moduleAdapter: (path) => owners.get(path),
+    // shortcut: every file's facts, for linking and projection, which read them all; replaced when they work from the change set (#145 M4).
+    allFileFacts() {
+      const lazy = reads;
+      reads = { files: 0, facts: 0, pages: 0 };
+      // Page order, so each page is inflated once.
+      const pending = [];
+      for (const [path, ps] of parts) if (!loaded.has(path)) for (const p of ps) if (p.row) pending.push([path, p]);
+      pending.sort((a, b) => a[1].row.extraction_page - b[1].row.extraction_page);
+      for (const [path, p] of pending) decode(path, p);
+      const out = new Map();
+      for (const path of [...parts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) out.set(path, self.of(path));
+      all = reads;
+      reads = lazy;
+      return out;
+    },
+    // Facts and pages decoded by lazy reads, and by allFileFacts (`all`).
+    get counts() { return { ...reads, ...(all && { all }) }; },
+    repack,
+  };
+  return self;
 }
 
 // Fresh results are staged within an extraction chunk. Promotion of existing rows

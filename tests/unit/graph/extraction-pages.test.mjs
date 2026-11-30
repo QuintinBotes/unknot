@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { Store } from '../../../runtime/state/store.mjs';
-import { extractionBatch, extractionRows, readExtraction, storedExtractions } from '../../../runtime/state/extraction-cache.mjs';
+import { extractionBatch, extractionRows, lazyExtractions, storedExtractions } from '../../../runtime/state/extraction-cache.mjs';
 import * as K from '../../helpers/kernel.mjs';
 
 after(() => K.cleanup());
@@ -31,13 +31,18 @@ test('fresh extraction pages roll back together, survive replacement and release
   const last = rows.at(-1);
   const [[, hit]] = [...extractionRows(store.db)('test', [last])];
   assert.equal(hit.extraction_page, original);
-  assert.equal(hit.repackSlot, '63');
-  write(store, [{ ...last, original: hit.repackSlot, page: hit.extraction_page }]);
+  const lazy = lazyExtractions(store.db);
+  lazy.add(last.path, 'test', { row: hit });
+  assert.deepEqual(lazy.of(last.path), JSON.parse(last.json));
+  assert.deepEqual(lazy.counts, { files: 1, facts: 1, pages: 1 });
+  const [sparse] = lazy.repack;
+  assert.equal(sparse.original, '63');
+  write(store, [{ ...last, original: sparse.original, page: sparse.page }]);
   assert.equal(pages(store), 0);
   assert.deepEqual([...storedExtractions(store, last.path)], [[last.path, JSON.parse(last.json)]]);
 });
 
-test('promotion checks the old payload and a prefetched member can recover when a writer replaces its page', () => {
+test('promotion checks the old payload and a looked-up member is read again when a writer replaces its page', () => {
   const { ctx: { store } } = K.makeProject();
   const other = new Store(store.file);
   try {
@@ -49,16 +54,19 @@ test('promotion checks the old payload and a prefetched member can recover when 
     promoting.flush();
     assert.equal(pages(store), 1);
     assert.deepEqual([...storedExtractions(store, rows[7].path)][0][1], JSON.parse(item(7, 'competing').json));
-    const sentinel = item(9);
-    write(store, [sentinel]);
-    const iter = extractionRows(store.db)('test', [sentinel, ...rows]);
-    assert.equal(iter.next().value[1].path, sentinel.path);
-    write(other, rows.map((_, i) => item(i, 'latest')));
-    assert.equal(pages(store), 1);
-    const recovered = iter.next().value[1];
-    assert.equal(recovered.blob, 'latest');
-    assert.deepEqual(readExtraction(recovered.facts), JSON.parse(item(0, 'latest').json));
-    iter.return();
+    const current = rows.map((r, i) => (i === 7 ? item(7, 'competing') : r));
+    const lost = [];
+    const lazy = lazyExtractions(store.db, { lost: (path) => lost.push(path) });
+    for (const [f, row] of extractionRows(store.db)('test', current)) lazy.add(f.path, 'test', { row });
+    // Another writer moves the same entries to a new page (the old one is released), and changes one.
+    write(other, current.slice(1).map((r) => ({ ...r, original: String(current.indexOf(r)), page: store.get('SELECT id FROM extraction_pages').id })));
+    write(other, [item(0, 'latest')]);
+    const all = lazy.allFileFacts();
+    assert.deepEqual([...all.keys()], current.map((r) => r.path).sort());
+    for (const r of current.slice(1)) assert.deepEqual(all.get(r.path), JSON.parse(r.json));
+    assert.deepEqual(all.get(rows[0].path), []);
+    assert.deepEqual(lost, [rows[0].path]);
+    assert.equal(lazy.counts.all.files, 8);
   } finally { other.close(); }
 });
 

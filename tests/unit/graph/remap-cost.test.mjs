@@ -274,6 +274,23 @@ test('with history on, an incremental map through a deepen and a new commit equa
   assert.equal(next.history.co_change_pairs, full.r.history.co_change_pairs);
 });
 
+test('a ten-file edit decodes only the changed files\' cached facts outside the step that still reads every file, and covers as a cold map does (#145)', async () => {
+  const tree = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`src/m${i}.js`, `export function f${i}(x) { if (x) return ${i}; return 0; }\n`]));
+  const p = K.makeProject({ files: tree });
+  const cold = await map(p);
+  assert.deepEqual([cold.facts_read.files, cold.facts_read.pages], [0, 0], 'a cold map extracts, it decodes nothing');
+  for (let i = 0; i < 60; i += 6) tree[`src/m${i}.js`] = `export class C${i} { a() {} }\n`;
+  for (let i = 0; i < 60; i += 6) writeFileSync(join(p.dir, `src/m${i}.js`), tree[`src/m${i}.js`]);
+  commit(p, 'ten files');
+  const edit = await map(p);
+  assert.equal(edit.adapters.javascript.extracted, 10);
+  // Coverage reads the edited files only; every other file's facts are decoded by allFileFacts alone.
+  assert.ok(edit.facts_read.files <= 10, JSON.stringify(edit.facts_read));
+  assert.ok(edit.facts_read.all.files >= 50, JSON.stringify(edit.facts_read));
+  const fresh = await map(K.makeProject({ files: tree }));
+  assert.deepEqual([edit.coverage, edit.analysis], [fresh.coverage, fresh.analysis]);
+});
+
 test('a changed map reuses and packs legacy extraction JSON while verification can read both representations', async () => {
   const { graphPair } = await import('../../../runtime/verify/checks.mjs');
   const p = K.makeProject({ files: { ...files, 'src/long.js': Array.from({ length: 25 }, (_, i) => `export function café${i}() { return '測試'; }`).join('\n') } });
