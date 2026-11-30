@@ -270,19 +270,32 @@ function deployUnitSignals(graph, model) {
   return signals;
 }
 
+// A CLI tool (Exe without a web or worker SDK), an Aspire app host, a simulator or a sample is no service (#348).
+const notService = (u) => u.node?.attrs?.runnable === 'exe' || u.node?.attrs?.app_host || /simulator|sample/i.test(`${u.name} ${u.manifest ?? ''}`);
+
 function services(graph, model) {
-  const units = model.deploy.units;
+  const units = model.deploy.units.filter((u) => !notService(u));
   const out = [];
   if (units.length < 2) return out;
-  const calls = [...unitEdges(graph, model.deploy, ['RUNTIME_CALLS']).values()];
+  const ids = new Set(units.map((u) => u.id));
+  const between = (w) => ids.has(w.from) && ids.has(w.to);
+  // Cross-unit call evidence: traced or client-call edges, or a broker channel whose producer and consumer are different units.
+  const calls = [...unitEdges(graph, model.deploy, ['RUNTIME_CALLS', 'CONSUMES']).values()].filter(between);
+  const channels = [...graph.nodes('topic'), ...graph.nodes('queue'), ...graph.nodes('event')].filter((ch) => {
+    const { pubs, subs } = channelActors(graph, ch, model.deploy);
+    return pubs.some((p) => ids.has(p.id) && subs.some((s) => ids.has(s.id) && s.id !== p.id));
+  });
+  const linked = calls.length + channels.length;
   const manifests = new Set(units.flatMap((u) => u.nodeIds.map((id) => graph.node(id)?.path).filter(Boolean)));
   const signals = deployUnitSignals(graph, model);
   if (units.length >= 3) {
     const evidence = [ev(`${units.length} deployable units: ${units.slice(0, 6).map((u) => u.name).join(', ')}`, units.flatMap((u) => u.nodeIds))];
     if (calls.length) evidence.push(ev(`${calls.length} service-to-service RUNTIME_CALLS edge(s)`, calls.flatMap((c) => c.edges)));
+    if (channels.length) evidence.push(ev(`${channels.length} channel(s) with a producer and a consumer in different units`, channels));
     if (manifests.size >= 3) evidence.push(ev(`${manifests.size} distinct deployment manifests`, units.flatMap((u) => u.nodeIds)));
-    let label = calls.length && manifests.size >= 3 ? 'corroborated' : calls.length || manifests.size >= 3 ? 'observed' : 'inferred';
-    let summary = 'Several independently deployable services that call each other.';
+    // Executable counts alone are not evidence that the units talk to each other.
+    let label = linked && manifests.size >= 3 ? 'corroborated' : linked ? 'observed' : 'inferred';
+    let summary = linked ? 'Several independently deployable services that call each other.' : 'Several deployable units; no calls between them were observed.';
     if (signals.length >= 2) {
       label = 'contradicted';
       summary = 'Several deployable services exist, but co-deployment, shared tables or call cycles contradict independence.';
@@ -290,7 +303,7 @@ function services(graph, model) {
     }
     out.push(entry('microservices', label, summary, evidence));
   } else {
-    out.push(entry('service-based', calls.length ? 'observed' : 'inferred', `${units.length} deployable units${calls.length ? ' with observed calls' : ''}.`, [ev(`${units.length} units: ${units.map((u) => u.name).join(', ')}`, units.flatMap((u) => u.nodeIds))]));
+    out.push(entry('service-based', linked ? 'observed' : 'inferred', `${units.length} deployable units${linked ? ' with observed calls' : ''}.`, [ev(`${units.length} units: ${units.map((u) => u.name).join(', ')}`, units.flatMap((u) => u.nodeIds))]));
   }
   if (signals.length) {
     out.push(entry('distributed monolith', signals.length >= 2 ? 'corroborated' : 'inferred',
