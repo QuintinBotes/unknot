@@ -210,7 +210,7 @@ test('GitLab approvals count only a role holder\'s approval provably of the boun
   const before = glab.calls().length;
   let out = await cli(prCmd, dir, [sliceId], { env: { PATH: `${shim}:${process.env.PATH}` } });
   assert.equal(existsSync(join(shim, 'ran')), false, 'the glab shim on PATH never ran');
-  assert.match(out, new RegExp(`Opened draft pull request ${MR_URL.replace(/[./]/g, '\\$&')}`));
+  assert.ok(out.includes(`Opened draft pull request ${MR_URL}`), out);
   assert.match(out, /Posted the approval binding/);
   const prCalls = glab.calls().slice(before);
   const create = prCalls.find((c) => c.includes(`${P}/merge_requests`) && c.includes('POST'));
