@@ -38,6 +38,7 @@ import { factSourceWriter, packFactSources } from '../state/fact-source-profiles
 import { MIN_NODE_ATTR_BYTES, packNodeFactAttributes } from '../state/node-fact-attributes.mjs';
 import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
+import { pageReader } from '../state/extraction-pages.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
@@ -52,6 +53,7 @@ import { defaultWorkers, extractParallel } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
 const OTHER = 'other';
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const PARALLEL_THRESHOLD = 400;
 const MAX_FACTS_PER_FILE = 5000;
 const COMMIT_CHUNK = 5000;
@@ -166,7 +168,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const workers = defaultWorkers(config.limits.workers);
   const failures = [];
   let degradedAny = false; // a degraded batch is retried by the next map, so that map is not skipped
-  const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, adapters: {} };
+  const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, looked_up: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
   const cachedRows = extractionRows(ctx.store.db);
   // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
@@ -178,6 +180,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     lost: (path, adapter) => failures.push({ path, adapter, error: 'its cache entry changed during the map: map again' }),
   });
   const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
+  const stalePage = pageReader(ctx.store.db);
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
 
   // Only an adapter declaring generated-evidence globs may read a generated file. Keep
@@ -240,12 +243,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         ...saved,
         ...(checkout && { checkout }),
         notices: notices.length ? notices : undefined,
-        cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1 },
+        cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1, looked_up: 0 },
         census: { files: cen.files.length, cached: cen.cached },
         // Counts of this run: nothing was extracted, linked or scanned (#182).
         adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
         link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
-        projection: saved.projection && { ...saved.projection, hashed: 0 },
+        projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
         discover_files: undefined,
         unchanged: true,
         duration_ms: Date.now() - t0,
@@ -255,7 +258,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       return summary;
     }
   }
-  const empty = emptyExtractions(ctx.store, scope.length > 0);
+  const linkKey = digest({ v: LINK_STATE_VERSION, configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
+  // Where each file's cached results were at the last map (#145 M4): a file whose census entry is the
+  // same is not looked up again. A stale reference is read again by its key (lazyExtractions).
+  const refs = cacheRefs(ctx.store, linkKey);
+  const fileSig = (f) => f?.blob && `${f.blob.slice(-16)}${f.kind.slice(0, 2)}${f.is_test ? 1 : 0}${f.context ? 1 : 0}`;
+  const sigs = new Map(cen.files.map((f) => [f, fileSig(f)]));
+  const keptRefs = new Map(cen.files.map((f) => [f, refs.of(f.path, sigs.get(f))]));
+  const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.known.size > 0);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
     const od = optionsDigest(adapter, config);
@@ -264,11 +274,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
     const keyOf = (f) => od + '|' + kindOf(f);
     const emptyCache = empty.forAdapter(adapter.id, od);
-    const positives = extractionBatch(ctx.store, adapter.id);
+    const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot) => refs.keep(path, sigs.get(filesByPath.get(path)), adapter.id, [page, slot]));
     const emptyHits = [];
     const migrateEmpty = () => {
       if (emptyHits.length) ctx.store.tx(() => {
-        for (const f of emptyHits) emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+        for (const f of emptyHits) {
+          emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+          refs.keep(f.path, sigs.get(f), adapter.id, 0);
+        }
       });
       emptyHits.length = 0;
     };
@@ -283,7 +296,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     };
     const reads = matcher(adapter.capabilities?.files);
     const readsContext = matcher(adapter.capabilities?.context_files);
-    const files = cen.files.filter((f) => (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id));
+    // A file whose census entry is unchanged is read by the adapters that read it at the last map.
+    const files = cen.files.filter((f) => {
+      const kept = keptRefs.get(f);
+      const read = kept ? adapter.id in kept : (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id);
+      if (read) refs.reader(f.path);
+      return read;
+    });
     const misses = [];
     function* filesToLookUp() {
       let scanned = 0;
@@ -297,8 +316,16 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
             continue;
           }
         }
+        const ref = keptRefs.get(f)?.[adapter.id];
+        if (ref !== undefined) {
+          byFile.add(f.path, adapter.id, ref === 0 ? undefined : { row: { blob: f.blob, adapter_version: adapter.version, config_digest: keyOf(f), extraction_page: ref[0], facts: String(ref[1]) } });
+          refs.keep(f.path, sigs.get(f), adapter.id, ref);
+          stats.cached++;
+          continue;
+        }
         if (emptyCache.has(f.path, f.blob, kindOf(f))) {
           byFile.add(f.path, adapter.id);
+          refs.keep(f.path, sigs.get(f), adapter.id, 0);
           stats.cached++;
           continue;
         }
@@ -306,8 +333,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       }
     }
     for (const [f, hit] of cachedRows(adapter.id, filesToLookUp())) {
+      stats.looked_up++;
       if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
-        if (hit.extraction_page != null) byFile.add(f.path, adapter.id, { row: hit });
+        if (hit.extraction_page != null) {
+          byFile.add(f.path, adapter.id, { row: hit });
+          refs.keep(f.path, sigs.get(f), adapter.id, [hit.extraction_page, Number(hit.facts)]);
+        }
         else {
           const json = extractionJSON(hit.facts);
           if (json === '[]') {
@@ -319,8 +350,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         stats.cached++;
       } else {
         misses.push(f);
-        // What the file held before this change, for a linker that re-links incrementally (#88).
-        if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.facts]);
+        // What the file held before this change, for a linker that re-links incrementally (#88): read
+        // now, as writing the new result can release a paged row's page.
+        if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
       }
     }
     migrateEmpty();
@@ -379,7 +411,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
             if (facts.length) {
               emptyCache.clear(r.path);
               positives.add({ path: r.path, version: adapter.version, config: keyOf(entry), blob, json: text });
-            } else emptyCache.put(r.path, blob, kindOf(entry));
+            } else {
+              emptyCache.put(r.path, blob, kindOf(entry));
+              refs.keep(r.path, sigs.get(entry), adapter.id, 0);
+            }
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
           byFile.add(r.path, adapter.id, { facts: JSON.parse(text) });
@@ -395,7 +430,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   }
 
   lap('extraction_ms');
-  const linkKey = digest({ v: LINK_STATE_VERSION, configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
   // Every file's facts in path order, whatever order cache hits and extractions arrived in, so a
@@ -403,24 +437,36 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const perFile = byFile.allFileFacts();
   repack(ctx.store, byFile.repack);
   lap('all_facts_ms');
-  let fileFacts = [];
   const global = [];
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   const forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
+  // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
+  const handed = new Map([...perFile].map(([path, facts]) => [path, [facts, facts.length]]));
+  // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
+  const segments = [];
+  const inPage = new Set();
   for (const adapter of loaded) {
     if (!adapter.link) continue;
     const incremental = forAdapter(adapter.id);
+    const start = global.length;
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: perFile, options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
       pushAll(global, (linked ?? []).map(assertFact));
       incremental.commit();
+      if (linked?.pages) {
+        for (const facts of linked.pages.values()) for (const f of facts) inPage.add(f);
+        segments.push({ id: adapter.id, start, end: global.length, pages: linked.pages, relinked: incremental.relinked, stamp: incremental.stamps });
+      }
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
   }
-  // Linking may retract per-file facts (a client interface a repository implements is a server API).
-  fileFacts = [...perFile.values()].flat();
+  const linkedEnd = global.length;
+  const pageAt = new Uint8Array(linkedEnd);
+  for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
+  const mutated = new Set();
+  for (const [path, facts] of perFile) if (handed.get(path)?.[0] !== facts || handed.get(path)[1] !== facts.length) mutated.add(path);
   lap('link_ms');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
@@ -479,6 +525,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
   const owners = loaded.filter((a) => a.canonicalId).map((a) => [a.canonicalId, config.adapters?.[a.id] ?? {}]);
+  let rewrite = (f) => f;
   if (owners.length) {
     const canon = (id) => {
       for (const [by, options] of owners) {
@@ -487,7 +534,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       }
       return id;
     };
-    const rewrite = (f) => {
+    rewrite = (f) => {
       if (f.kind === 'node') {
         const id = canon(f.id);
         return id === f.id ? f : { ...f, id };
@@ -496,12 +543,15 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const to = canon(f.to);
       return from === f.from && to === f.to ? f : { ...f, from, to };
     };
-    fileFacts = fileFacts.map(rewrite);
     for (let i = 0; i < global.length; i++) global[i] = rewrite(global[i]);
   }
+  // A file's facts as projected; every file's only for the steps below that read them all.
+  const pageFacts = (path) => (owners.length ? perFile.get(path).map(rewrite) : perFile.get(path));
+  let flat = null;
+  const fileFacts = () => (flat ??= [...perFile.keys()].flatMap(pageFacts));
   if (dependencies.entries.length) {
     const native = new Set();
-    for (const batch of [fileFacts, global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
+    for (const batch of [fileFacts(), global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
     const external = projectDependencies(dependencies.entries, { files: filesByPath, native, commit, dirty: dirtyDependencies });
     pushAll(global, external.facts);
     stats.dependencies = external.reports;
@@ -511,7 +561,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const imports = loadImports(ctx.store);
   if (imports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts, ...global]);
+      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
       pushAll(global, importFacts(imports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<runtime-import>', adapter: 'runtime', error: String(err?.message ?? err) });
@@ -521,7 +571,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const statsImports = loadStatsImports(ctx.store);
   if (statsImports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts, ...global]);
+      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
       pushAll(global, statsImportFacts(statsImports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<database-stats-import>', adapter: 'database', error: String(err?.message ?? err) });
@@ -531,7 +581,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const deliveryImports = loadDeliveryImports(ctx.store);
   if (deliveryImports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts, ...global]);
+      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
       pushAll(global, deliveryImportFacts(deliveryImports, mapped, { options: config.adapters?.delivery ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<delivery-import>', adapter: 'delivery', error: String(err?.message ?? err) });
@@ -593,7 +643,37 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     else notes.push(`language coverage: ${c.language} (${c.files} source files) is read lexically, without a dedicated adapter`);
   });
 
-  const all = [...fileFacts, ...global];
+  // What projection writes, in merge order (#145 M4): each file's facts as one page, then each linker's
+  // facts, those it attributes to the file whose link produced them as that file's page, then the rest.
+  // A page is projected again only when its file or its link changed.
+  function projectionSections() {
+    const failed = new Set(failures.map((f) => f.path));
+    const sigOf = (path) => {
+      const sig = fileSig(filesByPath.get(path));
+      return sig ? `${sig}${semantic.has(path) ? 1 : 0}` : null;
+    };
+    const files = new Map();
+    for (const path of perFile.keys()) {
+      const sig = sigOf(path);
+      files.set(path, { sig: mutated.has(path) ? `${sig}!` : sig, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) });
+    }
+    const sections = [{ id: '', pages: files, rest: [] }];
+    let at = 0;
+    for (const g of segments) {
+      if (g.start > at) sections.push({ id: null, pages: null, rest: global.slice(at, g.start) });
+      const pages = new Map();
+      for (const path of [...g.pages.keys()].sort(cmp)) {
+        const facts = g.pages.get(path);
+        if (facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => facts.map(rewrite) });
+      }
+      const rest = [];
+      for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
+      sections.push({ id: g.id, pages, rest, stamp: g.stamp });
+      at = g.end;
+    }
+    sections.push({ id: null, pages: null, rest: global.slice(at) });
+    return sections;
+  }
   lap('coverage_ms');
   // What was mapped, and whether it is behind what the team works on.
   const checkout = checkoutState(ctx.root);
@@ -602,7 +682,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stale = checkoutNotice(checkout, { expected: branchOk });
   if (stale) notes.push(stale);
   if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-  const projection = project(ctx, all, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+  // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
+  const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
+  const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+  refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
   lap('projection_ms');
   ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
   // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
@@ -626,7 +709,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     scope: { whole: scopes.record.whole, covered: scopes.record.scopes, kept: scopes.kept, dropped: scopes.dropped, missing: scopes.missing },
     files: stats.files,
     by_kind: stats.by_kind,
-    cache: { hits: stats.cached, extracted: stats.extracted, hit_rate: stats.cached + stats.extracted ? +(stats.cached / (stats.cached + stats.extracted)).toFixed(3) : null },
+    // `looked_up`: cache rows read to check them; a file unchanged since the last map is not (#145 M4).
+    cache: { hits: stats.cached, extracted: stats.extracted, hit_rate: stats.cached + stats.extracted ? +(stats.cached / (stats.cached + stats.extracted)).toFixed(3) : null, looked_up: stats.looked_up },
     // Files whose census entry was reused: neither stat'ed nor opened.
     census: { files: cen.files.length, cached: cen.cached },
     adapters: stats.adapters,
@@ -643,12 +727,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     ...(notes.length && { notices: [...new Set(notes)] }),
     failures: failures.slice(0, 200),
     failure_count: failures.length,
-    facts: all.length,
+    facts: projection.facts,
     // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
     facts_read: byFile.counts,
     // How many facts' keys were worked out again rather than kept from the last map, and whether the facts
     // were matched with the store from the runs a change reached (`runs`) or one by one (`store`) (#145).
-    projection: { hashed: projection.hashed, matched: projection.matched },
+    // and how many pages (one file's facts, or one linker's share for a file) changed and were read (#145 M4).
+    projection: { hashed: projection.hashed, matched: projection.matched, pages: projection.pages },
     nodes: projection.nodes,
     edges: projection.edges,
     ...(stats.constants && { constants: stats.constants }),
@@ -665,6 +750,42 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Fold the write-ahead log into the database, so the store on disk is its size and not its size plus a log.
   try { ctx.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* another process reads the store: the log is folded in later */ }
   return summary;
+}
+
+/**
+ * Where each file's cached extraction results were when the last map published `generation`, under
+ * `key` (the adapters, their versions and options): path → [census signature, adapter → [page, slot],
+ * or 0 for an empty result], for every adapter that read the file. `of` is a file's entries while its
+ * signature holds; `keep` records one for the next map, which `save` publishes without the paths in
+ * `drop` and those some `reader` has no entry for.
+ */
+function cacheRefs(store, key) {
+  let known = new Map();
+  try {
+    const row = store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter='cache:refs' AND config_digest=?", key);
+    // Any map by a release that does not keep them rewrites the projection stamp.
+    if (row && row.blob === `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`) known = new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts))));
+  } catch { /* looked up again */ }
+  const next = new Map();
+  const readers = new Map();
+  return {
+    known,
+    of: (path, sig) => (sig && known.get(path)?.[0] === sig ? known.get(path)[1] : undefined),
+    reader: (path) => readers.set(path, (readers.get(path) ?? 0) + 1),
+    keep(path, sig, adapter, ref) {
+      if (!sig) return;
+      let e = next.get(path);
+      if (e?.[0] !== sig) next.set(path, (e = [sig, {}]));
+      e[1][adapter] = ref;
+    },
+    save(drop) {
+      for (const p of drop) next.delete(p);
+      // Only a file every reading adapter has an entry for: its entry also says which adapters read it.
+      for (const [p, e] of next) if (Object.keys(e[1]).length !== readers.get(p)) next.delete(p);
+      store.tx(() => store.run("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES ('', 'cache:refs', '1', ?, ?, ?)",
+        key, `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`, brotliCompressSync(Buffer.from(JSON.stringify(Object.fromEntries(next))), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } })));
+    },
+  };
 }
 
 // Bump when what coverageFiles keeps per file changes.
@@ -876,7 +997,7 @@ const labelOf = (sources) => {
  * (spec §10.3): corroborated when independent source types agree, inferred when every source
  * is inference, contradicted when any fact declares a contradiction.
  */
-export function project(ctx, facts, options) {
+export function project(ctx, input, options) {
   const { store } = ctx;
   packInlineObservations(store);
   packNodeFactAttributes(store);
@@ -887,7 +1008,7 @@ export function project(ctx, facts, options) {
   packSourceRefs(store);
   packGraphAttributes(store);
   compactPriorRuns(store);
-  const prepare = () => prepareProjection(store, facts, options);
+  const prepare = () => prepareProjection(store, input, options);
   // Run IDs, duplicate counts and digests must all describe one generation.
   // Plan under a read snapshot; another map can publish while we are planning.
   const plan = store.tx(prepare, { deferred: true });
@@ -897,11 +1018,11 @@ export function project(ctx, facts, options) {
   });
 }
 
-function prepareProjection(store, facts, { commit, observedAt, commitEvidence }) {
+function prepareProjection(store, input, { commit, observedAt, commitEvidence }) {
   const stamp = store.meta(KEYS_STAMP);
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
-  const runs = projectionChanges(store, facts, gen0, stamp);
+  const runs = projectionChanges(store, input, gen0, stamp);
   const { fresh, staleIds, recount, matched } = runs;
   const touchedNodes = new Set();
   const touchedEdges = new Map(); // edge id → [type, from, to]
@@ -913,10 +1034,7 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
       ends.add(subject).add(object);
     }
   };
-  for (const i of fresh) {
-    const f = facts[i];
-    touch(f.kind, f.kind === 'node' ? f.id : f.from, f.type, f.to);
-  }
+  for (const { f } of fresh) touch(f.kind, f.kind === 'node' ? f.id : f.from, f.type, f.to);
   const getStale = store.db.prepare('SELECT kind, subject, predicate, object FROM facts WHERE id = ?');
   for (const id of [...staleIds, ...recount]) {
     const r = getStale.get(id);
@@ -935,41 +1053,50 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
       if (!counts) store.meta(COUNTS, JSON.stringify((counts = count(generation0))));
       store.meta('mapped_commit', commit ?? '');
       store.meta('mapped_at', observedAt);
-      return { generation: generation0, changed: false, hashed: runs.hashed, matched, nodes: counts.nodes, edges: counts.edges };
+      return { generation: generation0, changed: false, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
     } };
   }
   const generation = generation0 + 1;
 
-  // Pass 2: merge the facts of every touched node and edge, in fact order (the merge depends on it).
   const invalidEnd = (id) => !PLACEHOLDER_TYPE(id); // an edge to one exists only while a real node does
+  const stale = new Set(staleIds);
+  // An edge into a touched node of that kind comes and goes with it: its evidence on unread pages is found by target.
+  const into = store.db.prepare("SELECT id, subject, predicate FROM facts WHERE object = ? AND kind = 'edge'");
+  if (!runs.full) for (const id of [...touchedNodes]) if (invalidEnd(id)) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
+  // Pass 2: merge the facts of every touched node and edge, in fact order (the merge depends on it).
   const nodes = new Map();
   const edges = new Map();
   const referenced = new Set(); // ids in `recheck` some edge fact (touched or not) still names
   const recheck = new Set([...touchedNodes, ...ends]); // nodes to rebuild and compare
   const touchedFrom = new Set([...touchedEdges.values()].map(([, from]) => from));
-  const idAt = (i) => runs.key(i).slice(0, ID_LEN);
-  for (let i = 0; i < facts.length; i++) {
-    const f = facts[i];
+  runs.each(runs.full ? null : new Set([...recheck, ...touchedFrom]), (f, key) => {
     if (f.kind === 'node') {
-      if (!recheck.has(f.id)) continue;
+      if (!recheck.has(f.id)) return;
       let n = nodes.get(f.id);
       if (!n) nodes.set(f.id, (n = { id: f.id, type: f.type, name: f.name, path: f.path, attrs: {}, sources: [], fact_ids: [] }));
       Object.assign(n.attrs, f.attrs);
       if (!n.path && f.path) n.path = f.path;
       n.sources.push(f.provenance);
-      n.fact_ids.push(idAt(i));
+      n.fact_ids.push(key().slice(0, ID_LEN));
     } else {
       if (recheck.has(f.from)) referenced.add(f.from);
       if (recheck.has(f.to)) referenced.add(f.to);
-      if (!touchedFrom.has(f.from) && !touchedNodes.has(f.from) && !touchedNodes.has(f.to)) continue; // the common case, without building an id
+      if (!touchedFrom.has(f.from) && !touchedNodes.has(f.from) && !touchedNodes.has(f.to)) return; // the common case, without building an id
       const eid = edgeId(f.type, f.from, f.to);
-      if (!touchedEdges.has(eid) && !(touchedNodes.has(f.from) && invalidEnd(f.from)) && !(touchedNodes.has(f.to) && invalidEnd(f.to))) continue;
+      if (!touchedEdges.has(eid) && !(touchedNodes.has(f.from) && invalidEnd(f.from)) && !(touchedNodes.has(f.to) && invalidEnd(f.to))) return;
       let e = edges.get(eid);
       if (!e) edges.set(eid, (e = { id: eid, type: f.type, from: f.from, to: f.to, attrs: {}, sources: [], fact_ids: [] }));
       const count = (e.attrs.count ?? 0) + (f.attrs?.count ?? 1);
       Object.assign(e.attrs, f.attrs, { count });
       e.sources.push(f.provenance);
-      e.fact_ids.push(idAt(i));
+      e.fact_ids.push(key().slice(0, ID_LEN));
+    }
+  });
+  // An edge into a node from a page not read names it in the facts table.
+  if (!runs.full) {
+    for (const id of recheck) {
+      if (nodes.has(id) || referenced.has(id) || !PLACEHOLDER_TYPE(id)) continue;
+      for (const r of into.all(id)) if (!stale.has(r.id)) { referenced.add(id); break; }
     }
   }
   const db = store.db;
@@ -1013,7 +1140,7 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
       }
     }
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
-    const attributeKeys = graphAttributeKeys(db, facts, fresh, edges, nodes);
+    const attributeKeys = graphAttributeKeys(db, fresh, edges, nodes);
     const writer = edgeWriter(db, attributeKeys);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
       const e = edges.get(eid);
@@ -1030,9 +1157,7 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
         if (!have) de++;
       }
     }
-    for (const i of fresh) {
-      const f = facts[i];
-      const key = runs.key(i);
+    for (const { f, key } of fresh) {
       const id = key.slice(0, ID_LEN);
       const sig = key.slice(ID_LEN);
       const p = f.provenance;
@@ -1059,7 +1184,7 @@ function prepareProjection(store, facts, { commit, observedAt, commitEvidence })
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
-    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, hashed: runs.hashed, matched, nodes: counts.nodes, edges: counts.edges };
+    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
   } };
 }
 

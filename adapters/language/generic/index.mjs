@@ -750,10 +750,14 @@ function link(ctx) {
   const reuse = reusable(ctx, mods);
   const linkedNow = new Map();
   let relinked = 0;
+  // Each file's share, as projection keeps it while the file is not linked again (#145 M4).
+  out.pages = new Map();
   for (const path of sortedMods) {
     const kept = reuse?.get(path);
+    const at = out.length;
     if (kept) {
       for (const f of kept.facts) push(f);
+      out.pages.set(path, out.slice(at));
       for (const [n, p, l] of kept.deps) dependency(n, p, l);
       importsOf.set(path, new Set(kept.resolved));
       if (kept.qualified) qualified.set(path, new Map(kept.qualified.map(([q, ps]) => [q, new Set(ps)])));
@@ -766,6 +770,7 @@ function link(ctx) {
     depCalls = [];
     const from = out.length;
     linkOne(path);
+    out.pages.set(path, out.slice(from));
     linkedNow.set(path, {
       reads: [...reads].sort(),
       facts: out.slice(from).map((f) => pack(f, path)),
