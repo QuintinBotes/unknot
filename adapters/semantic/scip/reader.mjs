@@ -245,7 +245,8 @@ class Window {
 /**
  * Records of a SCIP index file, in file order, one at a time:
  * `{ type: 'metadata', value }`, `{ type: 'document', value }`, `{ type: 'external', value }`
- * (an external symbol's SymbolInformation). Throws RangeError on a malformed or truncated file.
+ * (an external symbol's SymbolInformation). A document also carries `at` and `len`, where its bytes
+ * are in the file, so readDocumentAt can decode it again alone. Throws RangeError on a malformed or truncated file.
  * With `pathsOnly` a document carries just its `relative_path` and `language` (fast).
  */
 export function* scipRecords(path, { pathsOnly = false } = {}) {
@@ -261,9 +262,10 @@ export function* scipRecords(path, { pathsOnly = false } = {}) {
         const len = w.varint();
         if (len === null) throw new RangeError('truncated SCIP index (length)');
         if (f >= 1 && f <= 3 && !(pathsOnly && f === 3)) {
+          const at = w.pos - (w.n - w.i);
           const b = w.take(len);
           if (f === 1) yield { type: 'metadata', value: decodeMetadata(b, 0, len) };
-          else if (f === 2) yield { type: 'document', value: decodeDocument(b, 0, len, { pathsOnly }) };
+          else if (f === 2) yield { type: 'document', value: decodeDocument(b, 0, len, { pathsOnly }), at, len };
           else yield { type: 'external', value: decodeSymbolInformation(b, 0, len) };
         } else w.skip(len);
       } else if (wire === 0) w.varint();
@@ -274,4 +276,11 @@ export function* scipRecords(path, { pathsOnly = false } = {}) {
   } finally {
     closeSync(fd);
   }
+}
+
+/** The document whose `len` bytes start at `at` in the open file `fd` (scipRecords gives both). */
+export function readDocumentAt(fd, at, len) {
+  const b = Buffer.allocUnsafe(len);
+  if (readSync(fd, b, 0, len, at) !== len) throw new RangeError('truncated SCIP index (a document runs past the end of the file)');
+  return decodeDocument(b, 0, len);
 }
