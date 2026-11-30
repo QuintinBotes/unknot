@@ -21,6 +21,12 @@ const ORDER = 'projection:order';
 // rows by path, so a map rewrites only the rows of the paths it changed (#145). An older release
 // reads one row under RUN_FORMAT, finds none, and matches fact by fact.
 const PAGE = 'projection:page';
+// A page's row is keyed by its file's path under one adapter per section, so it names the path the
+// file's other rows name (store-keys.mjs, #145 M5).
+const pageRow = (k) => {
+  const c = k.indexOf(':');
+  return [k.slice(c + 1), `${PAGE}:${k.slice(0, c)}`];
+};
 const PAGES = 'projection:pages';
 const PAGE_CHUNKS = 256;
 const PAGES_FORMAT = 'chunks256:' + PROJECTION_VERSION;
@@ -459,7 +465,7 @@ export function projectionChanges(store, input, generation, stamp) {
     const removedPages = new Map();
     let complete = true;
     for (const k of [...dirty.map((d) => d.k), ...gone]) {
-      const bytes = readPage.get(k, PAGE, RUN_FORMAT)?.facts;
+      const bytes = readPage.get(...pageRow(k), RUN_FORMAT)?.facts;
       if (bytes) addPrefixes(removedPages, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length), 1);
       else if (seen.get(k)?.[1]) complete = false;
     }
@@ -536,10 +542,10 @@ export function projectionChanges(store, input, generation, stamp) {
       const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
       const putAt = store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)');
       if (full) {
-        store.run('DELETE FROM file_index WHERE adapter=?', PAGE);
+        store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
         store.run('DELETE FROM fact_pages');
       } else {
-        for (const k of gone) { dropPage.run(k, PAGE); dropAt.run(k); }
+        for (const k of gone) { dropPage.run(...pageRow(k)); dropAt.run(k); }
       }
       // Each page's entry; a chunk is written again only when an entry in it changed (all of them after a full match).
       const whole = full || !snap?.chunks;
@@ -558,10 +564,10 @@ export function projectionChanges(store, input, generation, stamp) {
       for (const { s, path, k } of full ? listed : dirty) {
         const facts = factsOf(s, path);
         if (!full) dropAt.run(k);
-        if (!facts.length) { dropPage.run(k, PAGE); continue; }
+        if (!facts.length) { dropPage.run(...pageRow(k)); continue; }
         const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
         facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
-        putPage.run(k, PAGE, RUN_FORMAT, String(facts.length), buf);
+        putPage.run(...pageRow(k), RUN_FORMAT, String(facts.length), buf);
         for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
       }
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));

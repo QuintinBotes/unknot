@@ -1,7 +1,7 @@
 import { ADAPTERS } from '../../../adapters/registry.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { mapRepository } from '../../graph/builder.mjs';
-import { impossibleWarning, rowsGeneration, unpackScc } from '../../graph/derived.mjs';
+import { impossibleWarning, loadDerived, rowsGeneration } from '../../graph/derived.mjs';
 import { historyNotice, output, withRun } from '../util.mjs';
 import { progressFor } from '../progress.mjs';
 import { open } from './_shared.mjs';
@@ -27,7 +27,7 @@ export async function run({ positional, flags }) {
   // A cycle the build forbids is an analysis artifact: say so where it is seen first (#72).
   // Read straight from the stored components: mapRepository has written them for this generation.
   for (const r of ctx.store.all("SELECT body FROM derived WHERE kind = 'scc' AND generation = ?", rowsGeneration(ctx, summary.generation))) {
-    const body = unpackScc(JSON.parse(r.body));
+    const body = loadDerived('scc', r.body);
     if (body.impossible_by_build) process.stderr.write(`unknot: warning: ${impossibleWarning(body)}\n`);
   }
   historyNotice(summary.history);

@@ -53,7 +53,7 @@ test('an incremental Python link stores what a cold map stores, linking again on
   const first = await map(p);
   const total = first.link.python.files;
   assert.equal(first.link.python.relinked, total, 'the first map links every module');
-  assert.ok(p.ctx.store.get("SELECT COUNT(*) AS n FROM link_refs WHERE adapter = 'python'").n > 0);
+  assert.ok(p.ctx.store.get("SELECT COUNT(*) AS n FROM link_refs WHERE adapter = (SELECT id FROM store_keys WHERE key = 'python')").n > 0);
 
   const step = async (name, edit) => {
     edit(files);

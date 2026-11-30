@@ -9,6 +9,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
+import { UNUSED_PATH } from '../../../runtime/state/store-keys.mjs';
 
 after(() => K.cleanup());
 
@@ -53,7 +54,7 @@ test('an incremental JavaScript link stores what a cold map stores, linking agai
   const first = await map(p);
   const total = first.link.javascript.files;
   assert.equal(first.link.javascript.relinked, total, 'the first map links every file');
-  assert.ok(p.ctx.store.get("SELECT COUNT(*) AS n FROM link_refs WHERE adapter = 'javascript'").n > 0);
+  assert.ok(p.ctx.store.get("SELECT COUNT(*) AS n FROM link_refs WHERE adapter = (SELECT id FROM store_keys WHERE key = 'javascript')").n > 0);
 
   const step = async (name, edit) => {
     edit(files);
@@ -104,6 +105,7 @@ test('an incremental JavaScript link stores what a cold map stores, linking agai
 
   const configured = await step('a tsconfig links every file again', (f) => { f['tsconfig.json'] = '{ "compilerOptions": { "baseUrl": "." } }\n'; });
   assert.equal(configured.relinked, configured.files);
+  assert.equal(p.ctx.store.get(`SELECT count(*) AS n FROM store_paths WHERE ${UNUSED_PATH}`).n, 0, 'no path or link key outlives the rows naming it');
 
   p.ctx.store.run('DELETE FROM link_refs');
   const missing = await step('missing link_refs link every file again', (f) => { f['lib/f1.js'] += 'export const again = 1;\n'; });

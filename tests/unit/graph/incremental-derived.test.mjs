@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
-import { computeDerived, DERIVED_EDGE_TYPES, DERIVED_KINDS, layerSpec, rowsGeneration, unpackScc, updateDerived } from '../../../runtime/graph/derived.mjs';
+import { computeDerived, DERIVED_EDGE_TYPES, DERIVED_KINDS, layerSpec, loadDerived, rowsGeneration, updateDerived } from '../../../runtime/graph/derived.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
 
 after(() => K.cleanup());
@@ -32,7 +32,7 @@ const files = {
 function stored(ctx) {
   const at = rowsGeneration(ctx, Number(ctx.store.meta('generation')));
   const out = Object.fromEntries(DERIVED_KINDS.map((k) => [k, []]));
-  for (const r of ctx.store.all("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", at)) out[r.kind].push({ key: r.key, body: r.kind === 'scc' ? unpackScc(JSON.parse(r.body)) : JSON.parse(r.body) });
+  for (const r of ctx.store.all("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", at)) out[r.kind].push({ key: r.key, body: loadDerived(r.kind, r.body) });
   return out;
 }
 

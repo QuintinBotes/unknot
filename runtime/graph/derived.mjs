@@ -16,6 +16,7 @@
 //                first) and the `source` of the assignment: the layers configured for `module.layer-bypass`
 //                (`configured`), else the directory names the layered style knows (`directory`)
 
+import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { cycleBreakdown, stronglyConnected } from './algorithms.mjs';
 import { language } from './languages.mjs';
 import { globToRegExp } from '../core/glob.mjs';
@@ -37,8 +38,18 @@ const remap = (b, f) => (b.cut ? { ...b, ...(b.closing_edges && { closing_edges:
 export const packScc = (b) => { const at = new Map(b.members.map((m, i) => [m, i])); return remap(b, (id) => at.get(id) ?? id); };
 /** The body `packScc` stored. */
 export const unpackScc = (b) => remap(b, (i) => (typeof i === 'number' ? b.members[i] : i));
-const dump = (kind, body) => JSON.stringify(kind === 'scc' ? packScc(body) : body);
-const load = (kind, text) => { const b = JSON.parse(text); return kind === 'scc' ? unpackScc(b) : b; };
+// A large body (an scc's edge list runs to megabytes) is kept compressed (#145 M5).
+const PACK_BYTES = 1024;
+const dump = (kind, body) => {
+  const text = JSON.stringify(kind === 'scc' ? packScc(body) : body);
+  return text.length < PACK_BYTES ? text : brotliCompressSync(text, { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
+};
+/** A stored row body, decoded. */
+export const loadDerived = (kind, stored) => {
+  const b = JSON.parse(typeof stored === 'string' ? stored : brotliDecompressSync(stored));
+  return kind === 'scc' ? unpackScc(b) : b;
+};
+const load = loadDerived;
 
 const doneOf = (ctx, generation) => JSON.parse(ctx.store.get("SELECT body FROM derived WHERE kind = '_done' AND generation = ?", generation)?.body ?? '{}');
 const sameSpec = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);

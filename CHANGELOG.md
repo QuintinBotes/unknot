@@ -154,6 +154,8 @@ All notable changes are documented here. The format follows
 
 ### Migration notes
 
+- Store schema 18 keeps each cache path, adapter name and config digest once, and link references by integer ids (#145). The first open copies the existing cache rows and link references, so nothing is extracted or linked again. `file_index` becomes a view over the new rows. Large derived records are kept compressed. SQLite reuses the freed pages on subsequent writes; a new store is smaller at once. Older releases refuse writable access to the upgraded store.
+
 - Migration 11 shares repeated fact provenance across extractors and languages (#145). Existing stores convert in batches during projection. Releases supporting schema 9 can continue to read and write facts.
 
 - Migration 10 stores a single copy of matching attributes for a node and its sole source fact (#145). A map converts existing rows in resumable batches. Releases supporting schema 9 can still read and write the store.

@@ -16,7 +16,7 @@ const pages = (s) => s.get('SELECT COUNT(*) AS n FROM extraction_pages').n;
 test('fresh extraction pages roll back together, survive replacement and release sparse storage on replay', () => {
   const { ctx: { store } } = K.makeProject();
   const rows = Array.from({ length: 64 }, (_, i) => item(i));
-  store.db.exec("CREATE TRIGGER interrupt_page BEFORE INSERT ON file_index WHEN NEW.path='dir/名-7' BEGIN SELECT RAISE(ABORT,'stop'); END");
+  store.db.exec("CREATE TRIGGER interrupt_page BEFORE INSERT ON file_rows WHEN NEW.path=(SELECT id FROM store_paths WHERE path='dir/名-7') BEGIN SELECT RAISE(ABORT,'stop'); END");
   assert.throws(() => write(store, rows), /stop/);
   assert.equal(pages(store), 0);
   assert.equal(store.get("SELECT COUNT(*) AS n FROM file_index WHERE adapter='test'").n, 0);
