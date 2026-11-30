@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { utimesSync } from 'node:fs';
+import { utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../../../helpers/kernel.mjs';
@@ -234,6 +234,23 @@ test('an index committed to the repository, or older than a change to a file it 
   const r2 = await map(edited);
   assert.ok((r2.notices ?? []).some((n) => /SCIP index not used: .*(changed after index\.scip was written|older than commit)/.test(n)), JSON.stringify(r2.notices));
   assert.ok(!importEdge(edited, 'Shop/OrderService.cs', 'Shop/Mailer.cs').unused_evidence);
+});
+
+test('a working-tree edit sets aside only the edited file, and a revert makes it semantic again (#355)', async () => {
+  const p = K.makeProject({ files: FILES });
+  S.writeIndex(join(p.dir, 'index.scip'), indexBytes());
+  writeFileSync(join(p.dir, 'Shop/ReportService.cs'), `${REPORTS}// edited\n`);
+  const r1 = await map(p);
+  assert.ok((r1.notices ?? []).some((n) => /1 of 4 files changed since the index was written are read lexically; run the indexer again/.test(n)), JSON.stringify(r1.notices));
+  assert.ok(!(r1.notices ?? []).some((n) => /SCIP index not used/.test(n)), JSON.stringify(r1.notices));
+  assert.equal(moduleAttrs(p, 'Shop/ReportService.cs').parse_quality, 'lexical');
+  for (const f of ['Shop/Mailer.cs', 'Shop/OrderService.cs', 'Shop/Caller.cs']) assert.equal(moduleAttrs(p, f).parse_quality, 'semantic', f);
+
+  // A revert changes the mtime but not the content: the file matches the index again.
+  K.git(p.dir, 'checkout', '--', 'Shop/ReportService.cs');
+  const r2 = await map(p);
+  assert.ok(!(r2.notices ?? []).some((n) => /changed since the index was written|SCIP index not used/.test(n)), JSON.stringify(r2.notices));
+  for (const f of ['Shop/Mailer.cs', 'Shop/OrderService.cs', 'Shop/ReportService.cs', 'Shop/Caller.cs']) assert.equal(moduleAttrs(p, f).parse_quality, 'semantic', f);
 });
 
 // --- any language: the decision comes from the index alone --------------------------------------------------
