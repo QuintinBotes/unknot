@@ -12,6 +12,7 @@ const CODE_EXTS = [...(ts?.resolverExtensions ?? []), ...(js?.resolverExtensions
 const COMPONENT_EXTS = (vue?.extensions ?? []).filter((extension) => !CODE_EXTS.includes(extension));
 export const CODE_RE = new RegExp(`(?:${[...CODE_EXTS, ...(vue?.extensions ?? [])].map((extension) => extension.replace('.', '\\.')).join('|')})$`);
 const TS_SWAP = ts?.swapFrom?.[LANGUAGE_IDS.JAVASCRIPT] ?? {};
+const TS_IMPORTER = /\.(?:ts|tsx|mts|cts)$/;
 const CONDITIONS = ['types', 'import', 'module', 'default', 'require', 'node', 'browser'];
 
 const NODE_BUILTINS = new Set([
@@ -80,7 +81,13 @@ function exportTargets(exp, key) {
 /**
  * @param {{ has: (p: string) => boolean, tsconfigs: Map<string, object>, packages: Array<{ dir: string, name: string|null, attrs: object }> }} env
  */
-export function createResolver({ has, tsconfigs, packages, aliases = [] }) {
+export function createResolver({ has: exists, tsconfigs, packages, aliases = [] }) {
+  // The directories each resolution probed: a file added or removed there can change its answer.
+  let probed = null;
+  const has = (p) => {
+    probed?.add(dirOf(p));
+    return exists(p);
+  };
   // Bundler aliases, nearest configuration first and the longest key first within it.
   const byAlias = [...aliases].sort((a, b) => b.dir.length - a.dir.length || b.key.length - a.key.length || (a.key < b.key ? -1 : 1));
   const pkgByName = new Map();
@@ -198,17 +205,11 @@ export function createResolver({ has, tsconfigs, packages, aliases = [] }) {
     return null;
   }
 
-  const appRoots = new Map();
-  /** The nearest ancestor directory holding a Meteor app (`.meteor/release`), or null. */
+  /** The nearest ancestor directory holding a Meteor app (`.meteor/release`), or null. Not memoized: each resolution notes what it probed. */
   function appRootOf(importer) {
-    let dir = dirOf(importer);
-    const trail = [];
-    for (;;) {
-      if (appRoots.has(dir)) { const v = appRoots.get(dir); for (const t of trail) appRoots.set(t, v); return v; }
-      trail.push(dir);
-      if (has(dir ? `${dir}/.meteor/release` : '.meteor/release')) { for (const t of trail) appRoots.set(t, dir); return dir; }
-      if (!dir) { for (const t of trail) appRoots.set(t, null); return null; }
-      dir = dirOf(dir);
+    for (let dir = dirOf(importer); ; dir = dirOf(dir)) {
+      if (has(dir ? `${dir}/.meteor/release` : '.meteor/release')) return dir;
+      if (!dir) return null;
     }
   }
 
@@ -218,19 +219,26 @@ export function createResolver({ has, tsconfigs, packages, aliases = [] }) {
    * @returns {{ t: 'module', path: string, via: string } | { t: 'dep', name: string, builtin?: boolean, workspace?: boolean }
    *   | { t: 'asset' } | { t: 'ignore' } | { t: 'unresolved', reason: string }}
    */
-  function resolve(importer, spec) {
-    const ck = `${dirOf(importer)}\0${(ts?.tsconfigPriorityExtensions ?? []).some((extension) => importer.endsWith(extension))}\0${spec}`;
-    if (cache.has(ck)) return cache.get(ck);
-    const r = resolveUncached(importer, spec);
-    cache.set(ck, r);
-    return r;
+  // `dirs`, when given, collects the directories the answer depends on.
+  function resolve(importer, spec, dirs) {
+    // Keyed by everything the answer reads of the importer, so it does not depend on which importer asked first.
+    const ck = `${dirOf(importer)}\0${TS_IMPORTER.test(importer)}\0${spec}`;
+    let hit = cache.get(ck);
+    if (!hit) {
+      probed = new Set();
+      hit = { r: resolveUncached(importer, spec), dirs: probed };
+      probed = null;
+      cache.set(ck, hit);
+    }
+    if (dirs) for (const d of hit.dirs) dirs.add(d);
+    return hit.r;
   }
 
   function resolveUncached(importer, spec) {
     if (!spec) return { t: 'unresolved', reason: 'empty' };
     if (/^(?:https?:|data:|file:|blob:)/.test(spec) || spec.startsWith('#') || /^[a-z-]+:/.test(spec) && !spec.startsWith('node:')) return { t: 'ignore' };
     if (spec.startsWith('node:')) return { t: 'dep', name: spec, builtin: true };
-    const tsFirst = /\.(?:ts|tsx|mts|cts)$/.test(importer);
+    const tsFirst = TS_IMPORTER.test(importer);
     if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) {
       const base = join(dirOf(importer), spec);
       const hit = probe(base, tsFirst);

@@ -63,13 +63,30 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
-    let next, nextFiles;
+    let next, nextFiles, nextRefs, selective = false;
     return {
       files() {
         load();
+        selective = Boolean(changed);
         return changed ? fileCache.read(metaKey, stamp) : new Map();
       },
       saveFiles(entries) { nextFiles = entries; },
+      // link_refs (#145): the paths, and `dir/` probes, each kept file's link read. The files whose
+      // link read any of `keys` in the previous publication, or null to link everything (no rows,
+      // or another map published meanwhile).
+      refsTo(keys) {
+        load();
+        try {
+          if (!store.get('SELECT 1 AS x FROM link_refs WHERE adapter=? LIMIT 1', id)) return null;
+          const q = store.db.prepare('SELECT from_p FROM link_refs WHERE adapter=? AND to_p=? AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)');
+          const from = new Set();
+          for (const k of keys) for (const r of q.all(id, k, metaKey, stamp)) from.add(r.from_p);
+          return store.meta(metaKey) === stamp ? from : null;
+        } catch {
+          return null;
+        }
+      },
+      saveRefs(entries) { nextRefs = entries; },
       get changed() { load(); return changed; },
       get previous() { load(); return previous; },
       previousFacts(path) {
@@ -88,6 +105,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         const published = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
           if (nextFiles) fileCache.write(nextFiles, inputs());
+          if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null);
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
@@ -105,4 +123,15 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
     };
   };
+}
+
+// Replace the rows of `stale` paths (null: every row of the adapter) with `entries`.
+function writeRefs(store, id, entries, stale) {
+  if (!stale) store.run('DELETE FROM link_refs WHERE adapter=?', id);
+  else {
+    const drop = store.db.prepare('DELETE FROM link_refs WHERE adapter=? AND from_p=?');
+    for (const p of stale) drop.run(id, p);
+  }
+  const put = store.db.prepare('INSERT OR IGNORE INTO link_refs(adapter, from_p, to_p) VALUES (?, ?, ?)');
+  for (const [from, tos] of entries) for (const to of tos) put.run(id, from, to);
 }
