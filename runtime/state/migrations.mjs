@@ -77,6 +77,17 @@ export const MIGRATIONS = [
   { id: 13, name: 'packed-edge-evidence', breaks: false, up: scheduleEdgeEvidence },
   { id: 14, name: 'relative-fact-source-refs', breaks: false, up: scheduleSourceRefs },
   { id: 15, name: 'shared-graph-attributes', breaks: false, up: scheduleGraphAttributes },
+  // What each file's link read of other files (#145): a re-map links again the files a change reaches.
+  // Additive: older releases neither read nor write it. Always: a dropped table comes back empty, and an empty table links in full.
+  {
+    id: 16,
+    name: 'link-refs',
+    breaks: false,
+    always: true,
+    up: (db) => db.exec(`CREATE TABLE IF NOT EXISTS link_refs (adapter TEXT NOT NULL, from_p TEXT NOT NULL, to_p TEXT NOT NULL,
+      PRIMARY KEY (adapter, from_p, to_p)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS link_refs_to ON link_refs(adapter, to_p);`),
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;
