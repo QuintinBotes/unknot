@@ -128,12 +128,18 @@ function mvc(graph, mods) {
 }
 
 function microkernel(graph, mods) {
-  // A C#, Kotlin or Swift file of extension methods (`StringExtensions.cs`, `String+Trim.swift`) is no plugin (#81).
-  const plugins = mods.filter((m) => segs(m).some((s) => /^(plugins?|addons?)$/.test(s) || (/^extensions?$/.test(s) && !([LANGUAGE_IDS.CSHARP, LANGUAGE_IDS.KOTLIN, LANGUAGE_IDS.SWIFT].includes(m.attrs?.language) && /(Extensions?\.\w+|\+\w+\.swift)$/.test(m.path ?? '')))));
+  // In C#, Kotlin, Swift and Dart an `Extensions` folder holds extension methods: it is a plugin directory only beside a registry/loader (#345).
+  const extLang = [LANGUAGE_IDS.CSHARP, LANGUAGE_IDS.KOTLIN, LANGUAGE_IDS.SWIFT, LANGUAGE_IDS.DART];
+  const registryRe = /(registry|plugin[-_]?(manager|loader|host)|extension[-_]?host)/i;
+  const named = (m) => segs(m).some((s) => /^(plugins?|addons?)$/.test(s));
+  const extDir = (m) => segs(m).some((s) => /^extensions?$/.test(s)) && !(extLang.includes(m.attrs?.language) && /(Extensions?\.\w+|\+\w+\.swift)$/.test(m.path ?? ''));
+  const find = (isPlugin) => [...mods, ...graph.nodes('class')].filter((n) => !isPlugin.has(n.id) && registryRe.test(`${n.name ?? ''} ${n.path ?? ''}`));
+  let plugins = mods.filter((m) => named(m) || extDir(m));
+  let registry = find(new Set(plugins.map((m) => m.id)));
+  if (!registry.length) plugins = plugins.filter((m) => named(m) || !extLang.includes(m.attrs?.language));
   if (plugins.length < 2) return null;
   const isPlugin = new Set(plugins.map((m) => m.id));
-  const registryRe = /(registry|plugin[-_]?(manager|loader|host)|extension[-_]?host)/i;
-  const registry = [...mods, ...graph.nodes('class')].filter((n) => !isPlugin.has(n.id) && registryRe.test(`${n.name ?? ''} ${n.path ?? ''}`));
+  registry = find(isPlugin);
   const evidence = [ev(`${plugins.length} modules live in a plugins/extensions directory`, plugins)];
   if (!registry.length) return entry('microkernel/plugin', 'inferred', 'A plugin directory exists, but no registry or loader was found.', evidence);
   evidence.push(ev('registry/loader found outside the plugin directory', registry));

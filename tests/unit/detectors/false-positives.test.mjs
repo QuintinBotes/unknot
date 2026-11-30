@@ -140,3 +140,13 @@ test('#125 item 1: a double of one interface says nothing about another interfac
   }
   assert.deepEqual(await flagged(timeFiles({ 'tests/Time.Tests/SchedulerTests.cs': moq(['new Mock<IClock>()', 'new Mock<IRng>()']) })), [], 'both mocked, in one file');
 });
+
+test('#345: Extensions folders of static classes are no plugin directories without a registry', async () => {
+  const stat = (ns, n) => cs(ns, `    public static class ${n}\n    {\n        public static int Twice(this int x) { return x * 2; }\n    }`);
+  const found = await styles({
+    'src/Lib/Jobs/Extensions/ServiceHttpClientUtils.cs': stat('Shop.Jobs', 'ServiceHttpClientUtils'),
+    'src/Lib/Jobs/Extensions/Attributes/RetryAttribute.cs': stat('Shop.Jobs', 'RetryAttribute'),
+    'src/Lib/Mail/Extensions/MailUtils.cs': stat('Shop.Mail', 'MailUtils'),
+  });
+  assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
+});
