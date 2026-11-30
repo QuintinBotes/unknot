@@ -290,6 +290,7 @@ const longParameterList = define({
   defaults: { params: 6 },
   run(graph, o) {
     const out = [];
+    const groups = new Map();
     const byDecl = new Map(); // declaring member id -> its draft; implementations fold in as evidence
     for (const n of codeSymbols(graph)) {
       // Count what callers must get right: required parameters when the adapter knows
@@ -337,8 +338,30 @@ const longParameterList = define({
       };
       byDecl.set(decl.id, draft);
       out.push(draft);
+      // The extractor may emit no node for a bodyless interface member: group by interface, name and arity instead.
+      const t = decl.id === n.id && graph.parent(n.id);
+      const iface = t && [...new Set(graph.out(t.id, ['EXTENDS', 'IMPLEMENTS']).map((e) => e.to))].sort().map((b) => graph.node(b)).find((b) => b && b.type === 'interface');
+      if (iface) {
+        const g = `${iface.id}#${nameOf(n).split('.').pop()}/${n.attrs.params}`;
+        draft.group = { g, iface, qn };
+        (groups.get(g) ?? groups.set(g, []).get(g)).push(draft);
+      }
       if (decl.id !== n.id) draft.evidence.push({ ref: n.id, label: 'observed', summary: `implements ${qn} with ${p} parameters`, source_ref: srcRef(n) });
     }
+    // Two or more implementations of one interface share the signature it imposes: one finding on the interface member. A lone implementation stays as is (nothing shows the interface declares it).
+    for (const [g, ds] of groups) {
+      if (ds.length < 2) continue;
+      const [first] = ds;
+      const member = first.group.qn.split('.').pop();
+      Object.assign(first, {
+        key: g,
+        title: first.title.replace(first.group.qn, `${nameOf(first.group.iface)}.${member}`),
+        scope: [...new Set(ds.flatMap((d) => d.scope))],
+        evidence: ds.flatMap((d) => d.evidence),
+      });
+      for (const d of ds.slice(1)) out.splice(out.indexOf(d), 1);
+    }
+    for (const d of out) delete d.group;
     return out;
   },
 });
