@@ -88,6 +88,17 @@ export const MIGRATIONS = [
       PRIMARY KEY (adapter, from_p, to_p)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS link_refs_to ON link_refs(adapter, to_p);`),
   },
+  // The projection pages holding facts about a node they are not named after (#145 M4): a re-map merges
+  // a node again from its own page and these. Additive and always, like link-refs: a projection whose
+  // stamp an older release replaced rebuilds it.
+  {
+    id: 17,
+    name: 'fact-pages',
+    breaks: false,
+    always: true,
+    up: (db) => db.exec(`CREATE TABLE IF NOT EXISTS fact_pages (anchor TEXT NOT NULL, page TEXT NOT NULL, PRIMARY KEY (anchor, page)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS fact_pages_page ON fact_pages(page);`),
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

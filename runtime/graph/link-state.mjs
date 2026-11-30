@@ -64,7 +64,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
-    let next, nextFiles, nextRefs, selective = false;
+    let next, nextFiles, nextRefs, selective = false, published = null;
     return {
       files() {
         load();
@@ -89,6 +89,10 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
       saveRefs(entries) { nextRefs = entries; },
       get changed() { load(); return changed; },
+      // The files linked again (null: all of them), and the publication their kept results came from
+      // and the one this link made (null when another map published meanwhile): what projection reuses (#145 M4).
+      get relinked() { return selective ? new Set(nextFiles?.keys() ?? []) : null; },
+      get stamps() { return { was: stamp ?? null, now: published }; },
       get previous() { load(); return previous; },
       previousFacts(path) {
         load();
@@ -98,12 +102,15 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
       save(data) { next = data; },
       commit() {
-        if (next === undefined) return;
+        if (next === undefined) {
+          published = loaded ? stamp ?? null : null;
+          return;
+        }
         load();
         packed ??= brotliCompressSync(Buffer.from(JSON.stringify(inputs())), compress);
         const json = Buffer.from(JSON.stringify({ adapter: id, data: next }));
         const data = reusable?.json.equals(json) ? reusable.bytes : packCacheJSON(json);
-        const published = store.tx(() => {
+        const done = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
           if (nextFiles) fileCache.write(nextFiles, inputs());
           if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null);
@@ -114,12 +121,13 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
           store.meta(metaKey, JSON.stringify({ key, ref, inputs: inputRef }));
           return { ref, inputRef };
         });
-        if (!published || !stored) return;
+        published = done ? store.meta(metaKey) : null;
+        if (!done || !stored) return;
         // Retire old refs after commit, under a writer lock. casDrop preserves blobs
         // another linker's current metadata still references.
         store.tx(() => {
-          if (stored.ref && stored.ref !== published.ref) casDrop(ctx, stored.ref, label);
-          if (stored.inputs && stored.inputs !== published.inputRef) casDrop(ctx, stored.inputs, INPUTS_LABEL);
+          if (stored.ref && stored.ref !== done.ref) casDrop(ctx, stored.ref, label);
+          if (stored.inputs && stored.inputs !== done.inputRef) casDrop(ctx, stored.inputs, INPUTS_LABEL);
         });
       },
     };

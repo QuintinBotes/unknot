@@ -274,7 +274,7 @@ test('with history on, an incremental map through a deepen and a new commit equa
   assert.equal(next.history.co_change_pairs, full.r.history.co_change_pairs);
 });
 
-test('a ten-file edit decodes only the changed files\' cached facts outside the step that still reads every file, and covers as a cold map does (#145)', async () => {
+test('a ten-file edit decodes only the changed files\' cached facts outside the step that still reads every file, looks up and projects only them, and covers as a cold map does (#145)', async () => {
   const tree = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`src/m${i}.js`, `export function f${i}(x) { if (x) return ${i}; return 0; }\n`]));
   const p = K.makeProject({ files: tree });
   const cold = await map(p);
@@ -287,8 +287,14 @@ test('a ten-file edit decodes only the changed files\' cached facts outside the 
   // Coverage reads the edited files only; every other file's facts are decoded by allFileFacts alone.
   assert.ok(edit.facts_read.files <= 10, JSON.stringify(edit.facts_read));
   assert.ok(edit.facts_read.all.files >= 50, JSON.stringify(edit.facts_read));
+  // The other 50 files are not looked up in the cache (#145 M4): their census entries are unchanged.
+  assert.ok(edit.cache.looked_up > 0 && edit.cache.looked_up <= 10 * Object.keys(edit.adapters).length, JSON.stringify(edit.cache));
+  // Projection writes the pages of the edited files (each file's facts, and each linker's share for it) and reads few others.
+  assert.equal(edit.projection.matched, 'runs');
+  assert.ok(edit.projection.pages.dirty <= 30 && edit.projection.pages.read < 60, JSON.stringify(edit.projection));
   const fresh = await map(K.makeProject({ files: tree }));
   assert.deepEqual([edit.coverage, edit.analysis], [fresh.coverage, fresh.analysis]);
+  assert.deepEqual([edit.facts, edit.nodes, edit.edges], [fresh.facts, fresh.nodes, fresh.edges]);
 });
 
 test('a changed map reuses and packs legacy extraction JSON while verification can read both representations', async () => {
@@ -357,4 +363,16 @@ test('mid-size extraction results use the same lossless encoding as larger entri
   assert.ok(Buffer.isBuffer(packed) && packed.length < Buffer.byteLength(json));
   for (const cached of [json, deflateSync(json, { level: 1 }), packed]) assert.deepEqual(readExtraction(cached), JSON.parse(json));
   assert.equal(encodeExtraction('[]'), '[]');
+});
+
+test('an edited file\'s paged cache row is read before it is replaced, so the generic linker reuses the other files (#145)', async () => {
+  const tree = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`src/J${i}.java`, `package p;\npublic class J${i} { public int n() { return ${i}; } }\n`]));
+  const p = K.makeProject({ files: tree });
+  await map(p);
+  assert.ok(p.ctx.store.get("SELECT count(*) AS n FROM file_index WHERE adapter='generic' AND extraction_page IS NOT NULL").n >= 20);
+  // A new method changes what the file declares: the linker compares it with what the file declared before.
+  writeFileSync(join(p.dir, 'src/J3.java'), 'package p;\npublic class J3 { public int n() { return 3; } public int touched() { return 1; } }\n');
+  commit(p, 'a method');
+  const edit = await map(p);
+  assert.ok(edit.link.generic.relinked < 5, JSON.stringify(edit.link));
 });

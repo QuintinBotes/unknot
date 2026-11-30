@@ -59,7 +59,7 @@ export function packGraphAttributes(store) {
 
 // Sample both streams before writing. Otherwise the first edge types encountered
 // can fill every dictionary slot before repeated fact attributes are considered.
-export function graphAttributeKeys(db, facts, fresh, edges, nodes) {
+export function graphAttributeKeys(db, fresh, edges, nodes) {
   const rows = db.prepare('SELECT id, CAST(attrs AS BLOB) AS bytes FROM graph_attr_values').all();
   const keys = new Map();
   // SQL can preserve legacy TEXT containing NUL or invalid Unicode. Only use an
@@ -79,7 +79,7 @@ export function graphAttributeKeys(db, facts, fresh, edges, nodes) {
   const stride = (n) => Math.max(1, Math.ceil(n / 4096));
   const factStride = stride(fresh.length);
   for (let i = 0; i < fresh.length; i += factStride) {
-    const f = facts[fresh[i]];
+    const { f } = fresh[i];
     if (f.kind !== 'node' || nodes.get(f.id)?.fact_ids.length !== 1) sample(f.attrs ?? {});
   }
   let i = 0;
