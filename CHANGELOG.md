@@ -71,6 +71,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- `long-parameter-list` names the declaring type in every title and reports one finding on the interface or base member when several methods with that signature implement it, listing the implementations as evidence (#346).
+
 - Mapping stores one cache entry per file for adapters that produced no facts. Older mapping stores migrate those entries as they are reused (#145).
 
 - Expired runtime and data evidence lowers decompose confidence instead of disappearing (#239). Policy change: until now `decompose` dropped imported runtime, transaction and delivery facts past their expiry, so the day after expiry a recommendation could change without saying the evidence had aged. Now expired facts are still used and reported with their value, marked `stale: true`, and the record's confidence drops one step (one step per record, however many signals are stale; `high` to `medium`, `medium` to `low`), with `confidence_lowered` naming the stale signals and how many days ago they expired. A stale signal never favours a treatment on its own: a treatment whose only favouring signals are stale is rejected for insufficient evidence. Each runtime or data signal also shows its age: the record gains `evidence_age` (`{ age_days, expires_at, stale }` per signal, `age_days` being whole days from the earliest observed window end among the facts used) and the same fields on its `readiness` rows, `decompose show` prints an age column and an "Evidence age" section, and a fact with no window has `age_days: null` with a gap saying its age is unknown. `decompose()` takes an injectable `now`. The new schema fields are optional, so records written before still load; no store migration.
