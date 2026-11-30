@@ -148,12 +148,22 @@ function ghApproves(words, fromStdin) {
   return args.some((a) => REVIEW_ENDPOINT.test(a)) && (unseen || args.some((a) => /APPROVE/i.test(a)));
 }
 
+/**
+ * Would glab, given these words, approve a merge request (`glab mr approve`, an approve endpoint or
+ * mutation through `glab api`, or an alias)? Any word or body glab reads that cannot be seen here counts.
+ */
+function glabApproves(words, fromStdin) {
+  const args = words.map((w) => w.value);
+  if (fromStdin || words.some((w) => w.dynamic) || args.some((a) => /^--input(=|$)/.test(a) || /=@/.test(a))) return true;
+  return args.some((a) => /approve/i.test(a)) || (args.includes('alias') && !args.includes('list'));
+}
+
 function forgeApprovalCommand(cmd) {
   // Every command is parsed: quoting (`g""h pr "review" -a`) changes no word gh receives. Text that
   // names gh and a review, quotes aside, counts as one where the command cannot be read that precisely:
   // an interpreter, a computed command word, or git running shell text (a `!` alias, `rebase --exec`).
   const plain = cmd.replace(/["'\\]/g, '');
-  const suspect = /\bgh\b/.test(plain) && FORGE_REVIEW_TEXT.test(plain);
+  const suspect = /\b(?:gh|glab)\b/.test(plain) && FORGE_REVIEW_TEXT.test(plain);
   const parsed = parseShell(cmd);
   if (!parsed.ok) return suspect;
   for (const c of effectiveCommands(parsed)) {
@@ -162,6 +172,8 @@ function forgeApprovalCommand(cmd) {
     const name = word.dynamic ? null : basenameOf(word);
     if (name === 'gh') {
       if (ghApproves(c.argv.slice(1), Boolean(c.context?.fromStdin))) return true;
+    } else if (name === 'glab') {
+      if (glabApproves(c.argv.slice(1), Boolean(c.context?.fromStdin))) return true;
     } else if (suspect && (!DATA_ONLY.has(name) || (name === 'git' && c.argv.some((w) => /alias|^!|^--exec|^-x$/.test(w.value))))) return true;
   }
   return false;

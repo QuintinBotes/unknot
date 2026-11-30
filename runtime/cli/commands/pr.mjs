@@ -1,7 +1,8 @@
 // `unknot pr <slice>` (#151): push the slice's verified change and open a draft pull request
 // whose body is rendered from the proof bundle. Human only, like approve. Unknot never merges,
 // marks ready, approves or force-pushes: gh is only called with `pr create --draft` or `pr edit`,
-// and with forge approvals (#152) to post the binding comment.
+// and with forge approvals (#152) to post the binding comment. A GitLab pin (#243) opens a draft
+// merge request and posts the binding note through `glab api` instead.
 
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,7 @@ import { git } from '../../apply/git.mjs';
 import { stagePatch } from '../../apply/worktree.mjs';
 import { which } from '../../broker/broker.mjs';
 import { UnknotError } from '../../core/errors.mjs';
-import { forgeVia, ghBinary, githubRepo, inPinnedRepo, postBinding, requirePinnedRepo } from '../../policy/forge.mjs';
+import { forgeRepo, forgeVia, ghBinary, gitlabMergeRequest, glabBinary, inPinnedRepo, postBinding, requirePinnedRepo } from '../../policy/forge.mjs';
 import { appendEvent } from '../../state/ledger.mjs';
 import { renderPullRequestBody } from '../../verify/bundle.mjs';
 import { ciTrailer } from '../../verify/ci.mjs';
@@ -65,11 +66,11 @@ export async function run({ positional, flags }) {
   const forge = forgeVia(cfg.config) !== 'local';
   const pin = forge ? requirePinnedRepo(cfg.config) : null;
   if (forge) {
-    const at = remote ? githubRepo(git(ctx.root, ['remote', 'get-url', remote]).stdout) : null;
+    const at = remote ? forgeRepo(cfg.config, git(ctx.root, ['remote', 'get-url', remote]).stdout) : null;
     if (remote && (!at || `${at.owner}/${at.repo}`.toLowerCase() !== pin.slug)) throw new UnknotError('UK_POLICY_DENIED', `remote ${remote} is not ${pin.slug} (approvals.forge.repository); nothing pushed`, { slice_id: slice.id });
     if (opened && !inPinnedRepo(cfg.config, JSON.parse(opened.payload).url)) throw new UnknotError('UK_POLICY_DENIED', `the recorded pull request ${JSON.parse(opened.payload).url} is not in ${pin.slug}; nothing pushed`, { slice_id: slice.id });
   }
-  const gh = forge ? ghBinary(cfg.config) : which('gh');
+  const gh = forge ? (pin.gitlab ? glabBinary : ghBinary)(cfg.config) : which('gh');
   const refspec = `${commit}:refs/heads/${slice.branch}`;
   if (!remote || !gh) {
     output([
@@ -87,14 +88,19 @@ export async function run({ positional, flags }) {
     if (r.status !== 0) throw new UnknotError('UK_TOOL_FAILED', `git push ${remote} ${refspec} failed: ${(r.stderr || r.error?.message || '').trim().split('\n').slice(-3).join(' ')}`, { slice_id: slice.id });
     git(ctx.root, ['update-ref', ref, commit]);
   }
-  const args = opened
-    ? ['pr', 'edit', slice.branch, '--body-file', file]
-    : ['pr', 'create', '--draft', '--head', slice.branch, '--title', title, '--body-file', file];
-  if (pin) args.push('--repo', `${pin.owner}/${pin.repo}`);
-  const r = spawnSync(gh, args, { cwd: ctx.root, encoding: 'utf8', shell: false });
-  if (r.status !== 0) throw new UnknotError('UK_TOOL_FAILED', `gh ${args.slice(0, 3).join(' ')} failed: ${(r.stderr || r.error?.message || '').trim().split('\n').slice(-3).join(' ')}. The body is in ${bundle}/pr.md`, { slice_id: slice.id });
-  const url = opened ? JSON.parse(opened.payload).url : r.stdout.trim().split('\n').pop();
-  if (forge && !inPinnedRepo(cfg.config, url)) throw new UnknotError('UK_POLICY_DENIED', `gh reported ${url}, which is not a pull request in ${pin.slug} (approvals.forge.repository); nothing recorded`, { slice_id: slice.id });
+  let url;
+  if (pin?.gitlab) {
+    url = gitlabMergeRequest(cfg.config, { branch: slice.branch, title, body, url: opened ? JSON.parse(opened.payload).url : null });
+  } else {
+    const args = opened
+      ? ['pr', 'edit', slice.branch, '--body-file', file]
+      : ['pr', 'create', '--draft', '--head', slice.branch, '--title', title, '--body-file', file];
+    if (pin) args.push('--repo', `${pin.owner}/${pin.repo}`);
+    const r = spawnSync(gh, args, { cwd: ctx.root, encoding: 'utf8', shell: false });
+    if (r.status !== 0) throw new UnknotError('UK_TOOL_FAILED', `gh ${args.slice(0, 3).join(' ')} failed: ${(r.stderr || r.error?.message || '').trim().split('\n').slice(-3).join(' ')}. The body is in ${bundle}/pr.md`, { slice_id: slice.id });
+    url = opened ? JSON.parse(opened.payload).url : r.stdout.trim().split('\n').pop();
+  }
+  if (forge && !inPinnedRepo(cfg.config, url)) throw new UnknotError('UK_POLICY_DENIED', `${pin.gitlab ? 'GitLab' : 'gh'} reported ${url}, which is not a ${pin.gitlab ? 'merge' : 'pull'} request in ${pin.slug} (approvals.forge.repository); nothing recorded`, { slice_id: slice.id });
   appendEvent(ctx, { type: opened ? 'pr.updated' : 'pr.opened', slice_id: slice.id, actor: currentActor(), payload: { url, remote, branch: slice.branch, commit, bundle, stale: Boolean(stale) } });
   // Forge approvals: the change a review approves is the binding posted with it.
   const bound = forge && !stale && slice.state === 'REVIEW_READY';
