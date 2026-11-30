@@ -10,13 +10,13 @@ import { resolveInside } from '../../../runtime/core/paths.mjs';
 import { git, isRepo } from '../../../runtime/apply/git.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { analyzeIndex } from './analyze.mjs';
-import { coveredPaths, indexLanguages, indexTrustProblem, locateIndexes } from './locate.mjs';
+import { coveredPaths, indexLanguages, indexTrustProblem, locateIndexes, staleCoveredFiles } from './locate.mjs';
 import { INDEXERS, executableOnPath, indexerArgv, indexersForPaths, presentLanguages, runBudgets } from './indexers.mjs';
 import { matchAny } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.3.2';
+const VERSION = '0.3.3';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
@@ -129,11 +129,24 @@ async function link(ctx) {
     if (entry.size > limit) throw new UnknotError('UK_BUDGET_EXCEEDED', `${entry.rel} is ${entry.size} bytes, over adapters.scip.max_index_bytes (${limit})`);
   }
 
+  // Covered files a working-tree change made stale: read lexically, the rest of the index stands (#355).
+  const stale = new Set();
+  let coveredCount = 0;
+  const trustProblem = (entry) => {
+    const covered = coveredPaths(ctx.root, entry);
+    const problem = indexTrustProblem(ctx.root, entry, covered);
+    if (!problem) {
+      coveredCount += covered.length;
+      for (const path of staleCoveredFiles(ctx.root, entry, covered)) if (ctx.files.has(path)) stale.add(path);
+    }
+    return problem;
+  };
+
   // Trust person-supplied indices exactly as before. An untrusted one is not allowed to
   // suppress a fresh brokered index for its language.
   const supplied = [];
   for (const entry of found.entries) {
-    const problem = indexTrustProblem(ctx.root, entry, coveredPaths(ctx.root, entry));
+    const problem = trustProblem(entry);
     if (problem) {
       note(ctx, `SCIP index not used: ${problem}`);
       continue;
@@ -182,7 +195,7 @@ async function link(ctx) {
       setCoverage(entry, 'lexical', reason);
       continue;
     }
-    const problem = indexTrustProblem(ctx.root, cached, coveredPaths(ctx.root, cached));
+    const problem = trustProblem(cached);
     if (problem) {
       note(ctx, `SCIP index not used: ${problem}`);
       state.set(entry.language, { kind: 'blocked', reason: problem });
@@ -310,7 +323,7 @@ async function link(ctx) {
   // Lines of DI registrations (link-only candidates the di adapter extracted): the index names the types written there.
   const sites = new Map();
   for (const [path, facts] of ctx.factsByFile) for (const f of facts) if (f.kind === 'node' && f.attrs?.di_candidates) sites.set(path, new Set(f.attrs.di_candidates.map((c) => c.line)));
-  const res = analyzeIndex(entries.map((entry) => entry.abs), { root: ctx.root, hasFile: (path) => mods.has(path), templateNames, sites });
+  const res = analyzeIndex(entries.map((entry) => entry.abs), { root: ctx.root, hasFile: (path) => mods.has(path) && !stale.has(path), templateNames, sites });
   const tool = res.tools.join(', ');
   const out = [];
 
@@ -376,7 +389,9 @@ async function link(ctx) {
     ...(marked.length && { coverage: Object.fromEntries([...coverage].sort(([a], [b]) => (a < b ? -1 : 1))) }),
     ...(tool && { indexer: tool }),
   };
-  if (res.stats.unmatched) note(ctx, `scip: ${res.stats.unmatched} of ${res.stats.documents} index documents matched no mapped file (generated, ignored, outside the scope or the index is for another checkout)`);
+  if (stale.size) note(ctx, `scip: ${stale.size} of ${coveredCount} files changed since the index was written are read lexically; run the indexer again`);
+  const unmatched = res.stats.unmatched - stale.size;
+  if (unmatched > 0) note(ctx, `scip: ${unmatched} of ${res.stats.documents} index documents matched no mapped file (generated, ignored, outside the scope or the index is for another checkout)`);
   return out;
 }
 
