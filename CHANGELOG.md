@@ -6,6 +6,10 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- GitLab forge approvals: `approvals.forge.gitlab_host`, `approvals.forge.glab` and `approvers.<name>.gitlab_id` are gone, as are the `glab` merge request and approval paths in `unknot pr`, `approvals` and `doctor`. A config that still sets one now fails validation naming the key. Forge approvals are GitHub only (#243, #327).
+
 ### Added
 
 - A whole-repository `decompose` also partitions the files of a build unit over `decomposition.drill_down_files` (default 1000), as a scoped run on its directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
