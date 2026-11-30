@@ -14,7 +14,7 @@ const DISPLAY = Object.freeze({
 });
 
 // A template language (Razor) is no source kind, but no adapter reads it either: it is a gap too (#92).
-const source = (file) => !file.context && (file.kind === 'source' || (file.kind === 'other' && templateLanguageIds().includes(file.language)));
+export const coveredSource = (file) => !file.context && (file.kind === 'source' || (file.kind === 'other' && templateLanguageIds().includes(file.language)));
 const moduleFact = (facts) => facts.find((fact) => fact.kind === 'node' && fact.type === 'module') ?? null;
 const numeric = (value) => typeof value === 'number' && Number.isFinite(value);
 
@@ -38,19 +38,27 @@ function fileAnalyses(facts, mod, expected) {
   };
 }
 
+const expectedFor = (language) => (analysesFor(language).length ? analysesFor(language) : LOCAL_ANALYSES);
+
+/** The analyses one source file's facts show ran, and those it has symbols for (null: no module fact). */
+export function fileAnalysis(facts, language = 'unknown') {
+  const mod = moduleFact(facts);
+  const { ran, candidates } = fileAnalyses(facts, mod, expectedFor(language ?? 'unknown'));
+  return { ran: mod ? [...ran] : null, candidates: [...candidates] };
+}
+
 /**
- * Per-language analysis status for a map. An analysis with no applicable symbol is not a gap;
- * one with an unhandled source file or a candidate whose metric was not emitted is.
+ * Per-language analysis status for a map, from each source file's fileAnalysis (`covered`). An
+ * analysis with no applicable symbol is not a gap; one with an unhandled source file or a candidate
+ * whose metric was not emitted is.
  */
-export function analysisCoverage(files, perFile) {
+export function analysisCoverage(files, covered) {
   const byLanguage = new Map();
   for (const file of files) {
-    if (!source(file)) continue;
+    if (!coveredSource(file)) continue;
     const language = file.language ?? 'unknown';
-    const facts = perFile.get(file.path) ?? [];
-    const mod = moduleFact(facts);
-    const expected = analysesFor(language);
-    const entry = { path: file.path, mod, expected: expected.length ? expected : LOCAL_ANALYSES, ...fileAnalyses(facts, mod, expected.length ? expected : LOCAL_ANALYSES) };
+    const { ran, candidates } = covered.get(file.path);
+    const entry = { path: file.path, mod: ran !== null, expected: expectedFor(language), ran: new Set(ran), candidates: new Set(candidates) };
     if (!byLanguage.has(language)) byLanguage.set(language, []);
     byLanguage.get(language).push(entry);
   }

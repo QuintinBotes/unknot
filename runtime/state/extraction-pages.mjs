@@ -29,7 +29,7 @@ function member(page, slot) {
   return { json, sparse: page.sparse };
 }
 
-export function pageReader(db) {
+export function pageReader(db, onRead = () => {}) {
   const select = db.prepare(`SELECT payload, (SELECT COUNT(*) FROM file_index WHERE extraction_page=?) AS live
     FROM extraction_pages WHERE id=?`);
   // In census order neighbouring files usually read the same page. Keep at most
@@ -41,6 +41,7 @@ export function pageReader(db) {
       const row = supplied ?? select.get(id, id);
       if (!row) return undefined;
       const lines = decode(row.payload);
+      onRead();
       page = { lines, sparse: row.live * 2 < lines.length };
       if (pages.size === 16) pages.delete(pages.keys().next().value);
       pages.set(id, page);
