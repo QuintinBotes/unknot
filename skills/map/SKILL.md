@@ -16,7 +16,8 @@ repository). Scopes accumulate: the project remembers the scopes it has mapped a
 union with the new ones, so cross-scope edges stay; a map with no scope covers the whole
 repository. `--replace` maps only the given scopes and drops the earlier ones (use it only when
 the user asks). Optional flags only when the user asks: `--adapter <name>` to run one adapter,
-`--no-history` to skip git history.
+`--no-history` to skip git history, `--full` to skip the unchanged shortcut and all reuse and build a cold
+generation (decisions, history and approvals are kept).
 
 Report honestly:
 
