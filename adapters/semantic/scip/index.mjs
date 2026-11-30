@@ -307,7 +307,10 @@ async function link(ctx) {
     }
     if (names.size) for (const language of row.languages) templateNames.set(language, names);
   }
-  const res = analyzeIndex(entries.map((entry) => entry.abs), { root: ctx.root, hasFile: (path) => mods.has(path), templateNames });
+  // Lines of DI registrations (link-only candidates the di adapter extracted): the index names the types written there.
+  const sites = new Map();
+  for (const [path, facts] of ctx.factsByFile) for (const f of facts) if (f.kind === 'node' && f.attrs?.di_candidates) sites.set(path, new Set(f.attrs.di_candidates.map((c) => c.line)));
+  const res = analyzeIndex(entries.map((entry) => entry.abs), { root: ctx.root, hasFile: (path) => mods.has(path), templateNames, sites });
   const tool = res.tools.join(', ');
   const out = [];
 
@@ -326,7 +329,7 @@ async function link(ctx) {
       },
     }, pv(path, 1)));
     // `linked`: the files this one references in the index, so a lexical edge it confirms is no guess (#77).
-    ctx.semantic?.set(path, { declared: new Map((res.deps.get(path) ?? []).map((dependency) => [dependency.to, dependency])), linked: linksFrom.get(path) ?? new Set() });
+    ctx.semantic?.set(path, { declared: new Map((res.deps.get(path) ?? []).map((dependency) => [dependency.to, dependency])), linked: linksFrom.get(path) ?? new Set(), types: res.sites.get(path) ?? new Map() });
   }
 
   // A row can cover several source languages. Only call it semantic when this map actually

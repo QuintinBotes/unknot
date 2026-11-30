@@ -7,6 +7,8 @@
 // implementation nothing imports is not dead code). Resolution is by simple name: a type
 // declared in the registering file wins, otherwise the name must match exactly one type
 // in the repository. No match, or several, means unresolved and no edge for that side.
+// Where a SCIP index covers the registering file, the type the index names on the registration's
+// line wins over the name (so `Ns.B.Foo` is not confused with `Ns.A.Foo`); the name path is the fallback.
 
 import { assertFact, edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { codeLanguageIds, globsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
@@ -78,9 +80,14 @@ export default {
 
   link(ctx) {
     const { byName, byFile } = typeIndex(ctx.factsByFile);
-    const resolve = (raw, registeringPath) => {
+    const resolve = (raw, registeringPath, line) => {
       const simple = simpleTypeName(raw);
       if (!simple || !/^[A-Za-z_$][\w$]*$/.test(simple)) return null;
+      const named = (ctx.semantic?.get(registeringPath)?.types?.get(line) ?? []).filter((t) => t.name === simple);
+      if (named.length && named.every((t) => t.path === named[0].path)) {
+        const hit = byFile.get(named[0].path)?.get(simple);
+        if (hit?.length === 1) return { ...hit[0], semantic: true };
+      }
       const local = byFile.get(registeringPath)?.get(simple);
       if (local?.length) return local.length === 1 ? local[0] : null;
       const all = byName.get(simple);
@@ -90,6 +97,7 @@ export default {
     const seen = new Set();
     let registrations = 0;
     let unresolved = 0;
+    let semantic = 0;
     const emit = (fact) => {
       const key = `${fact.type}|${fact.from}|${fact.to}|${JSON.stringify(fact.attrs)}`;
       if (seen.has(key)) return;
@@ -106,9 +114,10 @@ export default {
         || (a.implementation < b.implementation ? -1 : a.implementation > b.implementation ? 1 : 0));
       for (const c of candidates) {
         registrations++;
-        const svc = resolve(c.service, path);
-        const impl = resolve(c.implementation, path);
+        const svc = resolve(c.service, path, c.line);
+        const impl = resolve(c.implementation, path, c.line);
         if (!svc || !impl) unresolved++;
+        else if (svc.semantic || impl.semantic) semantic++;
         const pv = P(path, c.line, c.scanned ? 'low' : 'medium');
         if (svc && impl && svc.id !== impl.id) {
           emit(edgeFact('RESOLVES_TO', svc.id, impl.id, {
@@ -125,9 +134,9 @@ export default {
       }
       delete module.attrs.di_candidates;
     }
-    if (ctx.stats && registrations) ctx.stats.di = { registrations, unresolved };
+    if (ctx.stats && registrations) ctx.stats.di = { registrations, semantic, by_name: registrations - semantic - unresolved, unresolved };
     if (ctx.notes && unresolved) {
-      ctx.notes.push(`di: ${unresolved} of ${registrations} container registration(s) name a service or implementation type that could not be resolved to exactly one declared type; those sides have no edge`);
+      ctx.notes.push(`di: ${unresolved} of ${registrations} container registration(s) name a service or implementation type that could not be resolved to exactly one declared type; those sides have no edge (${semantic} resolved semantically, ${registrations - semantic - unresolved} by name, ${unresolved} unresolved)`);
     }
     return capFacts(out);
   },
