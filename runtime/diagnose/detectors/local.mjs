@@ -263,6 +263,25 @@ const deepNesting = define({
   },
 });
 
+/** `Type.member`, unless the adapter already qualified the name. */
+const qualifiedName = (graph, n) => {
+  const t = graph.parent(n.id);
+  return t && t.type !== 'module' && !nameOf(n).includes('.') ? `${nameOf(t)}.${nameOf(n)}` : nameOf(n);
+};
+
+/** The base-type member of the same name and arity that imposes this signature (topmost), or the node itself. */
+function declaringMember(graph, n, seen = new Set()) {
+  const t = graph.parent(n.id);
+  if (!t || seen.has(t.id)) return n;
+  seen.add(t.id);
+  const short = nameOf(n).split('.').pop();
+  for (const b of [...new Set(graph.out(t.id, ['EXTENDS', 'IMPLEMENTS']).map((e) => e.to))].sort()) {
+    const m = graph.children(b).find((c) => c.type === n.type && nameOf(c).split('.').pop() === short && c.attrs?.params === n.attrs.params);
+    if (m) return declaringMember(graph, m, seen);
+  }
+  return n;
+}
+
 const longParameterList = define({
   name: 'long-parameter-list',
   kinds: ['code.long-parameter-list'],
@@ -271,6 +290,7 @@ const longParameterList = define({
   defaults: { params: 6 },
   run(graph, o) {
     const out = [];
+    const byDecl = new Map(); // declaring member id -> its draft; implementations fold in as evidence
     for (const n of codeSymbols(graph)) {
       // Count what callers must get right: required parameters when the adapter knows
       // them (optional keyword-only parameters cannot be passed in the wrong order), but
@@ -287,16 +307,23 @@ const longParameterList = define({
       if (typeof total !== 'number' || (required <= o.params && total < 2 * o.params + 1)) continue;
       const p = required > o.params ? required : total;
       if (graph.out(n.id, 'EXPOSES').length || (n.attrs.decorators ?? []).some((d) => /route|get|post|put|patch|delete|api|endpoint|task|command/i.test(d))) continue; // framework entry point: parameters are injected
-      const d = base(graph, n, {
+      const decl = declaringMember(graph, n);
+      const seenDraft = byDecl.get(decl.id);
+      if (seenDraft) {
+        if (decl.id !== n.id) seenDraft.evidence.push({ ref: n.id, label: 'observed', summary: `implements ${qualifiedName(graph, decl)} with ${p} parameters`, source_ref: srcRef(n) });
+        continue;
+      }
+      const qn = qualifiedName(graph, decl);
+      const d = base(graph, decl, {
         kind: 'code.long-parameter-list',
-        title: required > o.params ? `${nameOf(n)} takes ${p} ${p === total ? '' : 'required '}parameters (threshold ${o.params})` : `${nameOf(n)} takes ${total} parameters, ${required} required (threshold ${o.params}; very long lists are flagged regardless)`,
+        title: required > o.params ? `${qn} takes ${p} ${p === total ? '' : 'required '}parameters (threshold ${o.params})` : `${qn} takes ${total} parameters, ${required} required (threshold ${o.params}; very long lists are flagged regardless)`,
         summary: `${p} parameters${Array.isArray(n.attrs.param_names) ? `: ${n.attrs.param_names.slice(0, 8).join(', ')}` : ''}`,
         measurements: { 'function.params': p },
         thresholds: { params: o.params, note: 'heuristic: argument-order mistakes grow with arity, but the limit is a convention' },
         benefit: 1 + (p - o.params) * 0.5,
         cost: 2 + (n.attrs.exported === false ? 0 : 1),
       });
-      out.push({
+      const draft = {
         ...d,
         why_accidental: 'Callers must remember an argument order and pass values that usually travel together.',
         essential_considerations: ['A framework-mandated signature (callback, handler, override) cannot be changed.'],
@@ -307,7 +334,10 @@ const longParameterList = define({
           { id: 'parameter-object', summary: 'Introduce a parameter object for the related arguments.' },
         ],
         patterns: ['code.introduce-parameter-object'],
-      });
+      };
+      byDecl.set(decl.id, draft);
+      out.push(draft);
+      if (decl.id !== n.id) draft.evidence.push({ ref: n.id, label: 'observed', summary: `implements ${qn} with ${p} parameters`, source_ref: srcRef(n) });
     }
     return out;
   },

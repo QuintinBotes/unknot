@@ -126,6 +126,28 @@ test('deep-nesting and long-parameter-list fire strictly above their thresholds'
   assert.ok(p.patterns.includes('code.introduce-parameter-object'));
 });
 
+test('long-parameter-list: one finding on the interface member, implementations as evidence (SC1); same-named unrelated methods stay apart (SC2)', () => {
+  const m = (path, type, name) => sym('method', path, name, { params: 8 });
+  const t = (path, name, kind) => sym(kind, path, name, { kind });
+  const facts = [
+    mod('src/i.ts'), mod('src/a.ts'), mod('src/b.ts'), mod('src/u.ts'),
+    t('src/i.ts', 'IClient', 'interface'), t('src/a.ts', 'Real', 'class'), t('src/b.ts', 'Dummy', 'class'), t('src/u.ts', 'Other', 'class'),
+    m('src/i.ts', 'IClient', 'Create'), m('src/a.ts', 'Real', 'Create'), m('src/b.ts', 'Dummy', 'Create'), m('src/u.ts', 'Other', 'Create'),
+    edge('CONTAINS', 'interface:src/i.ts#IClient', 'method:src/i.ts#Create'),
+    edge('CONTAINS', 'class:src/a.ts#Real', 'method:src/a.ts#Create'),
+    edge('CONTAINS', 'class:src/b.ts#Dummy', 'method:src/b.ts#Create'),
+    edge('CONTAINS', 'class:src/u.ts#Other', 'method:src/u.ts#Create'),
+    edge('IMPLEMENTS', 'class:src/a.ts#Real', 'interface:src/i.ts#IClient'),
+    edge('IMPLEMENTS', 'class:src/b.ts#Dummy', 'interface:src/i.ts#IClient'),
+  ];
+  const out = run('local.long-parameter-list', facts);
+  assert.deepEqual(keys(out), ['method:src/i.ts#Create', 'method:src/u.ts#Create']);
+  const [i, u] = out;
+  assert.equal(i.title, 'IClient.Create takes 8 parameters (threshold 6)');
+  assert.equal(u.title, 'Other.Create takes 8 parameters (threshold 6)');
+  assert.deepEqual(i.evidence.map((e) => e.ref), ['method:src/i.ts#Create', 'method:src/a.ts#Create', 'method:src/b.ts#Create']);
+});
+
 test('large-class counts methods or lines; large-module counts sloc and skips tests', () => {
   const facts = [
     mod('src/k.js', { sloc: 1001 }),
