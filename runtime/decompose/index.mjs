@@ -153,7 +153,10 @@ function inferredShare(graph, modules) {
 const LOWER = { high: 'medium', medium: 'low', low: 'low' };
 // CI configuration and its helper scripts build and ship the system; they are no part of it to split (#161).
 // They stay in the affinity graph, so the partition of everything else does not move; they only join no candidate.
-const TOOLING = /^module:\.(?:github|gitlab|circleci|buildkite|azure-pipelines|azuredevops|teamcity)\//;
+// Dot-directories hold CI, agent skills and editor setup; shell scripts glue builds together. Neither is a boundary to split.
+const TOOLING = /^module:\.[^/]+\//;
+const SCRIPT = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd)$/i;
+const partOfSystem = (m) => !TOOLING.test(m) && !SCRIPT.test(m);
 
 /** Client routes are a routable seam seen from the client side: served elsewhere until a workspace map names the repository. */
 function seamGaps(cand, signals) {
@@ -205,10 +208,10 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     const affinity = units ? unitAffinity(fileAffinity, units.unitOf) : fileAffinity;
     const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
     const bandText = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
-    return { units, affinity, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: (m) => !TOOLING.test(m), now }) };
+    return { units, affinity, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, now }) };
   };
   for (const t of targets) {
-    const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id);
+    const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id).filter(partOfSystem);
     const { units, affinity, bandText, found } = partition(t, modules);
     bandUsed[t] = bandText;
     let fe = null;

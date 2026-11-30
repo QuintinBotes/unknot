@@ -14,7 +14,7 @@ async function run(name, extra) {
 
 const py = (next) => `import os\nfrom ${next} import main as nxt\n\ndef main():\n    return nxt(os.environ)\n`;
 
-test('scripts under CI configuration paths are members of no candidate', async () => {
+test('scripts under dot-directories and shell or PowerShell scripts are members of no candidate', async () => {
   const extra = {
     '.github/scripts/export_owners.py': py('export_contacts'),
     '.github/scripts/export_contacts.py': py('resolve_managers'),
@@ -23,11 +23,17 @@ test('scripts under CI configuration paths are members of no candidate', async (
     '.gitlab/ci/report.py': py('check'),
     '.circleci/tools/notify.py': py('notify'),
     '.azure-pipelines/scripts/tag.py': py('tag'),
+    '.agents/skills/triage/check.py': py('fetch'),
+    '.agents/skills/triage/fetch.py': py('check'),
+    'pipelines/build.ps1': 'param($Target)\n. ./pipelines/lib.ps1\nInvoke-Build $Target\n',
+    'pipelines/lib.ps1': 'function Invoke-Build($t) { dotnet build $t }\n',
+    'scripts/deploy.sh': '#!/bin/sh\n. ./scripts/env.sh\ndotnet publish\n',
+    'scripts/env.sh': 'export CONFIGURATION=Release\n',
   };
   const r = await run('dotnet-projects', extra);
   const members = r.out.details.flatMap((d) => [...d.candidate.modules, ...(d.candidate.units ?? []).map((u) => u.id)]);
   assert.ok(members.length > 0);
-  assert.deepEqual(members.filter((m) => /^module:\.(github|gitlab|circleci|azure-pipelines)\//.test(m)), []);
+  assert.deepEqual(members.filter((m) => /^module:\.[^/]+\/|\.(ps1|sh)$/.test(m)), []);
   // The real candidates are what they are without the scripts.
   const plain = await run('dotnet-projects', {});
   assert.deepEqual(r.out.details.map((d) => [d.candidate.name, d.treatment, d.confidence]), plain.out.details.map((d) => [d.candidate.name, d.treatment, d.confidence]));
