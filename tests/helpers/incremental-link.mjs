@@ -7,25 +7,47 @@ export function memory() {
     const inputs = new Map([...factsByFile].map(([p, f]) => [p, JSON.stringify(f)]));
     const changed = state && new Set([...inputs.keys(), ...state.inputs.keys()].filter((p) => inputs.get(p) !== state.inputs.get(p)));
     const copy = (v) => JSON.parse(JSON.stringify(v));
-    let next, files, refs, selective = false;
+    let next, files, counts, refs, selective = false, single = false;
     return {
       inc: {
         previous: state?.data ?? null,
         changed,
         files: () => { selective = true; return new Map([...state.files].map(([p, r]) => [p, copy(r)])); },
+        // One row per file (link-state.mjs `kept`): a changed file's row is dropped.
+        kept: () => {
+          if (!changed) return null;
+          selective = single = true;
+          return { index: new Map(state.counts), get: (p) => (state.files.has(p) ? copy(state.files.get(p)) : undefined) };
+        },
         save: (d) => { next = d; },
-        saveFiles: (m) => { files = m; },
+        saveFiles: (m, c) => { files = m; counts = c; },
         saveRefs: (m) => { refs = m; },
         refsTo: (keys) => new Set([...state.refs].filter(([, tos]) => tos.some((t) => keys.includes(t))).map(([from]) => from)),
       },
       commit() {
-        const kept = selective ? [...state.files].filter(([p]) => inputs.has(p)) : [];
+        const kept = selective ? [...state.files].filter(([p]) => inputs.has(p) && !(single && changed.has(p))) : [];
         const read = selective ? [...state.refs].filter(([p]) => !changed.has(p) && !refs.has(p)) : [];
-        state = { data: copy(next), inputs, files: new Map([...kept, ...[...files].map(([p, r]) => [p, copy(r)])]), refs: new Map([...read, ...refs]) };
+        const n = new Map([...(selective ? state.counts : [])].filter(([p]) => kept.some(([k]) => k === p)));
+        for (const p of files.keys()) n.set(p, counts?.get(p) ?? 0);
+        state = { data: copy(next), inputs, files: new Map([...kept, ...[...files].map(([p, r]) => [p, copy(r)])]), counts: n, refs: new Map([...read, ...refs]) };
       },
     };
   };
 }
+
+/** A factsByFile that records linkers' `finish` drops, as runtime/graph/file-facts.mjs does. */
+export class Finishing extends Map {
+  finishers = [];
+  finish(fn) { this.finishers.push(fn); }
+  /** Every file as a map leaves it: the drops run on files the link did not read too. */
+  done() {
+    for (const [p, f] of this) for (const fn of this.finishers) fn(p, f);
+    return this;
+  }
+}
+
+/** A linker's output with its pages (functions included) after it, in path order. */
+export const withPages = (out) => [...out, ...[...(out.pages ?? [])].sort(([a], [b]) => (a < b ? -1 : 1)).flatMap(([, v]) => (typeof v === 'function' ? v() : v))];
 
 /** mulberry32. */
 export function rng(seed) {

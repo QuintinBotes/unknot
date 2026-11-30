@@ -30,6 +30,32 @@ export function linkFileCache(store, id, key) {
       return files;
     },
 
+    // One row per path (#145 M4), so a result is read alone: `blob` holds how many facts its page projects.
+    single: {
+      // Rows of another layout (or key) mean the kept results cannot be read by path.
+      usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version<>'3' OR config_digest<>?) LIMIT 1", adapter, key),
+      index(metaKey, stamp) {
+        const rows = store.all(`SELECT path, blob FROM file_index WHERE adapter=? AND config_digest=?
+          AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, metaKey, stamp);
+        return new Map(rows.map((r) => [r.path, Number(r.blob)]));
+      },
+      get(path, metaKey, stamp) {
+        const row = store.get(`SELECT facts FROM file_index WHERE adapter=? AND config_digest=? AND path=?
+          AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, path, metaKey, stamp);
+        return row ? JSON.parse(inflateRawSync(row.facts))[0][1] : undefined;
+      },
+      // `stale` (null: every row) is dropped, then `updates` written with `counts`.
+      write(updates, counts, stale) {
+        if (!stale) store.run('DELETE FROM file_index WHERE adapter=?', adapter);
+        else {
+          const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
+          for (const p of stale) drop.run(adapter, p);
+        }
+        const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'3',?,?,?)");
+        for (const [path, data] of updates) put.run(path, adapter, key, String(counts?.get(path) ?? 0), deflateRawSync(JSON.stringify([[path, data]]), { level: 1 }));
+      },
+    },
+
     // The caller publishes the linker's state and these pages in the same transaction.
     write(updates, signatures) {
       const changed = new Map(updates);
@@ -38,11 +64,12 @@ export function linkFileCache(store, id, key) {
         // The linker elected to recompute everything, including on a format or options change.
         store.run('DELETE FROM file_index WHERE adapter=?', adapter);
       } else {
-        const added = new Set(updates.keys());
+        const added = new Set([...updates].filter(([, v]) => v != null).map(([k]) => k));
+        const removed = new Set([...updates].filter(([, v]) => v == null).map(([k]) => k));
         const dirty = pages.filter((page) => {
           let rewrite = !page.packed;
           for (const path of page.paths) {
-            if (added.delete(path) || !Object.hasOwn(signatures, path)) rewrite = true;
+            if (added.delete(path) || removed.has(path) || !Object.hasOwn(signatures, path)) rewrite = true;
           }
           return rewrite;
         });
@@ -70,6 +97,7 @@ export function linkFileCache(store, id, key) {
         bytes = 2;
       };
       for (const path of [...changed.keys()].sort()) {
+        if (changed.get(path) == null) continue; // an update to nothing removes the file's entry
         const json = JSON.stringify([path, changed.get(path)]);
         const size = Buffer.byteLength(json) + 1;
         if (rows.length && (rows.length >= MAX_FILES || bytes + size > MAX_BYTES)) flush();

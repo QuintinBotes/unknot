@@ -52,6 +52,7 @@ export function extract(file, text) {
 }
 
 const nodeKey = (n) => n.id.slice(n.type.length + 1);
+const LINKED = new Set(['workload', 'service', 'k8s_namespace', 'ingress', 'firewall_rule', 'resource', 'role', 'service_account', 'volume', 'build_target', 'iac_module', 'image']);
 
 /**
  * Files covered by a kustomization that sets `namespace`, following resource directories.
@@ -234,5 +235,7 @@ export default {
   },
   extract,
   link,
+  // What link reads (#145 M4): the node types it resolves, and namespaces a kustomization may fill in.
+  linkInput: { copy: true, reads: (f) => f.kind === 'node' && (LINKED.has(f.type) || f.attrs?.ns_explicit === false) },
   discover,
 };

@@ -274,7 +274,7 @@ test('with history on, an incremental map through a deepen and a new commit equa
   assert.equal(next.history.co_change_pairs, full.r.history.co_change_pairs);
 });
 
-test('a ten-file edit decodes only the changed files\' cached facts outside the step that still reads every file, looks up and projects only them, and covers as a cold map does (#145)', async () => {
+test('a ten-file edit decodes only the changed files\' cached facts, looks up and projects only them, and covers as a cold map does (#145)', async () => {
   const tree = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`src/m${i}.js`, `export function f${i}(x) { if (x) return ${i}; return 0; }\n`]));
   const p = K.makeProject({ files: tree });
   const cold = await map(p);
@@ -284,9 +284,9 @@ test('a ten-file edit decodes only the changed files\' cached facts outside the 
   commit(p, 'ten files');
   const edit = await map(p);
   assert.equal(edit.adapters.javascript.extracted, 10);
-  // Coverage reads the edited files only; every other file's facts are decoded by allFileFacts alone.
+  // Coverage and the linkers read the edited files only; no step reads every file (#145 M4).
   assert.ok(edit.facts_read.files <= 10, JSON.stringify(edit.facts_read));
-  assert.ok(edit.facts_read.all.files >= 50, JSON.stringify(edit.facts_read));
+  assert.equal(edit.facts_read.all.files, 0, JSON.stringify(edit.facts_read));
   // The other 50 files are not looked up in the cache (#145 M4): their census entries are unchanged.
   assert.ok(edit.cache.looked_up > 0 && edit.cache.looked_up <= 10 * Object.keys(edit.adapters).length, JSON.stringify(edit.cache));
   // Projection writes the pages of the edited files (each file's facts, and each linker's share for it) and reads few others.

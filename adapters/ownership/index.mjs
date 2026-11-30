@@ -54,6 +54,9 @@ export default {
     return [];
   },
 
+  // Without CODEOWNERS, OWNERS or ADR facts link makes nothing (#145 M4); with them it reads every node.
+  linkInput: { gate: (f) => f.kind === 'node' && f.provenance?.extractor?.startsWith(`${ID}@`) && ((f.type === 'file' && Boolean(f.attrs?.codeowners || f.attrs?.owners_file)) || f.type === 'adr') },
+
   link(ctx) {
     const nodes = nodesOf(ctx.factsByFile);
     const out = [];

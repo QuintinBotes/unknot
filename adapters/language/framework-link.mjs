@@ -4,6 +4,13 @@
 import { routeGroups, serverInterfaces } from './http-ops.mjs';
 import { ormAccess } from './orm-maps.mjs';
 
+/**
+ * Whether module attributes `a` hold ORM evidence that can link anything (ormAccess): an entity, a
+ * member or access, or a mapped superclass. Classes with bases alone only make it drop the attributes.
+ */
+export const ormEvidence = (a) => Boolean(a?.orm_access?.length || a?.orm_entities?.length || a?.orm_members?.length || a?.orm_classes?.some((c) => c.ab?.length));
+export const ORM_KEYS = ['orm_classes', 'orm_entities', 'orm_members', 'orm_access'];
+
 export function* linkFrameworks(files, prefix, normalize, ormSource, interfaceSource, opts) {
   const routeInputs = [];
   let groupedEndpoints = false, orm = false, clients = false;

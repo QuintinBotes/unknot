@@ -479,6 +479,8 @@ function resolveInclude(changelog, inc, paths) {
 }
 
 function link(ctx) {
+  // Every result below comes from the facts read (#145 M4): with none, there is nothing to scan the census for.
+  if (!ctx?.factsByFile?.size) return [];
   const out = new Map();
   const options = ctx?.options ?? {};
   const engine = options.engine ?? 'postgresql';
@@ -835,6 +837,13 @@ export default {
   },
   extract,
   link,
+  // What link reads (#145 M4): mapped tables, code that holds SQL, its own migrations and dialect columns.
+  linkInput: {
+    copy: true,
+    reads: (f) => (f.kind === 'node'
+      ? (f.type === 'table' && typeof f.attrs?.model === 'string') || (f.type === 'module' && f.attrs?.sql?.length > 0) || (f.type === 'migration' && f.provenance?.extractor === EXTRACTOR)
+      : f.type === 'CONTAINS' && f.provenance?.extractor === EXTRACTOR && f.to.startsWith('column:')),
+  },
   discover,
   // Language adapters name ORM tables without a schema; the engine decides the one id every table gets.
   canonicalId: { table: (id, options) => normalizeTableId(id, options.engine ?? 'postgresql') },

@@ -1011,4 +1011,6 @@ export default {
   },
   extract,
   link,
+  // Link reads the files this adapter extracted, and registrations that inject a type's properties (#145 M4).
+  linkInput: { own: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
 };

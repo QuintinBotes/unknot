@@ -72,6 +72,9 @@ export default {
     return [];
   },
 
+  // Without facts of its own link makes nothing (#145 M4); with them it reads every file.
+  linkInput: { gate: (f) => f.provenance?.extractor === EXTRACTOR },
+
   link(ctx) {
     const nodes = allNodes(ctx.factsByFile).filter((n) => n.type === 'endpoint');
     const isContract = (n) => n.provenance.extractor === EXTRACTOR && n.attrs.from_contract;

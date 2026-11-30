@@ -146,6 +146,8 @@ export default {
   },
 
   link,
+  // Link reads only the files this adapter extracted: modules, classes and manifests (#145 M4).
+  linkInput: { own: true, single: true },
 };
 
 export { EXTRACTOR };

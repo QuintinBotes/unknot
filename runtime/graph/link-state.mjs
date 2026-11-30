@@ -42,7 +42,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
     // Adapter code owns its copy of the set.
     return new Set(diffs.get(ref));
   }
-  return function forAdapter(id) {
+  return function forAdapter(id, { single = false } = {}) {
     const metaKey = `link:${id}`;
     const label = `link.${id}`;
     const fileCache = linkFileCache(store, id, key);
@@ -64,14 +64,24 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
-    let next, nextFiles, nextRefs, selective = false, published = null;
+    let next, nextFiles, nextCounts, nextRefs, selective = false, published = null, committed = false;
     return {
       files() {
         load();
-        selective = Boolean(changed);
-        return changed ? fileCache.read(metaKey, stamp) : new Map();
+        // Rows of another layout than `single` asks for are rewritten whole.
+        selective = Boolean(changed) && (!single || fileCache.single.usable());
+        return selective ? fileCache.read(metaKey, stamp) : new Map();
       },
-      saveFiles(entries) { nextFiles = entries; },
+      saveFiles(entries, counts) { nextFiles = entries; nextCounts = counts; },
+      // One-row-per-file results (`single`, #145 M4): `index` maps each kept file to its page's fact count,
+      // `get(path)` reads one. Null when they cannot be reused; asking for them links selectively.
+      kept() {
+        load();
+        if (!changed || !single || !fileCache.single.usable()) return null;
+        selective = true;
+        // Read after commit too (projection): the rows of files not linked again stay, under the stamp published.
+        return { index: fileCache.single.index(metaKey, stamp), get: (path) => (committed && !published ? undefined : fileCache.single.get(path, metaKey, committed ? published : stamp)) };
+      },
       // link_refs (#145): the paths, and `dir/` probes, each kept file's link read. The files whose
       // link read any of `keys` in the previous publication, or null to link everything (no rows,
       // or another map published meanwhile).
@@ -102,6 +112,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
       save(data) { next = data; },
       commit() {
+        committed = true;
         if (next === undefined) {
           published = loaded ? stamp ?? null : null;
           return;
@@ -112,7 +123,8 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         const data = reusable?.json.equals(json) ? reusable.bytes : packCacheJSON(json);
         const done = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
-          if (nextFiles) fileCache.write(nextFiles, inputs());
+          if (nextFiles && single) fileCache.single.write(nextFiles, nextCounts, selective ? new Set([...changed, ...nextFiles.keys()]) : null);
+          else if (nextFiles) fileCache.write(nextFiles, inputs());
           if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null);
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
@@ -142,7 +154,71 @@ function writeRefs(store, id, entries, stale) {
     for (const p of stale) drop.run(id, p);
   }
   const put = store.db.prepare('INSERT OR IGNORE INTO link_refs(adapter, from_p, to_p) VALUES (?, ?, ?)');
+  // A row naming no file, so a link whose files read nothing still has kept refs (refsTo).
+  put.run(id, '', '');
   for (const [from, tos] of entries) for (const to of tos) put.run(id, from, to);
+}
+
+// Bump when what linkInputs keeps per file changes.
+const INPUTS_VERSION = 1;
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * What each linker reads of each file (#145 M4), kept between maps so a re-map reads only the changed
+ * files' facts. An adapter declares `linkInput`: `reads(f)` a fact its link reads, so the link sees only
+ * the files with one (every file without it); `gate(f)` its link makes nothing unless some file has such a
+ * fact; `copy` its link mutates nothing, so it gets just the facts it reads, as kept from the last map;
+ * `own` its link reads the files its adapter extracted facts from (with those `reads` names); `part` only its own
+ * facts of them, which it mutates only by drops it also registers (`finish`); `single` it keeps one result row per file.
+ * Predicates must not read attributes a linker drops. `state` is a linkStates entry; the result gives
+ * each adapter's `factsByFile`, worked out when asked, after the linkers before it ran.
+ */
+export function linkInputs(state, perFile, adapters) {
+  const specs = adapters.filter((a) => a.link && a.linkInput).map((a) => [a.id, a.linkInput]);
+  if (!specs.length) return () => perFile.every();
+  const entryOf = (facts) => {
+    let e = null;
+    for (const [id, spec] of specs) {
+      if (spec.gate && facts.some(spec.gate)) (e ??= {})[`${id}!`] = 1;
+      if (!spec.reads) continue;
+      const picked = facts.filter(spec.reads);
+      if (picked.length) (e ??= {})[id] = spec.copy ? structuredClone(picked) : 1;
+    }
+    return e;
+  };
+  // The predicates' source is part of the key: a changed predicate works out every file's entry again.
+  const v = sha256(JSON.stringify([INPUTS_VERSION, specs.map(([id, s]) => [id, String(s.reads ?? ''), String(s.gate ?? ''), Boolean(s.copy)])])).slice(0, 16);
+  const changed = state.previous?.v === v ? state.changed : null;
+  const entries = new Map();
+  if (changed) for (const [path, e] of state.files()) if (!changed.has(path) && e) entries.set(path, e);
+  const now = new Map();
+  for (const path of changed ?? perFile.keys()) {
+    if (!perFile.has(path)) continue;
+    const e = entryOf(perFile.get(path));
+    now.set(path, e);
+    if (e) entries.set(path, e);
+  }
+  state.saveFiles(now);
+  state.save({ v });
+  const tagged = new Map();
+  for (const [path, e] of entries) for (const k of Object.keys(e)) (tagged.get(k) ?? tagged.set(k, []).get(k)).push(path);
+  return function factsFor(adapter) {
+    const spec = adapter.linkInput;
+    if (!spec) return perFile.every();
+    const id = adapter.id;
+    const mutated = perFile.mutated();
+    if (spec.gate && !tagged.get(`${id}!`)?.some((p) => !mutated.has(p)) && ![...mutated].some((p) => perFile.get(p).some(spec.gate))) return new Map();
+    if (!spec.reads && !spec.own) return perFile.every();
+    const paths = new Set(spec.own ? perFile.extractedBy(id) : []);
+    if (spec.reads) {
+      for (const p of tagged.get(id) ?? []) if (!mutated.has(p)) paths.add(p);
+      for (const p of mutated) if (perFile.get(p).some(spec.reads)) paths.add(p);
+    }
+    const sorted = [...paths].sort(cmp);
+    if (!spec.copy) return perFile.subset(sorted, spec.part && id);
+    // A kept copy is the facts as extracted: the drops of the linkers that ran already apply to it too.
+    return new Map(sorted.map((p) => [p, mutated.has(p) || now.has(p) ? perFile.get(p).filter(spec.reads) : perFile.finishing(p, entries.get(p)[id])]));
+  };
 }
 
 /** directory -> signature of the paths in it: where files came or went since the last link. */
