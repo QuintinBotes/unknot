@@ -46,7 +46,7 @@ import { templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
-import { linkStates } from './link-state.mjs';
+import { linkInputs, linkStates } from './link-state.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -433,40 +433,42 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
   // Every file's facts in path order, whatever order cache hits and extractions arrived in, so a
-  // re-map links, dedupes and merges exactly as a cold map of the same tree does.
-  const perFile = byFile.allFileFacts();
-  repack(ctx.store, byFile.repack);
+  // re-map links, dedupes and merges exactly as a cold map of the same tree does; each decoded when read (#145 M4).
+  const perFile = byFile.facts();
   lap('all_facts_ms');
   const global = [];
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   const forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
-  // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
-  const handed = new Map([...perFile].map(([path, facts]) => [path, [facts, facts.length]]));
+  // What each linker reads of each file, kept between maps (#145 M4).
+  const inputState = forAdapter('inputs');
+  const factsFor = linkInputs(inputState, perFile, loaded);
   // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
   const segments = [];
   const inPage = new Set();
   for (const adapter of loaded) {
     if (!adapter.link) continue;
-    const incremental = forAdapter(adapter.id);
+    const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
     const start = global.length;
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: perFile, options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
       pushAll(global, (linked ?? []).map(assertFact));
       incremental.commit();
       if (linked?.pages) {
-        for (const facts of linked.pages.values()) for (const f of facts) inPage.add(f);
+        // A page given as a function is read when projection asks for it; its facts are not in `linked` (#145 M4).
+        for (const facts of linked.pages.values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
         segments.push({ id: adapter.id, start, end: global.length, pages: linked.pages, relinked: incremental.relinked, stamp: incremental.stamps });
       }
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
   }
+  inputState.commit();
   const linkedEnd = global.length;
   const pageAt = new Uint8Array(linkedEnd);
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
-  const mutated = new Set();
-  for (const [path, facts] of perFile) if (handed.get(path)?.[0] !== facts || handed.get(path)[1] !== facts.length) mutated.add(path);
+  // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
+  const mutated = perFile.mutated();
   lap('link_ms');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
@@ -502,7 +504,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         options: config.adapters?.[adapter.id] ?? {},
         evidence: config.evidence,
         now: observedAt,
-        factsByFile: perFile,
+        factsByFile: factsFor(adapter),
       });
       files.flush();
       if (files.scanned + files.cached) (stats.discover_files ??= {})[adapter.id] = { scanned: files.scanned, cached: files.cached };
@@ -548,7 +550,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // A file's facts as projected; every file's only for the steps below that read them all.
   const pageFacts = (path) => (owners.length ? perFile.get(path).map(rewrite) : perFile.get(path));
   let flat = null;
-  const fileFacts = () => (flat ??= [...perFile.keys()].flatMap(pageFacts));
+  const fileFacts = () => (flat ??= [...perFile.keys()].flatMap(pageFacts).concat(segments.flatMap((g) => [...g.pages.values()].filter((v) => typeof v === 'function').flatMap((v) => v().map(rewrite)))));
   if (dependencies.entries.length) {
     const native = new Set();
     for (const batch of [fileFacts(), global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
@@ -664,7 +666,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const pages = new Map();
       for (const path of [...g.pages.keys()].sort(cmp)) {
         const facts = g.pages.get(path);
-        if (facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => facts.map(rewrite) });
+        if (typeof facts === 'function' || facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite) });
       }
       const rest = [];
       for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
@@ -685,6 +687,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
   const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
   const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+  repack(ctx.store, byFile.repack);
   refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
   lap('projection_ms');
   ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));

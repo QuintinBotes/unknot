@@ -29,6 +29,10 @@ export default {
   // cached per-file facts, so it must be cheap.
   link(ctx) { return [/* GraphFact */]; },
 
+  // What link reads, so a re-map reads only the files a change reached (#145). Optional: without
+  // it link gets every file's facts. Forms: runtime/graph/link-state.mjs `linkInputs`.
+  linkInput: { reads: (fact) => true },
+
   // Whole-repository discovery for adapters that are not per-file (imported plans,
   // traces, git history). Optional; may be async and may use ctx.exec.
   async discover(ctx) { return [/* GraphFact */]; },
@@ -45,6 +49,8 @@ export default {
 `ctx` for `extract`: `{ commit, options }` (adapter options from config).
 
 `ctx` for `link`: `{ root, files: Map<path, entry>, factsByFile: Map<path, GraphFact[]>, options, notes, stats, semantic }`.
+`factsByFile` decodes a file when it is read. A link that drops link-only attributes from the files it reads, and reads
+only some, registers the drop with `factsByFile.finish?.(fn)`: it then runs on every file read after it.
 `semantic` is one `Map` per map run: a semantic adapter (`scip`, registered before `generic`) records, per file it covers, what the compiler's index decided (`{ members }`), and a language adapter's link reads it in place of name matching. A semantic adapter reads its index through `ctx.root` (the one adapter allowed to open a file, because an index is too large to hand over as text). With an explicit configuration opt-in, SCIP's link can request a pinned indexer through `ctx.exec`; the runtime routes that request through the broker rather than letting the adapter spawn directly.
 
 `ctx` for `discover`: `{ root, census, readText(path), exec(argv, opts), options, evidence }`

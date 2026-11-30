@@ -26,6 +26,9 @@ export default {
     return extractFile(file, text, ctx);
   },
 
+  // Link reads only the files this adapter extracted, each when needed (#145 M4).
+  linkInput: { own: true, single: true },
+
   /** Cross-file linking over the cached per-file facts. */
   link(ctx) {
     return linkFacts(ctx);

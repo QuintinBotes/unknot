@@ -80,6 +80,9 @@ export default {
     return [nodeFact('file', file.path, { path: file.path, attrs: { mentions: list, ...(isPackageJs && { manifest: 'meteor-package' }), ...meteor, ...library } }, P(file.path))];
   },
 
+  // What link reads (#145 M4).
+  linkInput: { copy: true, reads: (f) => f.kind === 'node' && f.type === 'file' && f.attrs?.mentions?.length > 0 && f.provenance?.extractor === EXTRACTOR },
+
   link(ctx) {
     const out = [];
     for (const path of [...ctx.factsByFile.keys()].sort()) {

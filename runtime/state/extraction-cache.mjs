@@ -2,6 +2,7 @@
 // projection keys share file_index but have their own formats.
 import { deflateSync, deflateRawSync, inflateSync } from 'node:zlib';
 import { PAGE_BYTES, pageReader } from './extraction-pages.mjs';
+import { FileFacts } from '../graph/file-facts.mjs';
 
 const MIN_PACKED_BYTES = 256;
 const MAX_PACKED_BYTES = 16 * 1024 * 1024;
@@ -73,7 +74,7 @@ export function extractionRows(db) {
  * The facts of each mapped file, decoded only when asked for (#145). `add` records, in adapter
  * order, a part of a file's facts: `{ facts }` in memory, `{ json }`, or `{ row }`, a valid paged
  * cache row whose page is read on demand. `prepare(path, facts)` runs once on a file's facts.
- * `reads` counts what lazy reads decoded; `all` what allFileFacts did. A row another writer
+ * `reads` counts what lazy reads decoded; `all` what reading every file (decodeAll) did. A row another writer
  * replaced is read again if its key is unchanged, else reported to `lost`. Members of sparse
  * pages are listed in `repack`.
  */
@@ -86,7 +87,7 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
   const loaded = new Map();
   const owners = new Map(); // path → adapter of its first module fact
   const repack = [];
-  let reads = { files: 0, facts: 0, pages: 0 }, all = null;
+  let reads = { files: 0, facts: 0, pages: 0 }, all = { files: 0, facts: 0, pages: 0 };
   function text(path, adapter, row) {
     let hit = member(row.extraction_page, row.facts);
     if (!hit) {
@@ -130,24 +131,43 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
       loaded.set(path, facts);
       return facts;
     },
+    /** Adapter `adapter`'s facts of `path` alone, decoded without the other adapters' (#145 M4). */
+    part(path, adapter) {
+      const p = parts.get(path)?.find((x) => x.adapter === adapter);
+      if (!p) return [];
+      if (!p.facts) {
+        decode(path, p);
+        reads.files++;
+        prepare(path, p.facts);
+      }
+      return p.facts;
+    },
     moduleAdapter: (path) => owners.get(path),
-    // shortcut: every file's facts, for linking and projection, which read them all; replaced when they work from the change set (#145 M4).
-    allFileFacts() {
+    /** The adapters whose result for `path` holds facts. */
+    adaptersOf: (path) => (parts.get(path) ?? []).filter((p) => p.json !== '[]' && p.facts?.length !== 0).map((p) => p.adapter),
+    /** `fn()`'s decodes, counted as `all`. */
+    asAll(fn) {
       const lazy = reads;
-      reads = { files: 0, facts: 0, pages: 0 };
-      // Page order, so each page is inflated once.
+      reads = all;
+      try { return fn(); } finally { all = reads; reads = lazy; }
+    },
+    /** Decodes `paths` in page order, so each page is inflated once, counted as `all` (a step that read every file). */
+    decodeAll(paths) {
+      const lazy = reads;
+      reads = all;
       const pending = [];
-      for (const [path, ps] of parts) if (!loaded.has(path)) for (const p of ps) if (p.row) pending.push([path, p]);
+      for (const path of paths) if (!loaded.has(path)) for (const p of parts.get(path) ?? []) if (p.row) pending.push([path, p]);
       pending.sort((a, b) => a[1].row.extraction_page - b[1].row.extraction_page);
       for (const [path, p] of pending) decode(path, p);
-      const out = new Map();
-      for (const path of [...parts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) out.set(path, self.of(path));
+      for (const path of paths) self.of(path);
       all = reads;
       reads = lazy;
-      return out;
     },
-    // Facts and pages decoded by lazy reads, and by allFileFacts (`all`).
-    get counts() { return { ...reads, ...(all && { all }) }; },
+    /** Every file's facts, decoded when read (file-facts.mjs). */
+    facts: () => new FileFacts(self, [...parts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))),
+    allFileFacts: () => new Map(self.facts()),
+    // Facts and pages decoded by lazy reads, and by reading every file (`all`).
+    get counts() { return { ...reads, all: { ...all } }; },
     repack,
   };
   return self;

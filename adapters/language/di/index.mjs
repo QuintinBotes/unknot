@@ -73,6 +73,9 @@ export default {
     }, P(path, 1, 'medium'))]);
   },
 
+  // Without a registration link makes nothing (#145 M4); with one it reads every type.
+  linkInput: { gate: (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && Boolean(f.attrs?.di_candidates) },
+
   link(ctx) {
     const { byName, byFile } = typeIndex(ctx.factsByFile);
     const resolve = (raw, registeringPath) => {
