@@ -138,8 +138,9 @@ function microkernel(graph, mods) {
   const weak = (m) => !named(m) && extLang.includes(m.attrs?.language);
   const all = mods.filter((m) => named(m) || extDir(m));
   const regMods = (isPlugin) => find(isPlugin).map((r) => [r, moduleOf(graph, r.id)?.id ?? r.id]);
-  // A generic `*Registry` unrelated to the folder is no loader: weak modules need a host-named loader or an import from the registry (#345).
-  const linked = (m, regs) => regs.some(([r, id]) => hostRe.test(`${r.name ?? ''} ${r.path ?? ''}`) || graph.edges('IMPORTS').some((e) => e.from === id && e.to === m.id));
+  // A generic `*Registry` is no loader, and a core module importing a helper is a utility use, not plugin loading:
+  // weak modules need a host-named loader (#345).
+  const linked = (m, regs) => regs.some(([r]) => hostRe.test(`${r.name ?? ''} ${r.path ?? ''}`));
   const regs0 = regMods(new Set(all.map((m) => m.id)));
   const plugins = all.filter((m) => !weak(m) || linked(m, regs0));
   if (plugins.length < 2) return null;
