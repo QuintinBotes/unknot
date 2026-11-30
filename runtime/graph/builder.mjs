@@ -42,7 +42,7 @@ import { pageReader } from '../state/extraction-pages.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
-import { templateLanguageIds } from './languages.mjs';
+import { language, templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
@@ -645,6 +645,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     else notes.push(`language coverage: ${c.language} (${c.files} source files) is read lexically, without a dedicated adapter`);
   });
 
+  // Languages no adapter reads are a gap in what was mapped, not a failure of the map.
+  const skipped = coverage.filter((c) => c.quality === 'not analysed' && c.language !== OTHER && !language(c.language)?.qualityFamily);
+  if (skipped.length) notes.push(`language coverage: not analysed, no adapter: ${skipped.map((c) => `${c.language} ${c.files}`).join(', ')}`);
   // What projection writes, in merge order (#145 M4): each file's facts as one page, then each linker's
   // facts, those it attributes to the file whose link produced them as that file's page, then the rest.
   // A page is projected again only when its file or its link changed.
@@ -708,7 +711,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const summary = {
     commit,
     generation: projection.generation,
-    status: failures.length || unavailable.length || stats.dependencies?.length ? 'partial' : 'complete',
+    status: failures.length || unavailable.some((u) => !String(u.id ?? u.adapter).startsWith('language:')) || stats.dependencies?.length ? 'partial' : 'complete',
     scope: { whole: scopes.record.whole, covered: scopes.record.scopes, kept: scopes.kept, dropped: scopes.dropped, missing: scopes.missing },
     files: stats.files,
     by_kind: stats.by_kind,
