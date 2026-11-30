@@ -492,6 +492,16 @@ export function linkFacts(ctx) {
     out.push(f);
   });
 
+  // Each file's share, as projection keeps it while the file is not linked again (#145 M4). Its facts
+  // keep their order relative to every other fact of the same node or edge.
+  out.pages = new Map();
+  for (const [path, rec] of records) {
+    const page = [...(rec.unresolved ?? []), ...(rec.imports ?? []), ...(rec.semantic ?? []),
+      ...(rec.calls ?? []).toSorted((x, y) => cmp(x.type, y.type) || cmp(x.from, y.from) || cmp(x.to, y.to)), ...(rec.tests ?? []),
+      ...(rec.renders ?? []).toSorted((a, b) => cmp(a[0], b[0])).map((r) => r[1]), ...(rec.contains ?? []), ...(rec.references ?? []),
+      ...(rec.mongo ?? []).filter((f) => f.kind === 'edge')];
+    if (page.length) out.pages.set(path, page);
+  }
   const workspaceNames = R.pkgByName;
   for (const pkg of packages) {
     for (const [group, deps] of Object.entries(pkg.attrs.dependencies ?? {})) {
