@@ -482,3 +482,26 @@ test('verification without an index records no link failure (#184)', async () =>
   const pair = await graphPair(p.ctx, { config: K.cfg({ mode: 'plan' }), worktree: p.dir, base: K.git(p.dir, 'rev-parse', 'HEAD').trim(), changes: [{ path: 'Shop/Caller.cs', status: 'M' }] });
   assert.deepEqual(pair.notes.filter((n) => /link failed/.test(n)), []);
 });
+
+test('DI: an index resolves a registration to the type it names; without one the ambiguous name stays unresolved', async () => {
+  const foo = (ns) => `namespace Ns.${ns}\n{\n    public class Foo { }\n}\n`;
+  const REG = 'public class Startup\n{\n    public void Configure(IServiceCollection services)\n    {\n        services.AddScoped<IFoo, Ns.B.Foo>();\n    }\n}\n';
+  const p = K.makeProject({ files: { 'A/Foo.cs': foo('A'), 'B/Foo.cs': foo('B'), 'IFoo.cs': 'public interface IFoo { }\n', 'Startup.cs': REG } });
+  const resolves = () => p.ctx.store.all("SELECT src, dst FROM edges WHERE type = 'RESOLVES_TO'");
+  const r0 = await map(p);
+  assert.deepEqual(resolves(), [], 'by name alone, two Foo classes are ambiguous');
+  assert.ok(r0.notices.some((n) => /di: 1 of 1 .*0 resolved semantically, 0 by name, 1 unresolved/.test(n)), JSON.stringify(r0.notices));
+
+  const T = (ns) => S.sym(`Ns.${ns}`, 'Foo');
+  const iface = S.sym('Ns', 'IFoo');
+  S.writeIndex(join(p.dir, 'index.scip'), {
+    documents: [
+      S.document({ path: 'A/Foo.cs', occurrences: [def(T('A'), 2)] }),
+      S.document({ path: 'B/Foo.cs', occurrences: [def(T('B'), 2)] }),
+      S.document({ path: 'IFoo.cs', occurrences: [def(iface, 0)] }),
+      S.document({ path: 'Startup.cs', occurrences: [ref(iface, 4, 0), ref(T('B'), 4, 0)] }),
+    ],
+  });
+  await map(p);
+  assert.deepEqual(resolves().map((e) => e.dst), ['class:B/Foo.cs#Foo']);
+});

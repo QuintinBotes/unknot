@@ -278,7 +278,7 @@ for (const c of LINKS) {
     assert.equal(edge.attrs.lifetime, c.lifetime);
     assert.equal(edge.attrs.registered_in, c.registeredIn);
     assert.ok(Number.isInteger(edge.attrs.line));
-    assert.equal(edge.provenance.extractor, 'di@0.1.1');
+    assert.equal(edge.provenance.extractor, 'di@0.1.2');
     assert.equal(edge.provenance.source_type, 'inference');
     assert.equal(edge.provenance.confidence, c.confidence ?? 'medium');
     const depends = diLinked.filter((f) => f.kind === 'edge' && f.type === 'DEPENDS_ON');
@@ -309,7 +309,7 @@ test('an undeclared name gives no edge and is reported as unresolved', async () 
     ...CS_PAIR,
   });
   assert.deepEqual(diLinked, []);
-  assert.deepEqual(stats.di, { registrations: 1, unresolved: 1 });
+  assert.deepEqual(stats.di, { registrations: 1, semantic: 0, by_name: 0, unresolved: 1 });
   assert.equal(notes.length, 1);
   assert.match(notes[0], /di: 1 of 1 container registration/);
 });
@@ -321,7 +321,7 @@ test('a name declared in two files gives no edge for that side', async () => {
     'Other/InvoiceService.cs': 'public class InvoiceService\n{\n}\n',
   });
   assert.deepEqual(diLinked, []);
-  assert.deepEqual(stats.di, { registrations: 1, unresolved: 1 });
+  assert.deepEqual(stats.di, { registrations: 1, semantic: 0, by_name: 0, unresolved: 1 });
 });
 
 test('a type declared in the registering file wins over a same-named type elsewhere', async () => {
@@ -356,7 +356,7 @@ test('a string token leaves the service unresolved but still wires the implement
   assert.deepEqual(diLinked.filter((f) => f.type === 'RESOLVES_TO'), []);
   assert.deepEqual(diLinked.filter((f) => f.type === 'DEPENDS_ON').map((e) => [e.from, e.to]),
     [['module:src/billing.providers.ts', 'module:src/invoice-service-impl.ts']]);
-  assert.deepEqual(stats.di, { registrations: 1, unresolved: 1 });
+  assert.deepEqual(stats.di, { registrations: 1, semantic: 0, by_name: 0, unresolved: 1 });
 });
 
 // --------------------------------------------------------------------- dead code
@@ -379,7 +379,7 @@ test('the dead-code detector does not report an implementation module only a reg
 
 test('the di adapter is a framework adapter registered right after contracts', () => {
   assert.equal(diAdapter.id, 'di');
-  assert.equal(diAdapter.version, '0.1.1');
+  assert.equal(diAdapter.version, '0.1.2');
   assert.equal(diAdapter.kind, 'framework');
   assert.deepEqual(diAdapter.capabilities.executes, []);
   assert.equal(diAdapter.capabilities.network, false);

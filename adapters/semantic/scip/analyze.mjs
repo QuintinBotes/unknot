@@ -71,7 +71,7 @@ const inside = (outer, o) => {
  * @param {string[]} indexPaths absolute paths of SCIP index files
  * @param {{root: string, hasFile: (path: string) => boolean}} opts `hasFile` says whether a repository path is a mapped file
  */
-export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Map() }) {
+export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Map(), sites = new Map() }) {
   const t0 = Date.now();
   const syms = []; // id → symbol
   const defs = new Map(); // symbol → id
@@ -143,6 +143,7 @@ export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Ma
     stats.symbols += d.symbols.length;
   });
 
+  const atSites = new Map();
   const refs = new Uint32Array(syms.length);
   const reads = new Uint32Array(syms.length);
   const readsOut = new Uint32Array(syms.length); // reads that are not inside the member's own definition
@@ -215,6 +216,12 @@ export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Ma
       if (isLocal(o.symbol)) continue;
       const id = defs.get(o.symbol);
       if (id === undefined) continue;
+      // The types named on lines a caller asked about (DI registrations): path -> line -> [{ path, name }].
+      if (defKind[id] === 1 && sites.get(path)?.has((o.range[0] ?? 0) + 1)) {
+        const t = types.get(o.symbol);
+        const at = (atSites.get(path) ?? atSites.set(path, new Map()).get(path));
+        (at.get((o.range[0] ?? 0) + 1) ?? at.set((o.range[0] ?? 0) + 1, []).get((o.range[0] ?? 0) + 1)).push({ path: files[t.file].path, name: t.name });
+      }
       const enclosing = own.get(o.symbol);
       if (enclosing && inside(enclosing, o.range)) continue;
       refs[id]++;
@@ -348,5 +355,5 @@ export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Ma
     .sort((x, y) => (x.from < y.from ? -1 : x.from > y.from ? 1 : x.to < y.to ? -1 : x.to > y.to ? 1 : 0));
   const typeList = [...types.values()].map((t) => ({ path: files[t.file].path, name: t.name, line: t.line, interface: INTERFACE_KINDS.has(t.kind) || (!t.kind && /^I[A-Z]/.test(t.name)) }));
   typeList.sort((a, b) => (a.path === b.path ? a.line - b.line : a.path < b.path ? -1 : 1));
-  return { files: byPath, links, inherits, deps, types: typeList, tools: [...tools].sort(), stats: { ...stats, symbols_defined: syms.length, ms: Date.now() - t0 } };
+  return { files: byPath, sites: atSites, links, inherits, deps, types: typeList, tools: [...tools].sort(), stats: { ...stats, symbols_defined: syms.length, ms: Date.now() - t0 } };
 }
