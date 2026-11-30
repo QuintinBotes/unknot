@@ -59,13 +59,13 @@ export function packEdgeEndpoints(store) {
 
 // One projection transaction may visit the same endpoint thousands of times. Resolve
 // each name once and prune the endpoints of removed rows after the surviving edges are in place.
-export function edgeWriter(db) {
+export function edgeWriter(db, attributeKeys) {
   const known = new Map();
   const removed = new Set();
   const lookup = db.prepare('SELECT n FROM edge_names WHERE name=?');
   const insert = db.prepare('INSERT INTO edge_names(name) VALUES(?)');
   const get = db.prepare('SELECT attrs,label,fact_ids FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
-  const put = edgeEvidenceWriter(db);
+  const put = edgeEvidenceWriter(db, attributeKeys);
   const drop = db.prepare('DELETE FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
   const prune = db.prepare(`DELETE FROM edge_names WHERE n=? AND ${unused}`);
   const key = (name, create) => {

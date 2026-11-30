@@ -12,6 +12,8 @@ const pathSQL = (subject) => {
   return `substr(${subject},${colon}+1,instr(${subject}||'#','#')-${colon}-1)`;
 };
 
+export const SOURCE_REF_SQL = `CASE WHEN f.source_tail IS NULL THEN f.source_ref ELSE ${pathSQL('f.subject')}||f.source_tail END`;
+
 export function sourceTail(subject, ref) {
   if (typeof ref !== 'string' || ref.length < MIN_PATH_LENGTH) return null;
   const colon = subject.indexOf(':');
@@ -32,11 +34,10 @@ export function scheduleSourceRefs(db) {
 export function packSourceRefs(store) {
   if (store.meta(INSTALL)) store.tx(() => {
     if (!store.meta(INSTALL)) return;
-    const source = `CASE WHEN f.source_tail IS NULL THEN f.source_ref ELSE ${pathSQL('f.subject')}||f.source_tail END`;
     store.db.exec(`
       ALTER TABLE fact_rows ADD COLUMN source_tail TEXT;
       DROP VIEW facts;
-      ${factsView(NODE_ATTRS_SQL, true, true, source)}
+      ${factsView(NODE_ATTRS_SQL, true, true, SOURCE_REF_SQL)}
       CREATE TRIGGER fact_ref_subject AFTER UPDATE OF subject ON fact_rows
         WHEN NEW.subject IS NOT OLD.subject AND OLD.source_tail IS NOT NULL BEGIN
         UPDATE fact_rows SET source_ref=${pathSQL('OLD.subject')}||OLD.source_tail,source_tail=NULL
