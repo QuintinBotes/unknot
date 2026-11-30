@@ -1,4 +1,4 @@
-// Forge approvals (#152; docs/forge-approvals.md controls 2, 3, 4 and 6), GitHub and (#243) GitLab. With
+// Forge approvals (#152; docs/forge-approvals.md controls 2, 3, 4 and 6). With
 // `approvals.via: forge | both`, an APPROVED pull request review counts toward a slice's change
 // approval when it is on the pull request's current head, that head's diff hashes to the bound
 // diff, the binding Unknot posted still matches, and the reviewer holds the role under GitHub's
@@ -11,9 +11,6 @@
 // credentials go to api.github.com and nowhere else. Who the agents are is configuration a person
 // accepted (`approvals.forge.agent_accounts`, numeric ids), never whatever account gh holds now.
 //
-// GitLab (`approvals.forge.gitlab_host`) sits behind the same checks: merge request approvals stand
-// for reviews, glab runs from a fixed path as `glab api --hostname <pinned host>`, and an approval
-// counts only when it provably came after GitLab recorded the bound head (see gitlabReviewOf).
 
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
@@ -43,16 +40,6 @@ const GH_ENV_DROP = ['GH_HOST', 'GH_CONFIG_DIR', 'GH_REPO', 'GH_DEBUG', 'GH_PATH
   'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'];
 const REPO = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
-const GITLAB_REPO = /^((?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\/){1,19})([A-Za-z0-9_][A-Za-z0-9_.-]{0,254})$/;
-const GITLAB_SEG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$/;
-const GITLAB_LOGIN = GITLAB_SEG;
-const HOSTNAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-// GitLab's own lookup order; the first file found is the one it enforces.
-const GITLAB_CODEOWNERS_FILES = ['CODEOWNERS', 'docs/CODEOWNERS', '.gitlab/CODEOWNERS'];
-const GLAB_PATHS = ['/opt/homebrew/bin/glab', '/usr/local/bin/glab', '/usr/bin/glab', '/home/linuxbrew/.linuxbrew/bin/glab', '/snap/bin/glab'];
-// As for gh, plus the settings that pick glab's host, API host or config.
-const GLAB_ENV_DROP = ['GITLAB_HOST', 'GL_HOST', 'GITLAB_URI', 'GITLAB_API_HOST', 'GITLAB_API_PROTOCOL', 'GLAB_CONFIG_DIR', 'GLAB_ENABLE_CI_AUTOLOGIN', ...GH_ENV_DROP.filter((k) => !k.startsWith('GH_'))];
-const DEVELOPER = 30;
 
 const str = (v, re) => typeof v === 'string' && re.test(v);
 const id = (v) => Number.isSafeInteger(v) && v > 0;
@@ -60,44 +47,14 @@ const fail = (msg) => { throw new UnknotError('UK_TOOL_FAILED', msg); };
 
 export const forgeVia = (config) => config.approvals?.via ?? 'local';
 
-/** The forge host: `approvals.forge.gitlab_host` (accepted config) when set, else github.com; null when that setting is not a hostname. */
-export function forgeHost(config) {
-  const h = config.approvals?.forge?.gitlab_host;
-  if (h === undefined) return HOST;
-  return typeof h === 'string' && HOSTNAME.test(h) && h !== HOST ? h : null;
-}
-
 /** The repository forge approvals are pinned to (`approvals.forge.repository`, accepted config), lower-cased, or null. */
 export function pinnedRepo(config) {
-  const host = forgeHost(config);
-  const gitlab = host !== HOST;
-  const m = host && (gitlab ? GITLAB_REPO : REPO).exec(String(config.approvals?.forge?.repository ?? ''));
-  if (!m) return null;
-  const owner = gitlab ? m[1].slice(0, -1) : m[1];
-  return m[2] !== '.' && m[2] !== '..' ? { host, gitlab, owner, repo: m[2], slug: `${owner}/${m[2]}`.toLowerCase() } : null;
+  const m = REPO.exec(String(config.approvals?.forge?.repository ?? ''));
+  return m && m[2] !== '.' && m[2] !== '..' ? { host: HOST, owner: m[1], repo: m[2], slug: `${m[1]}/${m[2]}`.toLowerCase() } : null;
 }
 
-/** `{owner, repo, number}` of a remote or pull (merge) request URL on the configured forge host; null for anything else. */
-export function forgeRepo(config, url) {
-  const host = forgeHost(config);
-  return host === HOST ? githubRepo(url) : host ? gitlabRepo(host, url) : null;
-}
-
-/** `{owner, repo, number}` of a remote or merge request URL on `host` (`https://`, `ssh://git@` or `git@host:` only); null otherwise. */
-export function gitlabRepo(host, url) {
-  const s = String(url ?? '').trim();
-  const web = `https://${host}/`;
-  const prefix = [web, `ssh://git@${host}/`, `git@${host}:`].find((p) => s.toLowerCase().startsWith(p));
-  if (!prefix) return null;
-  let rest = s.slice(prefix.length);
-  let number = null;
-  const mr = /^(.+?)\/-\/merge_requests\/(\d{1,9})\/?$/.exec(rest);
-  if (mr && prefix === web) [rest, number] = [mr[1], Number(mr[2])];
-  else rest = rest.replace(/\.git\/?$|\/$/, '');
-  const parts = rest.split('/');
-  if (parts.length < 2 || parts.length > 20 || !parts.every((p) => GITLAB_SEG.test(p))) return null;
-  return { owner: parts.slice(0, -1).join('/'), repo: parts.at(-1), number };
-}
+/** `{owner, repo, number}` of a github.com remote or pull request URL; null for anything else. */
+export const forgeRepo = (config, url) => githubRepo(url);
 
 /** The pinned repository, or a refusal naming the setting. */
 export function requirePinnedRepo(config) {
@@ -120,9 +77,6 @@ export function githubRepo(url) {
 
 /** The gh binary: `approvals.forge.gh` (an absolute path a person accepted), else the first of GH_PATHS. */
 export const ghBinary = (config) => forgeBinary(config, 'gh', GH_PATHS);
-/** The glab binary: `approvals.forge.glab`, else the first of GLAB_PATHS. */
-export const glabBinary = (config) => forgeBinary(config, 'glab', GLAB_PATHS);
-
 function forgeBinary(config, name, paths) {
   const set = config.approvals?.forge?.[name];
   for (const p of set ? [set] : paths) {
@@ -160,39 +114,7 @@ export function ghClient(config) {
   };
 }
 
-/**
- * A `glab api` client against the pinned GitLab host. glab can send a host's API calls to a
- * separately configured `api_host` (or over http): refuse unless the effective destination is the
- * pinned host over https, so the person's GitLab token goes nowhere else.
- */
-export function glabClient(config) {
-  const host = forgeHost(config);
-  if (!host || host === HOST) fail('approvals.forge.gitlab_host is not a GitLab hostname');
-  const glab = glabBinary(config);
-  const env = ghEnv(GLAB_ENV_DROP);
-  const run = (args, what) => {
-    const r = spawnSync(glab, args, { encoding: 'utf8', shell: false, env, timeout: 30_000, maxBuffer: 32 * 1024 * 1024 });
-    if (r.status !== 0) fail(`glab ${what} failed: ${(r.stderr || r.error?.message || '').trim().split('\n').slice(-2).join(' ')}`);
-    return r.stdout;
-  };
-  for (const [key, want] of [['api_host', host], ['api_protocol', 'https']]) {
-    const v = run(['config', 'get', key, '--host', host], `config get ${key}`).trim();
-    if (v && v !== want) fail(`glab sends ${host} API calls to ${key} ${v}, not ${want}; run glab config set ${key} ${want} --host ${host} before forge approvals can use glab`);
-  }
-  return (path, { method = 'GET', fields = {} } = {}) => {
-    const args = ['api', '--hostname', host, '--method', method, path];
-    for (const [k, v] of Object.entries(fields)) args.push('-f', `${k}=${v}`);
-    const out = run(args, `api ${path}`);
-    try {
-      return JSON.parse(out);
-    } catch {
-      return fail(`glab api ${path} did not return JSON`);
-    }
-  };
-}
-
 const userOf = (u) => (id(u?.id) && str(u?.login, LOGIN) ? { uid: u.id, login: u.login.toLowerCase() } : null);
-const gitlabUserOf = (u) => (id(u?.id) && str(u?.username, GITLAB_LOGIN) ? { uid: u.id, login: u.username.toLowerCase() } : null);
 
 function readPull(api, { owner, repo, number }) {
   const p = api(`repos/${owner}/${repo}/pulls/${number}`);
@@ -294,74 +216,6 @@ function githubTransport(config) {
   };
 }
 
-/**
- * Whether a GitLab approval provably is of `head`. GitLab records no commit per approval and may
- * keep approvals across a push (same patch, or reset turned off), so an approval is tied to the
- * head only when it came after GitLab recorded the head as the merge request's latest diff version.
- * Anything else is unverifiable and counts nothing.
- */
-function gitlabReviewOf(e, head) {
-  const user = gitlabUserOf(e?.user);
-  const at = typeof e?.approved_at === 'string' ? Date.parse(e.approved_at) : NaN;
-  if (!user || !Number.isSafeInteger(at) || at <= 0) return user ? { id: null, ...user, state: 'APPROVED', commit: null, unverifiable: 'GitLab gave no approval time' } : null;
-  const v = e.version;
-  const unverifiable = v?.head_commit_sha !== head ? `GitLab has not yet recorded head ${head.slice(0, 12)} as the latest diff version (approvals still syncing); check again`
-    : at <= Date.parse(v.created_at) ? `approved at ${e.approved_at}, before GitLab recorded head ${head.slice(0, 12)} at ${v.created_at}; GitLab can keep an approval across pushes, so it may be of another commit`
-      : null;
-  // GitLab exposes no approval id: the approval time stands in, increasing like a review id.
-  return { id: at, ...user, state: 'APPROVED', commit: unverifiable ? null : head, unverifiable };
-}
-
-/** The GitLab transport: merge requests, approvals, groups and Developer access through `glab api`. */
-function gitlabTransport(config, pin) {
-  const api = glabClient(config);
-  const cache = new Map();
-  const project = `projects/${encodeURIComponent(`${pin.owner}/${pin.repo}`)}`;
-  let info = null;
-  const proj = () => {
-    info ??= api(project);
-    if (!id(info?.id) || String(info?.path_with_namespace ?? '').toLowerCase() !== pin.slug) fail(`${pin.slug}: malformed project response`);
-    return info;
-  };
-  const repoOf = (pid) => (pid === proj().id ? pin.slug : `project ${pid}`);
-  const groupMember = (group, user) => {
-    const parts = group.replace(/^@/, '').split('/');
-    if (!parts.every((p) => GITLAB_SEG.test(p))) return false;
-    return lookup(cache, `group ${group.toLowerCase()} ${user.uid}`, () => api(`groups/${encodeURIComponent(parts.join('/'))}/members/all/${user.uid}`)?.state === 'active');
-  };
-  return {
-    api,
-    readPull: ({ number }) => {
-      const m = api(`${project}/merge_requests/${number}`);
-      const author = gitlabUserOf(m?.author);
-      if (!str(m?.sha, SHA) || !str(m?.diff_refs?.start_sha, SHA) || !author || typeof m?.source_branch !== 'string' || typeof m?.target_branch !== 'string' || typeof m?.state !== 'string' || !id(m?.source_project_id) || !id(m?.target_project_id)) fail(`merge request ${number}: malformed response`);
-      if (m.diff_refs.head_sha !== m.sha) fail(`merge request ${number}: GitLab has not finished updating its diff for head ${m.sha.slice(0, 12)}; check again`);
-      return { head: m.sha, base: m.diff_refs.start_sha, baseRef: m.target_branch, baseRepo: repoOf(m.target_project_id), author, state: m.state === 'opened' ? 'open' : m.state, ref: m.source_branch, repo: repoOf(m.source_project_id) };
-    },
-    readReviews: ({ number }) => {
-      const a = api(`${project}/merge_requests/${number}/approvals`);
-      if (!Array.isArray(a?.approved_by)) fail(`merge request ${number}: malformed approvals response`);
-      const versions = api(`${project}/merge_requests/${number}/versions?per_page=100`);
-      if (!Array.isArray(versions) || !versions.every((v) => id(v?.id) && str(v?.head_commit_sha, SHA) && Number.isFinite(Date.parse(v?.created_at)))) fail(`merge request ${number}: malformed versions response`);
-      const version = versions.reduce((x, v) => (!x || v.id > x.id ? v : x), null);
-      return a.approved_by.map((e) => ({ ...e, version }));
-    },
-    reviewOf: gitlabReviewOf,
-    codeowners: (pr, baseSha) => remoteCodeowners((file) => api(`${project}/repository/files/${encodeURIComponent(file)}?ref=${baseSha}`), GITLAB_CODEOWNERS_FILES),
-    member: groupMember,
-    canWrite: (pr, user) => lookup(cache, `write ${user.uid}`, () => {
-      const m = api(`${project}/members/all/${user.uid}`);
-      return m?.state === 'active' && Number.isSafeInteger(m?.access_level) && m.access_level >= DEVELOPER;
-    }),
-    defaultBranch: () => proj().default_branch,
-    comment: ({ number }, body) => api(`${project}/merge_requests/${number}/notes`, { method: 'POST', fields: { body } }),
-    project,
-  };
-}
-
-/** The transport for the pinned forge. */
-const transport = (config, pin) => (pin.gitlab ? gitlabTransport(config, pin) : githubTransport(config));
-
 // The signed statement binds the change and the exact head commit `unknot pr` pushed for it.
 const STATEMENT = (binding, head) => canonicalJSON({ binding, head, purpose: 'unknot-forge-binding-v2' });
 
@@ -384,23 +238,8 @@ export function postBinding(ctx, { config, slice, url, binding, head, actor }) {
     JSON.stringify({ binding, head, signature }, null, 2),
     '```',
   ].join('\n');
-  const comment = transport(config, requirePinnedRepo(config)).comment(pr, body);
+  const comment = githubTransport(config).comment(pr, body);
   appendEvent(ctx, { type: 'forge.binding_posted', slice_id: slice.id, campaign_id: slice.campaign_id, actor, payload: { url, comment_id: id(comment?.id) ? comment.id : null, binding, head, binding_hash: digest(binding), signature } });
-}
-
-/**
- * Open the slice's draft merge request on the pinned GitLab project through `glab api` (or, given
- * its recorded `url`, update its description); its web URL. Draft by GitLab's title prefix.
- */
-export function gitlabMergeRequest(config, { branch, title, body, url }) {
-  const pin = requirePinnedRepo(config);
-  const t = gitlabTransport(config, pin);
-  if (url) {
-    t.api(`${t.project}/merge_requests/${forgeRepo(config, url)?.number ?? fail(`${url} is not a merge request`)}`, { method: 'PUT', fields: { description: body } });
-    return url;
-  }
-  const mr = t.api(`${t.project}/merge_requests`, { method: 'POST', fields: { source_branch: branch, target_branch: config.approvals?.forge?.base ?? t.defaultBranch(), title: `Draft: ${title}`, description: body } });
-  return typeof mr?.web_url === 'string' ? mr.web_url : fail('glab: GitLab returned no merge request URL');
 }
 
 function latestEvent(ctx, type, sliceId) {
@@ -423,7 +262,7 @@ function boundPull(ctx, { config, slice, current }) {
   if (!opened) return { error: `no pull request; run unknot pr ${slice.id}` };
   const url = opened.url;
   const pr = forgeRepo(config, url);
-  if (!pr?.number) return { url, error: `${url} is not a ${pin.host} ${pin.gitlab ? 'merge' : 'pull'} request` };
+  if (!pr?.number) return { url, error: `${url} is not a ${pin.host} pull request` };
   if (!inPinnedRepo(config, url)) return { url, error: `${url} is not in ${pin.slug} (approvals.forge.repository); nothing counts` };
   const posted = latestEvent(ctx, 'forge.binding_posted', slice.id);
   if (!posted || posted.url !== url) return { url, error: `no binding comment on ${url}; run unknot pr ${slice.id}` };
@@ -474,14 +313,13 @@ export function forgeApprovals(ctx, { config, slice, current, local }) {
   const out = { valid: [], reviews: [], url: null, head: null, base: null, binding: null, binding_hash: null, error: null };
   try {
     const agents = config.approvals?.forge?.agent_accounts;
-    const forge = pinnedRepo(config)?.gitlab ? 'gitlab' : 'github';
-    if (!Array.isArray(agents) || !agents.every(id)) return { ...out, error: `approvals.forge.agent_accounts is not set: list the numeric ${forge === 'gitlab' ? 'GitLab' : 'GitHub'} user ids agents act as ([] for none) and accept the config` };
+    if (!Array.isArray(agents) || !agents.every(id)) return { ...out, error: `approvals.forge.agent_accounts is not set: list the numeric GitHub user ids agents act as ([] for none) and accept the config` };
     const bound = boundPull(ctx, { config, slice, current });
     Object.assign(out, { url: bound.url ?? null, binding: bound.binding ?? null, binding_hash: bound.binding_hash ?? null });
     if (bound.error) return { ...out, error: bound.error };
     const { pr } = bound;
 
-    const t = transport(config, bound.pin);
+    const t = githubTransport(config);
     const raw = [];
     const at = pullAtBoundHead(ctx, t, { config, slice, bound }, () => raw.push(...t.readReviews(pr)));
     Object.assign(out, { head: at.head ?? null, base: at.base ?? null });
@@ -493,7 +331,7 @@ export function forgeApprovals(ctx, { config, slice, current, local }) {
     // The roles each agent account's linked approver signed locally for this binding.
     const signed = new Map();
     for (const v of local) {
-      const uid = config.approvers?.[v.approver]?.[`${forge}_id`];
+      const uid = config.approvers?.[v.approver]?.github_id;
       if (id(uid)) signed.set(uid, new Set([...(signed.get(uid) ?? []), v.role]));
     }
 
@@ -527,7 +365,7 @@ export function forgeApprovals(ctx, { config, slice, current, local }) {
       if (!reasons.length && !roles.length) reasons.push('holds no mapped role');
       out.reviews.push({ id: review.id, login: review.login, uid: review.uid, counted: !reasons.length, reasons, roles });
       if (reasons.length) continue;
-      for (const role of roles) out.valid.push({ id: `RV-${review.id}`, role, approver: `${forge}:${review.uid}`, login: review.login, via: 'forge', review_id: review.id, head: pull.head });
+      for (const role of roles) out.valid.push({ id: `RV-${review.id}`, role, approver: `github:${review.uid}`, login: review.login, via: 'forge', review_id: review.id, head: pull.head });
     }
   } catch (err) {
     return { ...out, valid: [], error: err.message };
@@ -541,7 +379,6 @@ export function recordForgeApprovals(ctx, slice, forge) {
   const seen = new Set(ctx.store.all("SELECT payload FROM events WHERE type = 'approval.recorded' AND slice_id = ?", slice.id)
     .map((e) => JSON.parse(e.payload)).filter((p) => p.via === 'forge').map((p) => `${p.review_id} ${p.reviewer_id} ${p.binding_hash}`));
   for (const review of forge.reviews.filter((r) => r.counted)) {
-    // A GitLab approval's id is its time, so the reviewer is part of what makes it one.
     if (seen.has(`${review.id} ${review.uid} ${forge.binding_hash}`)) continue;
     const kind = forge.valid.find((v) => v.review_id === review.id).approver.split(':')[0];
     appendEvent(ctx, {
@@ -625,7 +462,6 @@ export function ciEvidence(ctx, { config, slice, current }) {
   try {
     const wf = ciWorkflowPin(config);
     if (!wf) return { error: 'approvals.forge.ci_workflow is not set: name the evidence workflow as owner/repo/.github/workflows/<file>@<commit sha>, and accept the config' };
-    if (config.approvals?.forge?.gitlab_host !== undefined) return { error: 'attested CI evidence is GitHub only; with approvals.forge.gitlab_host set, run the obligations locally (unknot verify)' };
     const bound = boundPull(ctx, { config, slice, current });
     if (bound.error) return { error: bound.error };
     const { pin } = bound;
@@ -731,10 +567,9 @@ export function forgeChecks(root, config) {
   try {
     const remotes = git(root, ['remote']).stdout.split('\n').filter(Boolean);
     const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-    const host = forgeHost(config);
     const repo = remote ? forgeRepo(config, git(root, ['remote', 'get-url', remote]).stdout) : null;
     if (!repo) {
-      add('forge remote', 'fail', `approvals.via is ${forgeVia(config)} but ${remote ? `remote ${remote} is not on ${host ?? 'a valid approvals.forge.gitlab_host'}` : 'there is no git remote'}; forge approvals are ${host === HOST ? 'GitHub' : host ?? 'nowhere'} only`);
+      add('forge remote', 'fail', `approvals.via is ${forgeVia(config)} but ${remote ? `remote ${remote} is not on ${HOST}` : 'there is no git remote'}; forge approvals are GitHub only`);
       return checks;
     }
     const pin = pinnedRepo(config);
@@ -745,11 +580,7 @@ export function forgeChecks(root, config) {
     const remoteSlug = `${repo.owner}/${repo.repo}`.toLowerCase();
     add('forge repository', remoteSlug === pin.slug ? 'ok' : 'fail', remoteSlug === pin.slug ? pin.slug : `remote ${remote} is ${remoteSlug}, not the pinned ${pin.slug}; pull requests there never count`);
     const agents = config.approvals?.forge?.agent_accounts;
-    if (!Array.isArray(agents)) add('forge agents', 'fail', `approvals.forge.agent_accounts is not set, so no review counts: list the numeric ${pin.gitlab ? 'GitLab user ids agents act as' : 'GitHub user ids agents act as (gh api user --jq .id)'}, or [] for none`);
-    if (pin.gitlab) {
-      gitlabChecks(add, config, pin, agents);
-      return checks;
-    }
+    if (!Array.isArray(agents)) add('forge agents', 'fail', `approvals.forge.agent_accounts is not set, so no review counts: list the numeric GitHub user ids agents act as (gh api user --jq .id), or [] for none`);
     const api = ghClient(config);
     const bin = ghBinary(config);
     const writable = writableOnPath(bin);
@@ -797,42 +628,4 @@ export function forgeChecks(root, config) {
     add('forge', 'fail', `${err.message}`);
   }
   return checks;
-}
-
-/** Doctor checks for a GitLab pin: glab, the protected base branch, code-owner approval and the agent accounts' push. */
-function gitlabChecks(add, config, pin, agents) {
-  const t = gitlabTransport(config, pin);
-  const bin = glabBinary(config);
-  const writable = writableOnPath(bin);
-  add('forge glab', writable ? 'warn' : 'ok', writable ? `${bin}: ${writable} is writable by ${userInfo().username}, so an agent running as this user could replace glab; install glab where only root can write, or run agents as another user` : bin);
-  const base = config.approvals?.forge?.base ?? t.defaultBranch();
-  if (typeof base !== 'string' || !base) fail(`${pin.slug}: no default branch`);
-  let prot = null;
-  try {
-    prot = t.api(`${t.project}/protected_branches/${encodeURIComponent(base)}`);
-  } catch {
-    prot = null;
-  }
-  const push = Array.isArray(prot?.push_access_levels) ? prot.push_access_levels : null;
-  // Nobody may push to the base, so every change reaches it through a merge request.
-  const closed = push !== null && push.every((l) => l?.access_level === 0 && !l?.user_id && !l?.group_id);
-  add('forge reviews', closed ? 'ok' : 'fail', closed
-    ? `${pin.slug} ${base} is protected and only merge requests change it`
-    : `${pin.slug} ${base} is not protected with "Allowed to push: No one" (or glab cannot read it); set it under Settings > Repository > Protected branches`);
-  add('forge code owners', prot?.code_owner_approval_required === true ? 'ok' : 'fail', prot?.code_owner_approval_required === true
-    ? `${base} requires code owner approval`
-    : `${base} does not require code owner approval; turn on "Code owner approval" for the protected branch`);
-  if (config.approvals?.forge?.ci_workflow !== undefined) add('forge ci check', 'fail', 'approvals.forge.ci_workflow is set, but attested CI evidence is GitHub only');
-  for (const uid of Array.isArray(agents) ? agents : []) {
-    let level = null;
-    try {
-      level = t.api(`${t.project}/members/all/${uid}`)?.access_level ?? null;
-    } catch {
-      // unknown: judged as able to push below unless nobody can
-    }
-    const canPush = push === null || push.some((l) => l?.user_id === uid || l?.group_id || (l?.access_level > 0 && (level === null || level >= l.access_level)));
-    add('forge agent push', canPush ? 'fail' : 'ok', canPush
-      ? `agent account ${uid} can push to ${base} without a merge request; run agents under another account or tighten the protected branch`
-      : `agent account ${uid} cannot push to ${base} without a merge request`);
-  }
 }

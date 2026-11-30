@@ -195,7 +195,7 @@ with their age, and the same candidate's confidence drops when that evidence exp
 - State (campaigns, slices, the ledger) still lives in each clone, and GitHub is the only forge.
 
 **Next.** A shared campaign ledger on a git ref, with signed append-only events and a two-actor
-conflict test ([#242]), and GitLab merge request approvals behind the same forge interface ([#243]).
+conflict test ([#242]). GitLab merge request approvals ([#243]) are dropped: the forge is GitHub only ([#327]).
 
 **Production grade.**
 
@@ -360,7 +360,7 @@ Unknot's own state, and every refusal message has a rule id, a reason and a next
    expiry ([#36]), freshness in decomposition ([#239]) and the Tempo trace connector ([#241]).
 4. **Organisation:** item 4 (forge approvals, CI verification, shared state). *Done:* draft pull
    requests, code-owner approvals and attested CI verification on GitHub ([#151], [#152], [#153]).
-   *Open:* [#242], [#243].
+   *Open:* [#242]. *Dropped:* [#243] (GitLab approvals, see [#327]).
 5. **Throughout:** item 7. Every step above adds a benchmark tier, not just a feature. *Done:*
    the 10k, 50k and 250k tiers, delta projection and the 10k release gate. *Open:* [#145], [#249].
 
@@ -397,6 +397,7 @@ The same checklist applies at every step:
 [#241]: https://github.com/QuintinBotes/unknot/issues/241
 [#242]: https://github.com/QuintinBotes/unknot/issues/242
 [#243]: https://github.com/QuintinBotes/unknot/issues/243
+[#327]: https://github.com/QuintinBotes/unknot/issues/327
 [#244]: https://github.com/QuintinBotes/unknot/issues/244
 [#245]: https://github.com/QuintinBotes/unknot/issues/245
 [#246]: https://github.com/QuintinBotes/unknot/issues/246
