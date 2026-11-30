@@ -134,3 +134,23 @@ test('an image-only compose service is external and not a gap', () => {
   assert.ok(!v.containers.find((c) => c.name === 'Nop.Web').external);
   assert.ok(!v.notes.some((n) => /db/.test(n) && /0 modules/.test(n)));
 });
+
+const styleOf = (facts, name) => architectureViews(Graph.fromFacts(facts)).styles.find((s) => s.style === name);
+const hostCliAppHostSim = () => [
+  ...csproj('src/Api/Api.csproj', '', 'Microsoft.NET.Sdk.Web'),
+  ...csproj('tools/Dump/Dump.csproj', '<OutputType>Exe</OutputType>'),
+  ...csproj('src/AppHost/AppHost.csproj', '<OutputType>Exe</OutputType>', 'Aspire.AppHost.Sdk/9.0.0'),
+  ...csproj('src/Sim/Device.Simulator.csproj', '', 'Microsoft.NET.Sdk.Web'),
+  mod('src/Api/P.cs'), mod('tools/Dump/P.cs'), mod('src/AppHost/P.cs'), mod('src/Sim/P.cs'),
+];
+
+test('#348 SC1: one web host plus a CLI, an app host and a simulator is not microservices', () => {
+  assert.equal(styleOf(hostCliAppHostSim(), 'microservices'), undefined);
+});
+
+test('#348: three web services with no cross-unit calls are inferred, not observed', () => {
+  const facts = ['A', 'B', 'C'].flatMap((n) => [...csproj(`src/${n}/${n}.csproj`, '', 'Microsoft.NET.Sdk.Web'), mod(`src/${n}/P.cs`)]);
+  const s = styleOf(facts, 'microservices');
+  assert.equal(s.label, 'inferred');
+  assert.doesNotMatch(s.summary, /call each other/);
+});
