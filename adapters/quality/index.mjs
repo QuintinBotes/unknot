@@ -236,6 +236,10 @@ function mergeMatches(matches) {
   return merged.filter((r) => r[1] - r[0] + 1 >= MIN_RANGE_LINES && r[3] - r[2] + 1 >= MIN_RANGE_LINES);
 }
 
+function dropFingerprints(path, facts) {
+  for (const x of facts) if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) delete x.attrs.fingerprints;
+}
+
 export default {
   id: 'quality',
   version: '0.1.3',
@@ -259,6 +263,9 @@ export default {
     }))];
   },
 
+  // Link reads only its own facts of files with fingerprints; it drops every file's (`dropFingerprints`) (#145 M4).
+  linkInput: { part: true, reads: (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && f.attrs?.fingerprints?.length > 0 },
+
   link(ctx) {
     const mods = [];
     for (const [path, facts] of [...(ctx.factsByFile ?? new Map())].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
@@ -269,9 +276,8 @@ export default {
       mods.push({ path, fps: f.attrs.fingerprints, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) });
     }
     // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
-    for (const facts of ctx.factsByFile?.values() ?? []) {
-      for (const x of facts) if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) delete x.attrs.fingerprints;
-    }
+    for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);
+    ctx.factsByFile?.finish?.(dropFingerprints);
 
     // Once a fingerprint is boilerplate its occurrences cannot form pairs. Retain
     // just the hash, however many times it occurs in this repository.

@@ -78,6 +78,9 @@ export default {
     return parse ? parse(file.path, text) : [];
   },
 
+  // What link reads (#145 M4).
+  linkInput: { copy: true, reads: (f) => f.kind === 'node' && (f.type === 'workflow' || f.type === 'job' || f.type === 'feature_flag' || (f.type === 'module' && f.attrs?.flags?.length > 0)) },
+
   /** Cross-file findings; reads only cached facts so it stays cheap. */
   link(ctx) {
     const nodes = allNodes(ctx.factsByFile);

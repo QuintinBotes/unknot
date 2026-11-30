@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import adapter from '../../../../adapters/language/javascript/index.mjs';
 import { censusEntry } from './helpers.mjs';
-import { memory, rng } from '../../../helpers/incremental-link.mjs';
+import { Finishing, memory, rng, withPages } from '../../../helpers/incremental-link.mjs';
 
 const DIRS = ['a', 'a/b', 'c'];
 const STEMS = DIRS.flatMap((d) => [0, 1, 2, 3].map((n) => `${d}/m${n}`));
@@ -42,11 +42,11 @@ function link(texts, inc, stats = {}) {
     if (!path.endsWith('.css')) factsByFile.set(path, adapter.extract(files.get(path), text, { options: {} }));
   }
   const parsed = JSON.parse(JSON.stringify([...factsByFile]));
-  const run = inc?.(new Map(parsed));
-  const facts = new Map(parsed);
-  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run?.inc });
-  run?.commit();
-  return JSON.stringify([out, [...facts]]);
+  const run = (inc ?? memory())(new Map(parsed));
+  const facts = new Finishing(parsed);
+  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run.inc });
+  run.commit();
+  return JSON.stringify([withPages(out), [...facts.done()]]);
 }
 
 test('an incremental JavaScript link equals a cold link over random edits (#145)', () => {

@@ -7,13 +7,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import adapter from '../../../../adapters/language/python/index.mjs';
-import { memory, rng } from '../../../helpers/incremental-link.mjs';
+import { Finishing, memory, rng, withPages } from '../../../helpers/incremental-link.mjs';
 
 const DIRS = ['pkg', 'pkg/sub', 'ns', 'other'];
 const STEMS = DIRS.flatMap((d) => [0, 1, 2].map((n) => `${d}/m${n}`));
 const dotted = (p) => p.replace(/\//g, '.');
 
-function source(path, r) {
+function source(path, r, members) {
   const pick = (xs) => xs[Math.floor(r() * xs.length)];
   const name = () => pick(['e0', 'e1', 'K']);
   const m = () => `m${Math.floor(r() * 3)}`;
@@ -39,7 +39,7 @@ function source(path, r) {
     if (r() < 0.4) lines.push('    def base(self):', '        return 1');
   }
   // Unused-member evidence: a member held through an imported type, read (or not) in any module.
-  if (r() < 0.3) lines.push(`from ${dotted(pick(STEMS))} import K as Held`, 'class S:', '    def __init__(self, held: Held) -> None:', '        self.held = held');
+  if (members && r() < 0.3) lines.push(`from ${dotted(pick(STEMS))} import K as Held`, 'class S:', '    def __init__(self, held: Held) -> None:', '        self.held = held');
   if (r() < 0.06) lines.push(`def use(x: ${pick(['S', 'K'])}):`, '    return x.held');
   return lines.join('\n') + '\n';
 }
@@ -55,17 +55,20 @@ function link(texts, tests, inc, stats = {}) {
     factsByFile.set(path, facts);
   }
   const parsed = JSON.parse(JSON.stringify([...factsByFile]));
-  const run = inc?.(new Map(parsed));
-  const facts = new Map(parsed);
-  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run?.inc });
-  run?.commit();
-  return JSON.stringify([out, [...facts]]);
+  const run = (inc ?? memory())(new Map(parsed));
+  const facts = new Finishing(parsed);
+  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run.inc });
+  run.commit();
+  // A page is read in path order, as projection merges pages before the rest.
+  return JSON.stringify([out.filter((f) => !new Set([...out.pages.values()].flatMap((v) => (typeof v === 'function' ? [] : v))).has(f)), withPages(Object.assign([], { pages: out.pages })), [...facts.done()]]);
 }
 
 test('an incremental Python link equals a cold link over random edits (#145)', () => {
   let relinked = 0, linked = 0;
   for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     const r = rng(seed);
+    // Half the seeds have unused-member evidence, which reads every module; the others read only what a change reaches (#145 M4).
+    const members = seed > 4;
     const texts = new Map();
     const tests = new Set();
     const inc = memory();
@@ -74,7 +77,7 @@ test('an incremental Python link equals a cold link over random edits (#145)', (
       return r() < 0.15 ? `${stem.slice(0, stem.lastIndexOf('/'))}/__init__.py` : `${stem}.py${r() < 0.05 ? 'i' : ''}`;
     };
     for (let i = 0; i < 12; i++) texts.set(pathOf(), '');
-    for (const p of texts.keys()) texts.set(p, source(p, r));
+    for (const p of texts.keys()) texts.set(p, source(p, r, members));
     for (let step = 0; step < 40; step++) {
       const edits = 1 + Math.floor(r() * 3);
       for (let e = 0; e < edits; e++) {
@@ -88,7 +91,7 @@ test('an incremental Python link equals a cold link over random edits (#145)', (
           // A manifest moves the source roots: `other` (and `other/src`) become roots, or stop being ones.
           if (texts.has('other/pyproject.toml')) texts.delete('other/pyproject.toml');
           else texts.set('other/pyproject.toml', '[project]\nname = "other"\n');
-        } else texts.set(p, source(p, r));
+        } else texts.set(p, source(p, r, members));
       }
       const stats = {};
       assert.equal(link(texts, tests, inc, stats), link(texts, tests), `seed ${seed}, step ${step}`);

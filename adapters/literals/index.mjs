@@ -169,6 +169,9 @@ export default {
     return facts;
   },
 
+  // What link and discover read (#145 M4): the sites of each string.
+  linkInput: { copy: true, reads: (f) => f.kind === 'edge' && (f.type === 'DEFINES' || f.type === 'REFERENCES') && f.to.startsWith('constant:') },
+
   /** Constant nodes: one per string, sub-kind voted from where it appears, capped per repository. */
   link({ factsByFile, options = {}, notes, stats }) {
     const max = options.max_per_repo ?? MAX_PER_REPO;

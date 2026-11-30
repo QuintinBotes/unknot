@@ -34,7 +34,7 @@ test('fresh extraction pages roll back together, survive replacement and release
   const lazy = lazyExtractions(store.db);
   lazy.add(last.path, 'test', { row: hit });
   assert.deepEqual(lazy.of(last.path), JSON.parse(last.json));
-  assert.deepEqual(lazy.counts, { files: 1, facts: 1, pages: 1 });
+  assert.deepEqual(lazy.counts, { files: 1, facts: 1, pages: 1, all: { files: 0, facts: 0, pages: 0 } });
   const [sparse] = lazy.repack;
   assert.equal(sparse.original, '63');
   write(store, [{ ...last, original: sparse.original, page: sparse.page }]);

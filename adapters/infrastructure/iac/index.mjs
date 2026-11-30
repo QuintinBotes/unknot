@@ -98,6 +98,12 @@ export default {
     return extractCloudFormation(file, text);
   },
 
+  // What linkTerraform reads (#145 M4).
+  linkInput: {
+    copy: true,
+    reads: (f) => (f.kind === 'node' ? (f.type === 'file' && Boolean(f.attrs?.iac)) || (f.type === 'resource' && f.attrs?.dir !== undefined)
+      : f.type === 'DEPENDS_ON' && f.from.startsWith('iac_module:') && Boolean(f.attrs?.call)),
+  },
   link(ctx) {
     return linkTerraform(ctx);
   },
