@@ -18,5 +18,13 @@
     "database",
     "infrastructure"
   ],
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "mcpServers": {
+    "unknot": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/bin/unknot-mcp"
+      ]
+    }
+  }
 }
