@@ -28,7 +28,17 @@ export const DERIVED_EDGE_TYPES = ['IMPORTS', 'CONTAINS', 'DEPENDS_ON', 'OWNED_B
 // 2: scc carries impossible_by_build (#72). 3: rows keep the generation they were written at and the `_done` row of a
 // generation names it (`rows`), so a map that changes a few rows does not rewrite the others (#145).
 // 4: layers, and the `_done` row names the layer configuration they were worked out for (#245).
-const DERIVED_VERSION = 4;
+// 5: scc stores `closing_edges` and `cut` edges with `from`/`to` as indexes into `members` (#145); `unpackScc` restores them.
+const DERIVED_VERSION = 5;
+
+const edgesOf = (edges, f) => edges?.map((e) => ({ ...e, from: f(e.from), to: f(e.to) }));
+const remap = (b, f) => (b.cut ? { ...b, ...(b.closing_edges && { closing_edges: edgesOf(b.closing_edges, f) }), cut: edgesOf(b.cut, f) } : b);
+/** The stored form of a row body: an scc's edges name members by index, not by identifier. */
+export const packScc = (b) => { const at = new Map(b.members.map((m, i) => [m, i])); return remap(b, (id) => at.get(id) ?? id); };
+/** The body `packScc` stored. */
+export const unpackScc = (b) => remap(b, (i) => (typeof i === 'number' ? b.members[i] : i));
+const dump = (kind, body) => JSON.stringify(kind === 'scc' ? packScc(body) : body);
+const load = (kind, text) => { const b = JSON.parse(text); return kind === 'scc' ? unpackScc(b) : b; };
 
 const doneOf = (ctx, generation) => JSON.parse(ctx.store.get("SELECT body FROM derived WHERE kind = '_done' AND generation = ?", generation)?.body ?? '{}');
 const sameSpec = (a, b) => JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
@@ -274,7 +284,7 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
   const ins = ctx.store.db.prepare('INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)');
   ctx.store.tx(() => {
     ctx.store.run('DELETE FROM derived');
-    for (const kind of DERIVED_KINDS) for (const r of d[kind]) ins.run(generation, kind, r.key, JSON.stringify(r.body));
+    for (const kind of DERIVED_KINDS) for (const r of d[kind]) ins.run(generation, kind, r.key, dump(kind, r.body));
     ctx.store.run("INSERT OR REPLACE INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: generation, layers: spec }));
   });
   return d;
@@ -343,7 +353,7 @@ export function updateDerived(ctx, delta, from, generation, spec = []) {
     const now = new Map(n?.type === 'module' ? moduleRows(graph, n, spec) : []);
     for (const kind of NODE_KINDS) next.get(kind).set(id, now.get(kind) ?? null);
   }
-  const stored = (kind) => ctx.store.all('SELECT key, body FROM derived WHERE generation = ? AND kind = ?', at, kind).map((r) => ({ key: r.key, body: JSON.parse(r.body) }));
+  const stored = (kind) => ctx.store.all('SELECT key, body FROM derived WHERE generation = ? AND kind = ?', at, kind).map((r) => ({ key: r.key, body: load(kind, r.body) }));
   if (mods.size) {
     const strict = stored('scc_strict').map((r) => r.body.members);
     const view = cycleView(graph);
@@ -366,12 +376,12 @@ export function updateDerived(ctx, delta, from, generation, spec = []) {
     for (const [kind, changes] of next) {
       if (!changes.size) continue;
       if ([...changes].every(([key, body]) => (body !== null) === Boolean(has.get(at, kind, key)))) {
-        for (const [key, body] of changes) if (body !== null) set.run(JSON.stringify(body), at, kind, key);
+        for (const [key, body] of changes) if (body !== null) set.run(dump(kind, body), at, kind, key);
         continue;
       }
       // A row comes or goes: the kind is written again in key order (only node-level kinds can).
       const rows = new Map(ctx.store.all('SELECT key, body FROM derived WHERE generation = ? AND kind = ?', at, kind).map((r) => [r.key, r.body]));
-      for (const [key, body] of changes) if (body === null) rows.delete(key); else rows.set(key, JSON.stringify(body));
+      for (const [key, body] of changes) if (body === null) rows.delete(key); else rows.set(key, dump(kind, body));
       ctx.store.run('DELETE FROM derived WHERE generation = ? AND kind = ?', at, kind);
       for (const key of [...rows.keys()].sort((a, b) => (a < b ? -1 : 1))) ins.run(at, kind, key, rows.get(key));
     }
@@ -390,7 +400,7 @@ export function readDerived(ctx, kind, { graph }) {
   if (!d || d.generation !== generation) {
     if (derivedDone(ctx, generation)) {
       d = Object.fromEntries(DERIVED_KINDS.map((k) => [k, []]));
-      for (const r of ctx.store.iterate("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", rowsGeneration(ctx, generation))) d[r.kind].push({ key: r.key, body: JSON.parse(r.body) });
+      for (const r of ctx.store.iterate("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", rowsGeneration(ctx, generation))) d[r.kind].push({ key: r.key, body: load(r.kind, r.body) });
       cache.set(graph, tag(d, generation, doneOf(ctx, generation).layers ?? []));
     } else {
       try {
