@@ -196,15 +196,21 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const workspace = workspaceLinks(ctx);
   const work = [];
   const analyses = {};
-  for (const t of targets) {
-    const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id);
+  const drillDown = [];
+  // Candidates among `modules`: the run's own, or one oversized unit's files as a scoped run on its directory sees them.
+  const partition = (t, modules) => {
     // A compiled language's build unit is the module; its files are the drill-down (#74).
     const units = t === 'frontend' ? null : buildUnits(graph, modules);
     const fileAffinity = buildAffinity(graph, { modules, weights: d.weights });
     const affinity = units ? unitAffinity(fileAffinity, units.unitOf) : fileAffinity;
     const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
-    bandUsed[t] = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
-    const found = findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: (m) => !TOOLING.test(m), now });
+    const bandText = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
+    return { units, affinity, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: (m) => !TOOLING.test(m), now }) };
+  };
+  for (const t of targets) {
+    const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id);
+    const { units, affinity, bandText, found } = partition(t, modules);
+    bandUsed[t] = bandText;
     let fe = null;
     if (t === 'frontend') fe = analyzeFrontend(graph, { scopeFilter: inScope });
     analyses[t] = { modules: affinity.nodes.length, ...(units && { units: affinity.nodes, files: modules.length }), affinity_edges: affinity.edges.length, components: { ...affinity.components, ...(historyGap && { evolutionary: 'unmeasured' }) }, modularity: found.modularity, robustness: found.stats, top_coupling: found.coupling.slice(0, 10), frontend: fe ? { groups: fe.groups.length, violations: fe.violations.length, shared_modules: fe.shared.length } : undefined };
@@ -215,6 +221,22 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       cand.top_files = topFiles(graph, cand.modules);
       work.push({ t, cand, fe });
     }
+    // A build unit past decomposition.drill_down_files is one lump at unit level: its files are partitioned too (#338).
+    if (!res.all || !units) continue;
+    for (const [u, files] of units.files) {
+      const dir = graph.node(u)?.attrs?.dir;
+      // shortcut: a unit at the repository root has no directory to scope to and is not drilled into; give it one if such repositories show up.
+      if (u.startsWith('module:') || files.length <= d.drill_down_files || !dir || dir === '.') continue;
+      const inner = partition(t, files);
+      // A candidate holding the whole unit is the unit again.
+      const cands = inner.found.candidates.filter((c) => c.modules.length < files.length);
+      drillDown.push({ unit: u, files: files.length, candidates: cands.length, command: `unknot decompose '${dir}/**'` });
+      for (const cand of cands) {
+        cand.top_files = topFiles(graph, cand.modules);
+        cand.drill_down_of = u;
+        work.push({ t, cand, fe: null, band: inner.bandText });
+      }
+    }
   }
   disambiguate(work.map((w) => w.cand));
   const known = fingerprintIndex(ctx);
@@ -223,7 +245,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const claimed = new Set(work.map((w) => known.get(fingerprintOf({ target: w.t, drivers: allDrivers, modules: w.cand.modules }))).filter(Boolean));
   const recommendations = [];
   let done = 0;
-  for (const { t, cand, fe } of work) {
+  for (const { t, cand, fe, band } of work) {
     onProgress?.(done++, work.length, 'decompose candidates');
     const inf = inferredShare(graph, cand.modules);
     const partialDependencies = cand.modules.some((id) => graph.node(id)?.attrs.external_dependencies_partial);
@@ -267,6 +289,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       schema_version: '1.0',
       id: id === 'new' ? 'DEC-0000' : id,
       fingerprint,
+      ...(cand.drill_down_of ? { drill_down_of: cand.drill_down_of } : {}),
       ...(pred ? { supersedes: pred.id, supersedes_overlap: pred.overlap } : {}),
       graph_generation: gen,
       // The run that wrote it, so an agent explaining the record can cite a real run.
@@ -318,7 +341,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       recovery: { type: (card0.rollback_strategies ?? ['revert'])[0] ?? 'revert' },
       irreversible: false,
       retain_score: sel.treatment === 'T0' ? 1 : +Math.max(0, 1 - 0.25 * sel.favoring_signals.length).toFixed(2),
-      heuristics_used: [...heuristics, bandUsed[t]],
+      heuristics_used: [...heuristics, band ?? bandUsed[t]],
     };
     assertArtifact('decomposition-recommendation', rec);
     recommendations.push({ ...rec, id, reused: Boolean(existing), evaluations: sel.evaluations, sequence: sel.sequence, serves: sel.serves });
@@ -335,7 +358,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   // Every driver whose saved provenance has neither: empty only when each record holds words for each driver.
   const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || p.quote));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
-  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, treatment: r.treatment, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
+  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
   if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: summary });
   return { ...summary, details: recommendations };
 }
