@@ -28,6 +28,7 @@ export function csharpRefs(lx, an) {
  * injected member is used comes from the index, and the name-matched module calls are dropped.
  * `allowed(from, to, name)` says whether the build lets `from` see `name` declared in `to` (build-graph.mjs).
  * `wiring` (di-ops.mjs propertyWiring) says which classes a container registration injects properties into.
+ * The result takes a file and its full module attributes (`mods` may hold only what other files read of it).
  */
 export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => true, rec = () => {}, wiring = new Map()) {
   const byName = new Map();
@@ -55,12 +56,13 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
   const csFiles = sortedMods.filter((p) => language(mods.get(p).attrs.language)?.genericSyntax?.memberLinker === 'namespace').map((p) => ({ path: p, attrs: mods.get(p).attrs }));
   const reachAll = memberReach(csFiles, new Set(byName.keys()), () => true);
   // `rec` notes each key a file's link looks up, for incremental linking (generic/index.mjs).
-  const reach = (path, member, ...rest) => (rec(`reach:${member}`), reachAll(path, member, ...rest));
-  for (const [m, tag] of [[byName, 'cs.name'], [full, 'cs.full'], [known, 'cs.ns']]) {
+  const reach = (path, member, ...rest) => (rec('reach'), rec(`reach:${member}`), reachAll(path, member, ...rest));
+  // A type looked up by namespace and name is noted by its name alone: its namespaces are part of that key.
+  for (const [m, key] of [[byName, (k) => `types:${k}`], [full, (k) => `types:${k.slice(k.lastIndexOf('.') + 1)}`], [known, (k) => `cs.ns:${k}`]]) {
     const get = m.get?.bind(m);
     const has = m.has.bind(m);
-    if (get) m.get = (k) => (rec(`${tag}:${k}`), get(k));
-    m.has = (k) => (rec(`${tag}:${k}`), has(k));
+    if (get) m.get = (k) => (rec(key(k)), get(k));
+    m.has = (k) => (rec(key(k)), has(k));
   }
 
   /**
@@ -80,9 +82,8 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
     return at;
   };
 
-  return (path) => {
+  return (path, a = mods.get(path).attrs) => {
     rec('cs.globals');
-    const a = mods.get(path).attrs;
     const ownNs = new Set();
     for (const ns of a.namespaces ?? []) {
       const parts = ns.split('.');
