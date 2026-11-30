@@ -4,11 +4,12 @@
 // Resolution is by name and path (no type information), so call and inheritance edges are
 // marked confidence 'medium'.
 
-import { digest, sha256 } from '../../../runtime/core/canonical.mjs';
+import { digest } from '../../../runtime/core/canonical.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
+import { directories, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR } from './config.mjs';
 import { joinPath } from './frameworks.mjs';
 import { createResolver, normalize as normalizePath } from './resolver.mjs';
@@ -21,29 +22,9 @@ const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-/** directory -> signature of the file names in it: where files came or went since the last link. */
-function directories(files) {
-  const names = new Map();
-  for (const p of files.keys()) {
-    const d = dirOf(p);
-    (names.get(d) ?? names.set(d, []).get(d)).push(p);
-  }
-  const out = {};
-  for (const [d, ps] of names) out[d] = sha256(ps.sort().join('\0')).slice(0, 16);
-  return out;
-}
-
-// A kept edge as a row: what P() and edgeFact always set (the extractor, empty scope and
-// contradictions, the file's own module as source) is left out.
-const packFact = (f, path) => (f.kind === 'edge' && f.provenance.extractor === EXTRACTOR && !f.provenance.scope.length && !f.provenance.contradicts.length
-  ? [f.type, f.from === `module:${path}` ? 0 : f.from, f.to, f.attrs, f.provenance.source_type, f.provenance.source_ref, f.provenance.confidence]
-  : f);
-const unpackFact = (e, path) => (Array.isArray(e)
-  ? { kind: 'edge', type: e[0], from: e[1] === 0 ? `module:${path}` : e[1], to: e[2], attrs: e[3], provenance: { source_type: e[4], source_ref: e[5], extractor: EXTRACTOR, confidence: e[6], scope: [], contradicts: [] } }
-  : e);
 const mapRecord = (rec, fn) => Object.fromEntries(Object.entries(rec).map(([k, vs]) => [k, k === 'deps' ? vs : vs.map((v) => (k === 'renders' ? [v[0], fn(v[1])] : fn(v)))]));
-const pack = (rec, path) => mapRecord(rec, (f) => packFact(f, path));
-const unpack = (rec, path) => mapRecord(rec, (f) => unpackFact(f, path));
+const pack = (rec, path) => mapRecord(rec, (f) => packFact(f, path, EXTRACTOR));
+const unpack = (rec, path) => mapRecord(rec, (f) => unpackFact(f, path, EXTRACTOR));
 
 export function linkFacts(ctx) {
   const files = ctx.files;
@@ -441,7 +422,7 @@ export function linkFacts(ctx) {
   let again = null;
   if (inc) {
     const env = digest({ tsconfigs: [...tsconfigs], packages, aliases });
-    const listing = directories(files);
+    const listing = directories(files.keys());
     const prev = inc.previous;
     const changed = prev?.env === env && !ctx.semantic?.size ? inc.changed : null;
     if (changed) {
