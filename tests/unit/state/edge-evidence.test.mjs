@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Store } from '../../../runtime/state/store.mjs';
+import { Schema18Store } from '../../helpers/schema-18-store.mjs';
 import { edgeWriter, packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 import { packEdgeEvidence } from '../../../runtime/state/edge-evidence.mjs';
 
 test('packing edge provenance preserves legacy values and rolls back an interrupted conversion', (t) => {
-  const store = new Store(':memory:');
+  const store = new Schema18Store(':memory:');
   t.after(() => store.close());
   packEdgeEndpoints(store);
   const id = 'f-00aabbccddeeff0011223344';

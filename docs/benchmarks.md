@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--vacuum] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -29,6 +29,9 @@ adapters, history length) will move them.
   history, coverage, projection (writing the graph to the store). There is no separate
   derived-facts phase; derived facts are produced by linking and projection.
 - **Store size** is the size of the project's `.unknot` directory after the last map.
+- **Compaction** is measured with `--vacuum`. After recording the store size and map times, the
+  harness frees pages by writing and dropping a scratch table. It reports the time for SQLite
+  to compact and checkpoint the database, and the file size and freelist before and after.
 - **Peak RSS** is `process.resourceUsage().maxRSS`, a process-lifetime high-water mark. Each size
   runs in its own child process (with a 16 GB heap limit, `--heap-mb`) so sizes do not contaminate
   each other. The column is the high-water mark after all three maps.
@@ -734,6 +737,38 @@ both runtimes alike. Opening the populated 50k store migrates it in place: the f
 (unchanged tree, migration included) took 7.8 s, and the next edit linked and projected only
 what it reached. That store and a cold map of the same tree by this change hold the same facts,
 nodes and edges (compared at 10k, row by row, apart from commit timestamps).
+
+### Compact graph and cache rows (schema 19, #145)
+
+Schema 19 shares the graph name dictionary across fact subjects, known edge targets, and nodes.
+Canonical fact IDs occupy 12 bytes in a fact row, and nodes with a single canonical evidence ID
+use the same encoding. The backing table indexes the decoded ID for exact and prefix lookups. Source
+profiles and observation stamps share integer keys, with inline provenance for uncommon profiles
+after the dictionary fills. File cache rows store canonical content digests as binary and use
+Brotli for large inline text when it saves space. Existing compressed extraction pages and
+other binary cache payloads are reused.
+
+The store attempts SQLite `VACUUM` after a migration and after any map when more than 25% of
+pages are free. It retries an interrupted compaction or a checkpoint held up by a reader on a
+later open or map. In a separate upgrade of a populated 1k store, all 16,341 facts, 3,938 nodes,
+11,397 edges, 569 derived rows, 42 findings and 9,833 cache rows matched. The first map reused
+the result with zero extractions. SQLite shrank from 10,391,552 to 8,769,536 bytes.
+
+`node scripts/bench.mjs --sizes 10k,50k`, comparing schema 18 at `0416776` with schema 19.
+The host was an Apple M5 Max with 64 GB RAM running Node 26.13.1. All maps reported zero
+extraction failures. These are single runs under varying shared-machine load.
+
+| Tier | Schema | Source tree bytes | Whole store bytes | Store / tree | Cold | No change | Ten-file edit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10k | 18 | 4,937,589 | 105,771,647 | 21.422× | 19.794 s | 0.456 s | 5.620 s |
+| 10k | 19 | 4,937,589 | 94,269,050 | 19.092× | 60.769 s | 0.245 s | 1.062 s |
+| 50k | 18 | 24,481,117 | 533,648,443 | 21.798× | 220.447 s | 0.609 s | 2.369 s |
+| 50k | 19 | 24,481,117 | 476,744,816 | 19.474× | 268.485 s | 0.965 s | 2.049 s |
+
+With `--vacuum`, the 50k probe began with 44,347 free pages out of 154,853 (28.6%).
+Compaction and checkpointing took 2.380 s. The database fell from 634,277,888 bytes to
+433,315,840 bytes and the freelist fell to zero. The scratch allocation and compaction are
+measured separately from the table above.
 
 ## Real C# monolith: map, cold and warm
 

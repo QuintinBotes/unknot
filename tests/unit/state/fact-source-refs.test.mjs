@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Store } from '../../../runtime/state/store.mjs';
+import { Schema18Store } from '../../helpers/schema-18-store.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
 import { packSourceRefs, sourceTail } from '../../../runtime/state/fact-source-refs.mjs';
 
 test('source references survive interrupted conversion and earlier writers editing the subject or reference', (t) => {
-  const store = new Store(':memory:');
+  const store = new Schema18Store(':memory:');
   t.after(() => store.close());
   packEdgeEndpoints(store);
   packFactObjects(store);

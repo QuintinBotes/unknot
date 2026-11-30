@@ -7,7 +7,34 @@ const nameKey = (name) => `(SELECT n FROM edge_names WHERE name=${name})`;
 const ensureName = (name) => `INSERT INTO edge_names(name) SELECT ${name} WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE name=${name});`;
 const unused = 'NOT EXISTS (SELECT 1 FROM edge_rows WHERE src_key=edge_names.n) AND NOT EXISTS (SELECT 1 FROM edge_rows WHERE dst_key=edge_names.n)';
 const oldKey = `src_key=${nameKey('OLD.src')} AND type=OLD.type AND dst_key=${nameKey('OLD.dst')}`;
-const pruneNames = (row) => `DELETE FROM edge_names WHERE name IN (${row}.src, ${row}.dst) AND ${unused};`;
+export const unusedGraphName = `${unused}
+  AND NOT EXISTS (SELECT 1 FROM node_rows WHERE name_key=edge_names.n)
+  AND NOT EXISTS (SELECT 1 FROM fact_rows WHERE subject_key=edge_names.n)
+  AND NOT EXISTS (SELECT 1 FROM fact_rows WHERE object_key=edge_names.n)`;
+
+export function edgeWriteTriggers(unusedName = unused) {
+  const pruneNames = (row) => `DELETE FROM edge_names WHERE name IN (${row}.src, ${row}.dst) AND ${unusedName};`;
+  return `
+      CREATE TRIGGER edges_insert INSTEAD OF INSERT ON edges BEGIN
+        SELECT CASE WHEN NEW.id IS NOT NULL THEN RAISE(ABORT,'edge id is generated') END;
+        ${ensureName('NEW.src')} ${ensureName('NEW.dst')}
+        INSERT INTO edge_rows VALUES(${nameKey('NEW.src')},NEW.type,${nameKey('NEW.dst')},NEW.attrs,NEW.label,NEW.fact_ids);
+        ${pruneNames('NEW')}
+      END;
+      CREATE TRIGGER edges_update INSTEAD OF UPDATE ON edges BEGIN
+        SELECT CASE WHEN NEW.id IS NOT OLD.id THEN RAISE(ABORT,'edge id is generated') END;
+        ${ensureName('NEW.src')} ${ensureName('NEW.dst')}
+        UPDATE edge_rows SET src_key=${nameKey('NEW.src')},type=NEW.type,dst_key=${nameKey('NEW.dst')},
+          attrs=NEW.attrs,label=NEW.label,fact_ids=NEW.fact_ids WHERE ${oldKey};
+        ${pruneNames('NEW')}
+        ${pruneNames('OLD')}
+      END;
+      CREATE TRIGGER edges_delete INSTEAD OF DELETE ON edges BEGIN
+        DELETE FROM edge_rows WHERE ${oldKey};
+        ${pruneNames('OLD')}
+      END;
+  `;
+}
 
 export function scheduleEdgePacking(db) {
   if (db.prepare("SELECT type FROM sqlite_master WHERE name='edges'").get().type === 'table') {
@@ -34,24 +61,7 @@ export function packEdgeEndpoints(store) {
       CREATE VIEW edges AS SELECT s.name AS src,e.type,d.name AS dst,e.attrs,e.label,e.fact_ids,
         e.type||'|'||s.name||'|'||d.name AS id FROM edge_rows e
         JOIN edge_names s ON s.n=e.src_key JOIN edge_names d ON d.n=e.dst_key;
-      CREATE TRIGGER edges_insert INSTEAD OF INSERT ON edges BEGIN
-        SELECT CASE WHEN NEW.id IS NOT NULL THEN RAISE(ABORT,'edge id is generated') END;
-        ${ensureName('NEW.src')} ${ensureName('NEW.dst')}
-        INSERT INTO edge_rows VALUES(${nameKey('NEW.src')},NEW.type,${nameKey('NEW.dst')},NEW.attrs,NEW.label,NEW.fact_ids);
-        ${pruneNames('NEW')}
-      END;
-      CREATE TRIGGER edges_update INSTEAD OF UPDATE ON edges BEGIN
-        SELECT CASE WHEN NEW.id IS NOT OLD.id THEN RAISE(ABORT,'edge id is generated') END;
-        ${ensureName('NEW.src')} ${ensureName('NEW.dst')}
-        UPDATE edge_rows SET src_key=${nameKey('NEW.src')},type=NEW.type,dst_key=${nameKey('NEW.dst')},
-          attrs=NEW.attrs,label=NEW.label,fact_ids=NEW.fact_ids WHERE ${oldKey};
-        ${pruneNames('NEW')}
-        ${pruneNames('OLD')}
-      END;
-      CREATE TRIGGER edges_delete INSTEAD OF DELETE ON edges BEGIN
-        DELETE FROM edge_rows WHERE ${oldKey};
-        ${pruneNames('OLD')}
-      END;
+      ${edgeWriteTriggers()}
     `);
     store.run('DELETE FROM meta WHERE key=?', PENDING);
   });
@@ -59,7 +69,7 @@ export function packEdgeEndpoints(store) {
 
 // One projection transaction may visit the same endpoint thousands of times. Resolve
 // each name once and prune the endpoints of removed rows after the surviving edges are in place.
-export function edgeWriter(db, attributeKeys) {
+export function edgeWriter(db, attributeKeys, unusedName = unused) {
   const known = new Map();
   const removed = new Set();
   const lookup = db.prepare('SELECT n FROM edge_names WHERE name=?');
@@ -67,7 +77,7 @@ export function edgeWriter(db, attributeKeys) {
   const get = db.prepare('SELECT attrs,label,fact_ids FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
   const put = edgeEvidenceWriter(db, attributeKeys);
   const drop = db.prepare('DELETE FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
-  const prune = db.prepare(`DELETE FROM edge_names WHERE n=? AND ${unused}`);
+  const prune = db.prepare(`DELETE FROM edge_names WHERE n=? AND ${unusedName}`);
   const key = (name, create) => {
     if (!known.has(name)) known.set(name, lookup.get(name)?.n);
     let n = known.get(name);
@@ -79,6 +89,8 @@ export function edgeWriter(db, attributeKeys) {
   };
   return {
     findName(name) { return key(name, false); },
+    internName(name) { return key(name, true); },
+    forgetName(n) { if (n != null) removed.add(n); },
     get(src, type, dst) {
       const a = key(src, false), b = key(dst, false);
       return a == null || b == null ? undefined : get.get(a, type, b);

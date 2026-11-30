@@ -11,7 +11,8 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { UnknotError } from '../core/errors.mjs';
 import { hooksSeen } from './hooks-seen.mjs';
-import { EDGES_TABLE, LATEST_SCHEMA_VERSION, runMigrations } from './migrations.mjs';
+import { registerCachePayloads } from './cache-payloads.mjs';
+import { EDGES_TABLE, LATEST_SCHEMA_VERSION, PENDING_VACUUM, runMigrations } from './migrations.mjs';
 
 // node:sqlite prints an ExperimentalWarning on load. Hooks and the MCP server share stderr
 // with Claude Code, so the one known warning is dropped and every other passes through.
@@ -26,7 +27,7 @@ const streaming = new Set();
 
 export const STORE_SCHEMA_VERSION = LATEST_SCHEMA_VERSION;
 
-const DDL_V1 = `
+export const DDL_V1 = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY, schema_version TEXT NOT NULL, command TEXT NOT NULL, mode TEXT NOT NULL,
@@ -56,7 +57,6 @@ CREATE TABLE IF NOT EXISTS facts (
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, path TEXT, attrs TEXT NOT NULL,
   label TEXT NOT NULL, fact_ids TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);
 ${EDGES_TABLE}
 CREATE TABLE IF NOT EXISTS findings (
   id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, schema_version TEXT NOT NULL,
@@ -146,19 +146,53 @@ export class Store {
     if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.file = file;
     this.db = readOnly ? openReadOnly(file) : new DatabaseSync(file);
+    this.depth = 0;
+    registerCachePayloads(this.db);
     // recursive_triggers makes REPLACE fire the delete trigger too.
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;');
     if (!readOnly) {
       if (file !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
-      this.migrate();
+      try {
+        this.migrate();
+      } catch (err) {
+        this.db.close();
+        throw err;
+      }
     }
-    this.depth = 0;
   }
 
   migrate() {
     // Hooks of another release that ran here lately: a migration they cannot live with waits.
     const olderHooks = this.file === ':memory:' ? [] : hooksSeen(dirname(this.file));
-    return runMigrations(this.db, { ddl: DDL_V1, olderHooks });
+    const done = runMigrations(this.db, { ddl: DDL_V1, olderHooks, compact: this.file !== ':memory:' });
+    if (this.meta(PENDING_VACUUM)) this.compact();
+    return done;
+  }
+
+  /** Reclaim free pages outside the write transaction. A pending upgrade survives a failed attempt. */
+  compact() {
+    if (this.file === ':memory:' || this.depth > 0) return false;
+    const pending = this.meta(PENDING_VACUUM);
+    const free = this.get('PRAGMA freelist_count').freelist_count;
+    if (!pending && free * 4 <= this.get('PRAGMA page_count').page_count) return false;
+    const timeout = this.get('PRAGMA busy_timeout').timeout;
+    this.db.exec('PRAGMA busy_timeout=0');
+    try {
+      if (!pending) this.meta(PENDING_VACUUM, '1');
+      if (free) this.db.exec('VACUUM');
+      // A WAL reader can keep the old main file open even after VACUUM commits.
+      // Keep the marker until the new size is checkpointed.
+      const { busy } = this.get('PRAGMA wal_checkpoint(TRUNCATE)');
+      if (!busy) this.run('DELETE FROM meta WHERE key=?', PENDING_VACUUM);
+      return free > 0;
+    } catch (err) {
+      // Read/write contention, interruption or disk pressure can leave this for
+      // the next open or map. SQLite rolls back an incomplete VACUUM.
+      if ([5, 6, 9, 10, 13].includes(err.errcode & 255)) return false;
+      throw err;
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${timeout}`);
+    }
   }
 
   /** Idempotent; a closed store leaves the cache so the next openStore reopens the file. */

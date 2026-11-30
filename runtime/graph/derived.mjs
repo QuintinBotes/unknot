@@ -16,7 +16,7 @@
 //                first) and the `source` of the assignment: the layers configured for `module.layer-bypass`
 //                (`configured`), else the directory names the layered style knows (`directory`)
 
-import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+import { packText, unpackText } from '../core/packed-text.mjs';
 import { cycleBreakdown, stronglyConnected } from './algorithms.mjs';
 import { language } from './languages.mjs';
 import { globToRegExp } from '../core/glob.mjs';
@@ -39,14 +39,10 @@ export const packScc = (b) => { const at = new Map(b.members.map((m, i) => [m, i
 /** The body `packScc` stored. */
 export const unpackScc = (b) => remap(b, (i) => (typeof i === 'number' ? b.members[i] : i));
 // A large body (an scc's edge list runs to megabytes) is kept compressed (#145 M5).
-const PACK_BYTES = 1024;
-const dump = (kind, body) => {
-  const text = JSON.stringify(kind === 'scc' ? packScc(body) : body);
-  return text.length < PACK_BYTES ? text : brotliCompressSync(text, { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
-};
+const dump = (kind, body) => packText(JSON.stringify(kind === 'scc' ? packScc(body) : body));
 /** A stored row body, decoded. */
 export const loadDerived = (kind, stored) => {
-  const b = JSON.parse(typeof stored === 'string' ? stored : brotliDecompressSync(stored));
+  const b = JSON.parse(unpackText(stored));
   return kind === 'scc' ? unpackScc(b) : b;
 };
 const load = loadDerived;

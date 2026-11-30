@@ -7,6 +7,8 @@
 // Trigger bodies add names with NOT EXISTS, never OR IGNORE: an outer INSERT OR REPLACE overrides an
 // inner conflict policy, and replacing a name would give it a new id under the rows that use it.
 
+import { packBlob, packCacheFacts, registerCachePayloads, unpackBlob, unpackCacheFacts } from './cache-payloads.mjs';
+
 const id = (table, column, value) => `(SELECT id FROM ${table} WHERE ${column}=${value})`;
 const path = (value) => id('store_paths', 'path', value);
 const key = (value) => id('store_keys', 'key', value);
@@ -37,18 +39,23 @@ CREATE TRIGGER extraction_page_changed AFTER UPDATE OF extraction_page ON file_r
   DELETE FROM extraction_pages WHERE id=OLD.extraction_page AND NOT EXISTS
     (SELECT 1 FROM file_rows WHERE extraction_page=OLD.extraction_page);
 END;
+`;
+
+const fileIndex = (packed = false) => `
 CREATE VIEW file_index AS SELECT p.path AS path, a.key AS adapter, f.adapter_version, c.key AS config_digest,
-  f.blob, f.facts, f.extraction_page
+  ${packed ? unpackBlob('f.blob') : 'f.blob'} AS blob, ${packed ? unpackCacheFacts('f.facts') : 'f.facts'} AS facts, f.extraction_page
   FROM file_rows f JOIN store_keys a ON a.id=f.adapter JOIN store_paths p ON p.id=f.path JOIN store_keys c ON c.id=f.config;
 CREATE TRIGGER file_index_insert INSTEAD OF INSERT ON file_index BEGIN
   ${addNames('NEW')}
   INSERT INTO file_rows(adapter, path, adapter_version, config, blob, facts, extraction_page)
-    VALUES (${key('NEW.adapter')}, ${path('NEW.path')}, NEW.adapter_version, ${key('NEW.config_digest')}, NEW.blob, NEW.facts, NEW.extraction_page);
+    VALUES (${key('NEW.adapter')}, ${path('NEW.path')}, NEW.adapter_version, ${key('NEW.config_digest')}, ${packed ? packBlob('NEW.blob') : 'NEW.blob'},
+      ${packed ? packCacheFacts('NEW.facts') : 'NEW.facts'}, NEW.extraction_page);
 END;
 CREATE TRIGGER file_index_update INSTEAD OF UPDATE ON file_index BEGIN
   ${addNames('NEW')}
   UPDATE file_rows SET adapter=${key('NEW.adapter')}, path=${path('NEW.path')}, adapter_version=NEW.adapter_version,
-    config=${key('NEW.config_digest')}, blob=NEW.blob, facts=NEW.facts, extraction_page=NEW.extraction_page
+    config=${key('NEW.config_digest')}, blob=${packed ? packBlob('NEW.blob') : 'NEW.blob'},
+    facts=${packed ? packCacheFacts('NEW.facts') : 'NEW.facts'}, extraction_page=NEW.extraction_page
     WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path')};
   DELETE FROM store_paths WHERE path=OLD.path AND OLD.path IS NOT NEW.path AND ${UNUSED_PATH};
 END;
@@ -73,6 +80,7 @@ export function migrateStoreKeys(db) {
     DROP TRIGGER IF EXISTS extraction_page_deleted; DROP TRIGGER IF EXISTS extraction_page_changed;
     ALTER TABLE link_refs RENAME TO link_refs_v1; DROP INDEX IF EXISTS link_refs_to;
     ${SCHEMA}
+    ${fileIndex()}
     CREATE TABLE link_refs(from_p INTEGER NOT NULL, adapter INTEGER NOT NULL, to_p INTEGER NOT NULL,
       PRIMARY KEY (from_p, adapter, to_p)) WITHOUT ROWID;
     CREATE INDEX link_refs_to ON link_refs(to_p, adapter);
@@ -90,5 +98,17 @@ export function migrateStoreKeys(db) {
       JOIN store_paths f ON f.path=r.from_p JOIN store_keys a ON a.key=r.adapter JOIN store_paths t ON t.path=r.to_p;
     DROP TABLE link_refs_v1;
     DROP INDEX IF EXISTS nodes_path;
+  `);
+}
+
+export function packFileRows(db) {
+  registerCachePayloads(db);
+  db.exec(`
+    DROP VIEW file_index;
+    UPDATE file_rows SET blob=${packBlob('blob')}, facts=${packCacheFacts('facts')}
+      WHERE (typeof(blob)='text' AND length(blob) IN (44,68,71)) OR typeof(blob)='blob'
+        OR (typeof(facts)='text' AND length(CAST(facts AS BLOB))>=256)
+        OR (typeof(facts)='blob' AND substr(facts,1,3)=x'ff554b');
+    ${fileIndex(true)}
   `);
 }

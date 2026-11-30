@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
+import { Schema18Store } from '../../helpers/schema-18-store.mjs';
 import * as K from '../../helpers/kernel.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
 import { packGraphAttributes } from '../../../runtime/state/graph-attributes.mjs';
@@ -11,8 +12,9 @@ import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 
 after(() => K.cleanup());
 
-test('full and filtered traversals keep SQLite edge ID order across a packed-store upgrade', () => {
-  const { ctx: { store } } = K.makeProject({ files: {} });
+test('full and filtered traversals keep SQLite edge ID order across a packed-store upgrade', (t) => {
+  const store = new Schema18Store(':memory:');
+  t.after(() => store.close());
   const add = store.db.prepare("INSERT INTO edges(type,src,dst,attrs,label,fact_ids) VALUES(?,?,?,?,'observed','[]')");
   for (const [type, src, dst] of [
     ['CALLS', 'module:A', 'module:終'], ['CALLS', 'module:A', 'module:🪢'],

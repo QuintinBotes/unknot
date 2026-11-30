@@ -21,6 +21,7 @@ import { scheduleEdgeEvidence } from './edge-evidence.mjs';
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
 import { migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
+import { migrateCompactGraph } from './compact-graph.mjs';
 import { migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
@@ -38,7 +39,18 @@ export const MIGRATIONS = [
   // Everything before the runner existed: the full DDL, every statement `IF NOT EXISTS`.
   // Re-applying it on open is what adds tables and triggers introduced after a store was
   // created, so it stays `always`.
-  { id: 1, name: 'initial-schema', breaks: true, always: true, up: (db, { ddl }) => db.exec(ddl) },
+  {
+    id: 1,
+    name: 'initial-schema',
+    breaks: true,
+    always: true,
+    up: (db, { ddl }) => {
+      db.exec(ddl);
+      if (db.prepare("SELECT type FROM sqlite_schema WHERE name='nodes'").get()?.type === 'table') {
+        db.exec('CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type)');
+      }
+    },
+  },
   // A signature of each fact's content, so a map writes only the facts that changed (builder `project`).
   // Rows from before it have none, so the first map after the upgrade rewrites what differs.
   // Additive: older releases name their columns when they write facts, and leave it empty.
@@ -51,6 +63,7 @@ export const MIGRATIONS = [
     name: 'compact-edges',
     breaks: true,
     up: (db) => {
+      if (db.prepare("SELECT type FROM sqlite_schema WHERE name='edges'").get()?.type === 'view') return;
       if (db.prepare('PRAGMA table_xinfo(edges)').all().some((c) => c.name === 'id' && c.hidden === 2)) {
         db.exec('CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, type)');
         return;
@@ -104,7 +117,10 @@ export const MIGRATIONS = [
   // Cache rows and link_refs by interned path and key ids (#145 M5); file_index becomes a view.
   // Breaks: older releases write file_index and link_refs as tables.
   { id: 18, name: 'interned-store-keys', breaks: true, up: migrateStoreKeys },
+  { id: 19, name: 'compact-graph-and-cache', breaks: true, up: migrateCompactGraph },
 ];
+
+export const PENDING_VACUUM = 'store:pending-vacuum';
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;
 
@@ -129,9 +145,9 @@ function readMeta(db) {
 /**
  * Bring `db` to the latest schema; returns the names newly recorded by this call.
  * @param {import('node:sqlite').DatabaseSync} db
- * @param {{ddl: string, migrations?: typeof MIGRATIONS}} ctx
+ * @param {{ddl: string, migrations?: typeof MIGRATIONS, compact?: boolean}} ctx
  */
-export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [] }) {
+export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [], compact = false }) {
   const latest = migrations[migrations.length - 1].id;
   const refuse = (version) => {
     throw new UnknotError('UK_STATE_CONFLICT', `store schema ${version} is newer than this runtime supports (${latest}); upgrade Unknot`);
@@ -145,6 +161,7 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
     const cur = readMeta(db);
     if (cur.version > latest) refuse(cur.version);
     const names = new Set(cur.applied);
+    let changed = false;
     for (const m of migrations) {
       // A store from before names were recorded sits at version 1 with no list: its
       // migrations up to that version are already applied, only the record is missing.
@@ -156,12 +173,17 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
         throw new UnknotError('UK_STATE_CONFLICT', `this upgrade changes the project's store in a way the Unknot ${behind.version} hooks of a running session cannot read; reload plugins or start a new session there first, then run this again`);
       }
       m.up(db, { ddl });
-      if (!names.has(m.name)) names.add(m.name), done.push(m.name);
+      if (!names.has(m.name)) {
+        names.add(m.name);
+        done.push(m.name);
+        changed = true;
+      }
     }
     const put = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
     put.run('schema_version', String(compatLevel(names, migrations)));
     put.run('schema_applied', String(latest));
     put.run('migrations', JSON.stringify(migrations.filter((m) => names.has(m.name)).map((m) => m.name)));
+    if (compact && cur.version > 0 && changed) put.run(PENDING_VACUUM, '1');
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
