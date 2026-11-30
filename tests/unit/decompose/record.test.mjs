@@ -71,6 +71,17 @@ describe('names', () => {
     ]);
     assert.deepEqual(list.map((c) => c.name), ['Shop.Catalog (hub ProductService.cs)', 'Shop.Catalog (hub Pricing.cs)', 'Shop.Billing']);
   });
+
+  test('a name never ends in DTO plumbing, and same-hub-file collisions add the folder', () => {
+    const ns = Graph.fromFacts(['a/Customer.cs', 'b/Customer.cs', 'b/Order.cs'].map((m, i) => mod(m, { namespace: i ? 'Cmd.V1.Dto' : 'Cmd.V1' })));
+    assert.equal(describeName(ids('a/Customer.cs', 'b/Customer.cs', 'b/Order.cs'), ns).name, 'Cmd.V1');
+    const list = disambiguate([
+      { name: 'Cmd.V1', modules: ['module:a/Customer.cs'], top_files: ['a/Customer.cs'] },
+      { name: 'Cmd.V1', modules: ['module:b/Customer.cs'], top_files: ['b/Customer.cs'] },
+    ]);
+    assert.deepEqual(list.map((c) => c.name), ['Cmd.V1 (hub a/Customer.cs)', 'Cmd.V1 (hub b/Customer.cs)']);
+    assert.equal(new Set(list.map((c) => c.name)).size, list.length);
+  });
 });
 
 // ---- boundary metrics ---------------------------------------------------------------------

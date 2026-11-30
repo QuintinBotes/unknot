@@ -8,6 +8,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- A whole-repository `decompose` also partitions the files of a build unit over `decomposition.drill_down_files` (default 1000), as a scoped run on its directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
+
 - Collect runtime evidence with `unknot import tempo`. The connector uses an accepted HTTPS origin and an environment-referenced bearer credential. Status reports the collection time, expiry and partial coverage (#241).
 
 - `apply <slice> rebase` reapplies a pinned transform on a descendant commit. A local approver can explicitly authorize reuse within the signed scope. The successor retains a separate branch and proof bundle (#237).

@@ -434,14 +434,21 @@ export function link(ctx) {
   }
   for (const m of modules.values()) dropMemberAttrs(m.attrs);
 
-  // Merge in the order one pass over every module emits.
+  // Merge in the order one pass over every module emits. A module's own facts are its page: projection
+  // keeps them while the module is not linked again (#145 M4).
+  out.pages = new Map();
+  const emitAt = (f, path) => {
+    const n = out.length;
+    emit(f);
+    if (out.length > n) (out.pages.get(path) ?? out.pages.set(path, []).get(path)).push(f);
+  };
   for (const path of orderedModules) {
     const rec = records.get(path);
-    for (const f of rec.imports ?? []) emit(f);
+    for (const f of rec.imports ?? []) emitAt(f, path);
     for (const f of rec.external ?? []) {
       const name = f.to.slice('dependency:'.length);
       emit(nodeFact('dependency', name, { name, attrs: { ecosystem: f.attrs.stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, f.attrs.line)));
-      emit(f);
+      emitAt(f, path);
     }
   }
 
@@ -456,8 +463,8 @@ export function link(ctx) {
     if (hasManage || sibling) emit(nodeFact('module', path, { name: path, path, attrs: { django_convention: true } }, pvFor(path, 1, 'medium')));
   }
 
-  for (const path of orderedModules) for (const f of records.get(path).calls ?? []) emit(f);
-  for (const path of modules.keys()) for (const f of records.get(path).tests ?? []) emit(f);
+  for (const path of orderedModules) for (const f of records.get(path).calls ?? []) emitAt(f, path);
+  for (const path of modules.keys()) for (const f of records.get(path).tests ?? []) emitAt(f, path);
 
   // --- package containment ---------------------------------------------------------------
   const rank = { pyproject: 0, 'setup.cfg': 1, 'setup.py': 2 };
