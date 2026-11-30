@@ -181,7 +181,6 @@ unknot/
 │   ├── documentation-curator.md
 │   └── decomposition-strategist.md
 ├── hooks/hooks.json
-├── .mcp.json
 ├── runtime/
 ├── adapters/
 ├── patterns/
