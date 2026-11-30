@@ -27,22 +27,43 @@ const fpsOf = (rnd, n, pool) => Array.from({ length: n }, () => Math.floor(rnd()
 /** One link over `tree` (path → fingerprints), with or without incremental state. */
 function link(tree, incremental) {
   const factsByFile = new Map(Object.entries(tree).map(([p, fps]) => [p, [moduleFact(p, fps.map((x) => [...x]))]]));
-  const files = new Map(Object.keys(tree).map((p) => [p, { path: p, kind: 'source' }]));
+  // Every seventh module is a test: test-to-test pairs are skipped.
+  const files = new Map(Object.keys(tree).map((p) => [p, { path: p, kind: Number(p.slice(1, -3)) % 7 === 0 ? 'test' : 'source' }]));
   const stats = {};
   const out = adapter.link({ files, factsByFile, options: {}, stats, incremental });
   return { out: JSON.parse(JSON.stringify(out)), stats };
 }
 
+/** An incremental state as linkStates gives it: the previous publication's state and kept rows, which `saveFiles` updates. */
+function stateFrom(saved, rows, changed, { stale = false } = {}) {
+  const clone = (v) => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+  let selective = false;
+  return {
+    changed,
+    previous: saved,
+    // `stale`: another map published since, so no kept row reads.
+    kept() { if (!changed) return null; selective = true; return { get: (k) => (stale ? undefined : clone(rows.get(k))) }; },
+    save(d) { this.data = clone(d); },
+    saveFiles(entries) {
+      const next = selective ? new Map(rows) : new Map();
+      if (selective) for (const k of [...changed, ...entries.keys()]) next.delete(k);
+      for (const [k, v] of entries) next.set(k, clone(v));
+      this.rows = next;
+    },
+  };
+}
+
 test('an incremental clone link equals a full one across random edits, deletions and additions', () => {
   let clones = 0;
+  let relinked = 0;
   for (let seed = 1; seed <= 25; seed++) {
     const rnd = prng(seed);
     const pool = 8 + Math.floor(rnd() * 6);
     let tree = {};
     for (let i = 0; i < 60; i++) tree[`m${i}.js`] = fpsOf(rnd, 3, pool);
     let saved = null;
-    let prevTree = null;
-    for (let round = 0; round < 4; round++) {
+    let rows = null;
+    for (let round = 0; round < 6; round++) {
       const next = { ...tree };
       const changed = new Set();
       for (let k = 0; k < 1 + Math.floor(rnd() * 4); k++) {
@@ -51,24 +72,50 @@ test('an incremental clone link equals a full one across random edits, deletions
         if (rnd() < 0.2 && next[p]) delete next[p];
         else next[p] = fpsOf(rnd, 3, pool);
       }
-      const inc = saved && {
-        changed,
-        previous: saved,
-        previousFacts: (p) => (prevTree[p] ? [moduleFact(p, prevTree[p])] : []),
-        save(d) { this.data = d; },
-      };
-      const full = link(next, { changed: null, previous: null, previousFacts: () => [], save() {} });
-      const got = inc ? link(next, inc) : full;
-      assert.deepEqual(got.out, full.out, `seed ${seed} round ${round}`);
+      const full = link(next, stateFrom(null, new Map(), null));
+      if (saved) {
+        // From the last publication: kept rows (read by key) when they can tell, else every file.
+        const state = stateFrom(saved, rows, changed, { stale: rnd() < 0.15 });
+        const got = link(next, state);
+        assert.deepEqual(got.out, full.out, `seed ${seed} round ${round}`);
+        assert.ok(got.stats.link.quality.relinked <= full.stats.link.quality.relinked);
+        relinked += got.stats.link.quality.relinked;
+        // The rows it kept are those a full link of this tree keeps.
+        const fresh = stateFrom(null, new Map(), null);
+        link(next, fresh);
+        const norm = (m) => [...m].filter(([, v]) => !(v && typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)).sort(([a], [b]) => (a < b ? -1 : 1));
+        assert.deepEqual(norm(state.rows), norm(fresh.rows), `seed ${seed} round ${round}: kept rows`);
+        assert.deepEqual(new Map(state.data.boilerplate.map((h, i) => [h, state.data.counts[i]])), new Map(fresh.data.boilerplate.map((h, i) => [h, fresh.data.counts[i]])));
+        saved = state.data;
+        rows = state.rows;
+      } else {
+        const state = stateFrom(null, new Map(), null);
+        link(next, state);
+        saved = state.data;
+        rows = state.rows;
+      }
       clones += full.out.length;
-      if (inc) assert.ok(got.stats.link.quality.relinked <= full.stats.link.quality.relinked);
-      // The next round starts from what this one saved.
-      const state = { changed: null, previous: null, previousFacts: () => [], save(d) { this.data = d; } };
-      link(next, state);
-      saved = JSON.parse(JSON.stringify(state.data));
-      prevTree = next;
       tree = next;
     }
   }
   assert.ok(clones > 100, `the fixture makes clones (${clones})`);
+  assert.ok(relinked > 0);
+});
+
+test('kept rows of another publication link every file again', () => {
+  const rnd = prng(3);
+  const tree = {};
+  for (let i = 0; i < 30; i++) tree[`m${i}.js`] = fpsOf(rnd, 3, 10);
+  tree['lonely.js'] = Array.from({ length: 12 }, (_, i) => [900000 + i, i * 2 + 1, i * 2 + 6]);
+  const first = stateFrom(null, new Map(), null);
+  link(tree, first);
+  const next = { ...tree };
+  delete next['lonely.js'];
+  // Deleting a file that had no clone reads no posting row: only the kept head tells the rows are not this publication's.
+  const state = stateFrom(first.data, first.rows, new Set(['lonely.js']), { stale: true });
+  const got = link(next, state);
+  const fresh = stateFrom(null, new Map(), null);
+  const full = link(next, fresh);
+  assert.deepEqual(got.out, full.out);
+  assert.deepEqual([...state.rows].sort(), [...fresh.rows].sort());
 });

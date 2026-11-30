@@ -17,9 +17,13 @@ export const KEYS_STAMP = 'projection:keys';
 const DUPLICATES = 'projection:copies';
 const ORDER = 'projection:order';
 // Pages (#145 M4): each page's prefixes (`PAGE`, one row per page), and which pages existed and
-// under what signature at the last projection (`PAGES`, one row).
+// under what signature at the last projection (`PAGES`): a head row, and the pages in PAGE_CHUNKS
+// rows by path, so a map rewrites only the rows of the paths it changed (#145). An older release
+// reads one row under RUN_FORMAT, finds none, and matches fact by fact.
 const PAGE = 'projection:page';
 const PAGES = 'projection:pages';
+const PAGE_CHUNKS = 256;
+const PAGES_FORMAT = 'chunks256:' + PROJECTION_VERSION;
 // Runs hold only the facts outside pages; an older release, whose runs held every fact, matches fact by fact.
 const RUN_FORMAT = 'pages48:' + PROJECTION_VERSION;
 const PREFIX_BYTES = 6;
@@ -350,10 +354,29 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   return { fresh, staleIds, recount, duplicates };
 }
 
+const chunkOf = (k) => fnv(k.slice(k.indexOf(':') + 1)) % PAGE_CHUNKS; // a file's pages of every section share one
+const packPages = (value) => brotliCompressSync(Buffer.from(JSON.stringify(value)), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
+
+/** The last projection's head (`g`, `epoch`, `stamps`) and its pages (key → [sig, facts, hash]), or null. */
 function readPages(store) {
   try {
+    let head = null;
+    const pages = new Map();
+    const chunks = [];
+    for (const row of store.iterate('SELECT path, facts FROM file_index WHERE adapter=? AND config_digest=?', PAGES, PAGES_FORMAT)) {
+      const value = JSON.parse(brotliDecompressSync(row.facts));
+      if (row.path === '') head = value;
+      else {
+        chunks[Number(row.path)] = value;
+        for (const k in value) pages.set(k, value[k]);
+      }
+    }
+    if (head) return Object.keys(chunks).length === PAGE_CHUNKS ? { ...head, pages, chunks } : null;
+    // The one row an earlier release wrote: its pages, written again in chunks.
     const row = store.get("SELECT facts FROM file_index WHERE path='' AND adapter=? AND config_digest=?", PAGES, RUN_FORMAT);
-    return row ? JSON.parse(brotliDecompressSync(row.facts)) : null;
+    if (!row) return null;
+    const legacy = JSON.parse(brotliDecompressSync(row.facts));
+    return { ...legacy, pages: new Map(Object.entries(legacy.pages)), chunks: null };
   } catch {
     return null; // matched fact by fact
   }
@@ -404,24 +427,31 @@ export function projectionChanges(store, input, generation, stamp) {
   // last projection had that are gone.
   const dirty = [];
   const gone = [];
-  const current = new Set();
-  const seen = snap?.pages ?? {};
+  const seen = snap?.pages ?? new Map();
   const hashes = new Map();
   const hashOf = (s, path) => {
     const k = pageKey(s, path);
     if (!hashes.has(k)) hashes.set(k, createHash('sha256').update(JSON.stringify(factsOf(s, path))).digest('base64').slice(0, 12));
     return hashes.get(k);
   };
+  const listed = []; // every page now: { s, path, p, k }
+  let kept = 0; // pages the last projection also had
   for (const s of sections) {
     if (!s.pages) continue;
     const stale = !stamped || snap.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
     for (const [path, p] of s.pages) {
       const k = pageKey(s, path);
-      current.add(k);
-      if ((stale || p.dirty || seen[k]?.[0] !== p.sig) && (!stamped || seen[k]?.[2] !== hashOf(s, path))) dirty.push({ s, path, k });
+      const was = seen.get(k);
+      if (was) kept++;
+      const page = { s, path, p, k };
+      listed.push(page);
+      if ((stale || p.dirty || was?.[0] !== p.sig) && (!stamped || was?.[2] !== hashOf(s, path))) dirty.push(page);
     }
   }
-  for (const k of Object.keys(seen)) if (!current.has(k)) gone.push(k);
+  if (kept < seen.size) {
+    const current = new Set(listed.map((x) => x.k));
+    for (const k of seen.keys()) if (!current.has(k)) gone.push(k);
+  }
 
   let changes = null;
   const readPage = store.db.prepare('SELECT facts FROM file_index WHERE path=? AND adapter=? AND config_digest=?');
@@ -431,7 +461,7 @@ export function projectionChanges(store, input, generation, stamp) {
     for (const k of [...dirty.map((d) => d.k), ...gone]) {
       const bytes = readPage.get(k, PAGE, RUN_FORMAT)?.facts;
       if (bytes) addPrefixes(removedPages, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length), 1);
-      else if (seen[k]?.[1]) complete = false;
+      else if (seen.get(k)?.[1]) complete = false;
     }
     if (complete) {
       const added = [];
@@ -466,10 +496,7 @@ export function projectionChanges(store, input, generation, stamp) {
   const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
   let count = rest.length;
-  for (const s of sections) if (s.pages) for (const path of s.pages.keys()) {
-    const k = pageKey(s, path);
-    count += memo.has(k) ? memo.get(k).length : seen[k][1];
-  }
+  for (const { k } of listed) count += memo.has(k) ? memo.get(k).length : seen.get(k)[1];
   return {
     fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
     get hashed() { return hashed; },
@@ -514,15 +541,21 @@ export function projectionChanges(store, input, generation, stamp) {
       } else {
         for (const k of gone) { dropPage.run(k, PAGE); dropAt.run(k); }
       }
-      const pages = {};
-      for (const s of sections) {
-        if (!s.pages) continue;
-        for (const [path, p] of s.pages) {
-          const k = pageKey(s, path);
-          pages[k] = [p.sig, memo.has(k) ? memo.get(k).length : seen[k][1], hashes.has(k) || full || !seen[k] ? hashOf(s, path) : seen[k][2]];
-        }
+      // Each page's entry; a chunk is written again only when an entry in it changed (all of them after a full match).
+      const whole = full || !snap?.chunks;
+      const chunks = new Map();
+      const chunk = (k) => {
+        const c = chunkOf(k);
+        return chunks.get(c) ?? chunks.set(c, whole ? {} : snap.chunks[c]).get(c);
+      };
+      if (whole) for (let c = 0; c < PAGE_CHUNKS; c++) chunks.set(c, {});
+      for (const { s, path, p, k } of listed) {
+        const was = seen.get(k);
+        const e = [p.sig, memo.has(k) ? memo.get(k).length : was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
+        if (whole || !was || was[0] !== e[0] || was[1] !== e[1] || was[2] !== e[2]) chunk(k)[k] = e;
       }
-      for (const { s, path, k } of full ? sections.flatMap((s) => (s.pages ? [...s.pages.keys()].map((path) => ({ s, path, k: pageKey(s, path) })) : [])) : dirty) {
+      if (!whole) for (const k of gone) delete chunk(k)[k];
+      for (const { s, path, k } of full ? listed : dirty) {
         const facts = factsOf(s, path);
         if (!full) dropAt.run(k);
         if (!facts.length) { dropPage.run(k, PAGE); continue; }
@@ -532,8 +565,12 @@ export function projectionChanges(store, input, generation, stamp) {
         for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
       }
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
-      if (Object.keys(pages).length || snap) {
-        putPage.run('', PAGES, RUN_FORMAT, String(nextGeneration), brotliCompressSync(Buffer.from(JSON.stringify({ g: String(nextGeneration), epoch, stamps, pages })), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } }));
+      if (listed.length || snap) {
+        // The one-row snapshot of an earlier release would describe pages this projection did not keep.
+        store.run('DELETE FROM file_index WHERE adapter=? AND config_digest<>?', PAGES, PAGES_FORMAT);
+        const put = (path, value) => putPage.run(path, PAGES, PAGES_FORMAT, String(nextGeneration), packPages(value));
+        put('', { g: String(nextGeneration), epoch, stamps });
+        for (const [c, value] of chunks) put(String(c), value);
       }
       store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, rest.length, runs.order));
     },

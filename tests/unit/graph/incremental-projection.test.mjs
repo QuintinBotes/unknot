@@ -95,6 +95,41 @@ test('a re-map that projects only the changed pages stores what a cold map store
       const b = dump(cold.ctx);
       for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `seed ${seed} step ${step}: ${k} match a cold map`);
       assert.deepEqual([got.facts, got.nodes, got.edges], [want.facts, want.nodes, want.edges]);
+      // Coverage, from the per-file entries kept in chunks (#145).
+      assert.deepEqual([got.coverage, got.analysis], [want.coverage, want.analysis], `seed ${seed} step ${step}: coverage matches a cold map`);
     }
   }
+});
+
+test('the one-row page snapshot of an earlier release is read, and written again in chunks (#145)', async () => {
+  const r = rng(7);
+  const files = tree(r);
+  const p = K.makeProject({ files });
+  await map(p);
+  const store = p.ctx.store;
+  // As an earlier release left it: every page in one row under the run format.
+  const { brotliCompressSync, brotliDecompressSync } = await import('node:zlib');
+  const rows = store.all("SELECT path, facts FROM file_index WHERE adapter='projection:pages'");
+  const head = JSON.parse(brotliDecompressSync(rows.find((x) => x.path === '').facts));
+  const pages = Object.assign({}, ...rows.filter((x) => x.path !== '').map((x) => JSON.parse(brotliDecompressSync(x.facts))));
+  assert.ok(Object.keys(pages).length > 10);
+  store.run("DELETE FROM file_index WHERE adapter='projection:pages'");
+  store.run("INSERT INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES ('', 'projection:pages', '1', 'pages48:1', ?, ?)", head.g, brotliCompressSync(JSON.stringify({ ...head, pages })));
+  const on = Object.keys(files);
+  edit(r, files);
+  for (const path of on) if (!(path in files)) rmSync(join(p.dir, path), { force: true });
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(p.dir, path)), { recursive: true });
+    writeFileSync(join(p.dir, path), body);
+  }
+  K.git(p.dir, 'add', '-A');
+  K.git(p.dir, 'commit', '-q', '-m', 'edit', '--allow-empty');
+  const got = await map(p);
+  assert.equal(got.projection.matched, 'runs');
+  assert.equal(store.get("SELECT count(*) AS n FROM file_index WHERE adapter='projection:pages' AND config_digest='pages48:1'").n, 0);
+  const cold = K.makeProject({ files: { ...files } });
+  await map(cold);
+  const a = dump(p.ctx);
+  const b = dump(cold.ctx);
+  for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${k} match a cold map`);
 });
