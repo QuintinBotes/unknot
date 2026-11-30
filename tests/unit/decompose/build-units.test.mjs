@@ -112,3 +112,26 @@ test('a project alone in its community is a candidate, and its own weight counts
   assert.deepEqual(alone.candidate.units.map((u) => u.id), ['package:src/Shop.Admin/Shop.Admin.csproj']);
   assert.equal(alone.candidate.metrics['boundary.cohesion'], 1);
 });
+
+test('a build unit over drill_down_files is partitioned as a scoped run on its directory would be (#338)', async () => {
+  const cls = (ns, name, i) => `namespace Shop.Web.${ns}\n{\n    public class ${name}${i}\n    {\n        ${i ? `${name}${i - 1} s;` : ''}\n    }\n}\n`;
+  const extra = Object.fromEntries([0, 1, 2, 3].flatMap((i) => [[`src/Shop.Web/Admin/Screen${i}.cs`, cls('Admin', 'Screen', i)], [`src/Shop.Web/Store/Cart${i}.cs`, cls('Store', 'Cart', i)]]));
+  const big = await run('dotnet-projects', { extra, config: { decomposition: { drill_down_files: 10 } } });
+  const web = 'package:src/Shop.Web/Shop.Web.csproj';
+  assert.deepEqual(big.out.drill_down.map(({ candidates, ...x }) => x), [{ unit: web, files: 12, command: "unknot decompose 'src/Shop.Web/**'" }]);
+  const inner = big.out.details.filter((d) => d.drill_down_of);
+  assert.ok(inner.length >= 1 && inner.length === big.out.drill_down[0].candidates, JSON.stringify(big.out.drill_down));
+  for (const d of inner) {
+    assert.equal(d.drill_down_of, web);
+    assert.ok(d.candidate.modules.length < 12 && d.candidate.modules.every((m) => m.startsWith('module:src/Shop.Web/')), JSON.stringify(d.candidate.modules));
+  }
+  // The same boundaries, with the same fingerprints, as the scoped run the notice names.
+  const scoped = await decompose(big.ctx, { config: big.config, scope: ['src/Shop.Web/**'], dryRun: true });
+  const fps = (ds) => ds.map((d) => d.fingerprint).sort();
+  assert.deepEqual(fps(inner), fps(scoped.details.filter((d) => d.candidate.modules.length < 12)));
+  // Under the threshold (the default), the records are the run's own and nothing is drilled into.
+  const plain = await decompose(big.ctx, { config: { ...big.config, decomposition: { ...big.config.decomposition, drill_down_files: 1000 } }, dryRun: true });
+  assert.equal(plain.drill_down, undefined);
+  assert.ok(plain.details.every((d) => !d.drill_down_of));
+  assert.deepEqual(fps(plain.details), fps(big.out.details.filter((d) => !d.drill_down_of)));
+});

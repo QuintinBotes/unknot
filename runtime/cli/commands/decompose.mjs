@@ -138,10 +138,10 @@ const provenanceNotice = (res) => (res.driver_provenance_missing?.length
   ? `Notice: no source or quote is recorded for driver${res.driver_provenance_missing.length > 1 ? 's' : ''} ${res.driver_provenance_missing.join(', ')}, and none could be carried from an earlier record. Evidence that a driver came from the person is the safeguard behind treatment selection: pass --driver-source <id>=<url> and --driver-quote <id>=<their words> (repeatable), or --drivers-file <json>.`
   : null);
 
-/** What no driver means, as notices; empty when a driver is given (from flags or the configuration). */
-const driverNotices = (res) => (res.drivers?.length ? [] : [
+/** What no driver means, and which oversized build units were drilled into, as notices. */
+const driverNotices = (res) => [...(res.drivers?.length ? [] : [
   'No driver was given, so only treatments that need no driver can be recommended (retain T0, modularize in place T1, the frontend modular monolith). Service extraction (T3) and micro-frontends (T7) need one: add --driver <id> (independent_deploy, independent_scale, availability_isolation, security_isolation, team_autonomy, technology_divergence or build_time), in the user\'s own words.',
-]);
+]), ...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
 
 export async function run({ positional, flags }) {
   if (['workflows', 'compare'].includes(positional[0])) {

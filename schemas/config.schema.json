@@ -795,6 +795,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "drill_down_files": {
+          "type": "integer",
+          "minimum": 1
+        },
         "size_band": {
           "type": ["array", "null"],
           "prefixItems": [
