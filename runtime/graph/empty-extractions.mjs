@@ -14,8 +14,10 @@ export function emptyExtractions(store, scoped) {
   const profile = db.prepare('SELECT blob, facts FROM file_index WHERE path=? AND adapter=?');
   const putProfile = db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1','',?,?)");
   // file_index is a view (no upsert): a row of the same blob and kind keeps its other adapters' tokens.
-  const put = db.prepare(`INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?1,?2,?3,
-    coalesce((SELECT CASE WHEN blob=?5 AND adapter_version=?3 THEN json_patch(config_digest,?4) END FROM file_index WHERE path=?1 AND adapter=?2),?4),?5,'[]')`);
+  // Plain `?` only: Node 22.13's node:sqlite cannot bind a repeated numbered parameter.
+  const upsert = db.prepare(`INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,?,
+    coalesce((SELECT CASE WHEN blob=? AND adapter_version=? THEN json_patch(config_digest,?) END FROM file_index WHERE path=? AND adapter=?),?),?,'[]')`);
+  const put = { run: (path, adapter, kind, patch, blob) => upsert.run(path, adapter, kind, blob, kind, patch, path, adapter, patch, blob) };
   const drop = db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
   const legacy = db.prepare("SELECT 1 AS ok FROM file_index WHERE path=? AND adapter=? AND blob=? AND config_digest=? AND facts='[]'");
   const clear = db.prepare('UPDATE file_index SET config_digest=json_patch(config_digest,?) WHERE path=? AND adapter=? AND config_digest!=json_patch(config_digest,?)');
