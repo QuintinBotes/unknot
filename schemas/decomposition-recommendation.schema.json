@@ -13,6 +13,11 @@
       "type": "string",
       "pattern": "^DEC-\\d{4,}$"
     },
+    "drill_down_of": {
+      "description": "The oversized build unit (package id) whose files this candidate was found among (decomposition.drill_down_files).",
+      "type": "string",
+      "minLength": 1
+    },
     "supersedes_overlap": {
       "description": "Share of members the two records have in common (of the larger).",
       "type": "number",
