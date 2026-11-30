@@ -23,11 +23,12 @@ const cli = (dir, ...args) => {
 const git = (dir, ...args) => spawnSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', ...args], { cwd: dir, encoding: 'utf8' }).stdout.trim();
 
 /** A project whose files of each group changed together in `commits` further commits. */
-function project(commits, { oldFirst = false } = {}) {
+function project(commits, { oldFirst = false, ages = [] } = {}) {
   const p = K.makeProject({ files: FILES, config: CONFIG });
   for (let c = 1; c <= commits; c++) {
     for (const g of ['orders', 'stock']) for (const i of [0, 1, 2, 3]) writeFileSync(join(p.dir, file(g, i)), body(g, i, c));
-    const date = oldFirst && c === 1 ? { GIT_AUTHOR_DATE: '2001-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z' } : {};
+    const at = ages[c - 1] === undefined ? null : new Date(Date.now() - ages[c - 1] * 86_400_000).toISOString();
+    const date = at ? { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } : oldFirst && c === 1 ? { GIT_AUTHOR_DATE: '2001-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2001-01-01T00:00:00Z' } : {};
     spawnSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', 'commit', '-qam', `change ${c}`], { cwd: p.dir, env: { ...process.env, ...date } });
   }
   return p;
@@ -109,4 +110,33 @@ test('commits that touch no mapped source file do not make a history long enough
     git(p.dir, 'commit', '-qam', `docs ${c}`);
   }
   assert.match(cli(p.dir, 'map').err, /history is too short: 1 commits touch mapped source files, fewer than the 3/);
+});
+
+// The boundary is the first commit of `ages` (days ago): the history stops there, as `--shallow-since` leaves it.
+const cutAt = (ages) => {
+  const p = project(ages.length, { ages });
+  writeFileSync(join(p.dir, '.git/shallow'), `${git(p.dir, 'rev-parse', `HEAD~${ages.length - 1}`)}\n`);
+  return p;
+};
+
+test('#337 SC1: a boundary 3 days inside the window measures co-change and reports the covered span', () => {
+  const p = cutAt([362, 300, 200, 100]);
+  const h = JSON.parse(cli(p.dir, 'map', '--json').out).history;
+  assert.equal(h.window_measured, 'partial');
+  assert.ok(h.co_change_pairs > 0, JSON.stringify(h));
+  assert.equal(h.unmeasured, undefined);
+  assert.equal(h.oldest_commit_at.slice(0, 10), new Date(Date.now() - 362 * 86_400_000).toISOString().slice(0, 10));
+  assert.match(cli(p.dir, 'map').out, /window measured partially, from \d{4}-\d{2}-\d{2}/);
+  const d = decompose(p.dir);
+  assert.ok(d.details.length);
+  for (const r of d.details) assert.equal(r.unmeasured, undefined);
+  assert.ok(d.details.every((r) => typeof r.candidate.metrics['module.co_change_leak'] === 'number'));
+});
+
+test('#337 SC2: a boundary 30 days back leaves co-change unmeasured', () => {
+  const p = cutAt([30, 20, 10, 5]);
+  const h = JSON.parse(cli(p.dir, 'map', '--json').out).history;
+  assert.equal(h.window_measured, false);
+  assert.equal(h.co_change_pairs, null);
+  assert.match(h.unmeasured, /history is shallow/);
 });
