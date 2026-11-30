@@ -486,7 +486,7 @@
           "pattern": "^\\d+\\s*(ms|s|m|h|d|w)$"
         },
         "via": {
-          "description": "Where change approvals come from: local signatures (default), GitHub pull request reviews bound to the head (forge), or either (both). See docs/forge-approvals.md.",
+          "description": "Where change approvals come from: local signatures (default), GitHub pull request reviews or GitLab merge request approvals bound to the head (forge), or either (both). See docs/forge-approvals.md.",
           "enum": ["local", "forge", "both"]
         },
         "forge": {
@@ -498,10 +498,20 @@
               "type": "string",
               "pattern": "^/"
             },
-            "repository": {
-              "description": "The owner/repo whose pull request reviews count. Required for any review to count; a pull request elsewhere is refused.",
+            "gitlab_host": {
+              "description": "The GitLab host (a hostname, not github.com) whose merge request approvals count instead of GitHub reviews. Unset: GitHub. glab calls always name this host and are refused when glab would send them to another API host.",
               "type": "string",
-              "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$"
+              "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+            },
+            "glab": {
+              "description": "Absolute path of the glab binary used with gitlab_host. Unset: the first of /opt/homebrew/bin/glab, /usr/local/bin/glab, /usr/bin/glab, /home/linuxbrew/.linuxbrew/bin/glab, /snap/bin/glab. PATH is never searched.",
+              "type": "string",
+              "pattern": "^/"
+            },
+            "repository": {
+              "description": "The owner/repo (on GitLab, group/.../project) whose pull or merge request reviews count. Required for any review to count; a pull request elsewhere is refused.",
+              "type": "string",
+              "pattern": "^(?:[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}|(?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}/){1,19}[A-Za-z0-9_][A-Za-z0-9_.-]{0,254})$"
             },
             "base": {
               "description": "The base branch a pull request must target for its reviews to count. Unset: the repository's default branch.",
@@ -514,7 +524,7 @@
               "pattern": "^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/\\.github/workflows/[A-Za-z0-9._-]{1,100}\\.ya?ml@[0-9a-f]{40}$"
             },
             "agent_accounts": {
-              "description": "Numeric GitHub user ids that agents act as ([] for none). Required for any review to count. A review by one of them counts only with the local signature of the approver whose github_id it is.",
+              "description": "Numeric GitHub (or, with gitlab_host, GitLab) user ids that agents act as ([] for none). Required for any review to count. A review by one of them counts only with the local signature of the approver whose github_id (gitlab_id) it is.",
               "type": "array",
               "uniqueItems": true,
               "items": { "type": "integer", "minimum": 1 }
@@ -528,7 +538,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "users": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
-                  "teams": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" } },
+                  "teams": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+$" } },
                   "codeowners": { "type": "boolean" }
                 }
               }
@@ -571,6 +581,11 @@
           },
           "github_id": {
             "description": "This approver's numeric GitHub user id. A review by an agent account (approvals.forge.agent_accounts) counts only with a local signature by the approver linked to that id.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "gitlab_id": {
+            "description": "This approver's numeric GitLab user id, the github_id of a GitLab pin (approvals.forge.gitlab_host).",
             "type": "integer",
             "minimum": 1
           }
