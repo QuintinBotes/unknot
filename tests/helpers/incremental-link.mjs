@@ -1,0 +1,39 @@
+// Shared plumbing for the randomized incremental-link tests (#145).
+
+/** In-memory stand-in for runtime/graph/link-state.mjs: one publication, replaced on commit. */
+export function memory() {
+  let state = null;
+  return (factsByFile) => {
+    const inputs = new Map([...factsByFile].map(([p, f]) => [p, JSON.stringify(f)]));
+    const changed = state && new Set([...inputs.keys(), ...state.inputs.keys()].filter((p) => inputs.get(p) !== state.inputs.get(p)));
+    const copy = (v) => JSON.parse(JSON.stringify(v));
+    let next, files, refs, selective = false;
+    return {
+      inc: {
+        previous: state?.data ?? null,
+        changed,
+        files: () => { selective = true; return new Map([...state.files].map(([p, r]) => [p, copy(r)])); },
+        save: (d) => { next = d; },
+        saveFiles: (m) => { files = m; },
+        saveRefs: (m) => { refs = m; },
+        refsTo: (keys) => new Set([...state.refs].filter(([, tos]) => tos.some((t) => keys.includes(t))).map(([from]) => from)),
+      },
+      commit() {
+        const kept = selective ? [...state.files].filter(([p]) => inputs.has(p)) : [];
+        const read = selective ? [...state.refs].filter(([p]) => !changed.has(p) && !refs.has(p)) : [];
+        state = { data: copy(next), inputs, files: new Map([...kept, ...[...files].map(([p, r]) => [p, copy(r)])]), refs: new Map([...read, ...refs]) };
+      },
+    };
+  };
+}
+
+/** mulberry32. */
+export function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
