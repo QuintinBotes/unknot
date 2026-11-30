@@ -180,7 +180,9 @@ export function extractionBatch(store, adapter, placed = () => {}) {
   const db = store.db;
   const insertPage = db.prepare('INSERT INTO extraction_pages(payload) VALUES(?)');
   const put = db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
-  const promote = db.prepare('UPDATE file_index SET facts=?,extraction_page=? WHERE path=? AND adapter=? AND adapter_version=? AND config_digest=? AND blob=? AND facts=? AND extraction_page IS ?');
+  const promote = db.prepare('UPDATE file_index SET facts=?,extraction_page=? WHERE path=? AND adapter=?');
+  // A write through the file_index view reports no changes: the row is checked first, in the same transaction.
+  const unchanged = db.prepare('SELECT 1 AS ok FROM file_index WHERE path=? AND adapter=? AND adapter_version=? AND config_digest=? AND blob=? AND facts=? AND extraction_page IS ?');
   const discard = db.prepare('DELETE FROM extraction_pages WHERE id=?');
   let pending = [], bytes = 0;
   function write(rows, grouped) {
@@ -191,8 +193,8 @@ export function extractionBatch(store, adapter, placed = () => {}) {
         if (!grouped && r.original !== undefined && typeof r.original !== 'string') continue;
         const value = grouped ? String(slot) : encodeExtraction(r.json);
         let n = 0;
-        if (r.original === undefined) n = put.run(r.path, adapter, r.version, r.config, r.blob, value, page).changes;
-        else if (grouped || value !== r.original) n = promote.run(value, page, r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null).changes;
+        if (r.original === undefined) n = (put.run(r.path, adapter, r.version, r.config, r.blob, value, page), 1);
+        else if ((grouped || value !== r.original) && unchanged.get(r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null)) n = (promote.run(value, page, r.path, adapter), 1);
         if (n && grouped) placed(r.path, Number(page), slot);
         written += n;
       }

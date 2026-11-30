@@ -13,12 +13,11 @@ export function emptyExtractions(store, scoped) {
   const get = db.prepare(select + ' AND path=?');
   const profile = db.prepare('SELECT blob, facts FROM file_index WHERE path=? AND adapter=?');
   const putProfile = db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1','',?,?)");
-  const put = db.prepare(`INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,?,?,?,'[]')
-    ON CONFLICT(path,adapter) DO UPDATE SET adapter_version=excluded.adapter_version, blob=excluded.blob,
-    config_digest=CASE WHEN file_index.blob=excluded.blob AND file_index.adapter_version=excluded.adapter_version
-      THEN json_patch(file_index.config_digest,excluded.config_digest) ELSE excluded.config_digest END`);
+  // file_index is a view (no upsert): a row of the same blob and kind keeps its other adapters' tokens.
+  const put = db.prepare(`INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?1,?2,?3,
+    coalesce((SELECT CASE WHEN blob=?5 AND adapter_version=?3 THEN json_patch(config_digest,?4) END FROM file_index WHERE path=?1 AND adapter=?2),?4),?5,'[]')`);
   const drop = db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
-  const dropLegacy = db.prepare("DELETE FROM file_index WHERE path=? AND adapter=? AND blob=? AND config_digest=? AND facts='[]'");
+  const legacy = db.prepare("SELECT 1 AS ok FROM file_index WHERE path=? AND adapter=? AND blob=? AND config_digest=? AND facts='[]'");
   const clear = db.prepare('UPDATE file_index SET config_digest=json_patch(config_digest,?) WHERE path=? AND adapter=? AND config_digest!=json_patch(config_digest,?)');
   return {
     forAdapter(id, digest) {
@@ -47,7 +46,9 @@ export function emptyExtractions(store, scoped) {
           clear.run(removal, path, EMPTY, removal);
         },
         promote(path, blob, kind, key) {
-          if (dropLegacy.run(path, id, blob, key).changes) put.run(path, EMPTY, kind, patch, blob);
+          if (!legacy.get(path, id, blob, key)) return;
+          drop.run(path, id);
+          put.run(path, EMPTY, kind, patch, blob);
         },
       };
     },

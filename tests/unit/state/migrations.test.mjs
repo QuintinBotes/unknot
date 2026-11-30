@@ -4,7 +4,7 @@ import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
+import { compatLevel, MIGRATIONS, LATEST_SCHEMA_VERSION, runMigrations } from '../../../runtime/state/migrations.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
 import { packFactSources } from '../../../runtime/state/fact-source-profiles.mjs';
@@ -16,6 +16,33 @@ import { mkTmp } from '../../helpers/tmp.mjs';
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const tmp = () => mkTmp(join(tmpdir(), 'uk-mig-'));
 const meta = (db, k) => db.prepare('SELECT value FROM meta WHERE key = ?').get(k)?.value;
+
+// A store as releases before interned-store-keys (#145 M5) left it: file_index and link_refs as tables.
+function revertStoreKeys(db) {
+  db.exec(`CREATE TABLE file_index_t (path TEXT NOT NULL, adapter TEXT NOT NULL, adapter_version TEXT NOT NULL,
+      config_digest TEXT NOT NULL, blob TEXT NOT NULL, facts TEXT NOT NULL, extraction_page INTEGER REFERENCES extraction_pages(id),
+      PRIMARY KEY (path, adapter));
+    INSERT INTO file_index_t SELECT * FROM file_index;
+    CREATE TABLE link_refs_t (adapter TEXT NOT NULL, from_p TEXT NOT NULL, to_p TEXT NOT NULL, PRIMARY KEY (adapter, from_p, to_p)) WITHOUT ROWID;
+    INSERT INTO link_refs_t SELECT a.key, f.path, t.path FROM link_refs r JOIN store_keys a ON a.id=r.adapter
+      JOIN store_paths f ON f.id=r.from_p JOIN store_paths t ON t.id=r.to_p;
+    DROP VIEW file_index; DROP TABLE file_rows; DROP TABLE link_refs; DROP TABLE store_paths; DROP TABLE store_keys;
+    ALTER TABLE file_index_t RENAME TO file_index; ALTER TABLE link_refs_t RENAME TO link_refs;
+    CREATE INDEX file_index_adapter ON file_index(adapter);
+    CREATE INDEX extraction_members ON file_index(extraction_page) WHERE extraction_page IS NOT NULL;
+    CREATE TRIGGER extraction_page_deleted AFTER DELETE ON file_index WHEN OLD.extraction_page IS NOT NULL BEGIN
+      DELETE FROM extraction_pages WHERE id=OLD.extraction_page AND NOT EXISTS (SELECT 1 FROM file_index WHERE extraction_page=OLD.extraction_page);
+    END;
+    CREATE TRIGGER extraction_page_changed AFTER UPDATE OF extraction_page ON file_index
+      WHEN OLD.extraction_page IS NOT NULL AND NEW.extraction_page IS NOT OLD.extraction_page BEGIN
+      DELETE FROM extraction_pages WHERE id=OLD.extraction_page AND NOT EXISTS (SELECT 1 FROM file_index WHERE extraction_page=OLD.extraction_page);
+    END;
+    CREATE INDEX link_refs_to ON link_refs(adapter, to_p);`);
+  const names = JSON.parse(meta(db, 'migrations')).filter((n) => n !== 'interned-store-keys');
+  db.prepare("UPDATE meta SET value=? WHERE key='migrations'").run(JSON.stringify(names));
+  db.prepare("UPDATE meta SET value=? WHERE key='schema_version'").run(String(compatLevel(new Set(names))));
+  db.prepare("UPDATE meta SET value='17' WHERE key='schema_applied'").run();
+}
 
 function restoreSourceSchema10(db) {
   db.exec('DROP VIEW facts; ALTER TABLE fact_rows DROP COLUMN source_profile; DROP TABLE fact_source_profiles');
@@ -37,7 +64,7 @@ function restoreInlineFacts(db) {
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '9', 'grouped extraction results require schema 9');
+  assert.equal(s.meta('schema_version'), '18', 'interned store keys require schema 18');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -113,7 +140,7 @@ test('additive migrations keep schema_version where older releases accept it; a 
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '9', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '18', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -153,7 +180,7 @@ test('compact-edges rebuilds a store written before it: same rows, same ids, no 
   db.close();
 
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '9');
+  assert.equal(s.meta('schema_version'), '18');
   assert.ok(JSON.parse(s.meta('migrations')).includes('compact-edges'));
   const want = rows.map(([type, src, dst]) => ({ id: `${type}|${src}|${dst}`, type, src, dst, attrs: '{"count":1}', label: 'observed', fact_ids: '["f-1"]' })).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(s.all('SELECT id, type, src, dst, attrs, label, fact_ids FROM edges ORDER BY id').map((r) => ({ ...r })), want);
@@ -227,6 +254,7 @@ test('schema 6 preserves cache rows on open and older runtimes refuse the upgrad
   const file = join(dir, 's.db');
   const previous = MIGRATIONS.filter((m) => m.id < 6);
   const old = new Store(file);
+  revertStoreKeys(old.db);
   old.run("UPDATE meta SET value=? WHERE key='migrations'", JSON.stringify(previous.map((m) => m.name)));
   old.run("UPDATE meta SET value='3' WHERE key='schema_version'");
   old.run("UPDATE meta SET value='5' WHERE key='schema_applied'");
@@ -247,7 +275,7 @@ test('schema 6 preserves cache rows on open and older runtimes refuse the upgrad
   const migrated = new Store(file);
   const read = (id) => migrated.get("SELECT facts FROM file_index WHERE path='sample' AND adapter=? AND adapter_version='1' AND config_digest='options' AND blob='commit'", id).facts;
   assert.equal(read('one'), json);
-  assert.ok(migrated.all('PRAGMA index_list(file_index)').some((index) => index.name === 'file_index_adapter'));
+  assert.equal(migrated.get("SELECT type FROM sqlite_master WHERE name='file_index'").type, 'view', 'kept by interned keys (schema 18)');
   assert.equal(read('two'), '[]');
   assert.equal(read('three'), '[1]');
   assert.equal(read('discover:uses'), json);
@@ -293,7 +321,7 @@ test('legacy fact provenance survives opening, an interrupted conversion, and re
   assert.equal(again.get('SELECT count(*) AS n FROM fact_observations').n, 3);
   assert.equal(again.get('SELECT count(*) AS n FROM fact_rows WHERE observation_id IS NULL').n, 0);
   assert.equal(again.meta('facts:inline-through'), null);
-  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 9 is newer/);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: previous }), /schema 18 is newer/);
   again.close();
   rmSync(dir, { recursive: true });
 });
@@ -339,7 +367,7 @@ test('schema 8 keeps every edge through a failed rebuild and retry, and maintain
   assert.deepEqual(names(), ['a|b', '名']);
   again.run('DELETE FROM edges');
   assert.deepEqual(names(), []);
-  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: earlier }), /schema 9 is newer/);
+  assert.throws(() => runMigrations(again.db, { ddl: '', migrations: earlier }), /schema 18 is newer/);
   again.close();
   const reopened = new Store(file);
   assert.equal(reopened.get('SELECT count(*) AS n FROM edges').n, 0);
@@ -350,6 +378,7 @@ test('schema 8 keeps every edge through a failed rebuild and retry, and maintain
 test('schema 9 opens a schema 8 extraction cache without rewriting legacy results', () => {
   const file = join(tmp(), 's.db');
   const s = new Store(file);
+  revertStoreKeys(s.db);
   const older = MIGRATIONS.filter((m) => m.id < 9);
   s.db.exec(`DROP TRIGGER extraction_page_deleted; DROP TRIGGER extraction_page_changed;
     DROP INDEX extraction_members; ALTER TABLE file_index DROP COLUMN extraction_page;
@@ -359,9 +388,9 @@ test('schema 9 opens a schema 8 extraction cache without rewriting legacy result
   assert.throws(() => runMigrations(s.db, { ddl: '', olderHooks: [{ version: 'prior', schema: 8 }] }), /reload plugins/);
   s.close();
   const upgraded = new Store(file);
-  assert.equal(upgraded.meta('schema_version'), '9');
+  assert.equal(upgraded.meta('schema_version'), '18');
   assert.deepEqual({ ...upgraded.get("SELECT facts,extraction_page FROM file_index WHERE adapter='test'") }, { facts: '[1]', extraction_page: null });
-  assert.throws(() => runMigrations(upgraded.db, { ddl: '', migrations: older }), /schema 9 is newer/);
+  assert.throws(() => runMigrations(upgraded.db, { ddl: '', migrations: older }), /schema 18 is newer/);
   upgraded.close();
 });
 
@@ -369,6 +398,7 @@ test('schema 10 shares eligible legacy attributes in resumable chunks and schema
   const file = join(tmp(), 's.db');
   const old = new Store(file);
   const previous = MIGRATIONS.filter((m) => m.id <= 9);
+  revertStoreKeys(old.db);
   restoreNodeFactSchema9(old.db);
   old.meta('migrations', JSON.stringify(previous.map((m) => m.name)));
   old.meta('schema_applied', '9');
@@ -386,6 +416,7 @@ test('schema 10 shares eligible legacy attributes in resumable chunks and schema
   const original = old.all(query);
   old.close();
   const upgraded = new Store(file);
+  revertStoreKeys(upgraded.db);
   try {
     const shared = () => upgraded.get('SELECT count(*) AS n FROM fact_rows WHERE node_attrs=1').n;
     assert.equal(shared(), 0);
@@ -402,7 +433,7 @@ test('schema 10 shares eligible legacy attributes in resumable chunks and schema
     upgraded.run("UPDATE nodes SET attrs='{}' WHERE id='module:0'");
     assert.deepEqual(upgraded.all(query), original);
     upgraded.migrate();
-    assert.equal(upgraded.meta('schema_version'), '9');
+    assert.equal(upgraded.meta('schema_version'), '18');
     assert.equal(upgraded.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
     assert.equal(shared(), 5000);
   } finally {
@@ -414,6 +445,7 @@ test('legacy source profiles resume conversion and retain explicit scope, contra
   const file = join(tmp(), 's.db');
   const old = new Store(file);
   const previous = MIGRATIONS.filter((m) => m.id <= 10);
+  revertStoreKeys(old.db);
   restoreSourceSchema10(old.db);
   old.meta('migrations', JSON.stringify(previous.map((m) => m.name)));
   old.meta('schema_applied', '10');
@@ -425,6 +457,7 @@ test('legacy source profiles resume conversion and retain explicit scope, contra
   const original = old.all(sql);
   old.close();
   const upgraded = new Store(file);
+  revertStoreKeys(upgraded.db);
   try {
     assert.deepEqual(upgraded.all(sql), original);
     const packed = () => upgraded.get('SELECT count(*) AS n FROM fact_rows WHERE source_profile IS NOT NULL').n;
@@ -454,6 +487,7 @@ test('legacy source profiles resume conversion and retain explicit scope, contra
 test('legacy edge evidence stays readable while target sharing is interrupted and resumed', () => {
   const file = join(tmp(), 's.db');
   const store = new Store(file);
+  revertStoreKeys(store.db);
   try {
     packEdgeEndpoints(store);
     store.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES('source','IMPORTS','target','{}','observed','[]')");
@@ -479,4 +513,44 @@ test('legacy edge evidence stays readable while target sharing is interrupted an
     assert.equal(store.get("SELECT object FROM facts WHERE id='older-runtime'").object, 'inline');
     assert.deepEqual(store.all('SELECT * FROM facts WHERE object=? ORDER BY id', 'target'), original.filter((r) => r.object === 'target'));
   } finally { store.close(); }
+});
+
+test('schema 18 interns cache paths, adapters, digests and link refs: same rows, older runtimes refused, unused paths dropped (#145 M5)', () => {
+  const file = join(tmp(), 's.db');
+  const old = new Store(file);
+  revertStoreKeys(old.db);
+  const page = old.db.prepare("INSERT INTO extraction_pages(payload) VALUES (x'00')").run().lastInsertRowid;
+  const add = old.db.prepare('INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES (?,?,?,?,?,?,?)');
+  add.run('src/名.ts', 'javascript', '0.1', 'sha256:x', 'git:1', '0', page);
+  add.run('src/名.ts', 'census:entry', '1', 'rules', 'git:1', '{"size":3}', null);
+  add.run('lib/b.py', 'python', '0.2', 'sha256:x', 'git:2', Buffer.from([1, 2]), null);
+  const ref = old.db.prepare('INSERT INTO link_refs(adapter, from_p, to_p) VALUES (?,?,?)');
+  for (const r of [['javascript', '', ''], ['javascript', 'src/名.ts', 'lib/b.py'], ['python', 'lib/b.py', 'types:Foo']]) ref.run(...r);
+  const before = old.all('SELECT * FROM file_index ORDER BY path, adapter').map((r) => ({ ...r }));
+  add.run('generic:src/名.ts', 'projection:page', '1', 'pages48:1', '3', Buffer.from([7]), null);
+  old.close();
+  const s = new Store(file);
+  assert.equal(s.meta('schema_version'), '18');
+  assert.deepEqual(s.all("SELECT * FROM file_index WHERE adapter NOT LIKE 'projection:%' ORDER BY path, adapter").map((r) => ({ ...r })), before);
+  // A projection page's row is keyed by its file's path under its section's adapter.
+  assert.deepEqual({ ...s.get("SELECT path, blob, facts FROM file_index WHERE adapter='projection:page:generic'") }, { path: 'src/名.ts', blob: '3', facts: new Uint8Array([7]) });
+  assert.deepEqual(s.all(`SELECT a.key AS adapter, f.path AS from_p, t.path AS to_p FROM link_refs r JOIN store_keys a ON a.id=r.adapter
+    JOIN store_paths f ON f.id=r.from_p JOIN store_paths t ON t.id=r.to_p ORDER BY 1, 2`).map((r) => ({ ...r })),
+  [{ adapter: 'javascript', from_p: '', to_p: '' }, { adapter: 'javascript', from_p: 'src/名.ts', to_p: 'lib/b.py' }, { adapter: 'python', from_p: 'lib/b.py', to_p: 'types:Foo' }]);
+  assert.throws(() => runMigrations(s.db, { ddl: '', migrations: MIGRATIONS.filter((m) => m.id < 18) }), /schema 18 is newer/);
+  // Writes go through the view: a replace keeps one row, an update moves it, deletes free the page and unused paths.
+  s.run("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES ('src/名.ts','census:entry','1','rules','git:3','{}')");
+  assert.equal(s.get("SELECT blob FROM file_index WHERE path='src/名.ts' AND adapter='census:entry'").blob, 'git:3');
+  assert.throws(() => s.run("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES ('src/名.ts','census:entry','1','rules','git:4','{}')"), /UNIQUE/);
+  s.run("UPDATE file_index SET config_digest='rules2' WHERE path='src/名.ts' AND adapter='census:entry'");
+  assert.equal(s.get("SELECT config_digest FROM file_index WHERE path='src/名.ts' AND adapter='census:entry'").config_digest, 'rules2');
+  s.run("DELETE FROM file_index WHERE adapter='javascript'");
+  assert.equal(s.get('SELECT count(*) AS n FROM extraction_pages').n, 0);
+  s.run("DELETE FROM file_index WHERE path='src/名.ts'");
+  assert.ok(s.get("SELECT 1 AS ok FROM store_paths WHERE path='src/名.ts'"), 'a path link_refs names stays');
+  s.run('DELETE FROM link_refs');
+  s.run("DELETE FROM file_index WHERE path='lib/b.py'");
+  assert.equal(s.get("SELECT 1 AS ok FROM store_paths WHERE path='lib/b.py'"), null);
+  assert.deepEqual(s.migrate(), []);
+  s.close();
 });

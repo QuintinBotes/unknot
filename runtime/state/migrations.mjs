@@ -21,6 +21,7 @@ import { scheduleEdgeEvidence } from './edge-evidence.mjs';
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
 import { migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
+import { migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
 // Edges keyed by (src, type, dst) in the table itself: the text id is computed, not stored, and the
@@ -67,7 +68,8 @@ export const MIGRATIONS = [
   { id: 5, name: 'decision-reason', breaks: false, up: (db) => { if (!db.prepare('PRAGMA table_info(decisions)').all().some((c) => c.name === 'reason')) db.exec('ALTER TABLE decisions ADD COLUMN reason TEXT'); } },
   // Packed extraction results are written by map. Old runtimes would parse those
   // bytes as JSON. Index the per-adapter scans without repacking a project on open.
-  { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)') },
+  // After interned-store-keys file_index is a view, keyed by adapter already.
+  { id: 6, name: 'packed-extraction-cache', breaks: true, up: (db) => { if (db.prepare("SELECT type FROM sqlite_master WHERE name='file_index'").get()?.type !== 'view') db.exec('CREATE INDEX IF NOT EXISTS file_index_adapter ON file_index(adapter)'); } },
   { id: 7, name: 'shared-fact-observations', breaks: true, up: migrateFactObservations },
   { id: 8, name: 'compact-edge-endpoints', breaks: true, up: scheduleEdgePacking },
   { id: 9, name: 'grouped-extraction-results', breaks: true, up: migrateExtractionPages },
@@ -99,6 +101,9 @@ export const MIGRATIONS = [
     up: (db) => db.exec(`CREATE TABLE IF NOT EXISTS fact_pages (anchor TEXT NOT NULL, page TEXT NOT NULL, PRIMARY KEY (anchor, page)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS fact_pages_page ON fact_pages(page);`),
   },
+  // Cache rows and link_refs by interned path and key ids (#145 M5); file_index becomes a view.
+  // Breaks: older releases write file_index and link_refs as tables.
+  { id: 18, name: 'interned-store-keys', breaks: true, up: migrateStoreKeys },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

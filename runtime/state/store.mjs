@@ -57,7 +57,6 @@ CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, path TEXT, attrs TEXT NOT NULL,
   label TEXT NOT NULL, fact_ids TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS nodes_type ON nodes(type);
-CREATE INDEX IF NOT EXISTS nodes_path ON nodes(path);
 ${EDGES_TABLE}
 CREATE TABLE IF NOT EXISTS findings (
   id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, schema_version TEXT NOT NULL,

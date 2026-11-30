@@ -20,7 +20,7 @@ test('edits, new paths and damaged linker pages preserve unaffected results', ()
   // A full rebuild replaces rows in the older per-file encoding.
   store.run("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES('legacy','example:link','1','old','','[]')");
   write(cache(), kept);
-  const pages = () => store.all("SELECT path, rowid FROM file_index WHERE adapter='example:link' ORDER BY path");
+  const pages = () => store.all("SELECT path, facts FROM file_index WHERE adapter='example:link' ORDER BY path");
   assert.deepEqual(pages().map((p) => p.path), ['file000', 'file064', 'file128', 'file192']);
   const stable = pages()[2];
   const c = cache();
@@ -32,14 +32,17 @@ test('edits, new paths and damaged linker pages preserve unaffected results', ()
   for (const [path, data] of changes) { kept.set(path, data); sigs[path] = data; }
   kept.delete('file064');
   delete sigs.file064;
-  store.db.exec("CREATE TRIGGER interrupt_pages BEFORE INSERT ON file_index WHEN NEW.adapter='example:link' BEGIN SELECT RAISE(ABORT,'interrupt page write'); END;");
+  store.db.exec("CREATE TRIGGER interrupt_pages BEFORE INSERT ON file_rows WHEN NEW.adapter=(SELECT id FROM store_keys WHERE key='example:link') BEGIN SELECT RAISE(ABORT,'interrupt page write'); END;");
   const originalPages = pages();
   assert.throws(() => write(c, changes), /interrupt page write/);
   assert.deepEqual(pages(), originalPages);
   assert.equal(cache().read(stamp, 'initial').get('file003').dep, 3);
-  store.db.exec('DROP TRIGGER interrupt_pages');
+  store.db.exec(`DROP TRIGGER interrupt_pages; CREATE TABLE rewritten(path INTEGER);
+    CREATE TRIGGER note_page AFTER INSERT ON file_rows BEGIN INSERT INTO rewritten VALUES (NEW.path); END;`);
   write(c, changes);
-  assert.ok(pages().some((p) => p.path === stable.path && p.rowid === stable.rowid));
+  assert.ok(store.get('SELECT count(*) AS n FROM rewritten').n > 0);
+  assert.equal(store.get('SELECT count(*) AS n FROM rewritten WHERE path=(SELECT id FROM store_paths WHERE path=?)', stable.path).n, 0, 'an unchanged page is not written again');
+  assert.ok(pages().some((p) => p.path === stable.path));
   assert.deepEqual(cache().read(stamp, 'initial'), kept);
   assert.equal(cache().read(stamp, 'superseded').size, 0);
 

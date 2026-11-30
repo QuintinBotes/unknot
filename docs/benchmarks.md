@@ -686,6 +686,55 @@ The cache also records the counts of repeated fact IDs. The 50k fixture had
 none. An existing store converts its full-key runs at the next projection.
 SQLite can reuse the released space for later writes.
 
+### Interned cache keys and compressed derived records (#145 M5, schema 18)
+
+Where the bytes of a fresh 50k store went before this change (`dbstat`, tables with their
+indexes, 606 MB database plus 23 MB of CAS):
+
+| Group | MB | Dominated by |
+| --- | ---: | --- |
+| `fact_rows` | 199 | 893k rows, the id twice (row and primary-key index) |
+| `nodes` | 126 | attributes |
+| `file_index` (per-file caches) | 127 | each of 428k rows repeats its path, adapter name and a 71-byte config digest, in the row and in two indexes |
+| edges and endpoint names | 72 | |
+| `link_refs` | 46 | 362k rows of two text paths, in the table and its index |
+| `derived` | 18 | one SCC record of 7.9 MB of JSON |
+| extraction pages | 22 | the compressed extraction facts |
+
+Schema 18 keeps each path once in `store_paths` and each adapter name and config digest once
+in `store_keys`. Cache rows (`file_rows`, keyed by adapter and path id) and `link_refs` hold
+integer ids. `file_index` is a view with INSTEAD OF triggers, so every reader and writer keeps
+its SQL. A projection page's row is keyed by its file's path, under one adapter per section.
+Derived bodies of 1 KiB or more are stored brotli-compressed, and `nodes_path`, an index no
+query looks up by, is dropped. A path is deleted when no cache row or link reference names it.
+
+`node scripts/bench.mjs` before (origin/main) and after, store bytes over tracked tree bytes:
+
+| Tier | Tree | Store before | Store after | Ratio before | Ratio after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1k | 502,146 | 13,344,298 | 11,054,541 | 26.57× | 22.01× |
+| 10k | 4,937,589 | 125,477,988 | 105,747,561 | 25.41× | 21.42× |
+| 50k | 24,481,117 | 635,743,128 | 533,683,110 | 25.97× | 21.80× |
+
+At 50k the cache rows and their indexes fell from 127 to about 68 MB, `link_refs` from 46 to
+11 MB and `derived` from 18 to 4 MB; the name tables add 11 MB. The 3× target is not
+reached: the facts table, node attributes and edges, about 400 MB, are the rest of #145 M5.
+
+Re-map times did not change. Three alternating rounds on two copies of the same warm 50k store
+(origin/main, and this change after migrating it), each a no-change map, a ten-file edit and its
+reversion, 1-minute load 10 to 12 throughout (other jobs were running), medians:
+
+| | No change | Ten-file edit | Reversion |
+| --- | ---: | ---: | ---: |
+| origin/main | 645 ms | 2,208 ms | 2,044 ms |
+| schema 18 | 603 ms | 2,101 ms | 2,031 ms |
+
+Edit and reversion exclude the history phase, which took 6.6 to 7.6 s in the later rounds of
+both runtimes alike. Opening the populated 50k store migrates it in place: the first map
+(unchanged tree, migration included) took 7.8 s, and the next edit linked and projected only
+what it reached. That store and a cold map of the same tree by this change hold the same facts,
+nodes and edges (compared at 10k, row by row, apart from commit timestamps).
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

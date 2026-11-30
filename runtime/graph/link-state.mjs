@@ -5,6 +5,7 @@ import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { sha256 } from '../core/canonical.mjs';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
 import { readExtraction, storedExtractions } from '../state/extraction-cache.mjs';
+import { UNUSED_PATH } from '../state/store-keys.mjs';
 import { cacheJSONBytes, packCacheJSON, putCacheJSON } from './cache-json.mjs';
 import { linkFileCache } from './link-file-cache.mjs';
 
@@ -90,10 +91,11 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       refsTo(keys) {
         load();
         try {
-          if (!store.get('SELECT 1 AS x FROM link_refs WHERE adapter=? LIMIT 1', id)) return null;
-          const q = store.db.prepare('SELECT from_p FROM link_refs WHERE adapter=? AND to_p=? AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)');
+          if (!store.get(`SELECT 1 AS x FROM link_refs WHERE from_p=${PATH_ID} AND adapter=${KEY_ID} LIMIT 1`, '', id)) return null;
+          const q = store.db.prepare(`SELECT f.path AS from_p FROM link_refs r JOIN store_paths f ON f.id=r.from_p
+            WHERE r.to_p=${PATH_ID} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
           const from = new Set();
-          for (const k of keys) for (const r of q.all(id, k, metaKey, stamp)) from.add(r.from_p);
+          for (const k of keys) for (const r of q.all(k, id, metaKey, stamp)) from.add(r.from_p);
           return store.meta(metaKey) === stamp ? from : null;
         } catch {
           return null;
@@ -148,17 +150,49 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
   };
 }
 
-// Replace the rows of `stale` paths (null: every row of the adapter) with `entries`.
+// link_refs holds interned ids (store-keys.mjs, #145 M5).
+const PATH_ID = '(SELECT id FROM store_paths WHERE path=?)';
+const KEY_ID = '(SELECT id FROM store_keys WHERE key=?)';
+
+// Replace the rows of `stale` paths (null: every row of the adapter) with `entries`. The ids the
+// replaced rows named are dropped afterwards when nothing names them any more.
 function writeRefs(store, id, entries, stale) {
-  if (!stale) store.run('DELETE FROM link_refs WHERE adapter=?', id);
-  else {
-    const drop = store.db.prepare('DELETE FROM link_refs WHERE adapter=? AND from_p=?');
-    for (const p of stale) drop.run(id, p);
+  const { db } = store;
+  db.prepare('INSERT OR IGNORE INTO store_keys(key) VALUES (?)').run(id);
+  const adapter = db.prepare('SELECT id FROM store_keys WHERE key=?').get(id).id;
+  const dropped = new Set();
+  const note = (r) => { dropped.add(r.from_p); dropped.add(r.to_p); };
+  if (!stale) {
+    for (const r of store.iterate('SELECT from_p, to_p FROM link_refs WHERE adapter=?', adapter)) note(r);
+    store.run('DELETE FROM link_refs WHERE adapter=?', adapter);
+  } else {
+    const rows = db.prepare(`SELECT from_p, to_p FROM link_refs WHERE from_p=${PATH_ID} AND adapter=?`);
+    const drop = db.prepare(`DELETE FROM link_refs WHERE from_p=${PATH_ID} AND adapter=?`);
+    for (const p of stale) {
+      for (const r of rows.all(p, adapter)) note(r);
+      drop.run(p, adapter);
+    }
   }
-  const put = store.db.prepare('INSERT OR IGNORE INTO link_refs(adapter, from_p, to_p) VALUES (?, ?, ?)');
+  const add = db.prepare('INSERT OR IGNORE INTO store_paths(path) VALUES (?)');
+  const get = db.prepare('SELECT id FROM store_paths WHERE path=?');
+  const ids = new Map();
+  const idOf = (p) => {
+    let n = ids.get(p);
+    if (n === undefined) {
+      add.run(p);
+      ids.set(p, (n = get.get(p).id));
+    }
+    return n;
+  };
+  const put = db.prepare('INSERT OR IGNORE INTO link_refs(from_p, adapter, to_p) VALUES (?, ?, ?)');
   // A row naming no file, so a link whose files read nothing still has kept refs (refsTo).
-  put.run(id, '', '');
-  for (const [from, tos] of entries) for (const to of tos) put.run(id, from, to);
+  put.run(idOf(''), adapter, idOf(''));
+  for (const [from, tos] of entries) {
+    const f = idOf(from);
+    for (const to of tos) put.run(f, adapter, idOf(to));
+  }
+  const unused = db.prepare(`DELETE FROM store_paths WHERE id=? AND ${UNUSED_PATH}`);
+  for (const n of dropped) unused.run(n);
 }
 
 // Bump when what linkInputs keeps per file changes.
