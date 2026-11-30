@@ -69,6 +69,17 @@ test('a reused map reports this run\'s counts and says so in text (#182)', async
   assert.ok(/^Unchanged since the last map: reused generation \d+ from \d{4}-\d\d-\d\dT[^ ]+ \(/.test(line), line);
 });
 
+test('map --full on an unchanged tree rebuilds from scratch instead of reusing (#354)', async () => {
+  const p = K.makeProject({ files });
+  const first = await map(p);
+  const full = await map(p, { full: true });
+  assert.equal(full.unchanged, undefined);
+  assert.equal(full.full, true);
+  assert.equal(full.generation, first.generation, 'identical facts keep the generation number: cold equals incremental');
+  assert.ok(Object.values(full.adapters).some((a) => a.extracted > 0), 'extracted again');
+  assert.deepEqual([full.nodes, full.edges], [first.nodes, first.edges]);
+});
+
 test('a one-file edit rescans one file for constant uses, and the result equals a cold map', async () => {
   const p = K.makeProject({ files });
   const cold = await map(p);
