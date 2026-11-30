@@ -16,7 +16,7 @@ import { MAX_TEXT } from '../contract-scan.mjs';
 import { diCandidates, simpleTypeName } from '../di-ops.mjs';
 
 const ID = 'di';
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 const EXTRACTOR = `${ID}@${VERSION}`;
 const MAX_FACTS = 5000;
 

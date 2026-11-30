@@ -379,7 +379,7 @@ test('the dead-code detector does not report an implementation module only a reg
 
 test('the di adapter is a framework adapter registered right after contracts', () => {
   assert.equal(diAdapter.id, 'di');
-  assert.equal(diAdapter.version, '0.1.1');
+  assert.equal(diAdapter.version, '0.1.2');
   assert.equal(diAdapter.kind, 'framework');
   assert.deepEqual(diAdapter.capabilities.executes, []);
   assert.equal(diAdapter.capabilities.network, false);
