@@ -3,6 +3,7 @@ import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
 import { analysisGapLines } from '../../../runtime/diagnose/analysis-coverage.mjs';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
+import quality from '../../../adapters/quality/index.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 
 after(() => K.cleanup());
@@ -10,19 +11,34 @@ after(() => K.cleanup());
 const cs = (n) => `namespace Shop.Billing.N${n}\n{\n    public class C${n} { }\n}\n`;
 const map = (p, scope = []) => mapRepository(p.ctx, { config: K.cfg({ mode: 'plan' }), configDigest: 'd', scope, history: false });
 
-test('a repository read only lexically is partial, with coverage per language', async () => {
+test('a repository read only lexically is complete, with coverage per language', async () => {
   const files = { 'README.md': '# x\n' };
   for (let i = 0; i < 4; i++) files[`src/Shop.Billing/C${i}.cs`] = cs(i);
   files['web/app.js'] = 'export const a = 1;\n';
   const p = K.makeProject({ files });
   const r = await map(p);
-  assert.equal(r.status, 'partial');
+  assert.equal(r.status, 'complete');
   const u = r.unavailable.find((x) => x.adapter === 'language:csharp');
   const total = r.coverage.reduce((n, x) => n + x.files, 0);
   assert.ok(u && u.reason.includes(`(4 of ${total} source files)`), JSON.stringify(r.unavailable));
   const c = Object.fromEntries(r.coverage.map((x) => [x.language, x]));
   assert.deepEqual(c.csharp, { language: 'csharp', files: 4, adapter: 'generic', quality: 'lexical' });
   assert.equal(c.javascript.quality, 'syntax_tree');
+});
+
+test('languages no adapter reads are a notice, not partial', async () => {
+  const p = K.makeProject({ files: { 'src/a.js': 'export const a = 1;\n', 'scripts/t.sh': '#!/bin/sh\necho ok\n', 'run.ps1': 'echo 1\n', 'v.cshtml': '<p>x</p>\n' } });
+  const r = await map(p);
+  assert.equal(r.status, 'complete');
+  assert.equal(r.failure_count, 0);
+  assert.ok(r.notices.some((n) => /not analysed, no adapter: .*powershell 1, shell 1, razor 1/.test(n)), JSON.stringify(r.notices));
+});
+
+test('an extraction failure is still partial', async () => {
+  const p = K.makeProject({ files: { 'src/a.js': 'export const a = 1;\n' } });
+  const r = await mapRepository(p.ctx, { config: K.cfg({ mode: 'plan' }), configDigest: 'd', scope: [], history: false, adapters: [{ ...quality, link() { throw new Error('boom'); } }] });
+  assert.equal(r.failure_count, 1);
+  assert.equal(r.status, 'partial');
 });
 
 test('a minority lexical language is a notice, not partial', async () => {
