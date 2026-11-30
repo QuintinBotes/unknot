@@ -9,6 +9,8 @@ import { constantsLine } from './status.mjs';
 
 const coverLine = (s) => (s.whole ? 'the whole repository' : s.covered.join(', '));
 
+export const USAGE = 'usage: unknot map [scope...] [--replace] [--adapter <ids>] [--no-history] [--full] [--json]\n  --full  skip the unchanged shortcut and every cache: build a cold generation (decisions, history and approvals are kept)';
+
 export async function run({ positional, flags }) {
   // An unknown id would map with no adapter and replace the graph with an empty one (#186).
   const only = flags.adapter ? String(flags.adapter).split(',') : null;
@@ -20,7 +22,7 @@ export async function run({ positional, flags }) {
   const replace = flags.replace !== undefined && flags.replace !== 'false';
   const scope = typeof flags.replace === 'string' && replace ? [flags.replace, ...positional] : positional;
   const summary = await withRun(ctx, cfg, 'map', { actor, scope }, (r) =>
-    mapRepository(ctx, { config, configDigest: cfg.digest, run: r, scope, replace, only, history: !flags.no_history, branchOk: typeof flags.branch_ok === 'string' ? flags.branch_ok : null, onProgress: progressFor(flags) }),
+    mapRepository(ctx, { config, configDigest: cfg.digest, run: r, scope, replace, only, history: !flags.no_history, full: !!flags.full, branchOk: typeof flags.branch_ok === 'string' ? flags.branch_ok : null, onProgress: progressFor(flags) }),
   );
   // A cycle the build forbids is an analysis artifact: say so where it is seen first (#72).
   // Read straight from the stored components: mapRepository has written them for this generation.
@@ -34,6 +36,7 @@ export async function run({ positional, flags }) {
     summary.unchanged
       ? `Unchanged since the last map: reused generation ${summary.generation}${summary.generated_at ? ` from ${summary.generated_at}` : ''} (${summary.files} files at ${summary.commit?.slice(0, 12) ?? 'working tree'} → ${summary.nodes} nodes, ${summary.edges} edges; ${summary.duration_ms} ms).`
       : `Mapped ${summary.files} files at ${summary.commit?.slice(0, 12) ?? 'working tree'} → ${summary.nodes} nodes, ${summary.edges} edges (generation ${summary.generation}, ${summary.duration_ms} ms).`,
+    ...(summary.full ? ['Full rebuild: reuse skipped, every file extracted and linked from scratch.'] : []),
     `Covers: ${coverLine(summary.scope)}.`,
     `Cache: ${summary.cache.hits} reused, ${summary.cache.extracted} extracted.`,
     `Files by kind: ${Object.entries(summary.by_kind).map(([k, v]) => `${k} ${v}`).join(', ')}.`,

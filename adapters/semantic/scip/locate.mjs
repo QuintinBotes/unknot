@@ -145,23 +145,43 @@ export function scipChecks(root, options = {}) {
 /**
  * Why an index cannot be evidence for this code, or null. An index committed to the repository
  * is repository content (anyone who can push could write it, and Unknot treats repository text
- * as data); one older than a commit or a working-tree change to a file it covers describes other
- * code. Either way its facts would be trusted as compiler-resolved, so it is set aside.
+ * as data); one older than a commit to a file it covers describes other code. Either way its
+ * facts would be trusted as compiler-resolved, so it is set aside. In a git checkout a
+ * working-tree edit sets aside only that file (staleCoveredFiles); elsewhere any covered file
+ * written after the index sets the whole index aside.
  */
 export function indexTrustProblem(root, entry, coveredFiles) {
-  if (isRepo(root) && git(root, ['ls-files', '--error-unmatch', '--', `:(literal)${entry.rel}`], { check: false }).status === 0) {
+  const repo = isRepo(root);
+  if (repo && git(root, ['ls-files', '--error-unmatch', '--', `:(literal)${entry.rel}`], { check: false }).status === 0) {
     return `${entry.rel} is committed to the repository; produce it locally and keep it out of git (add it to .gitignore)`;
   }
   const last = lastCommitTouching(root, coveredFiles);
   if (last && last.time * 1000 > entry.mtimeMs) return `${entry.rel} is older than commit ${last.sha.slice(0, 12)}, which changed files it covers; run the indexer again`;
-  for (const f of coveredFiles) {
-    let m = 0;
-    try {
-      m = statSync(join(root, f)).mtimeMs;
-    } catch {
-      continue;
-    }
-    if (m > entry.mtimeMs) return `${f} changed after ${entry.rel} was written; run the indexer again`;
+  if (repo) return null;
+  const changed = newerThan(root, entry, coveredFiles)[0];
+  return changed ? `${changed} changed after ${entry.rel} was written; run the indexer again` : null;
+}
+
+const newerThan = (root, entry, files) => files.filter((f) => {
+  try {
+    return statSync(join(root, f)).mtimeMs > entry.mtimeMs;
+  } catch {
+    return false;
   }
-  return null;
+});
+
+/**
+ * Covered files the index no longer describes, in a git checkout whose index indexTrustProblem
+ * accepted (so it is newer than the last commit touching them and describes HEAD): tracked files
+ * whose content differs from HEAD (content, not mtime: a revert is current again) and untracked
+ * ones written after the index. Empty outside git, where indexTrustProblem decides alone.
+ */
+export function staleCoveredFiles(root, entry, coveredFiles) {
+  if (!isRepo(root)) return [];
+  const covered = new Set(coveredFiles);
+  const diff = git(root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.'], { check: false });
+  if (diff.status !== 0) return newerThan(root, entry, coveredFiles); // no HEAD yet: nothing to compare against
+  const stale = diff.stdout.split('\0').filter((p) => covered.has(p));
+  const untracked = git(root, ['ls-files', '-z', '--others', '--exclude-standard', '--', '.'], { check: false }).stdout.split('\0').filter((p) => covered.has(p));
+  return [...stale, ...newerThan(root, entry, untracked)];
 }

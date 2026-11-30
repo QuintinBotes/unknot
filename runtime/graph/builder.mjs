@@ -8,6 +8,7 @@
 import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
@@ -147,7 +148,7 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, adapters = null, branchOk = null, onProgress = null, dependencyImport = null, tempoImport = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, dependencyImport = null, tempoImport = null }) {
   const t0 = Date.now();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
@@ -226,7 +227,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
-  if (last && !dependencyImport && !tempoImport) {
+  if (last && !full && !dependencyImport && !tempoImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
       const checkout = checkoutState(ctx.root);
@@ -259,7 +260,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       return summary;
     }
   }
-  const linkKey = digest({ v: LINK_STATE_VERSION, configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
+  // `full`: a key no earlier map used, so no cached reference or link state matches.
+  const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
   // Where each file's cached results were at the last map (#145 M4): a file whose census entry is the
   // same is not looked up again. A stale reference is read again by its key (lazyExtractions).
   const refs = cacheRefs(ctx.store, linkKey);
@@ -324,7 +326,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           stats.cached++;
           continue;
         }
-        if (emptyCache.has(f.path, f.blob, kindOf(f))) {
+        if (!full && emptyCache.has(f.path, f.blob, kindOf(f))) {
           byFile.add(f.path, adapter.id);
           refs.keep(f.path, sigs.get(f), adapter.id, 0);
           stats.cached++;
@@ -335,7 +337,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
     for (const [f, hit] of cachedRows(adapter.id, filesToLookUp())) {
       stats.looked_up++;
-      if (hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
+      if (!full && hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
         if (hit.extraction_page != null) {
           byFile.add(f.path, adapter.id, { row: hit });
           refs.keep(f.path, sigs.get(f), adapter.id, [hit.extraction_page, Number(hit.facts)]);
@@ -710,6 +712,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   }
   lap('derived_ms');
   const summary = {
+    ...(full && { full: true }),
     commit,
     generation: projection.generation,
     status: failures.length || unavailable.some((u) => !String(u.id ?? u.adapter).startsWith('language:')) || stats.dependencies?.length ? 'partial' : 'complete',
