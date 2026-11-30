@@ -150,3 +150,15 @@ test('#345: Extensions folders of static classes are no plugin directories witho
   });
   assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
 });
+
+test('#345: an unrelated job registry does not make Extensions folders plugins', async () => {
+  const stat = (ns, n, using = '') => cs(ns, `    public static class ${n}\n    {\n        public static int Twice(this int x) { return x * 2; }\n    }`, using);
+  const found = await styles({
+    'src/Core/Types.cs': cs('Shop.Core', '    public class Result\n    {\n    }'),
+    'src/Jobs/IJobRegistry.cs': cs('Shop.Jobs', '    public interface IJobRegistry\n    {\n    }'),
+    'src/Jobs/Extensions/FlagEnumJsonConverter.cs': stat('Shop.Jobs.Extensions', 'FlagEnumJsonConverter', 'using Shop.Core;\n'),
+    'src/Jobs/Extensions/ErrorResult.cs': stat('Shop.Jobs.Extensions', 'ErrorResult', 'using Shop.Core;\n'),
+    'src/Mail/Extensions/MailUtils.cs': stat('Shop.Mail.Extensions', 'MailUtils', 'using Shop.Core;\n'),
+  });
+  assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
+});

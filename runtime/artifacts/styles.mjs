@@ -134,17 +134,23 @@ function microkernel(graph, mods) {
   const named = (m) => segs(m).some((s) => /^(plugins?|addons?)$/.test(s));
   const extDir = (m) => segs(m).some((s) => /^extensions?$/.test(s)) && !(extLang.includes(m.attrs?.language) && /(Extensions?\.\w+|\+\w+\.swift)$/.test(m.path ?? ''));
   const find = (isPlugin) => [...mods, ...graph.nodes('class')].filter((n) => !isPlugin.has(n.id) && registryRe.test(`${n.name ?? ''} ${n.path ?? ''}`));
-  let plugins = mods.filter((m) => named(m) || extDir(m));
-  let registry = find(new Set(plugins.map((m) => m.id)));
-  if (!registry.length) plugins = plugins.filter((m) => named(m) || !extLang.includes(m.attrs?.language));
+  const hostRe = /(plugin[-_]?(manager|loader|host)|extension[-_]?host)/i;
+  const weak = (m) => !named(m) && extLang.includes(m.attrs?.language);
+  const all = mods.filter((m) => named(m) || extDir(m));
+  const regMods = (isPlugin) => find(isPlugin).map((r) => [r, moduleOf(graph, r.id)?.id ?? r.id]);
+  // A generic `*Registry` unrelated to the folder is no loader: weak modules need a host-named loader or an import from the registry (#345).
+  const linked = (m, regs) => regs.some(([r, id]) => hostRe.test(`${r.name ?? ''} ${r.path ?? ''}`) || graph.edges('IMPORTS').some((e) => e.from === id && e.to === m.id));
+  const regs0 = regMods(new Set(all.map((m) => m.id)));
+  const plugins = all.filter((m) => !weak(m) || linked(m, regs0));
   if (plugins.length < 2) return null;
   const isPlugin = new Set(plugins.map((m) => m.id));
-  registry = find(isPlugin);
+  const registry = find(isPlugin);
   const evidence = [ev(`${plugins.length} modules live in a plugins/extensions directory`, plugins)];
   if (!registry.length) return entry('microkernel/plugin', 'inferred', 'A plugin directory exists, but no registry or loader was found.', evidence);
   evidence.push(ev('registry/loader found outside the plugin directory', registry));
+  const weakIds = new Set(plugins.filter(weak).map((m) => m.id));
   const registryMods = new Set(registry.map((r) => moduleOf(graph, r.id)?.id ?? r.id));
-  const toCore = graph.edges('IMPORTS').filter((e) => isPlugin.has(e.from) && (registryMods.has(e.to) || (!isPlugin.has(e.to) && graph.node(e.to)?.type === 'module')));
+  const toCore = graph.edges('IMPORTS').filter((e) => isPlugin.has(e.from) && (registryMods.has(e.to) || (!weakIds.has(e.from) && (!isPlugin.has(e.to) && graph.node(e.to)?.type === 'module'))));
   if (toCore.length) {
     evidence.push(ev(`${toCore.length} plugin import(s) of the core/registry`, toCore));
     return entry('microkernel/plugin', 'corroborated', 'Plugins register against a core; directory structure and imports agree.', evidence, toCore);
