@@ -75,6 +75,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Store schema 19 shares graph names across facts, nodes and edges, packs canonical fact IDs and cache digests, and compresses large inline cache payloads (#145). Existing stores migrate in place without re-extraction. SQLite reclaims free pages after an upgrade and after maps where more than a quarter of the pages are free. Runtime versions that support only earlier schemas refuse to open the store for writes.
+
 - `long-parameter-list` names the declaring type in every title and reports one finding on the interface or base member when several methods with that signature implement it, listing the implementations as evidence (#346).
 
 - Mapping stores one cache entry per file for adapters that produced no facts. Older mapping stores migrate those entries as they are reused (#145).

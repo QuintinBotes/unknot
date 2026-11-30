@@ -1,12 +1,11 @@
 // Repeated provenance with empty scope and contradiction lists shares a dictionary
 // entry. Bound the dictionary even for adapters emitting a different name per file.
-import { canonicalJSON } from '../core/canonical.mjs';
 import { factsView } from './fact-observations.mjs';
 import { packFactRows } from './fact-row-packing.mjs';
 import { NODE_ATTRS_SQL } from './node-fact-attributes.mjs';
 
-const MAX_PROFILES = 256;
-const MAX_SOURCE_BYTES = 512;
+export const MAX_PROFILES = 256;
+export const MAX_SOURCE_BYTES = 512;
 const CURSOR = 'facts:pack-source-profiles';
 
 export function migrateFactSources(db) {
@@ -50,31 +49,27 @@ export function packFactSources(store) {
   });
 }
 
-// Created under the projection's write lock. Unknown names, explicit scopes and
-// contradictions remain representable inline, including after the dictionary fills.
-export function factSourceWriter(db) {
+
+// A bounded dictionary shares adapter provenance independently of scopes. Once
+// full, unusual provenance stays inline instead of growing the dictionary.
+export function factProfileWriter(db) {
   const cache = new Map();
   const get = db.prepare('SELECT id FROM fact_source_profiles WHERE source_type=? AND extractor=? AND confidence=?');
   const put = db.prepare('INSERT INTO fact_source_profiles(source_type,extractor,confidence) VALUES(?,?,?)');
   let room = MAX_PROFILES - db.prepare('SELECT count(*) AS n FROM fact_source_profiles').get().n;
-  const empty = (values) => values == null || (Array.isArray(values) && values.length === 0);
-  function profile(p) {
-    if (!empty(p.scope) || !empty(p.contradicts)) return null;
+  return (p) => {
     const values = [p.source_type, p.extractor, p.confidence];
-    if (!values.every((field) => typeof field === 'string') || values.some((field) => field.length > MAX_SOURCE_BYTES)) return null;
     const key = JSON.stringify(values);
-    if (cache.has(key)) return cache.get(key);
-    let id = get.get(...values)?.id;
-    if (id == null && room > 0 && values.reduce((bytes, field) => bytes + Buffer.byteLength(field), 0) <= MAX_SOURCE_BYTES) {
-      id = put.run(...values).lastInsertRowid;
-      room--;
+    let id = cache.get(key);
+    if (id === undefined) {
+      id = get.get(...values)?.id ?? null;
+      if (id === null && room > 0 && values.reduce((n, field) => n + Buffer.byteLength(field), 0) <= MAX_SOURCE_BYTES) {
+        id = put.run(...values).lastInsertRowid;
+        room--;
+      }
+      if (cache.size >= 2 * MAX_PROFILES) cache.clear();
+      cache.set(key, id);
     }
-    const packed = id == null ? null : [id, '', '', '', null, null];
-    // Also cache misses when the persistent dictionary fills. A stream of unique
-    // names must not turn a bounded on-disk dictionary into an unbounded JS map.
-    if (cache.size >= 2 * MAX_PROFILES) cache.clear();
-    cache.set(key, packed);
-    return packed;
-  }
-  return (p) => profile(p) ?? [null, p.source_type, p.extractor, p.confidence, canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? [])];
+    return [id, id === null ? key : null];
+  };
 }

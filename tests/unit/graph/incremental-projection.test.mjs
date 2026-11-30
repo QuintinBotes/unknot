@@ -133,3 +133,29 @@ test('the one-row page snapshot of an earlier release is read, and written again
   const b = dump(cold.ctx);
   for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${k} match a cold map`);
 });
+
+test('an unchanged map vacuums only when more than a quarter of the pages are free', async () => {
+  const p = K.makeProject();
+  const { store } = p.ctx;
+  await map(p);
+  const pages = () => store.get('PRAGMA page_count').page_count;
+  const free = () => store.get('PRAGMA freelist_count').freelist_count;
+  const addFree = (bytes) => store.tx(() => {
+    store.run('CREATE TABLE discarded(payload BLOB)');
+    store.run('INSERT INTO discarded VALUES(zeroblob(?))', bytes);
+    store.run('DROP TABLE discarded');
+  });
+  const graph = dump(p.ctx);
+  addFree(8 * 4096);
+  assert.ok(free() > 0 && free() * 4 <= pages());
+  assert.equal((await map(p)).unchanged, true);
+  assert.ok(free() > 0, 'a small freelist stays available for later writes');
+
+  addFree(1024 * 1024);
+  assert.ok(free() * 4 > pages());
+  const before = pages();
+  assert.equal((await map(p)).unchanged, true);
+  assert.equal(free(), 0);
+  assert.ok(pages() < before);
+  assert.deepEqual(dump(p.ctx), graph);
+});

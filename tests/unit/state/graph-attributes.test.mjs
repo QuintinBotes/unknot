@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Store } from '../../../runtime/state/store.mjs';
+import { Schema18Store } from '../../helpers/schema-18-store.mjs';
 import { edgeWriter, packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 import { packEdgeEvidence } from '../../../runtime/state/edge-evidence.mjs';
 import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
@@ -8,7 +8,7 @@ import { packSourceRefs } from '../../../runtime/state/fact-source-refs.mjs';
 import { graphAttributeKeys, packGraphAttributes } from '../../../runtime/state/graph-attributes.mjs';
 
 function openPrevious(t) {
-  const store = new Store(':memory:');
+  const store = new Schema18Store(':memory:');
   t.after(() => store.close());
   packEdgeEndpoints(store);
   packEdgeEvidence(store);

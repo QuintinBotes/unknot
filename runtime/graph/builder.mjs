@@ -30,14 +30,13 @@ import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-im
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
-import { packEdgeEvidence } from '../state/edge-evidence.mjs';
-import { graphAttributeKeys, packGraphAttributes } from '../state/graph-attributes.mjs';
-import { packSourceRefs, sourceTail } from '../state/fact-source-refs.mjs';
-import { packFactObjects } from '../state/fact-objects.mjs';
-import { edgeWriter, packEdgeEndpoints } from '../state/edge-endpoints.mjs';
-import { factSourceWriter, packFactSources } from '../state/fact-source-profiles.mjs';
-import { MIN_NODE_ATTR_BYTES, packNodeFactAttributes } from '../state/node-fact-attributes.mjs';
-import { observationId, packInlineObservations } from '../state/fact-observations.mjs';
+import { graphAttributeKeys } from '../state/graph-attributes.mjs';
+import { sourceTail } from '../state/fact-source-refs.mjs';
+import { factIdKey } from '../state/compact-graph.mjs';
+import { edgeWriter, unusedGraphName } from '../state/edge-endpoints.mjs';
+import { factProfileWriter } from '../state/fact-source-profiles.mjs';
+import { MIN_NODE_ATTR_BYTES } from '../state/node-fact-attributes.mjs';
+import { observationId } from '../state/fact-observations.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
 import { appendEvent } from '../state/ledger.mjs';
@@ -1017,14 +1016,6 @@ const labelOf = (sources) => {
  */
 export function project(ctx, input, options) {
   const { store } = ctx;
-  packInlineObservations(store);
-  packNodeFactAttributes(store);
-  packFactSources(store);
-  packEdgeEndpoints(store);
-  packEdgeEvidence(store);
-  packFactObjects(store);
-  packSourceRefs(store);
-  packGraphAttributes(store);
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, input, options);
   // Run IDs, duplicate counts and digests must all describe one generation.
@@ -1119,11 +1110,13 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   }
   const db = store.db;
   const insertFact = db.prepare(
-    "INSERT OR REPLACE INTO fact_rows(id, generation, kind, subject, predicate, object, object_key, attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, observed_at, source_profile, source_type, extractor, confidence, scope, contradicts, path, expires_at, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
+      attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const shareKeptFact = db.prepare("UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id=? AND kind='node' AND subject=? AND attrs=?");
+  const shareKeptFact = db.prepare("UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND attrs=?");
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
@@ -1131,9 +1124,13 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   return { gen0, stamp, publish() {
     commitEvidence?.();
     const observation = fresh.length ? observationId(db, observedAt, commit) : null;
-    const sourceFields = fresh.length ? factSourceWriter(db) : null;
-    const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ?');
-    for (const id of staleIds) delFact.run(id);
+    const profile = fresh.length ? factProfileWriter(db) : null;
+    const removed = [];
+    const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ? RETURNING subject_key,object_key');
+    for (const id of staleIds) {
+      const row = delFact.get(id);
+      if (row) removed.push(row.subject_key, row.object_key);
+    }
     // Nodes: a touched id, or an endpoint of a touched edge, may now be real, a placeholder, or gone.
     const ofNode = (id) => {
       const n = nodes.get(id);
@@ -1159,7 +1156,8 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
     const attributeKeys = graphAttributeKeys(db, fresh, edges, nodes);
-    const writer = edgeWriter(db, attributeKeys);
+    const writer = edgeWriter(db, attributeKeys, unusedGraphName);
+    for (const n of removed) writer.forgetName(n);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
       const e = edges.get(eid);
       const [type, from, to] = e ? [e.type, e.from, e.to] : touchedEdges.get(eid);
@@ -1191,8 +1189,11 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       const attrKey = shared ? null : attributeKeys.get(attrs) ?? null;
       const ref = p.source_ref ?? null;
       const tail = sourceTail(subject, ref);
-      // `path` repeats the head of `source_ref` and no query reads it (#145).
-      insertFact.run(id, generation, f.kind, subject, f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey, shared || attrKey !== null ? null : attrs, shared ? 1 : 0, attrKey, tail === null ? ref : null, tail, observation, ...sourceFields(p), null, f.attrs?.expires_at ?? null, sig);
+      insertFact.run(factIdKey(id), generation, f.kind === 'node' ? 0 : 1, writer.internName(subject),
+        f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey,
+        shared || attrKey !== null ? null : attrs, shared ? 1 : 0, attrKey,
+        tail === null ? ref : null, tail, observation, ...profile(p),
+        canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), f.attrs?.expires_at ?? null, sig);
     }
     if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     writer.prune();
@@ -1209,5 +1210,9 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */
 export async function mapRepository(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
-  return withSpan('map', {}, () => mapRepositoryInner(ctx, opts));
+  return withSpan('map', {}, async () => {
+    const result = await mapRepositoryInner(ctx, opts);
+    ctx.store.compact();
+    return result;
+  });
 }

@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--gate] [--release-gate] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--gate] [--release-gate] [--vacuum] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each size runs in its own child process so `maxRSS` (a process-lifetime high-water mark)
 // is attributable to that size alone. Fixtures are generated under --work (default: the system
@@ -228,8 +228,32 @@ export function gate(r, bounds = GATES) {
 
 const log = (msg) => process.stderr.write(`  ${new Date().toISOString().slice(11, 19)} ${msg}\n`);
 
+// Measure SQLite's compaction separately, after measuring the real store and map times.
+function measureVacuum(store) {
+  const snapshot = () => ({
+    pages: store.get('PRAGMA page_count').page_count,
+    free_pages: store.get('PRAGMA freelist_count').freelist_count,
+    bytes: statSync(store.file).size,
+  });
+  const pageSize = store.get('PRAGMA page_size').page_size;
+  const { pages } = snapshot();
+  const mib = 2 ** 20;
+  // Free at least 2/7 of the pages by writing and dropping 40% of the current allocation.
+  store.tx(() => {
+    store.run('CREATE TABLE vacuum_probe(payload BLOB)');
+    const pad = store.db.prepare('INSERT INTO vacuum_probe VALUES(zeroblob(?))');
+    for (let i = 0; i < Math.ceil(pages * pageSize * 0.4 / mib); i++) pad.run(mib);
+    store.run('DROP TABLE vacuum_probe');
+  });
+  store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  const before = snapshot();
+  const start = performance.now();
+  if (!store.compact()) throw new Error('benchmark did not compact its freelist');
+  return { wall_ms: Math.round(performance.now() - start), before, after: snapshot() };
+}
+
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work) {
+async function runOne(label, count, work, vacuum) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   delete process.env.CLAUDECODE;
@@ -285,6 +309,7 @@ async function runOne(label, count, work) {
       cold,
       unchanged,
       incremental: { ...changed, touched_files: SHAPE.incrementalTouchedFiles },
+      ...(vacuum && { vacuum: measureVacuum(ctx.store) }),
     };
   } finally {
     if (!process.env.UNKNOT_BENCH_KEEP) {
@@ -310,6 +335,8 @@ export function toMarkdown(machine, results) {
     }
   }
   const gateRows = results.filter((r) => r.gate).map((r) => `| ${r.label} | ${Object.keys(GATES).map((k) => `${r.gate.ratios[k]} (${r.gate.over.includes(k) ? 'over' : 'within'} ${GATES[k]})`).join(' | ')} |`);
+  const vacuumRows = results.filter((r) => r.vacuum).map(({ label, vacuum: { wall_ms, before, after } }) =>
+    `| ${label} | ${(wall_ms / 1000).toFixed(3)} s | ${before.free_pages} | ${after.free_pages} | ${before.bytes} | ${after.bytes} |`);
   return [
     `Machine: ${machine.cpu}, ${machine.cores} cores, ${machine.ram_gb} GB RAM, ${machine.platform}, Node ${machine.node}.`,
     '',
@@ -322,6 +349,8 @@ export function toMarkdown(machine, results) {
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...phaseRows,
     '',
+    ...(vacuumRows.length ? ['| Fixture | Compaction | Free pages before | Free pages after | DB bytes before | DB bytes after |',
+      '| --- | ---: | ---: | ---: | ---: | ---: |', ...vacuumRows, ''] : []),
   ].join('\n');
 }
 
@@ -333,7 +362,7 @@ async function main() {
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -348,7 +377,7 @@ async function main() {
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     // Large graphs are held in memory while linking: raise the heap limit above Node's default.
     const heap = `--max-old-space-size=${Number(opt('--heap-mb') ?? 16384)}`;
-    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...(flag('--keep') ? ['--keep'] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...(flag('--keep') ? ['--keep'] : []), ...(flag('--vacuum') ? ['--vacuum'] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     results.push(JSON.parse(child.stdout.trim().split('\n').at(-1)));
   }

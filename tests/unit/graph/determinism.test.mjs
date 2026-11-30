@@ -39,7 +39,7 @@ async function snapshot(files, workers) {
   return {
     map,
     // Compare insertion order in the backing table. A SQLite view has no rowid.
-    facts: rows('SELECT id, kind, subject, predicate, object, attrs, path FROM fact_rows ORDER BY rowid'),
+    facts: rows('SELECT f.id, f.kind, s.name AS subject, f.predicate, f.object, f.attrs, f.path FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key ORDER BY f.rowid'),
     nodes: rows('SELECT * FROM nodes ORDER BY id'),
     edges: rows('SELECT * FROM edges ORDER BY id'),
     findings: diag.findings.map((f) => f.fingerprint).sort(),

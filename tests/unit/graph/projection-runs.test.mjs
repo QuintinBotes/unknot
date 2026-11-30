@@ -6,6 +6,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Schema18Store } from '../../helpers/schema-18-store.mjs';
+import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
+import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
+import { factIdKey } from '../../../runtime/state/compact-graph.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 process.env.UNKNOT_HOME = mkTmp(join(tmpdir(), 'uk-runs-home-'));
@@ -152,7 +156,7 @@ test('a colliding run prefix triggers full ID matching before deleting facts', (
     project(ctx, [mod(1), mod(2)], opts);
     const [{ id: first }, { id: second }] = ctx.store.all('SELECT id FROM facts ORDER BY id');
     // Stand in for a second 96-bit ID in the same 48-bit lookup range.
-    ctx.store.run('UPDATE fact_rows SET id=? WHERE id=?', first.slice(0, 14) + second.slice(14), second);
+    ctx.store.run('UPDATE fact_rows SET id_key=? WHERE id=?', factIdKey(first.slice(0, 14) + second.slice(14)), second);
     const result = project(ctx, [mod(3)], opts);
     assert.equal(result.matched, 'store');
     assert.deepEqual(ctx.store.all('SELECT subject FROM facts').map((r) => r.subject), ['module:m3.x']);
@@ -230,7 +234,7 @@ test('single-source attributes stay with their original fact when other evidence
       "INSERT OR REPLACE INTO nodes SELECT id,type,name,path,'{}',label,'[]' FROM nodes",
       "UPDATE nodes SET attrs='{}',fact_ids='a non-JSON legacy value'",
       "DELETE FROM nodes",
-      "INSERT OR REPLACE INTO nodes(rowid,id,type,attrs,label,fact_ids) SELECT rowid,'replacement','module','{}',label,'[]' FROM nodes",
+      "INSERT OR REPLACE INTO node_rows(rowid,type,attrs,label,fact_ids) SELECT rowid,'module','{}',label,'[]' FROM node_rows",
     ]) {
       project(ctx, [], opts);
       project(ctx, [first], opts);
@@ -270,7 +274,7 @@ test('projection preserves custom extractors and explicit evidence after the sou
   } finally { ctx.store.close(); }
 });
 
-test('edge evidence keeps its target after pruning, renaming or replacing a dictionary row', () => {
+test('schema 19 retains edge evidence and its indexed lookup when a projected edge is deleted', () => {
   const ctx = openProject(mkTmp(join(tmpdir(), 'uk-fact-object-')), { create: true });
   const { store } = ctx;
   const target = 'module:名|🪢';
@@ -280,6 +284,34 @@ test('edge evidence keeps its target after pruning, renaming or replacing a dict
   const query = 'SELECT * FROM facts WHERE object=?';
   try {
     project(ctx, facts, opts);
+    const evidence = store.all(query, target);
+    assert.equal(evidence.length, 1);
+    assert.equal(store.get("SELECT object FROM fact_rows WHERE object_key IS NULL").object, 'absent');
+    const plan = store.all('EXPLAIN QUERY PLAN ' + query, target).map((r) => r.detail).join('\n');
+    assert.match(plan, /USING INDEX facts_object \(object=/);
+    assert.match(plan, /USING INDEX facts_object_key \(object_key=/);
+    const key = store.get('SELECT object_key FROM fact_rows WHERE id=?', evidence[0].id).object_key;
+    store.run('DELETE FROM edges WHERE dst=?', target);
+    store.run('DELETE FROM nodes WHERE id=?', target);
+    assert.deepEqual(store.all(query, target), evidence);
+    assert.equal(store.get('SELECT object_key FROM fact_rows WHERE id=?', evidence[0].id).object_key, key);
+    project(ctx, [], opts);
+    assert.equal(store.get('SELECT n FROM edge_names WHERE name=?', target), null);
+  } finally { store.close(); }
+});
+
+test('schema 18 edge evidence keeps its target after pruning, renaming or replacing a dictionary row', () => {
+  const store = new Schema18Store(':memory:');
+  const target = 'module:名|🪢';
+  const query = 'SELECT * FROM facts WHERE object=?';
+  try {
+    packEdgeEndpoints(store);
+    store.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES('module:source','IMPORTS',?,'{}','observed','[]')", target);
+    const add = store.db.prepare(`INSERT INTO fact_rows(id,generation,kind,subject,predicate,object,source_type,extractor,confidence,observed_at)
+      VALUES(?,1,'edge','module:source','IMPORTS',?,'ast','test','high','then')`);
+    add.run('evidence', target);
+    add.run('missing', 'absent');
+    packFactObjects(store);
     const evidence = store.all(query, target);
     assert.equal(evidence.length, 1);
     assert.equal(store.get("SELECT object FROM fact_rows WHERE object_key IS NULL").object, 'absent');
