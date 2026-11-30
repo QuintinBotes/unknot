@@ -34,9 +34,9 @@ const DERIVED_VERSION = 5;
 const edgesOf = (edges, f) => edges?.map((e) => ({ ...e, from: f(e.from), to: f(e.to) }));
 const remap = (b, f) => (b.cut ? { ...b, ...(b.closing_edges && { closing_edges: edgesOf(b.closing_edges, f) }), cut: edgesOf(b.cut, f) } : b);
 /** The stored form of a row body: an scc's edges name members by index, not by identifier. */
-export const packScc = (b) => { const at = new Map(b.members.map((m, i) => [m, i])); return remap(b, (id) => at.get(id)); };
+export const packScc = (b) => { const at = new Map(b.members.map((m, i) => [m, i])); return remap(b, (id) => at.get(id) ?? id); };
 /** The body `packScc` stored. */
-export const unpackScc = (b) => remap(b, (i) => b.members[i]);
+export const unpackScc = (b) => remap(b, (i) => (typeof i === 'number' ? b.members[i] : i));
 const dump = (kind, body) => JSON.stringify(kind === 'scc' ? packScc(body) : body);
 const load = (kind, text) => { const b = JSON.parse(text); return kind === 'scc' ? unpackScc(b) : b; };
 
