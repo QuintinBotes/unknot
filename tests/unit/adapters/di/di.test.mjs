@@ -278,7 +278,7 @@ for (const c of LINKS) {
     assert.equal(edge.attrs.lifetime, c.lifetime);
     assert.equal(edge.attrs.registered_in, c.registeredIn);
     assert.ok(Number.isInteger(edge.attrs.line));
-    assert.equal(edge.provenance.extractor, 'di@0.1.1');
+    assert.equal(edge.provenance.extractor, 'di@0.1.2');
     assert.equal(edge.provenance.source_type, 'inference');
     assert.equal(edge.provenance.confidence, c.confidence ?? 'medium');
     const depends = diLinked.filter((f) => f.kind === 'edge' && f.type === 'DEPENDS_ON');
