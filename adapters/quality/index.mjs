@@ -240,6 +240,241 @@ function dropFingerprints(path, facts) {
   for (const x of facts) if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) delete x.attrs.fingerprints;
 }
 
+// What a re-map reads instead of every file's fingerprints (#145): one row per file holding its
+// hashes, and for each hash seen at most MAX_POSTINGS times its count and files, in POSTING_BUCKETS
+// rows by hash. A boilerplate hash keeps only its count, in the state; one that stops being
+// boilerplate links every file again. Bump STATE_V when any of these change.
+const STATE_V = 2;
+const POSTING_BUCKETS = 1024;
+const POSTINGS = '//postings'; // a repository path never starts with `/`
+const bucketOf = (hash) => `${POSTINGS}/${hash % POSTING_BUCKETS}`;
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The clone-search view of a file's facts, or null when it has no fingerprints or is not the project's code. */
+function moduleOf(ctx, path, facts) {
+  const f = facts?.find((x) => x.kind === 'node' && x.type === 'module' && x.provenance?.extractor === EXTRACTOR && Array.isArray(x.attrs?.fingerprints));
+  if (!f || !f.attrs.fingerprints.length) return null;
+  const kind = ctx.files?.get?.(path)?.kind;
+  if (kind === 'generated' || kind === 'vendored') return null;
+  return { path, fps: f.attrs.fingerprints, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) };
+}
+
+/** The clone entries of modules `a` and `b` (a's path first) from their matching fingerprints [sa, ea, sb, eb], or null. */
+function clonePair(a, b, matches) {
+  const smaller = Math.min(a.fps.length, b.fps.length);
+  if (matches.length < MIN_SHARED && !(matches.length >= 3 && matches.length >= MIN_SHARED_RATIO * smaller)) return null;
+  const ranges = mergeMatches(matches);
+  if (!ranges.length) return null;
+  const covA = covered(ranges.map((r) => [r[0], r[1]]));
+  const covB = covered(ranges.map((r) => [r[2], r[3]]));
+  const denom = Math.max(1, Math.min(a.lines, b.lines));
+  const similarity = Math.min(1, +(Math.min(covA, covB) / denom).toFixed(3));
+  return [{ other: b.path, similarity, lines: covA, ranges }, { other: a.path, similarity, lines: covB, ranges: ranges.map((r) => [r[2], r[3], r[0], r[1]]) }];
+}
+
+function cloneFact(path, entries) {
+  const list = entries.sort((x, y) => y.lines - x.lines || (x.other < y.other ? -1 : 1)).slice(0, MAX_CLONES);
+  return nodeFact('module', path, { name: path, path, attrs: { clones: list } }, prov({
+    source_type: 'inference', source_ref: `${path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
+  }));
+}
+
+/** Every file's fingerprints read: the clone search over all modules, re-pairing only what a change reaches when `inc` has a usable previous result. */
+function linkAll(ctx, inc) {
+  const mods = [];
+  for (const [path, facts] of [...(ctx.factsByFile ?? new Map())].sort((a, b) => cmp(a[0], b[0]))) {
+    const m = moduleOf(ctx, path, facts);
+    if (m) mods.push(m);
+  }
+
+  // Once a fingerprint is boilerplate its occurrences cannot form pairs. Retain
+  // just the hash and its count, however many times it occurs in this repository.
+  const postings = new Map();
+  const common = new Map(); // boilerplate hash -> occurrences
+  mods.forEach((m, mi) => m.fps.forEach(([hash], fi) => {
+    if (common.has(hash)) return common.set(hash, common.get(hash) + 1);
+    const list = postings.get(hash);
+    if (!list) postings.set(hash, [[mi, fi]]);
+    else if (list.length < MAX_POSTINGS) list.push([mi, fi]);
+    else {
+      postings.delete(hash);
+      common.set(hash, MAX_POSTINGS + 1);
+    }
+  }));
+
+  // A retry can see newer extraction bytes than the last successful link.
+  // Take the old cutoff and old clone partners from that same publication.
+  const prior = inc?.changed ? inc.previous : null;
+  const before = prior?.clones;
+  let affected = null;
+  if (before) {
+    affected = new Set();
+    const oldBoilerplate = new Set(prior.boilerplate);
+    const newlyCommon = new Set([...common.keys()].filter((hash) => !oldBoilerplate.has(hash)));
+    const addPeers = (hash) => {
+      for (const [mi] of postings.get(hash) ?? []) affected.add(mi);
+    };
+    for (const hash of oldBoilerplate) addPeers(hash); // newly eligible pairs among unchanged files
+    mods.forEach((m, mi) => {
+      if (inc.changed.has(m.path)) {
+        affected.add(mi);
+        for (const [hash] of m.fps) addPeers(hash);
+      } else if ((newlyCommon.size && m.fps.some(([hash]) => newlyCommon.has(hash)))
+        || (Object.hasOwn(before, m.path) && before[m.path].attrs.clones.some((c) => inc.changed.has(c.other)))) {
+        affected.add(mi);
+      }
+    });
+  }
+
+  const pairs = new Map(); // "i,j" -> Map of "fi,fj" -> [sa,ea,sb,eb]
+  for (const list of postings.values()) {
+    if (list.length < 2) continue;
+    if (affected && !list.some(([mi]) => affected.has(mi))) continue;
+    for (let x = 0; x < list.length; x++) {
+      for (let y = x + 1; y < list.length; y++) {
+        const [mi, fi] = list[x];
+        const [mj, fj] = list[y];
+        if (mi === mj) continue;
+        if (affected && !affected.has(mi) && !affected.has(mj)) continue;
+        const [a, fa, b, fb] = mi < mj ? [mi, fi, mj, fj] : [mj, fj, mi, fi];
+        if (mods[a].test && mods[b].test) continue; // test-to-test repetition is idiomatic
+        const key = `${a},${b}`;
+        if (!pairs.has(key)) pairs.set(key, new Map());
+        const fpA = mods[a].fps[fa];
+        const fpB = mods[b].fps[fb];
+        pairs.get(key).set(`${fa},${fb}`, [fpA[1], fpA[2], fpB[1], fpB[2]]);
+      }
+    }
+  }
+
+  const clones = new Map(); // module index -> clone entries
+  const add = (idx, entry) => {
+    if (affected && !affected.has(idx)) return;
+    if (!clones.has(idx)) clones.set(idx, []);
+    clones.get(idx).push(entry);
+  };
+  for (const [key, matches] of pairs) {
+    const [a, b] = key.split(',').map(Number);
+    const found = clonePair(mods[a], mods[b], [...matches.values()]);
+    if (found) {
+      add(a, found[0]);
+      add(b, found[1]);
+    }
+  }
+
+  const out = [];
+  const kept = Object.create(null);
+  for (let idx = 0; idx < mods.length; idx++) {
+    const m = mods[idx];
+    if (affected && !affected.has(idx)) {
+      if (Object.hasOwn(before, m.path)) out.push((kept[m.path] = before[m.path]));
+      continue;
+    }
+    if (clones.has(idx)) out.push((kept[m.path] = cloneFact(m.path, clones.get(idx))));
+  }
+  // What the next map reads instead of these files' fingerprints.
+  const rows = new Map(mods.map((m) => [m.path, m.fps.map(([hash]) => hash)]));
+  const buckets = Array.from({ length: POSTING_BUCKETS }, () => ({}));
+  for (const [hash, list] of postings) buckets[hash % POSTING_BUCKETS][hash] = [list.length, [...new Set(list.map(([mi]) => mods[mi].path))]];
+  buckets.forEach((b, i) => rows.set(`${POSTINGS}/${i}`, b));
+  rows.set(POSTINGS, 1);
+  return { out, kept, common, rows, relinked: affected ? affected.size : mods.length, modules: mods.length };
+}
+
+/**
+ * The clone search after a change, reading only the changed files, the files sharing a hash with
+ * them (by the posting rows), and those that were their clones: what `linkAll` with a previous
+ * result gives, or null (or a thrown Stale) when the kept rows cannot tell: another map published
+ * meanwhile, or a boilerplate hash became rare.
+ */
+function linkChanged(ctx, inc, prior, kept) {
+  const changed = inc.changed;
+  const mods = new Map();
+  const mod = (path) => {
+    if (!mods.has(path)) mods.set(path, moduleOf(ctx, path, ctx.factsByFile?.get(path)));
+    return mods.get(path);
+  };
+  const buckets = new Map();
+  const bucket = (hash) => {
+    const k = bucketOf(hash);
+    if (!buckets.has(k)) buckets.set(k, kept.get(k));
+    if (!buckets.get(k)) throw new Stale(); // every bucket is kept: another map published meanwhile
+    return buckets.get(k);
+  };
+  const common = new Map(prior.boilerplate.map((hash, i) => [hash, prior.counts[i]]));
+  // Occurrences each hash gains or loses, and the changed files holding it now.
+  const delta = new Map();
+  const holders = new Map();
+  for (const path of changed) {
+    for (const hash of kept.get(path) ?? []) delta.set(hash, (delta.get(hash) ?? 0) - 1);
+    for (const [hash] of mod(path)?.fps ?? []) {
+      delta.set(hash, (delta.get(hash) ?? 0) + 1);
+      (holders.get(hash) ?? holders.set(hash, new Set()).get(hash)).add(path);
+    }
+  }
+  const affected = new Set([...changed].filter(mod));
+  const dirty = new Set();
+  for (const [hash, d] of delta) {
+    if (common.has(hash)) {
+      const count = common.get(hash) + d;
+      if (count <= MAX_POSTINGS) return null; // its files were never kept
+      common.set(hash, count);
+      continue;
+    }
+    const b = bucket(hash);
+    const [old, paths] = b[hash] ?? [0, []];
+    const count = old + d;
+    const unchanged = paths.filter((p) => !changed.has(p));
+    dirty.add(bucketOf(hash));
+    if (count > MAX_POSTINGS) {
+      // Newly boilerplate: the pairs it made are gone.
+      for (const p of unchanged) affected.add(p);
+      common.set(hash, count);
+      delete b[hash];
+    } else if (count) b[hash] = [count, [...unchanged, ...(holders.get(hash) ?? [])].sort(cmp)];
+    else delete b[hash];
+  }
+  const peers = (hash) => (common.has(hash) ? [] : bucket(hash)[hash]?.[1] ?? []);
+  for (const path of changed) for (const [hash] of mod(path)?.fps ?? []) for (const p of peers(hash)) affected.add(p);
+  const before = prior.clones;
+  for (const [path, fact] of Object.entries(before)) if (!changed.has(path) && fact.attrs.clones.some((c) => changed.has(c.other))) affected.add(path);
+
+  // Every pair with an affected module, from the posting rows of its hashes.
+  const clones = new Map();
+  const seen = new Set();
+  for (const a of [...affected].sort(cmp)) {
+    for (const [hash] of mod(a).fps) {
+      for (const b of peers(hash)) {
+        if (b === a) continue;
+        const [x, y] = a < b ? [mod(a), mod(b)] : [mod(b), mod(a)];
+        const key = `${x.path}\0${y.path}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (x.test && y.test) continue; // test-to-test repetition is idiomatic
+        const at = new Map();
+        y.fps.forEach(([h], fi) => { if (!common.has(h)) (at.get(h) ?? at.set(h, []).get(h)).push(fi); });
+        const matches = [];
+        for (const fpA of x.fps) for (const fj of at.get(fpA[0]) ?? []) matches.push([fpA[1], fpA[2], y.fps[fj][1], y.fps[fj][2]]);
+        const found = clonePair(x, y, matches);
+        if (!found) continue;
+        for (const [m, entry] of [[x, found[0]], [y, found[1]]]) if (affected.has(m.path)) (clones.get(m.path) ?? clones.set(m.path, []).get(m.path)).push(entry);
+      }
+    }
+  }
+  // Rows read after another map published are not this publication's: link everything.
+  if (kept.get(POSTINGS) === undefined) return null;
+
+  const result = new Map();
+  for (const [path, fact] of Object.entries(before)) if (!affected.has(path) && !changed.has(path)) result.set(path, fact);
+  for (const [path, entries] of clones) result.set(path, cloneFact(path, entries));
+  const order = [...result.keys()].sort(cmp);
+  const rows = new Map([...dirty].map((k) => [k, buckets.get(k)]));
+  for (const path of changed) if (mod(path)) rows.set(path, mod(path).fps.map(([hash]) => hash));
+  return { out: order.map((p) => result.get(p)), kept: Object.fromEntries(order.map((p) => [p, result.get(p)])), common, rows, relinked: affected.size, modules: null };
+}
+
+class Stale extends Error {}
+
 export default {
   id: 'quality',
   version: '0.1.3',
@@ -264,121 +499,29 @@ export default {
   },
 
   // Link reads only its own facts of files with fingerprints; it drops every file's (`dropFingerprints`) (#145 M4).
-  linkInput: { part: true, reads: (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && f.attrs?.fingerprints?.length > 0 },
+  // `single`: its kept rows (each file's hashes, the posting buckets) are read by key (#145).
+  linkInput: { part: true, single: true, reads: (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && f.attrs?.fingerprints?.length > 0 },
 
   link(ctx) {
-    const mods = [];
-    for (const [path, facts] of [...(ctx.factsByFile ?? new Map())].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-      const f = facts.find((x) => x.kind === 'node' && x.type === 'module' && x.provenance?.extractor === EXTRACTOR && Array.isArray(x.attrs?.fingerprints));
-      if (!f || !f.attrs.fingerprints.length) continue;
-      const kind = ctx.files?.get?.(path)?.kind;
-      if (kind === 'generated' || kind === 'vendored') continue;
-      mods.push({ path, fps: f.attrs.fingerprints, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) });
-    }
-    // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
-    for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);
-    ctx.factsByFile?.finish?.(dropFingerprints);
-
-    // Once a fingerprint is boilerplate its occurrences cannot form pairs. Retain
-    // just the hash, however many times it occurs in this repository.
-    const postings = new Map();
-    const boilerplate = new Set();
-    mods.forEach((m, mi) => m.fps.forEach(([hash], fi) => {
-      if (boilerplate.has(hash)) return;
-      const list = postings.get(hash);
-      if (!list) postings.set(hash, [[mi, fi]]);
-      else if (list.length < MAX_POSTINGS) list.push([mi, fi]);
-      else {
-        postings.delete(hash);
-        boilerplate.add(hash);
-      }
-    }));
-
-    // A retry can see newer extraction bytes than the last successful link.
-    // Take the old cutoff and old clone partners from that same publication.
     const inc = ctx.incremental;
     const prior = inc?.changed ? inc.previous : null;
-    const before = prior?.clones;
-    let affected = null;
-    if (before) {
-      affected = new Set();
-      const oldBoilerplate = new Set(prior.boilerplate);
-      const newlyCommon = new Set([...boilerplate].filter((hash) => !oldBoilerplate.has(hash)));
-      const addPeers = (hash) => {
-        for (const [mi] of postings.get(hash) ?? []) affected.add(mi);
-      };
-      for (const hash of oldBoilerplate) addPeers(hash); // newly eligible pairs among unchanged files
-      mods.forEach((m, mi) => {
-        if (inc.changed.has(m.path)) {
-          affected.add(mi);
-          for (const [hash] of m.fps) addPeers(hash);
-        } else if ((newlyCommon.size && m.fps.some(([hash]) => newlyCommon.has(hash)))
-          || (Object.hasOwn(before, m.path) && before[m.path].attrs.clones.some((c) => inc.changed.has(c.other)))) {
-          affected.add(mi);
-        }
-      });
+    const kept = prior?.v === STATE_V ? inc.kept?.() : null;
+    let r = null;
+    try {
+      r = kept && linkChanged(ctx, inc, prior, kept);
+    } catch (err) {
+      if (!(err instanceof Stale)) throw err;
     }
-
-    const pairs = new Map(); // "i,j" -> Map of "fi,fj" -> [sa,ea,sb,eb]
-    for (const list of postings.values()) {
-      if (list.length < 2) continue;
-      if (affected && !list.some(([mi]) => affected.has(mi))) continue;
-      for (let x = 0; x < list.length; x++) {
-        for (let y = x + 1; y < list.length; y++) {
-          const [mi, fi] = list[x];
-          const [mj, fj] = list[y];
-          if (mi === mj) continue;
-          if (affected && !affected.has(mi) && !affected.has(mj)) continue;
-          const [a, fa, b, fb] = mi < mj ? [mi, fi, mj, fj] : [mj, fj, mi, fi];
-          if (mods[a].test && mods[b].test) continue; // test-to-test repetition is idiomatic
-          const key = `${a},${b}`;
-          if (!pairs.has(key)) pairs.set(key, new Map());
-          const fpA = mods[a].fps[fa];
-          const fpB = mods[b].fps[fb];
-          pairs.get(key).set(`${fa},${fb}`, [fpA[1], fpA[2], fpB[1], fpB[2]]);
-        }
-      }
+    r ??= linkAll(ctx, inc);
+    // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
+    if (ctx.factsByFile?.finish) ctx.factsByFile.finish(dropFingerprints);
+    else for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);
+    inc?.save({ v: STATE_V, clones: r.kept, boilerplate: [...r.common.keys()], counts: [...r.common.values()] });
+    inc?.saveFiles?.(r.rows);
+    if (inc) {
+      const modules = r.modules ?? [...(ctx.factsByFile?.keys() ?? [])].filter((p) => !['generated', 'vendored'].includes(ctx.files?.get?.(p)?.kind)).length;
+      ctx.stats && ((ctx.stats.link ??= {}).quality = { relinked: r.relinked, modules });
     }
-
-    const clones = new Map(); // module index -> clone entries
-    const add = (idx, entry) => {
-      if (affected && !affected.has(idx)) return;
-      if (!clones.has(idx)) clones.set(idx, []);
-      clones.get(idx).push(entry);
-    };
-    for (const key of [...pairs.keys()].sort()) {
-      const [a, b] = key.split(',').map(Number);
-      const matches = [...pairs.get(key).values()];
-      const smaller = Math.min(mods[a].fps.length, mods[b].fps.length);
-      if (matches.length < MIN_SHARED && !(matches.length >= 3 && matches.length >= MIN_SHARED_RATIO * smaller)) continue;
-      const ranges = mergeMatches(matches);
-      if (!ranges.length) continue;
-      const covA = covered(ranges.map((r) => [r[0], r[1]]));
-      const covB = covered(ranges.map((r) => [r[2], r[3]]));
-      const denom = Math.max(1, Math.min(mods[a].lines, mods[b].lines));
-      const similarity = Math.min(1, +(Math.min(covA, covB) / denom).toFixed(3));
-      add(a, { other: mods[b].path, similarity, lines: covA, ranges });
-      add(b, { other: mods[a].path, similarity, lines: covB, ranges: ranges.map((r) => [r[2], r[3], r[0], r[1]]) });
-    }
-
-    const out = [];
-    const kept = Object.create(null);
-    for (let idx = 0; idx < mods.length; idx++) {
-      const m = mods[idx];
-      if (affected && !affected.has(idx)) {
-        if (Object.hasOwn(before, m.path)) out.push((kept[m.path] = before[m.path]));
-        continue;
-      }
-      if (!clones.has(idx)) continue;
-      const list = clones.get(idx)
-        .sort((x, y) => y.lines - x.lines || (x.other < y.other ? -1 : 1))
-        .slice(0, MAX_CLONES);
-      out.push((kept[m.path] = nodeFact('module', m.path, { name: m.path, path: m.path, attrs: { clones: list } }, prov({
-        source_type: 'inference', source_ref: `${m.path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
-      }))));
-    }
-    inc?.save({ clones: kept, boilerplate: [...boilerplate] });
-    if (inc) ctx.stats && ((ctx.stats.link ??= {}).quality = { relinked: affected ? affected.size : mods.length, modules: mods.length });
-    return out;
+    return r.out;
   },
 };

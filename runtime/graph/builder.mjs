@@ -10,8 +10,8 @@ import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { resolve } from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -48,6 +48,7 @@ import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './fact
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
+import { readChunked, writeChunked } from './chunked-map.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -769,11 +770,15 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
  * `drop` and those some `reader` has no entry for.
  */
 function cacheRefs(store, key) {
+  const stamp = () => `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`;
+  let prior = null;
+  // Any map by a release that does not keep them rewrites the projection stamp.
   let known = new Map();
   try {
-    const row = store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter='cache:refs' AND config_digest=?", key);
-    // Any map by a release that does not keep them rewrites the projection stamp.
-    if (row && row.blob === `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`) known = new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts))));
+    prior = readChunked(store, 'cache:refs.chunked', key, stamp());
+    // The one row an earlier release kept of every file.
+    const row = !prior && store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter='cache:refs' AND config_digest=?", key);
+    known = prior?.entries ?? (row?.blob === stamp() ? new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts)))) : known);
   } catch { /* looked up again */ }
   const next = new Map();
   const readers = new Map();
@@ -791,8 +796,8 @@ function cacheRefs(store, key) {
       for (const p of drop) next.delete(p);
       // Only a file every reading adapter has an entry for: its entry also says which adapters read it.
       for (const [p, e] of next) if (Object.keys(e[1]).length !== readers.get(p)) next.delete(p);
-      store.tx(() => store.run("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES ('', 'cache:refs', '1', ?, ?, ?)",
-        key, `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`, brotliCompressSync(Buffer.from(JSON.stringify(Object.fromEntries(next))), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } })));
+      store.tx(() => store.run("DELETE FROM file_index WHERE adapter='cache:refs'"));
+      writeChunked(store, 'cache:refs.chunked', key, stamp(), next, prior);
     },
   };
 }
@@ -807,34 +812,36 @@ const COVERAGE_VERSION = 1;
  * its blob, census classification and language under one `key` (adapters, versions, options).
  */
 function coverageFiles(ctx, key, files, byFile, fresh) {
-  const db = ctx.store.db;
   key = `${COVERAGE_VERSION}:${key}`;
-  let kept = {};
+  let prior = null;
+  let kept = new Map();
   try {
-    const row = db.prepare("SELECT facts FROM file_index WHERE path='' AND adapter='coverage:files' AND config_digest=?").get(key);
-    if (row) kept = JSON.parse(brotliDecompressSync(row.facts));
+    prior = readChunked(ctx.store, 'coverage:files.chunked', key, '');
+    // The one row an earlier release kept of every file.
+    const row = !prior && ctx.store.get("SELECT facts FROM file_index WHERE path='' AND adapter='coverage:files' AND config_digest=?", key);
+    kept = prior?.entries ?? (row ? new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts)))) : kept);
   } catch { /* worked out again */ }
   const out = new Map();
-  const next = {};
-  let dirty = false;
+  const next = new Map();
+  let dirty = !prior;
   for (const f of files) {
     if (!coveredSource(f)) continue;
     const sig = `${f.blob?.slice(0, 16)}|${f.kind}|${f.is_test ? 1 : 0}|${f.language}`;
-    let entry = kept[f.path];
+    let entry = kept.get(f.path);
     if (entry?.[0] !== sig || !f.blob || fresh.has(f.path)) {
       const facts = byFile.of(f.path);
       const mod = facts.find((x) => x.kind === 'node' && x.type === 'module');
       const pq = mod?.attrs?.parse_quality;
       const { ran, candidates } = fileAnalysis(facts, f.language);
       entry = [sig, byFile.moduleAdapter(f.path) ?? 'none', !mod ? 'not analysed' : pq === 'lexical' ? 'lexical' : pq === 'degraded' ? 'degraded' : pq === 'semantic' ? 'semantic' : 'syntax_tree', ran, candidates];
-      dirty ||= JSON.stringify(entry) !== JSON.stringify(kept[f.path]);
+      dirty ||= JSON.stringify(entry) !== JSON.stringify(kept.get(f.path));
     }
-    next[f.path] = entry;
+    next.set(f.path, entry);
     out.set(f.path, { adapter: entry[1], quality: entry[2], ran: entry[3], candidates: entry[4] });
   }
-  if (dirty || out.size !== Object.keys(kept).length) {
-    ctx.store.tx(() => db.prepare("INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES ('', 'coverage:files', '1', ?, '', ?)")
-      .run(key, brotliCompressSync(Buffer.from(JSON.stringify(next)), { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })));
+  if (dirty || next.size !== kept.size) {
+    ctx.store.tx(() => ctx.store.run("DELETE FROM file_index WHERE adapter='coverage:files'"));
+    writeChunked(ctx.store, 'coverage:files.chunked', key, '', next, prior, 4);
   }
   return out;
 }

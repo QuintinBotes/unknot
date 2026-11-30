@@ -56,7 +56,7 @@ test('a changed map migrates a legacy empty result without another extraction', 
   const store = p.ctx.store;
   const row = store.get("SELECT adapter_version AS kind, blob FROM file_index WHERE adapter='cache:empty' AND path=?", path);
   // As a store from before kept cache references: they describe the cache as the last map left it.
-  store.run("DELETE FROM file_index WHERE adapter IN ('cache:empty','cache:empty-profile','cache:refs')");
+  store.run("DELETE FROM file_index WHERE adapter IN ('cache:empty','cache:empty-profile','cache:refs','cache:refs.chunked')");
   store.run("INSERT INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES(?,'a','1',?,?,'[]')",
     path, K.canonical.digest({ v: '1', options: {} }) + '|' + row.kind, row.blob);
   store.meta('map:last', '');

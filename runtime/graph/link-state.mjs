@@ -80,7 +80,9 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (!changed || !single || !fileCache.single.usable()) return null;
         selective = true;
         // Read after commit too (projection): the rows of files not linked again stay, under the stamp published.
-        return { index: fileCache.single.index(metaKey, stamp), get: (path) => (committed && !published ? undefined : fileCache.single.get(path, metaKey, committed ? published : stamp)) };
+        // `index` reads every row's count: built only when asked for.
+        let index;
+        return { get index() { return (index ??= fileCache.single.index(metaKey, stamp)); }, get: (path) => (committed && !published ? undefined : fileCache.single.get(path, metaKey, committed ? published : stamp)) };
       },
       // link_refs (#145): the paths, and `dir/` probes, each kept file's link read. The files whose
       // link read any of `keys` in the previous publication, or null to link everything (no rows,
