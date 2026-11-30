@@ -1,11 +1,14 @@
-// Cross-file linking for the Python adapter. Recomputed on every map from the cached
-// per-file facts, so it only does map lookups: import resolution against source roots,
-// call targets through import bindings, class inheritance, tests and package containment.
+// Cross-file linking for the Python adapter. Works only from the cached per-file facts with map
+// lookups: import resolution against source roots, call targets through import bindings, class
+// inheritance, tests and package containment. A re-map links again only the files a change
+// reaches (#145).
 
+import { digest } from '../../../runtime/core/canonical.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
+import { directories, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
@@ -20,6 +23,7 @@ const cleanRoot = (r) => String(r).replace(/\\/g, '/').replace(/^\.?\/+|\/+$/g, 
 const PYTHON_EXTENSIONS = extensionsFor([LANGUAGE_IDS.PYTHON]);
 const pythonExtension = (path) => PYTHON_EXTENSIONS.find((extension) => path.endsWith(extension)) ?? null;
 const pythonPath = (base) => `${base}${PYTHON_EXTENSIONS[0]}`;
+const mapRecord = (rec, fn) => Object.fromEntries(Object.entries(rec).map(([k, fs]) => [k, fs.map(fn)]));
 
 /** Dotted module name of a file relative to a source root, or null when not importable. */
 function dottedName(rel) {
@@ -89,7 +93,24 @@ export function link(ctx) {
       tops.add(dotted.split('.')[0]);
     }
   }
+  // What a file's resolution reads of the module layout (#145): `mod:` a dotted name, `top:` a
+  // top-level package, `stem:` a relative or sibling candidate (a path without its extension or
+  // `/__init__`). A file added or removed there can change the answer.
+  let reads = null;
+  const layoutKeys = (path) => {
+    const keys = [`stem:${path.slice(0, -pythonExtension(path).length).replace(/(^|\/)__init__$/, '')}`];
+    for (const root of sourceRoots(path)) {
+      const dotted = dottedName(root ? path.slice(root.length + 1) : path);
+      if (dotted) keys.push(`mod:${dotted}`, `top:${dotted.split('.')[0]}`);
+    }
+    return keys;
+  };
+  const isTop = (top) => {
+    reads?.add(`top:${top}`);
+    return tops.has(top);
+  };
   const resolveDotted = (dotted, importer) => {
+    reads?.add(`mod:${dotted}`);
     const first = index.get(dotted);
     if (!first?.byRoot) return first?.path ?? null;
     const roots = sourceRoots(importer);
@@ -105,10 +126,13 @@ export function link(ctx) {
   const resolveAbsolute = (language, dotted, importer) => {
     const path = resolveDotted(dotted, importer);
     if (path) return { path, inferred: false };
-    return STDLIB.has(dotted) ? null : resolveFlatSiblingImport(language, importer, dotted, pyPaths);
+    if (STDLIB.has(dotted)) return null;
+    reads?.add(`stem:${join(dirOf(importer), dotted)}`);
+    return resolveFlatSiblingImport(language, importer, dotted, pyPaths);
   };
   const tryRel = (dir, parts) => {
     const base = join(dir, parts.join('/'));
+    reads?.add(`stem:${parts.length ? base : dir}`);
     const stems = parts.length ? [base, `${base}/__init__`] : [join(dir, '__init__')];
     for (const cand of stems.flatMap((stem) => PYTHON_EXTENSIONS.map((extension) => `${stem}${extension}`))) {
       if (pyPaths.has(cand)) return cand;
@@ -122,13 +146,21 @@ export function link(ctx) {
     : prov({ source_type: 'ast', source_ref: `${path}:${line}`, extractor: EXTRACTOR, confidence }));
   const inferredPv = (path, line) => prov({ source_type: 'inference', source_ref: `${path}:${line}`, extractor: EXTRACTOR, confidence: 'low' });
 
-  // --- imports: bindings, IMPORTS edges, external dependencies ---------------------------
-  const bindings = new Map(); // path -> Map<name, { path, symbol }>
-  const importedModules = new Map(); // test path -> sorted import targets
-  for (const path of orderedModules) {
+  // The other files the file being linked reads (#145): it is linked again when one changes.
+  let refs = null;
+
+  // --- imports: bindings and their targets, external dependencies ----------------------
+  const bindings = new Map(); // path -> { bind: Map<name, { path, symbol }>, targets, externals, reads } | null
+  // Another module's bindings are read only after its symbols (resolveName), which records it in refs.
+  function bindingsOf(path) {
+    if (bindings.has(path)) return bindings.get(path);
     const mod = modules.get(path);
+    if (!mod) {
+      bindings.set(path, null);
+      return null;
+    }
+    reads = new Set();
     const bind = new Map();
-    bindings.set(path, bind);
     const targets = new Map(); // target path -> { names, line }
     const externals = new Map(); // dependency id -> { top, line, stdlib }
     const a = mod.attrs;
@@ -149,7 +181,7 @@ export function link(ctx) {
       if (!externals.has(id)) externals.set(id, { top, line, stdlib });
     };
 
-    for (const imp of mod.attrs.imports ?? []) {
+    for (const imp of a.imports ?? []) {
       cur = imp;
       const parts = imp.module ? imp.module.split('.') : [];
       if (imp.level > 0) {
@@ -176,7 +208,7 @@ export function link(ctx) {
           resolved = resolveAbsolute(a.language, parts.slice(0, len).join('.'), path);
           if (resolved) { resolvedLen = len; break; }
         }
-        if (!resolved) { if (!tops.has(parts[0])) external(parts[0], imp.line); continue; }
+        if (!resolved) { if (!isTop(parts[0])) external(parts[0], imp.line); continue; }
         internal(resolved.path, imp.line, null, resolved.inferred);
         if (imp.as && resolvedLen === parts.length) bind.set(imp.as, { path: resolved.path, symbol: null });
         else if (!imp.as) {
@@ -199,68 +231,13 @@ export function link(ctx) {
           internal(target.path, imp.line, n.name, target.inferred);
         }
       }
-      if (!any && !tops.has(parts[0])) external(parts[0], imp.line);
+      if (!any && !isTop(parts[0])) external(parts[0], imp.line);
       else if (target && !imp.names.length) internal(target.path, imp.line, null, target.inferred);
     }
-
-    const moduleId = `module:${path}`;
-    // A type held only through a member nothing reads (members.mjs): every name imported from a
-    // module must be such a type, and nothing may import it for its effects or by `*`.
-    const sem = ctx.semantic?.get(path) ?? null;
-    const found = new Map(); // target path -> what the file's members say
-    if (a.refs && a.decl_only && !sem) {
-      const bound = new Map();
-      for (const [local, b] of bind) {
-        if (b.path === path) continue;
-        bound.set(b.path, (bound.get(b.path) ?? 0) + 1);
-        let h = found.get(b.path);
-        if (!h) found.set(b.path, (h = { spec: local, decl: true, members: new Set(), pub: new Set() }));
-        if (b.symbol && Object.hasOwn(a.decl_only, local)) {
-          for (const m of a.decl_only[local].split(', ')) h.members.add(m);
-          if (a.decl_public && Object.hasOwn(a.decl_public, local)) {
-            for (const m of a.decl_public[local]) h.pub.add(m);
-          }
-        } else h.decl = false;
-      }
-      for (const [target, t] of targets) if (found.has(target) && bound.get(target) !== t.names.length) found.get(target).decl = false;
-    }
-    const sorted = [...targets].sort((x, y) => (x[0] < y[0] ? -1 : 1));
-    if (a.is_test) importedModules.set(path, sorted.map(([target]) => target));
-    const items = sorted.map(([target, t]) => ({
-      to: target,
-      line: t.line,
-      attrs: { names: [...new Set(t.names)].sort(), line: t.line, ...(t.lazy && { lazy: true }), ...(t.typeOnly && { type_only: true }), ...(t.inferred && { inferred: true, via: 'flat-sibling' }), ...(found.has(target) && declaredEdge(path, found.get(target), a.public_owners ?? {}, reach, MEMBER_SYNTAX.python).attrs) },
-      inferred: t.inferred,
-    }));
-    for (const e of withSemantic(sem, items)) {
-      let attrs = e.attrs;
-      if (attrs.via === 'type') {
-        const { spec, via, ...rest } = attrs;
-        attrs = { names: [spec].filter(Boolean), line: e.line, ...rest };
-      }
-      emit(edgeFact('IMPORTS', moduleId, `module:${e.to}`, attrs, e.semantic
-        ? prov({ source_type: 'lsp', source_ref: `${path}:${e.line}`, extractor: EXTRACTOR, confidence: 'high' })
-        : e.inferred ? inferredPv(path, e.line) : pvFor(path, e.line)));
-    }
-    dropMemberAttrs(a);
-    for (const [id, e] of [...externals].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-      emit(nodeFact('dependency', id.slice('dependency:'.length), {
-        name: id.slice('dependency:'.length),
-        attrs: { ecosystem: e.stdlib ? 'python-stdlib' : 'pypi' },
-      }, pvFor(path, e.line)));
-      emit(edgeFact('IMPORTS', moduleId, id, { line: e.line, external: true, stdlib: e.stdlib }, pvFor(path, e.line)));
-    }
-  }
-
-  // --- Django conventions that need the project layout (manage.py, sibling apps.py) ------
-  const managePath = pythonPath('manage');
-  const appsPath = pythonPath('apps');
-  const hasManage = [...pyPaths].some((p) => p === managePath || p.endsWith(`/${managePath}`));
-  for (const [path, mod] of modules) {
-    if (mod.attrs.django_convention || !isDjangoConventionPath(path)) continue;
-    const base = path.slice(path.lastIndexOf('/') + 1);
-    const sibling = [appsPath, pythonPath('admin'), pythonPath('models'), pythonPath('urls')].includes(base) && pyPaths.has(join(dirOf(path), appsPath));
-    if (hasManage || sibling) emit(nodeFact('module', path, { name: path, path, attrs: { django_convention: true } }, pvFor(path, 1, 'medium')));
+    const b = { bind, targets, externals, reads };
+    reads = null;
+    bindings.set(path, b);
+    return b;
   }
 
   // --- name resolution -----------------------------------------------------------------
@@ -268,6 +245,7 @@ export function link(ctx) {
   // symbol index from all its extractors the first time name resolution needs it.
   const symbols = new Map();
   const symbolsOf = (path) => {
+    refs?.add(path);
     if (!symbols.has(path)) {
       const names = new Map();
       for (const f of factsByFile.get(path) ?? []) {
@@ -283,7 +261,7 @@ export function link(ctx) {
   /** Where a dotted name used in `path` points: { path, qual } or null. */
   const resolveName = (path, name) => {
     if (symbolsOf(path).has(name)) return { path, qual: name };
-    const bind = bindings.get(path);
+    const bind = bindingsOf(path)?.bind;
     if (!bind) return null;
     const parts = name.split('.');
     for (let len = parts.length; len > 0; len--) {
@@ -317,8 +295,56 @@ export function link(ctx) {
     return null;
   };
 
-  // --- CALLS, EXTENDS, Django view exposure --------------------------------------------
-  for (const path of orderedModules) {
+  /** One module's share of the output, by section: internal and external IMPORTS, CALLS (with EXTENDS and EXPOSES), TESTS. */
+  function linkOne(path) {
+    const rec = {};
+    const add = (k, f) => (rec[k] ??= []).push(f);
+    const a = modules.get(path).attrs;
+    const { bind, targets, externals, reads: keys } = bindingsOf(path);
+    for (const k of keys) refs?.add(k);
+    const moduleId = `module:${path}`;
+    // A type held only through a member nothing reads (members.mjs): every name imported from a
+    // module must be such a type, and nothing may import it for its effects or by `*`.
+    const sem = ctx.semantic?.get(path) ?? null;
+    const found = new Map(); // target path -> what the file's members say
+    if (a.refs && a.decl_only && !sem) {
+      const bound = new Map();
+      for (const [local, b] of bind) {
+        if (b.path === path) continue;
+        bound.set(b.path, (bound.get(b.path) ?? 0) + 1);
+        let h = found.get(b.path);
+        if (!h) found.set(b.path, (h = { spec: local, decl: true, members: new Set(), pub: new Set() }));
+        if (b.symbol && Object.hasOwn(a.decl_only, local)) {
+          for (const m of a.decl_only[local].split(', ')) h.members.add(m);
+          if (a.decl_public && Object.hasOwn(a.decl_public, local)) {
+            for (const m of a.decl_public[local]) h.pub.add(m);
+          }
+        } else h.decl = false;
+      }
+      for (const [target, t] of targets) if (found.has(target) && bound.get(target) !== t.names.length) found.get(target).decl = false;
+    }
+    const sorted = [...targets].sort((x, y) => (x[0] < y[0] ? -1 : 1));
+    const items = sorted.map(([target, t]) => ({
+      to: target,
+      line: t.line,
+      attrs: { names: [...new Set(t.names)].sort(), line: t.line, ...(t.lazy && { lazy: true }), ...(t.typeOnly && { type_only: true }), ...(t.inferred && { inferred: true, via: 'flat-sibling' }), ...(found.has(target) && declaredEdge(path, found.get(target), a.public_owners ?? {}, reach, MEMBER_SYNTAX.python).attrs) },
+      inferred: t.inferred,
+    }));
+    for (const e of withSemantic(sem, items)) {
+      let attrs = e.attrs;
+      if (attrs.via === 'type') {
+        const { spec, via, ...rest } = attrs;
+        attrs = { names: [spec].filter(Boolean), line: e.line, ...rest };
+      }
+      add('imports', edgeFact('IMPORTS', moduleId, `module:${e.to}`, attrs, e.semantic
+        ? prov({ source_type: 'lsp', source_ref: `${path}:${e.line}`, extractor: EXTRACTOR, confidence: 'high' })
+        : e.inferred ? inferredPv(path, e.line) : pvFor(path, e.line)));
+    }
+    for (const [id, e] of [...externals].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      add('external', edgeFact('IMPORTS', moduleId, id, { line: e.line, external: true, stdlib: e.stdlib }, pvFor(path, e.line)));
+    }
+
+    // --- CALLS, EXTENDS, Django view exposure ------------------------------------------
     for (const f of factsByFile.get(path)) {
       if (f.kind === 'node' && (f.type === 'function' || f.type === 'method')) {
         const cls = f.attrs.class;
@@ -332,7 +358,7 @@ export function link(ctx) {
             if (r) target = lookup(r.path, r.qual);
           }
           if (target && target !== f.id && !target.startsWith('class:')) {
-            emit(edgeFact('CALLS', f.id, target, { callee: call }, pvFor(path, f.attrs.start_line, 'medium')));
+            add('calls', edgeFact('CALLS', f.id, target, { callee: call }, pvFor(path, f.attrs.start_line, 'medium')));
           }
         }
       } else if (f.kind === 'node' && f.type === 'class') {
@@ -340,25 +366,98 @@ export function link(ctx) {
           const r = resolveName(path, b);
           const target = r ? lookup(r.path, r.qual) : null;
           if (target?.startsWith('class:') && target !== f.id) {
-            emit(edgeFact('EXTENDS', f.id, target, { base: b }, pvFor(path, f.attrs.start_line)));
+            add('calls', edgeFact('EXTENDS', f.id, target, { base: b }, pvFor(path, f.attrs.start_line)));
           }
         }
       } else if (f.kind === 'edge' && f.type === 'EXPOSES' && f.attrs.view && f.from.startsWith('module:')) {
         const r = resolveName(path, f.attrs.view);
         const target = r ? lookup(r.path, r.qual) : null;
-        if (target) emit(edgeFact('EXPOSES', target, f.to, { framework: f.attrs.framework }, f.provenance));
+        if (target) add('calls', edgeFact('EXPOSES', target, f.to, { framework: f.attrs.framework }, f.provenance));
       }
+    }
+
+    // --- TESTS -------------------------------------------------------------------------
+    if (a.is_test) {
+      for (const [target] of sorted) {
+        refs?.add(target);
+        if (modules.get(target)?.attrs.is_test) continue;
+        add('tests', edgeFact('TESTS', moduleId, `module:${target}`, {}, pvFor(path, 1)));
+      }
+    }
+    return rec;
+  }
+
+  // Incremental (#145): each module's share of the output is kept with what it read (link_refs):
+  // the files whose symbols or bindings it looked up, and the layout keys its resolution read. A
+  // module is linked again when it changed, when a file it read changed or was linked again for a
+  // layout key, or when a file came or went where its resolution looked. Modules with unused-member
+  // evidence read every module's member accesses and are always linked again. A change to the
+  // source roots or a semantic index links every module.
+  const inc = ctx.incremental;
+  let again = null;
+  if (inc) {
+    const env = digest([...roots].sort());
+    const listing = directories(pyPaths);
+    const prev = inc.previous;
+    const changed = prev?.env === env && !ctx.semantic?.size ? inc.changed : null;
+    if (changed) {
+      const moved = new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
+      const probed = inc.refsTo([...changed].filter((p) => pythonExtension(p) && moved.has(dirOf(p))).flatMap(layoutKeys));
+      const reached = probed && inc.refsTo([...changed, ...probed]);
+      if (reached) again = new Set([...changed, ...probed, ...reached, ...orderedModules.filter((p) => modules.get(p).attrs.decl_only)]);
+    }
+    inc.save({ env, dirs: listing });
+  }
+  const kept = again ? inc.files() : new Map();
+  const records = new Map();
+  const linkedNow = new Map();
+  const readNow = new Map();
+  for (const path of orderedModules) {
+    const prior = again && !again.has(path) ? kept.get(path) : undefined;
+    if (prior) {
+      records.set(path, mapRecord(prior, (e) => unpackFact(e, path, EXTRACTOR)));
+      continue;
+    }
+    refs = inc ? new Set() : null;
+    const rec = linkOne(path);
+    records.set(path, rec);
+    if (!inc) continue;
+    refs.delete(path);
+    linkedNow.set(path, mapRecord(rec, (f) => packFact(f, path, EXTRACTOR)));
+    readNow.set(path, [...refs]);
+  }
+  refs = null;
+  if (inc) {
+    inc.saveFiles(linkedNow);
+    inc.saveRefs(readNow);
+    if (ctx.stats) (ctx.stats.link ??= {}).python = { relinked: linkedNow.size, files: orderedModules.length };
+  }
+  for (const m of modules.values()) dropMemberAttrs(m.attrs);
+
+  // Merge in the order one pass over every module emits.
+  for (const path of orderedModules) {
+    const rec = records.get(path);
+    for (const f of rec.imports ?? []) emit(f);
+    for (const f of rec.external ?? []) {
+      const name = f.to.slice('dependency:'.length);
+      emit(nodeFact('dependency', name, { name, attrs: { ecosystem: f.attrs.stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, f.attrs.line)));
+      emit(f);
     }
   }
 
-  // --- TESTS ---------------------------------------------------------------------------
+  // --- Django conventions that need the project layout (manage.py, sibling apps.py) ------
+  const managePath = pythonPath('manage');
+  const appsPath = pythonPath('apps');
+  const hasManage = [...pyPaths].some((p) => p === managePath || p.endsWith(`/${managePath}`));
   for (const [path, mod] of modules) {
-    if (!mod.attrs.is_test) continue;
-    for (const target of importedModules.get(path)) {
-      if (modules.get(target)?.attrs.is_test) continue;
-      emit(edgeFact('TESTS', `module:${path}`, `module:${target}`, {}, pvFor(path, 1)));
-    }
+    if (mod.attrs.django_convention || !isDjangoConventionPath(path)) continue;
+    const base = path.slice(path.lastIndexOf('/') + 1);
+    const sibling = [appsPath, pythonPath('admin'), pythonPath('models'), pythonPath('urls')].includes(base) && pyPaths.has(join(dirOf(path), appsPath));
+    if (hasManage || sibling) emit(nodeFact('module', path, { name: path, path, attrs: { django_convention: true } }, pvFor(path, 1, 'medium')));
   }
+
+  for (const path of orderedModules) for (const f of records.get(path).calls ?? []) emit(f);
+  for (const path of modules.keys()) for (const f of records.get(path).tests ?? []) emit(f);
 
   // --- package containment ---------------------------------------------------------------
   const rank = { pyproject: 0, 'setup.cfg': 1, 'setup.py': 2 };
