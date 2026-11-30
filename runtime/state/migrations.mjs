@@ -12,6 +12,8 @@
 // correctly (every migration states it). `always: true` re-runs it on every open (only for
 // statements that are cheap and idempotent).
 
+import { scheduleGraphAttributes } from './graph-attributes.mjs';
+import { scheduleSourceRefs } from './fact-source-refs.mjs';
 import { scheduleFactObjects } from './fact-objects.mjs';
 import { migrateFactSources } from './fact-source-profiles.mjs';
 import { migrateNodeFactAttributes } from './node-fact-attributes.mjs';
@@ -73,6 +75,8 @@ export const MIGRATIONS = [
   { id: 11, name: 'shared-fact-sources', breaks: false, up: migrateFactSources },
   { id: 12, name: 'shared-fact-objects', breaks: false, up: scheduleFactObjects },
   { id: 13, name: 'packed-edge-evidence', breaks: false, up: scheduleEdgeEvidence },
+  { id: 14, name: 'relative-fact-source-refs', breaks: false, up: scheduleSourceRefs },
+  { id: 15, name: 'shared-graph-attributes', breaks: false, up: scheduleGraphAttributes },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].id;

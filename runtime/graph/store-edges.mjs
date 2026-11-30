@@ -1,3 +1,5 @@
+import { EDGE_FACT_IDS_SQL } from '../state/edge-evidence.mjs';
+
 // SQLite BINARY orders UTF-8 by Unicode scalar value. JavaScript's default comparison
 // has the same order for BMP strings, but supplementary characters sort differently.
 function codePointOrder(a, b) {
@@ -35,8 +37,17 @@ export function* storedEdges(store, nodes, types) {
     const cmp = unicode ? codePointOrder : bmpOrder;
     return group.sort((a, b) => cmp(a.id, b.id) || cmp(a.from, b.from) || cmp(a.type, b.type) || cmp(a.to, b.to));
   };
-  const rows = store.iterate(`SELECT src_key,type,dst_key,attrs,label,fact_ids,
-    substr(type||'|',1,instr(type||'|','|')) AS prefix FROM edge_rows ORDER BY prefix`);
+  // Carry integer keys through the sort instead of expanding the same JSON for
+  // each row. Parse it per edge so callers can edit one edge independently.
+  const shared = store.get("SELECT 1 FROM sqlite_schema WHERE name='graph_attr_values'");
+  const attributes = new Map();
+  if (shared) {
+    for (const { id, attrs } of store.iterate('SELECT id,attrs FROM graph_attr_values')) attributes.set(id, attrs);
+  }
+  const columns = shared ? `coalesce(attr_key,attrs) AS attrs,label,${EDGE_FACT_IDS_SQL} AS fact_ids` : 'attrs,label,fact_ids';
+  const table = shared ? 'edge_records' : 'edge_rows';
+  const rows = store.iterate(`SELECT src_key,type,dst_key,${columns},
+    substr(type||'|',1,instr(type||'|','|')) AS prefix FROM ${table} ORDER BY prefix`);
   for (const r of rows) {
     if (r.prefix !== prefix) {
       yield* sortGroup();
@@ -45,7 +56,7 @@ export function* storedEdges(store, nodes, types) {
     }
     unicode ||= supplementary.test(r.type);
     const from = names.get(r.src_key), to = names.get(r.dst_key);
-    group.push({ id: [r.type, from, to].join('|'), type: r.type, from, to, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
+    group.push({ id: [r.type, from, to].join('|'), type: r.type, from, to, attrs: JSON.parse(typeof r.attrs === 'number' ? attributes.get(r.attrs) : r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
   }
   yield* sortGroup();
 }
