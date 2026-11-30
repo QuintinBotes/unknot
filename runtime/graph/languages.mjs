@@ -203,7 +203,6 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
     extensions: ['.ts', '.mts', '.cts', '.tsx'],
     resolverExtensions: ['.ts', '.tsx', '.mts', '.cts'],
     noJsxExtensions: ['.ts', '.mts', '.cts'],
-    tsconfigPriorityExtensions: ['.ts', '.tsx'],
     swapFrom: {
       [ids.JAVASCRIPT]: {
         '.js': ['.ts', '.tsx'],
