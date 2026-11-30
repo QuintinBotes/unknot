@@ -6,9 +6,10 @@
 // imports are medium confidence, per-function metrics and ORM guesses are low, and every
 // module says `parse_quality: 'lexical'`. Nothing here opens files or runs code.
 
-import { linkFrameworks } from '../framework-link.mjs';
+import { ORM_KEYS, linkFrameworks } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
-import { canonicalJSON, sha256 } from '../../../runtime/core/canonical.mjs';
+import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
 import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
@@ -17,7 +18,6 @@ import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo, normPath } from './frameworks.mjs';
 import { tableFacts } from '../orm-maps.mjs';
-import { propertyWiring } from '../di-ops.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
@@ -292,6 +292,7 @@ const MAX_STRUCTURAL = 25;
  * exactly one interface leaves the method set unknown, and an unknown set implies nothing. A
  * type's methods include those of the repository's types it embeds, which the language promotes;
  * an embedded type from elsewhere adds none, since its methods are not visible here.
+ * `qualified(path)` maps each qualifier of a file to the files of the package it names there.
  */
 function structuralImplements(types, receivers, qualified) {
   const all = [...types.values()].flat().filter((t) => genericSyntax(t.attrs.language).structuralInterfaces).sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -300,7 +301,7 @@ function structuralImplements(types, receivers, qualified) {
   const embedded = (from, e, type) => {
     const i = e.lastIndexOf('.');
     const [q, n] = i < 0 ? [null, e] : [e.slice(0, i), e.slice(i + 1)];
-    const under = (k, x) => qualified.get(from.path)?.get(k)?.has(x.path);
+    const under = (k, x) => qualified(from.path)?.get(k)?.has(x.path);
     const c = (types.get(n) ?? []).filter((x) => x.type === type && (q ? under(q, x) : dirname(x.path) === dirname(from.path) || under('', x)));
     return c.length === 1 ? c[0] : null;
   };
@@ -351,167 +352,293 @@ function structuralImplements(types, receivers, qualified) {
   return out;
 }
 
-/** `reach` noting the member it is asked about (`reach:<member>`), for incremental linking. */
+/** `reach` noting the member it is asked about (`reach:<member>`, and `reach` for any), for incremental linking. */
 const notedReach = (rec, reach) => (path, member, ...rest) => {
+  rec('reach');
   rec(`reach:${member}`);
   return reach(path, member, ...rest);
 };
 
+// Bump when what `summarize` keeps changes: a kept state of another version links every file again.
+const STATE = 1;
+// ORM evidence that can link anything (orm-maps ormAccess): without an entity, a mapped member or a
+// mapped superclass, ORM linking only drops the attributes, which `finish` does too.
+const ormLinks = (a) => Boolean(a.orm_entities?.length || a.orm_members?.length || a.orm_classes?.some((c) => c.ab?.length));
+const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
+// The namespaces C# files declare, with their prefixes: a `using` of one links nothing outside the repository (csharp.mjs).
+const namespacesOf = (sums) => new Set(Object.values(sums).flatMap((s) => (s.m && genericSyntax(s.m.l).memberLinker === 'namespace' ? (s.m.n ?? []).flatMap(prefixes) : [])));
+const mirror = (p) => dirname(p).replace(/(^|\/)src\/test(\/|$)/, '$1src/main$2');
+const stemOf = (p) => basename(p).replace(/\.[^.]+$/, '');
+
 /**
- * What a file's generic facts put in the linker's indexes, as key → what a lookup of that key
- * gets from this file (another file's link reads only that), and its `shape`: what the linker reads
- * without a key (type names and bases for member reach, friend assemblies). Null when the file
- * holds a manifest's facts (packages, workspaces, build targets), which every file's link reads.
- * Values are canonical JSON: a cached fact has its keys sorted, a fresh one does not.
+ * What the link reads of a file besides linking that file itself (#145 M4), kept between maps so a
+ * re-map reads only the files it links again. `m` the module: language, test flag, package,
+ * namespaces, types, global usings, friend assemblies, and the member facts of other files that
+ * member reach reads (`acc` and `w` narrowed by `filterSum`); `t` its types; `me` the methods
+ * structural interfaces and partial types read; `x` manifest facts, whole; `di` property
+ * injections; `fw` framework evidence, which links every file. Null when the link reads nothing of it.
  */
-function declares(facts, path) {
+function summarize(path, facts) {
+  let s = null;
+  const me = [];
+  for (const f of facts) {
+    if (f.kind !== 'node') continue;
+    const a = f.attrs ?? {};
+    // A registration that injects a class's properties (the di adapter's facts): read by the C# member link.
+    if (f.type === 'module') for (const c of a.di_candidates ?? []) if (c.properties) ((s ??= {}).di ??= []).push([c.implementation, c.properties, c.line]);
+    if (!String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
+    if ((f.type === 'endpoint' && a.route_group) || (f.type === 'contract' && a.kind === 'http_client') || (f.type === 'module' && ormLinks(a))) (s ??= {}).fw = 1;
+    if (f.provenance.extractor !== EXTRACTOR) continue;
+    if (f.type === 'package' || f.type === 'workspace' || f.type === 'build_target') ((s ??= {}).x ??= []).push(f);
+    else if (f.type === 'module') {
+      const m = { l: a.language };
+      if (a.is_test) m.t = 1;
+      if (a.package != null) m.p = a.package;
+      if (a.namespaces?.length) m.n = a.namespaces;
+      if (a.types?.length) m.y = a.types;
+      const g = (a.imports ?? []).filter((i) => i.global);
+      if (g.length) m.g = g;
+      if (a.internals_visible_to) m.iv = a.internals_visible_to;
+      if (a.decl_public) m.dp = a.decl_public;
+      const tb = Object.entries(a.type_bases ?? {}).filter(([, b]) => b.length);
+      if (tb.length) m.tb = Object.fromEntries(tb);
+      if (a.acc) m.acc = a.acc;
+      if (a.words) m.w = a.words;
+      if (a.ef_tables) m.ef = a.ef_tables;
+      if (a.impls) m.im = a.impls;
+      (s ??= {}).m = m;
+    } else if (f.type === 'class' || f.type === 'interface') {
+      const t = { k: f.type, n: f.name, s: a.start_line, e: a.end_line };
+      if (f.id !== `${f.type}:${path}#${f.name}`) t.id = f.id;
+      if (a.exported) t.x = 1;
+      if (a.extends?.length) t.ex = a.extends;
+      if (a.implements?.length) t.im = a.implements;
+      if (a.bases?.length) t.b = a.bases;
+      if (a.partial) t.pa = 1;
+      if (a.method_set) t.ms = a.method_set;
+      if (a.embeds) t.em = a.embeds;
+      ((s ??= {}).t ??= []).push(t);
+    } else if (f.type === 'method' && a.owner) me.push([a.owner, f.name, a.params]);
+  }
+  if (!s) return null;
+  // A type nested in an interface is public without saying so (build-graph.mjs): part of what a lookup of it gets.
+  for (const t of s.t ?? []) if (s.t.some((o) => o !== t && o.k === 'interface' && o.s <= t.s && o.e >= t.e)) t.ni = 1;
+  const partial = new Set((s.t ?? []).filter((t) => t.pa).map((t) => t.n));
+  const structural = s.m && genericSyntax(s.m.l).structuralInterfaces;
+  const kept = me.filter(([owner]) => structural || partial.has(owner));
+  if (kept.length) s.me = kept;
+  return s;
+}
+
+/** `s` with its member accesses and words narrowed to `names`, the members some file's unused-member evidence names. */
+function filterSum(s, names) {
+  if (!s?.m || (!s.m.acc && !s.m.w)) return s;
+  const { acc, w, ...m } = s.m;
+  const a = Object.fromEntries(Object.entries(acc ?? {}).filter(([n]) => names.has(n)));
+  if (Object.keys(a).length) m.acc = a;
+  const words = (w ?? []).filter((n) => names.has(n));
+  if (words.length) m.w = words;
+  return { ...s, m };
+}
+
+/** The module attributes the link reads of a file it does not link again, from its summary. */
+const modAttrs = (m) => ({
+  language: m.l, is_test: Boolean(m.t), package: m.p ?? null, namespaces: m.n ?? [], namespace: m.n?.[0] ?? null, types: m.y ?? [],
+  imports: m.g ?? [], internals_visible_to: m.iv, decl_public: m.dp, type_bases: m.tb ?? {}, acc: m.acc ?? {}, words: m.w ?? [], ef_tables: m.ef, impls: m.im,
+});
+const typeOf = (path, t, language) => ({
+  kind: 'node', type: t.k, id: t.id ?? `${t.k}:${path}#${t.n}`, name: t.n, path,
+  attrs: {
+    language, start_line: t.s, end_line: t.e, exported: Boolean(t.x), extends: t.ex ?? [], implements: t.im ?? [], bases: t.b ?? [],
+    ...(t.pa && { partial: true }), ...(t.ms && { method_set: t.ms }), ...(t.em && { embeds: t.em }),
+  },
+});
+
+/**
+ * What a file's summary puts in the linker's indexes, as key → what a lookup of that key gets from
+ * this file: another file's link reads only that, and notes the keys it looked up. Values are
+ * canonical JSON: a cached fact has its keys sorted, a fresh one does not.
+ */
+function keysOf(path, s) {
   const keys = new Map();
   const put = (k, v = 1) => keys.set(k, [...(keys.get(k) ?? []), v]);
-  const shape = [];
-  for (const f of facts) {
-    // A registration that injects a class's properties (the di adapter's facts): read by the C# member link.
-    for (const c of f.kind === 'node' ? f.attrs?.di_candidates ?? [] : []) if (c.properties) put(`di.wired:${c.implementation}`, [c.properties, c.line]);
-    if (f.kind !== 'node' || f.provenance?.extractor !== EXTRACTOR) continue;
-    if (f.type === 'package' || f.type === 'workspace' || f.type === 'build_target') return null;
-    if (f.type === 'class' || f.type === 'interface') put(`types:${f.name}`, [f.id, f.type, f.path, f.attrs]);
-    if (f.type !== 'module') continue;
-    const a = f.attrs;
-    const syn = genericSyntax(a.language);
+  for (const [impl, properties, line] of s?.di ?? []) put(`di.wired:${impl}`, [properties, line]);
+  for (const t of s?.t ?? []) put(`types:${t.n}`, t);
+  const m = s?.m;
+  if (m) {
+    const syn = genericSyntax(m.l);
+    const types = m.y ?? [];
     // What other files' links read of a module they reach: its language, test flag, package, namespaces.
-    put(`mod:${path}`, [a.language, a.is_test ?? null, a.package ?? null, a.namespaces ?? null, a.namespace ?? null]);
-    if (a.package) {
-      put(`pkg:${a.package}`);
-      for (const t of a.types ?? []) put(`fq:${a.package}.${t}`);
+    // Every key a link finds the module by carries it, so a link notes the module itself only when it
+    // finds it otherwise (an existence probe, a scan over every path).
+    const mod = [m.l, m.t ?? 0, m.p ?? null, m.n ?? null];
+    put(`mod:${path}`, mod);
+    if (m.p) {
+      put(`pkg:${m.p}`, mod);
+      for (const t of types) put(`fq:${m.p}.${t}`, mod);
     }
     const conv = syn.sourceConvention?.exec(path);
-    if (conv) put(`fq:${conv[1].replace(/\//g, '.')}`);
-    for (const ns of a.namespaces ?? []) {
-      if (syn.namespaceIndex) for (const t of a.types ?? []) put(`nsq:${ns}\\${t}`);
-      const parts = ns.split('.');
-      for (let k = 1; k <= parts.length; k++) put(`cs.ns:${parts.slice(0, k).join('.')}`);
-      for (const t of a.types ?? []) put(`cs.full:${ns}.${t}`);
+    if (conv) put(`fq:${conv[1].replace(/\//g, '.')}`, mod);
+    for (const ns of m.n ?? []) {
+      if (syn.namespaceIndex) for (const t of types) put(`nsq:${ns}\\${t}`, mod);
+      if (syn.memberLinker === 'namespace') for (const n of prefixes(ns)) put(`cs.ns:${n}`);
     }
-    for (const t of a.types ?? []) put(`cs.name:${t}`, a.namespaces ?? null);
-    if (syn.directoryIndex && !a.is_test) put(`dir:${dirname(path)}`);
-    const globals = (a.imports ?? []).filter((i) => i.global);
-    if (globals.length) put('cs.globals', globals);
-    for (const n of Object.keys(a.acc ?? {})) put(`reach:${n}`, ['acc', Object.keys(a.acc[n]).sort()]);
-    for (const n of a.words ?? []) put(`reach:${n}`, 'word');
-    shape.push([[...(a.types ?? [])].sort(), a.type_bases ?? null, a.internals_visible_to ?? null]);
+    // A type is found by name, or by namespace and name (C#).
+    for (const t of types) put(`types:${t}`, mod);
+    if (syn.directoryIndex && !m.t) put(`dir:${dirname(path)}`, mod);
+    if (m.g) put('cs.globals', m.g);
+    for (const n of Object.keys(m.acc ?? {})) put(`reach:${n}`, ['acc', Object.keys(m.acc[n]).sort()]);
+    for (const n of m.w ?? []) put(`reach:${n}`, ['word', types]);
+    if (!m.t) put(`subj:${mirror(path)}|${stemOf(path).toLowerCase()}`);
   }
-  return { keys: new Map([...keys].map(([k, v]) => [k, canonicalJSON(v)])), shape: canonicalJSON(shape) };
+  return new Map([...keys].map(([k, v]) => [k, canonicalJSON(v)]));
 }
 
-// Most files outside this adapter publish no declarations. Keep checksums only for
-// contributors. A manifest can change any lookup, even when it stays a manifest.
-function declarationStamp(d) {
-  if (!d) return 'manifest';
-  if (!d.keys.size && d.shape === '[]') return undefined;
-  return sha256(canonicalJSON([d.shape, Object.fromEntries(d.keys)]));
+/** The link-only attributes a link drops from a file's facts; run on files read after a link that read few (#145 M4). */
+function finish(path, facts) {
+  for (const f of facts) {
+    if (f.kind !== 'node' || f.type !== 'module' || !String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
+    if (f.provenance.extractor === EXTRACTOR) dropMemberAttrs(f.attrs);
+    for (const k of ['route_calls', 'route_mounts', ...ORM_KEYS]) delete f.attrs[k];
+  }
 }
+
+const sumsOf = (fbf) => {
+  const sums = {};
+  for (const [path, facts] of fbf) {
+    const s = summarize(path, facts);
+    if (s) sums[path] = s;
+  }
+  const names = new Set();
+  for (const s of Object.values(sums)) for (const ms of Object.values(s.m?.dp ?? {})) for (const m of ms) names.add(m);
+  for (const p of Object.keys(sums)) sums[p] = filterSum(sums[p], names);
+  return { sums, names };
+};
 
 /**
- * The kept per-file link results that still hold (path → result), or null to link every file:
- * no saved state, a SCIP index in play, or a change to what no key covers. A key is dirty when a
- * changed file's answer to it differs from its answer before (added, removed or different).
+ * The summaries a re-map reads instead of every file, and the keys its changed files changed; null to
+ * link every file: no kept state of this version, a SCIP index, a manifest or friend assembly that
+ * changed, framework evidence, or unused-member evidence naming a member the kept summaries dropped.
  */
-function reusable(ctx, mods) {
+function changedSums(ctx) {
   const inc = ctx.incremental;
-  if (!inc) return null;
-  const prior = inc.previous?.declarations;
-  const changed = prior ? inc.changed : null;
-  const declarations = Object.assign(Object.create(null), changed && prior);
+  const prev = inc?.previous;
+  if (!inc?.changed || prev?.v !== STATE || ctx.semantic?.size) return null;
+  const fbf = ctx.factsByFile;
+  const names = new Set(prev.names);
+  const sums = { ...prev.sums };
   const dirty = new Set();
-  let selective = Boolean(changed && !ctx.semantic?.size);
-  for (const path of changed ?? ctx.factsByFile.keys()) {
-    const now = declares(ctx.factsByFile.get(path) ?? [], path);
-    const stamp = declarationStamp(now);
-    const previous = declarations[path];
-    if (stamp === undefined) delete declarations[path];
-    else declarations[path] = stamp;
-    if (!selective) continue;
-    if (!now || previous === 'manifest') { selective = false; continue; }
-    if (stamp === previous) continue;
-    // A failed map may have overwritten an extraction row without publishing
-    // these link results. Only diff old declarations from the same publication.
-    const old = declares(inc.previousFacts(path), path);
-    if (!old || declarationStamp(old) !== previous || old.shape !== now.shape) { selective = false; continue; }
-    for (const k of new Set([...now.keys.keys(), ...old.keys.keys()])) if (now.keys.get(k) !== old.keys.get(k)) dirty.add(k);
+  const delta = new Set(); // type names a changed file declares now or before, not both
+  for (const path of inc.changed) {
+    const old = prev.sums[path];
+    const now = fbf.has(path) ? filterSum(summarize(path, fbf.get(path)), names) : null;
+    if (now) sums[path] = now;
+    else delete sums[path];
+    if (old?.x || now?.x || canonicalJSON(old?.m?.iv ?? null) !== canonicalJSON(now?.m?.iv ?? null)) return null;
+    const ko = keysOf(path, old);
+    const kn = keysOf(path, now);
+    for (const k of new Set([...ko.keys(), ...kn.keys()])) if (ko.get(k) !== kn.get(k)) dirty.add(k);
     // A module that came or went changes what a scan over every path finds.
-    if (now.keys.has(`mod:${path}`) !== old.keys.has(`mod:${path}`)) dirty.add('scan');
+    if (ko.has(`mod:${path}`) !== kn.has(`mod:${path}`)) dirty.add('scan');
+    if (canonicalJSON(old?.m?.tb ?? null) !== canonicalJSON(now?.m?.tb ?? null)) dirty.add('reach');
+    // Member reach tells a type's name from a member's (C# counts the types of files with a namespace).
+    const yo = new Set(old?.m?.y);
+    const yn = new Set(now?.m?.y);
+    const ns = Boolean(old?.m?.n) !== Boolean(now?.m?.n);
+    for (const n of [...yo, ...yn]) if (ns || yo.has(n) !== yn.has(n)) delta.add(n);
   }
-  inc.save({ declarations });
-  if (!selective) return null;
-  const out = new Map();
-  for (const [path, kept] of inc.files()) {
-    if (!inc.changed.has(path) && mods.has(path) && !kept.reads.some((k) => dirty.has(k))) out.set(path, { ...kept, facts: kept.facts.map((e) => unpack(e, path)) });
+  for (const s of Object.values(sums)) {
+    if (s.fw) return null;
+    for (const ms of Object.values(s.m?.dp ?? {})) if (ms.some((m) => !names.has(m))) return null;
   }
-  return out;
+  // A namespace's files read only whether it is declared at all: a file declaring it now or before is no change otherwise.
+  const spaces = [...dirty].filter((k) => k.startsWith('cs.ns:')).map((k) => k.slice(6));
+  if (spaces.length) {
+    const was = namespacesOf(prev.sums);
+    const is = namespacesOf(sums);
+    for (const n of spaces) if (was.has(n) === is.has(n)) dirty.delete(`cs.ns:${n}`);
+  }
+  if (delta.size) {
+    for (const n of delta) dirty.add(`reach:${n}`);
+    for (const s of Object.values(sums)) for (const [n, recvs] of Object.entries(s.m?.acc ?? {})) if (Object.keys(recvs).some((r) => r.startsWith('~') && delta.has(r.slice(1)))) dirty.add(`reach:${n}`);
+  }
+  return { sums, names, dirty };
 }
 
-// A kept edge as a row: what prov_ and edgeFact always set (the extractor, empty scope and
-// contradictions, the file's own module as source) is left out.
-const pack = (f, path) => (f.kind === 'edge' && f.provenance.extractor === EXTRACTOR && !f.provenance.scope?.length && !f.provenance.contradicts?.length
-  ? [f.type, f.from === `module:${path}` ? 0 : f.from, f.to, f.attrs, f.provenance.source_type, f.provenance.source_ref, f.provenance.confidence]
-  : f);
-const unpack = (e, path) => (Array.isArray(e)
-  ? { kind: 'edge', type: e[0], from: e[1] === 0 ? `module:${path}` : e[1], to: e[2], attrs: e[3], provenance: { source_type: e[4], source_ref: e[5], extractor: EXTRACTOR, confidence: e[6], scope: [], contradicts: [] } }
-  : e);
-
 function link(ctx) {
+  const inc = ctx.incremental;
+  const fbf = ctx.factsByFile;
+  // --- what each file gives the others: its summary, kept between maps (#145 M4) -----------
+  // A re-map summarizes its changed files and links again those and the files whose link looked up
+  // a key a changed file declares, now or before (link_refs). Every other file keeps its result,
+  // read only when projection asks for it, and is not read at all.
+  let { sums, names, dirty } = changedSums(ctx) ?? {};
+  let kept = dirty && inc.kept?.();
+  let again = null; // the files linked again; null: every file
+  if (kept) {
+    const reached = inc.refsTo([...dirty]);
+    if (reached) again = new Set([...inc.changed, ...reached]);
+    else kept = null;
+  }
+  if (!again) ({ sums, names } = sumsOf(fbf));
+
   const mods = new Map();
   const types = new Map();
   const pkgs = [];
   const targets = new Map();
-  const factIndex = new Map();
   const receivers = new Map(); // `${dir}|${type}` → method name → { params, dir }, for structural interfaces
-  for (const [path, facts] of ctx.factsByFile) {
-    for (const f of facts) {
-      if (f.kind !== 'node' || f.provenance.extractor !== EXTRACTOR) continue;
-      factIndex.set(f.id, f);
-      if (f.type === 'method' && f.attrs.owner && genericSyntax(f.attrs.language).structuralInterfaces) {
-        const k = `${dirname(path)}|${f.attrs.owner}`;
+  const methodsOf = new Map(); // type name → [{ name, path }], the methods of partial types
+  const wiring = new Map(); // implementation → registrations that inject its properties (di-ops propertyWiring)
+  let fw = false;
+  for (const path of Object.keys(sums).sort()) {
+    const s = sums[path];
+    if (s.fw) fw = true;
+    for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
+    for (const f of s.x ?? []) {
+      if (f.type === 'build_target') targets.set(f.name, f);
+      else pkgs.push(f);
+    }
+    const m = s.m;
+    if (m) mods.set(path, { id: `module:${path}`, attrs: modAttrs(m) });
+    for (const t of s.t ?? []) (types.get(t.n) ?? types.set(t.n, []).get(t.n)).push(typeOf(path, t, m?.l));
+    for (const [owner, name, params] of s.me ?? []) {
+      if (genericSyntax(m?.l).structuralInterfaces) {
+        const k = `${dirname(path)}|${owner}`;
         if (!receivers.has(k)) receivers.set(k, new Map());
-        receivers.get(k).set(f.name, { params: f.attrs.params, dir: dirname(path) });
+        receivers.get(k).set(name, { params, dir: dirname(path) });
       }
-      if (f.type === 'module') mods.set(path, f);
-      else if (f.type === 'class' || f.type === 'interface') {
-        if (!types.has(f.name)) types.set(f.name, []);
-        types.get(f.name).push(f);
-      } else if (f.type === 'package' || f.type === 'workspace') pkgs.push(f);
-      else if (f.type === 'build_target') targets.set(f.name, f);
+      (methodsOf.get(owner) ?? methodsOf.set(owner, []).get(owner)).push({ name, path });
     }
   }
   const out = [];
   const seen = new Set();
-  const deps = new Map();
   const push = (fact) => {
     const k = fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`;
     if (seen.has(k)) return;
     seen.add(k);
     out.push(fact);
   };
-  const declared = new Set(pkgs.flatMap((p) => [...(p.attrs.deps ?? []), ...(p.attrs.dev_deps ?? [])]));
   let depCalls = null; // the dependency() calls of the file being linked, in order
-  const dependency = (name, path, line) => {
-    depCalls?.push([name, path, line]);
-    if (!deps.has(name) && !declared.has(name)) deps.set(name, nodeFact('dependency', name, { name, attrs: {} }, prov_(path, line)));
-    return `dependency:${name}`;
-  };
   const sortedMods = [...mods.keys()].sort();
   const has = (p) => mods.has(p);
   const modulePaths = new Set(sortedMods);
-  // While one file is linked, every key it looks up is noted (see `reusable`).
+  // While one file is linked, every key it looks up is noted (see `changedSums`).
   let reads = null;
   const rec = (k) => reads?.add(k);
-  const noting = (m, tag) => {
+  const dependency = (name, path, line) => {
+    rec(`dep:${name}`);
+    depCalls?.push([name, path, line]);
+    return `dependency:${name}`;
+  };
+  const noting = (m, tag, gets = true) => {
     const get = m.get?.bind(m);
     const hasKey = m.has.bind(m);
-    if (get) m.get = (k) => (reads?.add(`${tag}:${k}`), get(k));
+    if (get && gets) m.get = (k) => (reads?.add(`${tag}:${k}`), get(k));
     m.has = (k) => (reads?.add(`${tag}:${k}`), hasKey(k));
     return m;
   };
-  noting(mods, 'mod');
+  // A module's attributes are read once a key found it, and that key carries them (`keysOf`).
+  noting(mods, 'mod', false);
   noting(types, 'types');
   noting(modulePaths, 'mod');
 
@@ -520,6 +647,7 @@ function link(ctx) {
   const pkgIndex = noting(new Map(), 'pkg');
   const directoryModules = noting(new Map(), 'dir');
   const phpFq = noting(new Map(), 'nsq');
+  const bySubject = noting(new Map(), 'subj');
   const add = (m, k, v) => {
     if (!m.has(k)) m.set(k, []);
     if (!m.get(k).includes(v)) m.get(k).push(v);
@@ -536,6 +664,8 @@ function link(ctx) {
       if (genericSyntax(a.language).namespaceIndex) for (const t of a.types) add(phpFq, `${ns}\\${t}`, path);
     }
     if (genericSyntax(a.language).directoryIndex && !a.is_test) add(directoryModules, dirname(path), path);
+    // Same-package tests (Go) and naming-convention tests rarely import their subject.
+    if (!a.is_test) add(bySubject, `${mirror(path)}|${stemOf(path).toLowerCase()}`, path);
   }
   const modulePackages = pkgs.filter((p) => p.attrs.go_module).sort((a, b) => b.attrs.go_module.length - a.attrs.go_module.length);
   const psr4 = pkgs.flatMap((p) => p.attrs.psr4 ?? []).sort((a, b) => b.prefix.length - a.prefix.length);
@@ -552,11 +682,16 @@ function link(ctx) {
     }
     return null;
   };
+  // Modules a scan over every path found: no key found them.
+  const noted = (paths) => {
+    for (const p of paths) rec(`mod:${p}`);
+    return paths;
+  };
   const loadPathFind = (spec, extension) => {
     rec('scan');
     const hits = sortedMods.filter((p) => p === `${spec}${extension}` || p.endsWith(`/${spec}${extension}`));
     const lib = hits.filter((p) => p.includes('lib/'));
-    return (lib.length ? lib : hits).slice(0, 1);
+    return noted((lib.length ? lib : hits).slice(0, 1));
   };
 
   /** @returns {{ paths: string[], via?: string, low?: boolean, external?: string|null, package_level?: boolean }} package_level: the import names a whole package, so every file in it is a target */
@@ -635,7 +770,7 @@ function link(ctx) {
       case 'targets': {
         const tg = swiftTargets.find((t) => t.name === spec);
         rec('scan');
-        const hit = tg ? sortedMods.filter((p) => mods.get(p).attrs.language === lang && (p.includes(`/${spec}/`) || p.startsWith(`${spec}/`))).slice(0, 200) : [];
+        const hit = tg ? noted(sortedMods.filter((p) => mods.get(p).attrs.language === lang && (p.includes(`/${spec}/`) || p.startsWith(`${spec}/`))).slice(0, 200)) : [];
         return { paths: hit, external: tg ? null : spec, package_level: true };
       }
       case 'includes': {
@@ -645,7 +780,7 @@ function link(ctx) {
           const hit = cands.find(has);
           if (hit) return { paths: [hit] };
           rec('scan');
-          const tail = sortedMods.filter((p) => p.endsWith(`/${spec}`));
+          const tail = noted(sortedMods.filter((p) => p.endsWith(`/${spec}`)));
           return { paths: tail.length === 1 ? tail : [], external: tail.length ? null : spec, low: tail.length === 1 };
         }
         const std = !spec.includes('/') && (!/\./.test(spec) || syntax.systemIncludePattern?.test(spec));
@@ -686,7 +821,6 @@ function link(ctx) {
   const build = buildGraph(units, dependsOn, mods, types);
   const allowedBy = build.allowed;
   build.allowed = (from, to, name) => {
-    rec(`mod:${to}`);
     if (name) rec(`types:${name}`);
     return allowedBy(from, to, name);
   };
@@ -735,64 +869,69 @@ function link(ctx) {
   };
 
   // --- imports, tests -----------------------------------------------------------------
-  // Every family's member reach is read before the loop below drops each file's member attributes;
-  // built lazily, it missed the accesses of every file linked before the first file that needed it.
+  // Every family's member reach is built from the summaries, before any file is linked.
   for (const p of sortedMods) if (MEMBER_SYNTAX[mods.get(p).attrs.language]) reachFor(mods.get(p).attrs.language);
   const importsOf = new Map();
   // path → qualifier → files of the package it names there: the alias, else the package clause; '' for a dot import.
   const qualified = new Map();
-  const csLink = csharpLinker(mods, sortedMods, ctx.semantic, build.allowed, rec, propertyWiring(ctx.factsByFile));
-  // Incremental (#88, FR-001): what each file's imports resolve to is kept with the keys it read
-  // (module paths, type names, packages, directories, namespaces, members). A file is linked again
-  // when it changed or when a changed file declares, now or before, a key it read; any other file
-  // gets its kept result. Changes to what no key covers (manifests, type sets, friend assemblies, a
-  // SCIP index) link everything again.
-  const reuse = reusable(ctx, mods);
+  const csLink = csharpLinker(mods, sortedMods, ctx.semantic, build.allowed, rec, wiring);
+  // A kept result, read only for the files a pass over every file needs it of.
+  const keptRows = new Map();
+  const keptRow = (path) => {
+    if (!keptRows.has(path)) {
+      const r = kept.get(path);
+      if (!r) throw new Error(`the kept generic link of ${path} changed during the map: map again`);
+      keptRows.set(path, r);
+    }
+    return keptRows.get(path);
+  };
+  const qualifiedOf = (path) => {
+    if (!qualified.has(path) && again && !again.has(path) && kept.index.has(path)) {
+      const q = keptRow(path).qualified;
+      qualified.set(path, q ? new Map(q.map(([k, ps]) => [k, new Set(ps)])) : undefined);
+    }
+    return qualified.get(path);
+  };
+  if (again) for (const p of sortedMods) if (!kept.index.has(p)) again.add(p);
   const linkedNow = new Map();
-  let relinked = 0;
-  // Each file's share, as projection keeps it while the file is not linked again (#145 M4).
+  const counts = new Map();
+  const readNow = new Map();
+  const rejectedBy = new Map(); // path → what its link refused, before the passes over every file
+  // Each file's share: what projection keeps while the file is not linked again (#145 M4).
   out.pages = new Map();
   for (const path of sortedMods) {
-    const kept = reuse?.get(path);
-    const at = out.length;
-    if (kept) {
-      for (const f of kept.facts) push(f);
-      out.pages.set(path, out.slice(at));
-      for (const [n, p, l] of kept.deps) dependency(n, p, l);
-      importsOf.set(path, new Set(kept.resolved));
-      if (kept.qualified) qualified.set(path, new Map(kept.qualified.map(([q, ps]) => [q, new Set(ps)])));
-      if (kept.rejected) build.rejected.set(path, new Set(kept.rejected));
-      dropMemberAttrs(mods.get(path).attrs);
+    if (again && !again.has(path)) {
+      if (kept.index.get(path) > 0) out.pages.set(path, () => keptRow(path).facts.map((e) => unpackFact(e, path, EXTRACTOR)));
       continue;
     }
-    relinked++;
-    reads = new Set();
+    reads = inc ? new Set() : null;
     depCalls = [];
     const from = out.length;
     linkOne(path);
-    out.pages.set(path, out.slice(from));
+    const page = out.slice(from);
+    out.pages.set(path, page);
+    const rejected = build.rejected.has(path) ? [...build.rejected.get(path)] : null;
+    rejectedBy.set(path, rejected ?? []);
     linkedNow.set(path, {
-      reads: [...reads].sort(),
-      facts: out.slice(from).map((f) => pack(f, path)),
+      facts: page.map((f) => packFact(f, path, EXTRACTOR)),
       deps: depCalls,
       resolved: [...importsOf.get(path)],
       qualified: qualified.has(path) ? [...qualified.get(path)].map(([q, ps]) => [q, [...ps]]) : null,
-      rejected: build.rejected.has(path) ? [...build.rejected.get(path)] : null,
+      rejected,
     });
-    reads = null;
-    depCalls = null;
+    counts.set(path, page.length);
+    if (reads) readNow.set(path, [...reads]);
   }
-  if (ctx.incremental) {
-    ctx.incremental.saveFiles(linkedNow);
-    if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked, modules: sortedMods.length };
-  }
+  reads = null;
+  depCalls = null;
   function linkOne(path) {
-    const mod = mods.get(path);
+    let mod = null;
+    for (const f of fbf.get(path)) if (f.kind === 'node' && f.type === 'module' && f.provenance.extractor === EXTRACTOR) mod = f;
     const a = mod.attrs;
     const resolved = new Set();
     const sem = ctx.semantic?.get(path) ?? null;
     if (genericSyntax(a.language).memberLinker === 'namespace') {
-      const cs = csLink(path);
+      const cs = csLink(path, a);
       for (const e of withSemantic(sem, cs.edges)) {
         resolved.add(e.to);
         // C# links by type name through namespaces: every such edge is name-matched.
@@ -804,7 +943,6 @@ function link(ctx) {
         const ext = first[0] === 'System' ? null : first[0] === 'Microsoft' ? first.slice(0, 2).join('.') : first[0];
         if (ext) push(edgeFact('IMPORTS', mod.id, dependency(ext, path, imp.line), { spec: imp.spec }, prov_(path, imp.line)));
       }
-      dropMemberAttrs(a);
     } else {
       // The edges imports make, then what the member analysis (or the index) says about them.
       const items = [];
@@ -853,32 +991,22 @@ function link(ctx) {
         else emit(mapped[k++]);
       }
       for (const e of mapped.slice(k)) emit(e);
-      dropMemberAttrs(a);
     }
     importsOf.set(path, resolved);
     if (a.is_test) {
       for (const p of [...resolved].sort()) {
         if (!mods.get(p).attrs.is_test) push(edgeFact('TESTS', mod.id, mods.get(p).id, {}, prov_(path, 1)));
       }
+      // Same-package tests (Go) and naming-convention tests rarely import their subject.
+      const stem = stemOf(path).replace(/(?:_test|_spec|Tests?|Spec|IT)$/, '').toLowerCase();
+      const same = bySubject.get(`${mirror(path)}|${stem}`);
+      if (same?.length === 1 && same[0] !== path && !resolved.has(same[0])) push(edgeFact('TESTS', mod.id, `module:${same[0]}`, { by: 'name' }, prov_(path, 1, 'low')));
     }
-  }
-  // Same-package tests (Go) and naming-convention tests rarely import their subject.
-  const bySubject = new Map();
-  const mirror = (p) => dirname(p).replace(/(^|\/)src\/test(\/|$)/, '$1src/main$2');
-  for (const path of sortedMods) {
-    const a = mods.get(path).attrs;
-    if (!a.is_test) add(bySubject, `${mirror(path)}|${basename(path).replace(/\.[^.]+$/, '').toLowerCase()}`, path);
-  }
-  for (const path of sortedMods) {
-    const a = mods.get(path).attrs;
-    if (!a.is_test) continue;
-    const stem = basename(path).replace(/\.[^.]+$/, '').replace(/(?:_test|_spec|Tests?|Spec|IT)$/, '').toLowerCase();
-    const same = bySubject.get(`${mirror(path)}|${stem}`);
-    if (same?.length === 1 && same[0] !== path && !importsOf.get(path).has(same[0])) {
-      push(edgeFact('TESTS', mods.get(path).id, mods.get(same[0]).id, { by: 'name' }, prov_(path, 1, 'low')));
-    }
+    const owner = build.ownerOf(path);
+    if (owner) push(edgeFact('CONTAINS', owner.id, mod.id, {}, prov_(owner.path, 1)));
   }
 
+  // --- passes over every file, from the summaries ------------------------------------
   // Fluent EF mappings: the table is owned by the file declaring the entity (this file when it is not found).
   for (const path of sortedMods) {
     const m = mods.get(path);
@@ -907,7 +1035,7 @@ function link(ctx) {
   for (const path of sortedMods) {
     const m = mods.get(path);
     // A qualified name (an assertion's `pkg.T`) is a type of the package that qualifier names in this file.
-    const under = (q, c) => !q || qualified.get(path)?.get(q)?.has(c.path);
+    const under = (q, c) => !q || qualifiedOf(path)?.get(q)?.has(c.path);
     for (const im of m.attrs.impls ?? []) {
       const concrete = (types.get(im.type) ?? []).filter((c) => c.type !== 'interface' && under(im.type_qualifier, c));
       const own = concrete.filter((c) => c.path === path);
@@ -918,14 +1046,12 @@ function link(ctx) {
       if (srcs.length === 1 && tr.length === 1) push(edgeFact('IMPLEMENTS', srcs[0].id, tr[0].id, { by: 'impl' }, prov_(path, im.line, 'low')));
     }
   }
-  for (const f of structuralImplements(types, receivers, qualified)) push(f);
+  for (const f of structuralImplements(types, receivers, qualifiedOf)) push(f);
 
   // A partial type declared in several files of one project and namespace is one logical type (#75):
   // a node naming its files and the members of every part. It contains nothing, so each part keeps its
   // module as its only container. Projects are told apart by manifest: two can share a name.
   const partials = new Map();
-  const methodsOf = new Map();
-  for (const f of factIndex.values()) if (f.type === 'method' && f.attrs.owner) methodsOf.set(f.attrs.owner, [...(methodsOf.get(f.attrs.owner) ?? []), f]);
   const typesIn = new Map();
   for (const t of [...types.values()].flat()) typesIn.set(t.path, [...(typesIn.get(t.path) ?? []), t]);
   for (const t of [...types.values()].flat()) {
@@ -948,14 +1074,37 @@ function link(ctx) {
     push(nodeFact(parts[0].type, key, { name, attrs: { language: parts[0].attrs.language, partial: true, files, members } }, prov_(files[0], parts[0].attrs.start_line ?? 1)));
   }
 
+  // Routes, ORM and HTTP clients read every file: a map with such evidence links every file (`changedSums`).
   const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
-  for (const f of linkFrameworks(ctx.factsByFile, 'generic@', normPath, source, source)) push(f);
+  if (fw) for (const f of linkFrameworks(fbf, 'generic@', normPath, source, source)) push(f);
 
   // --- packages ---------------------------------------------------------------------
-  for (const path of sortedMods) {
-    const owner = build.ownerOf(path);
-    if (owner) push(edgeFact('CONTAINS', owner.id, mods.get(path).id, {}, prov_(owner.path, 1)));
+  // Each dependency node from the first file that names it (in path order), else the first manifest.
+  const firstDep = again ? { ...inc.previous.deps } : {};
+  if (again) {
+    // The names a file linked now names, or a file not kept any more named: their first file is found again.
+    const gone = new Set([...again, ...[...kept.index.keys()].filter((p) => !mods.has(p))]);
+    const changedNames = new Set();
+    for (const p of gone) {
+      if (kept.index.has(p)) for (const [n] of keptRow(p).deps) changedNames.add(n);
+      for (const [n] of linkedNow.get(p)?.deps ?? []) changedNames.add(n);
+    }
+    for (const n of changedNames) {
+      delete firstDep[n];
+      let first = [...linkedNow].find(([, r]) => r.deps.some(([x]) => x === n))?.[0];
+      for (const p of inc.refsTo([`dep:${n}`]) ?? []) if (!gone.has(p) && !(first <= p)) first = p;
+      if (first !== undefined) firstDep[n] = [first, (linkedNow.get(first) ?? keptRow(first)).deps.find(([x]) => x === n)[2]];
+    }
+  } else {
+    for (const [, r] of linkedNow) for (const [n, p, line] of r.deps) firstDep[n] ??= [p, line];
   }
+  const declared = new Set(pkgs.flatMap((p) => [...(p.attrs.deps ?? []), ...(p.attrs.dev_deps ?? [])]));
+  const deps = new Map();
+  for (const [n, [p, line]] of Object.entries(firstDep)) if (!declared.has(n)) deps.set(n, nodeFact('dependency', n, { name: n, attrs: {} }, prov_(p, line)));
+  const manifestDep = (name, path, line) => {
+    if (!deps.has(name) && !declared.has(name)) deps.set(name, nodeFact('dependency', name, { name, attrs: {} }, prov_(path, line)));
+    return `dependency:${name}`;
+  };
   for (const p of pkgs) {
     const src = p.path ?? p.attrs.manifest;
     const others = pkgs.filter((q) => q !== p && q.type === 'package');
@@ -972,7 +1121,7 @@ function link(ctx) {
     for (const q of dependsOn.get(p)) push(edgeFact('DEPENDS_ON', p.id, q.id, {}, prov_(src, 1)));
     for (const [tname, libs] of Object.entries(p.attrs.extra_links ?? {})) {
       for (const l of libs) {
-        const to = targets.has(l) ? `build_target:${l}` : dependency(l, src, 1);
+        const to = targets.has(l) ? `build_target:${l}` : manifestDep(l, src, 1);
         push(edgeFact('DEPENDS_ON', `build_target:${tname}`, to, {}, prov_(src, 1)));
       }
     }
@@ -983,15 +1132,35 @@ function link(ctx) {
     }
   }
 
-  // A refused pair another reference linked after all is no rejected edge.
-  const rejected = [...build.rejected].reduce((n, [from, tos]) => n + [...tos].filter((to) => !importsOf.get(from)?.has(to)).length, 0);
+  // A refused pair another reference linked after all is no rejected edge: per file, what its link
+  // refused and did not link (kept), then what the passes over every file refused besides.
+  const rj = again ? { ...inc.previous.rj } : {};
+  for (const p of again ?? []) delete rj[p];
+  for (const [p, r] of linkedNow) {
+    const n = r.rejected?.filter((to) => !importsOf.get(p).has(to)).length;
+    if (n) rj[p] = n;
+  }
+  for (const p of Object.keys(rj)) if (!mods.has(p)) delete rj[p];
+  let rejected = Object.values(rj).reduce((a, b) => a + b, 0);
+  for (const [from, tos] of build.rejected) {
+    const r = linkedNow.get(from) ?? keptRow(from);
+    const known = new Set([...(r.rejected ?? []), ...r.resolved]);
+    rejected += [...tos].filter((to) => !known.has(to)).length;
+  }
   if (units.length && ctx.stats) ctx.stats.build_graph = { rejected };
   if (build.unread.length) ctx.notes?.push(`the project references of ${build.unread.length} .NET project(s) could not be read (${build.unread.slice(0, 3).join(', ')}${build.unread.length > 3 ? ', ...' : ''}), so their files link by name as before`);
 
   for (const name of [...deps.keys()].sort()) out.push(deps.get(name));
+  if (fbf.finish) fbf.finish(finish);
+  else for (const [path, facts] of fbf) finish(path, facts);
+  if (inc) {
+    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj });
+    inc.saveFiles(linkedNow, counts);
+    inc.saveRefs(readNow);
+    if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length };
+  }
   return out;
 }
-
 export default {
   id: 'generic',
   version: VERSION,
@@ -1011,6 +1180,7 @@ export default {
   },
   extract,
   link,
-  // Link reads the files this adapter extracted, and registrations that inject a type's properties (#145 M4).
-  linkInput: { own: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
+  // Link reads the files this adapter extracted, and registrations that inject a type's properties,
+  // and keeps one result per file (#145 M4).
+  linkInput: { own: true, single: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
 };
