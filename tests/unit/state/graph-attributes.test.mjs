@@ -72,7 +72,7 @@ test('cold projection learns bounded values from both streams and leaves single-
   packGraphAttributes(s);
   const facts = Array.from({ length: 600 }, (_, i) => ({ kind: 'edge', attrs: i % 2 ? { fact: 'common' } : { unique: i } }));
   const edges = new Map(facts.map((_, i) => [i, { attrs: i % 2 ? { edge: 'common' } : { large: 'x'.repeat(5000) } }]));
-  const keys = graphAttributeKeys(s.db, facts, [...facts.keys()], edges, new Map());
+  const keys = graphAttributeKeys(s.db, facts.map((f) => ({ f })), edges, new Map());
   assert.deepEqual([...keys.keys()].sort(), ['{"edge":"common"}','{"fact":"common"}']);
-  assert.deepEqual(graphAttributeKeys(s.db, [], [], new Map(), new Map()), keys);
+  assert.deepEqual(graphAttributeKeys(s.db, [], new Map(), new Map()), keys);
 });

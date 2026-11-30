@@ -121,6 +121,10 @@ function majorityPrefix(paths, total) {
   return held[0]?.[0] ?? null;
 }
 
+/** Shared plumbing that says nothing about a capability; a name never ends in one (keep this list small). */
+const PLUMBING = /^(dtos?|contracts?|models?|requests?|responses?|viewmodels?)$/i;
+const unplumbed = (seg) => { let n = seg.length; while (n > 1 && PLUMBING.test(seg[n - 1])) n--; return seg.slice(0, n); };
+
 const startsWith = (seg, prefix) => prefix.every((p, i) => seg[i] === p);
 
 /**
@@ -134,7 +138,8 @@ const startsWith = (seg, prefix) => prefix.every((p, i) => seg[i] === p);
  */
 export function describeName(modules, graph = null) {
   const spaces = modules.map((m) => namespaceOf(graph, m));
-  const ns = majorityPrefix(spaces.filter(Boolean).map((s) => s.split('.')), modules.length);
+  const ns0 = majorityPrefix(spaces.filter(Boolean).map((s) => s.split('.')), modules.length);
+  const ns = ns0 && unplumbed(ns0);
   if (ns) {
     const outliers = modules.map((m, i) => (spaces[i] && startsWith(spaces[i].split('.'), ns) ? null : spaces[i] ?? m.replace(/^module:/, '').split('/').slice(0, -1).join('/'))).filter((x) => x !== null);
     const base = ns.join('.');
@@ -147,7 +152,8 @@ export function describeName(modules, graph = null) {
     while (i < prefix.length && prefix[i] === p[i]) i++;
     prefix = prefix.slice(0, i);
   }
-  const dir = majorityPrefix(parts, modules.length);
+  const dir0 = majorityPrefix(parts, modules.length);
+  const dir = dir0 && unplumbed(dir0);
   if (dir && dir.length > prefix.length) {
     const base = dir.join('/');
     return { name: withOutliers(base, parts.filter((p) => !startsWith(p, dir)).map((p) => p.join('/') || '.')), base, basis: 'directory' };
@@ -179,14 +185,19 @@ function unitName(ids, label) {
 /** Kept for callers that name a module list without a graph. */
 export const nameFor = (modules, graph = null) => describeName(modules, graph).name;
 
-/** Names unique within a run: a shared name gets the candidate's hub file appended. */
+/** Names unique within a run: a shared name gets the candidate's hub file, with its folder when hubs share a file name. */
 export function disambiguate(candidates) {
   const byName = new Map();
   for (const c of candidates) byName.set(c.name, [...(byName.get(c.name) ?? []), c]);
   const used = new Set();
   for (const [name, list] of byName) {
     if (list.length < 2) continue;
-    for (const c of list) c.name = `${name} (hub ${(c.top_files?.[0] ?? c.modules[0]).split('/').pop()})`;
+    const hub = (c) => (c.top_files?.[0] ?? c.modules[0]).replace(/^module:/, '').split('/');
+    const files = list.map((c) => hub(c).at(-1));
+    for (const c of list) {
+      const h = hub(c);
+      c.name = `${name} (hub ${files.filter((f) => f === h.at(-1)).length > 1 ? h.slice(-2).join('/') : h.at(-1)})`;
+    }
   }
   for (const c of candidates) {
     let n = c.name;

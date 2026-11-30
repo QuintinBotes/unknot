@@ -155,7 +155,8 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
 
 // Fresh results are staged within an extraction chunk. Promotion of existing rows
 // compares their original bytes and metadata so a concurrent edit always wins.
-export function extractionBatch(store, adapter) {
+// `placed(path, page, slot)` learns where a grouped result was written.
+export function extractionBatch(store, adapter, placed = () => {}) {
   const db = store.db;
   const insertPage = db.prepare('INSERT INTO extraction_pages(payload) VALUES(?)');
   const put = db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
@@ -169,12 +170,11 @@ export function extractionBatch(store, adapter) {
       for (const [slot, r] of rows.entries()) {
         if (!grouped && r.original !== undefined && typeof r.original !== 'string') continue;
         const value = grouped ? String(slot) : encodeExtraction(r.json);
-        if (r.original === undefined) {
-          put.run(r.path, adapter, r.version, r.config, r.blob, value, page);
-          written++;
-        } else if (grouped || value !== r.original) {
-          written += promote.run(value, page, r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null).changes;
-        }
+        let n = 0;
+        if (r.original === undefined) n = put.run(r.path, adapter, r.version, r.config, r.blob, value, page).changes;
+        else if (grouped || value !== r.original) n = promote.run(value, page, r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null).changes;
+        if (n && grouped) placed(r.path, Number(page), slot);
+        written += n;
       }
       if (grouped && !written) discard.run(page);
     });

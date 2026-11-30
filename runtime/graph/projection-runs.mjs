@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { factId } from './facts.mjs';
 
 // Bump when how facts merge into nodes and edges changes: stored rows are only trusted while
@@ -15,7 +16,12 @@ export const ID_LEN = 26; // `f-` and 24 hex digits (facts.mjs factId)
 export const KEYS_STAMP = 'projection:keys';
 const DUPLICATES = 'projection:copies';
 const ORDER = 'projection:order';
-const RUN_FORMAT = 'prefix48:' + PROJECTION_VERSION;
+// Pages (#145 M4): each page's prefixes (`PAGE`, one row per page), and which pages existed and
+// under what signature at the last projection (`PAGES`, one row).
+const PAGE = 'projection:page';
+const PAGES = 'projection:pages';
+// Runs hold only the facts outside pages; an older release, whose runs held every fact, matches fact by fact.
+const RUN_FORMAT = 'pages48:' + PROJECTION_VERSION;
 const PREFIX_BYTES = 6;
 const prefixOf = (id) => id.slice(0, 2 + PREFIX_BYTES * 2);
 const stampOf = (generation, groups, observations, order) => [RUN_FORMAT, generation, groups, observations, order].join(':');
@@ -27,6 +33,14 @@ const fnv = (s) => {
   h = Math.imul(h ^ (h >>> 16), 0x85ebca6b); // mixed: FNV's low bits barely differ between similar paths
   return (h ^ (h >>> 13)) >>> 0;
 };
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+/** The path an id names (`module:a/b.ts`, `function:a/b.ts#f` → `a/b.ts`): its facts are usually on that page. */
+export const homeOf = (id) => {
+  const c = id.indexOf(':');
+  const h = id.indexOf('#', c + 1);
+  return id.slice(c + 1, h < 0 ? id.length : h);
+};
+const anchorOf = (f) => (f.kind === 'node' ? f.id : f.from);
 
 // One fact row holds just one digest. Negative counts mark repeated IDs with
 // differing digests, which must be compared using all current observations.
@@ -83,7 +97,7 @@ export function compactPriorRuns(store) {
 // Content-defined boundaries keep edits from shifting every following run. Read
 // only the run lengths up front. Fetch prefixes only for a run whose count
 // changes, including when the run disappears.
-function factRuns(store, facts) {
+function factRuns(store, facts, keyOf) {
   const before = new Map();
   let priorOccurrences = 0;
   for (const r of store.iterate("SELECT path, blob, length(facts) AS bytes FROM file_index WHERE adapter=? AND config_digest=? AND typeof(facts)='blob'", KEYS_STAMP, RUN_FORMAT)) {
@@ -102,16 +116,8 @@ function factRuns(store, facts) {
     return buffers.get(hash);
   };
   const runs = [];
-  const keys = new Array(facts.length);
   const copies = new Map();
-  let hashed = 0;
-  function key(i) {
-    if (!keys[i]) {
-      keys[i] = factId(facts[i]) + sigOf(facts[i], facts[i].provenance);
-      hashed++;
-    }
-    return keys[i];
-  }
+  const key = (i) => keyOf(facts[i]);
   const close = (start, end) => {
     const h = createHash('sha256').update(JSON.stringify(facts.slice(start, end))).digest('base64');
     runs.push({ start, end, h });
@@ -173,22 +179,21 @@ function factRuns(store, facts) {
       else drop.run(id, DUPLICATES);
     }
   }
-  return { key, runs, copies, before, priorOccurrences, hashes, oldHashes, order, priorOrder: priorOrder?.blob ?? 'legacy',
-    prefixesOf, get hashed() { return hashed; }, rows };
+  return { key, runs, copies, before, priorOccurrences, hashes, oldHashes, order, priorOrder: priorOrder?.blob ?? 'legacy', prefixesOf, rows };
 }
 
 // Reconcile against the fact table when prior run membership is unavailable
-// or an ID or prefix is ambiguous.
-function matchStore(store, runs, facts, recoverCounts) {
+// or an ID or prefix is ambiguous. `all` is every fact with its key, in order.
+function matchStore(store, all, recoverCounts) {
   const stored = new Map();
   for (const r of store.iterate('SELECT id, digest FROM fact_rows')) stored.set(r.id, r.digest);
   const last = new Map();
   const duplicates = new Map();
-  for (let i = 0; i < facts.length; i++) {
-    const key = runs.key(i);
+  for (let i = 0; i < all.length; i++) {
+    const key = all[i].key;
     const id = key.slice(0, ID_LEN);
     const prior = last.get(id);
-    if (prior !== undefined) addCopies(duplicates, id, runs.key(prior).slice(ID_LEN), key.slice(ID_LEN), 1);
+    if (prior !== undefined) addCopies(duplicates, id, all[prior].key.slice(ID_LEN), key.slice(ID_LEN), 1);
     last.set(id, i);
   }
   // Nodes and edges merge every observation. The fact table has one row per
@@ -196,7 +201,7 @@ function matchStore(store, runs, facts, recoverCounts) {
   const fresh = [];
   const staleIds = [];
   for (const [id, index] of last) {
-    if (stored.get(id) !== runs.key(index).slice(ID_LEN)) {
+    if (stored.get(id) !== all[index].key.slice(ID_LEN)) {
       fresh.push(index);
       if (stored.has(id)) staleIds.push(id);
     }
@@ -208,7 +213,7 @@ function matchStore(store, runs, facts, recoverCounts) {
   const recount = new Set(duplicates.keys());
   for (const r of store.iterate('SELECT path FROM file_index WHERE adapter=?', DUPLICATES)) recount.add(r.path);
   if (recoverCounts) includeMerged(store, recount);
-  return { fresh, staleIds, recount: [...recount], duplicates };
+  return { fresh: fresh.map((i) => all[i]), staleIds, recount: [...recount], duplicates };
 }
 
 // The first supporting fact identifies the aggregate. Its contributor list
@@ -246,35 +251,46 @@ function sameSurvivorOrder(runs, removed, added) {
   return previous.next().done;
 }
 
-function runDelta(store, runs) {
+const addPrefixes = (into, buf, times) => {
+  for (let o = 0; o < buf.length; o += PREFIX_BYTES) {
+    const prefix = 'f-' + buf.toString('hex', o, o + PREFIX_BYTES);
+    into.set(prefix, (into.get(prefix) ?? 0) + times);
+  }
+};
+
+/**
+ * New and stale facts from what changed: the runs outside pages whose content changed, and the
+ * pages that are `dirty` (written again, or gone). `added` is every current observation of those,
+ * in fact order; an id in a dirty page is replayed even when unchanged, since its order may have.
+ */
+function delta(store, runs, { removedPages, added, pageIds }) {
   const affected = new Map();
   const entry = (id) => {
     let e = affected.get(id);
     if (!e) affected.set(id, e = { removed: 0, at: [], sig: null });
     return e;
   };
-  const removed = new Map();
+  const removed = new Map(removedPages);
+  const removedRest = new Map();
   for (const [h, old] of runs.before) {
     if (runs.copies.get(h) === old.count) continue;
-    const buf = runs.prefixesOf(h);
-    for (let o = 0; o < buf.length; o += PREFIX_BYTES) {
-      const prefix = 'f-' + buf.toString('hex', o, o + PREFIX_BYTES);
-      removed.set(prefix, (removed.get(prefix) ?? 0) + old.count);
-    }
+    addPrefixes(removedRest, runs.prefixesOf(h), old.count);
   }
-  const added = new Map();
+  for (const [p, n] of removedRest) removed.set(p, (removed.get(p) ?? 0) + n);
+  const addedRest = new Map();
   for (const r of runs.runs) {
     if (runs.copies.get(r.h) === runs.before.get(r.h)?.count) continue;
     for (let i = r.start; i < r.end; i++) {
-      const key = runs.key(i);
-      const e = entry(key.slice(0, ID_LEN));
-      const sig = key.slice(ID_LEN);
-      if (e.sig !== null && e.sig !== sig) return null;
-      const prefix = prefixOf(key);
-      added.set(prefix, (added.get(prefix) ?? 0) + 1);
-      e.sig = sig;
-      e.at.push(i);
+      const prefix = prefixOf(runs.key(i));
+      addedRest.set(prefix, (addedRest.get(prefix) ?? 0) + 1);
     }
+  }
+  for (const a of added) {
+    const e = entry(a.key.slice(0, ID_LEN));
+    const sig = a.key.slice(ID_LEN);
+    if (e.sig !== null && e.sig !== sig) return null;
+    e.sig = sig;
+    e.at.push(a);
   }
 
   const fresh = [];
@@ -298,11 +314,13 @@ function runDelta(store, runs) {
         if (located.has(row.prefix)) return null;
         located.add(row.prefix);
         entry(row.id).removed = removed.get(row.prefix);
+        if (removedPages.has(row.prefix)) pageIds.add(row.id);
       }
       previous.set(row.id, row);
     }
   }
   if (located.size !== removed.size) return null;
+  const changedIds = new Set();
   for (const [id, e] of affected) {
     const prev = previous.get(id);
     const old = prev ? Number(prev.copies ?? 1) : 0;
@@ -313,32 +331,211 @@ function runDelta(store, runs) {
     const count = kept + e.at.length;
     const sig = e.sig ?? (kept ? prev.digest : null);
     if (count === old && sig === (prev?.digest ?? null)) continue;
+    changedIds.add(id);
     if (count !== old && (old > 1 || count > 1)) duplicates.set(id, count);
     if (prev && sig !== prev.digest) staleIds.push(id);
     else if (!e.at.length) recount.push(id);
     for (const at of e.at) fresh.push(at);
   }
-  if (!sameSurvivorOrder(runs, removed, added)) {
+  fresh.sort((a, b) => a.seq - b.seq);
+  for (const id of pageIds) if (!changedIds.has(id)) recount.push(id);
+  if (!sameSurvivorOrder(runs, removedRest, addedRest)) {
     // A reordered pair of conflicting signatures can also change the fact
     // row itself. The full comparison writes those observations in order.
     if (store.get("SELECT 1 FROM file_index WHERE adapter=? AND CAST(blob AS INTEGER)<0 LIMIT 1", DUPLICATES)) return null;
     const merged = new Set(recount);
     includeMerged(store, merged);
-    return { fresh: fresh.sort((a, b) => a - b), staleIds, recount: [...merged], duplicates };
+    return { fresh, staleIds, recount: [...merged], duplicates };
   }
-  return { fresh: fresh.sort((a, b) => a - b), staleIds, recount, duplicates };
+  return { fresh, staleIds, recount, duplicates };
 }
 
-export function projectionChanges(store, facts, generation, stamp) {
-  const runs = factRuns(store, facts);
-  const stamped = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder);
-  const delta = stamped && runDelta(store, runs);
-  const { fresh, staleIds, recount, duplicates } = delta || matchStore(store, runs, facts, generation !== null);
+function readPages(store) {
+  try {
+    const row = store.get("SELECT facts FROM file_index WHERE path='' AND adapter=? AND config_digest=?", PAGES, RUN_FORMAT);
+    return row ? JSON.parse(brotliDecompressSync(row.facts)) : null;
+  } catch {
+    return null; // matched fact by fact
+  }
+}
+
+/**
+ * What a projection writes, from `input`: an array of facts, or `{ epoch, sections }`. A section is
+ * `{ id, pages, rest, stamp }`: `pages` maps a path to `{ facts(), sig, dirty }`, the facts one file
+ * contributed (in path order), and `rest` the section's other facts. Facts are merged in section
+ * order, each section's pages before its rest. A page is projected again only when it is `dirty`,
+ * its `sig` differs from the last projection's, the `epoch` changed, or its section's `stamp.was`
+ * is not the `stamp.now` the last projection saw; any other page is read only when a node or edge
+ * it holds evidence for is merged again (`each`).
+ */
+export function projectionChanges(store, input, generation, stamp) {
+  const sections = Array.isArray(input) ? [{ id: '', pages: null, rest: input }] : input.sections;
+  const epoch = Array.isArray(input) ? '' : input.epoch;
+  let hashed = 0;
+  const keys = new WeakMap();
+  const keyOf = (f) => {
+    let k = keys.get(f);
+    if (!k) {
+      keys.set(f, (k = factId(f) + sigOf(f, f.provenance)));
+      hashed++;
+    }
+    return k;
+  };
+  const rest = [];
+  const bounds = [];
+  for (const s of sections) {
+    const start = rest.length;
+    for (const f of s.rest) rest.push(f);
+    bounds.push([start, rest.length]);
+  }
+  const runs = factRuns(store, rest, keyOf);
+  const snap = readPages(store);
+  const hasPages = sections.some((s) => s.pages?.size);
+  const stamped = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder)
+    && (snap ? snap.g === generation : !hasPages);
+  const pageKey = (s, path) => `${s.id}:${path}`;
+  const memo = new Map();
+  const factsOf = (s, path) => {
+    const k = pageKey(s, path);
+    if (!memo.has(k)) memo.set(k, s.pages.get(path).facts());
+    return memo.get(k);
+  };
+  // Pages to project again (a page that may have changed and whose content did), and pages the
+  // last projection had that are gone.
+  const dirty = [];
+  const gone = [];
+  const current = new Set();
+  const seen = snap?.pages ?? {};
+  const hashes = new Map();
+  const hashOf = (s, path) => {
+    const k = pageKey(s, path);
+    if (!hashes.has(k)) hashes.set(k, createHash('sha256').update(JSON.stringify(factsOf(s, path))).digest('base64').slice(0, 12));
+    return hashes.get(k);
+  };
+  for (const s of sections) {
+    if (!s.pages) continue;
+    const stale = !stamped || snap.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
+    for (const [path, p] of s.pages) {
+      const k = pageKey(s, path);
+      current.add(k);
+      if ((stale || p.dirty || seen[k]?.[0] !== p.sig) && (!stamped || seen[k]?.[2] !== hashOf(s, path))) dirty.push({ s, path, k });
+    }
+  }
+  for (const k of Object.keys(seen)) if (!current.has(k)) gone.push(k);
+
+  let changes = null;
+  const readPage = store.db.prepare('SELECT facts FROM file_index WHERE path=? AND adapter=? AND config_digest=?');
+  if (stamped) {
+    const removedPages = new Map();
+    let complete = true;
+    for (const k of [...dirty.map((d) => d.k), ...gone]) {
+      const bytes = readPage.get(k, PAGE, RUN_FORMAT)?.facts;
+      if (bytes) addPrefixes(removedPages, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length), 1);
+      else if (seen[k]?.[1]) complete = false;
+    }
+    if (complete) {
+      const added = [];
+      const pageIds = new Set();
+      let seq = 0;
+      const dirtyOf = Map.groupBy(dirty, (d) => d.s);
+      const changedRest = new Set();
+      for (const r of runs.runs) if (runs.copies.get(r.h) !== runs.before.get(r.h)?.count) for (let i = r.start; i < r.end; i++) changedRest.add(i);
+      sections.forEach((s, si) => {
+        for (const d of (dirtyOf.get(s) ?? []).sort((a, b) => cmp(a.path, b.path))) {
+          for (const f of factsOf(s, d.path)) {
+            const key = keyOf(f);
+            pageIds.add(key.slice(0, ID_LEN));
+            added.push({ f, key, seq: seq++ });
+          }
+        }
+        for (let i = bounds[si][0]; i < bounds[si][1]; i++) if (changedRest.has(i)) added.push({ f: rest[i], key: runs.key(i), seq: seq++ });
+      });
+      changes = delta(store, runs, { removedPages, added, pageIds });
+    }
+  }
+  const full = !changes;
+  if (full) {
+    const all = [];
+    sections.forEach((s, si) => {
+      if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) for (const f of factsOf(s, path)) all.push({ f, key: keyOf(f) });
+      for (let i = bounds[si][0]; i < bounds[si][1]; i++) all.push({ f: rest[i], key: runs.key(i) });
+    });
+    changes = matchStore(store, all, generation !== null);
+  }
+  const { fresh, staleIds, recount, duplicates } = changes;
+  const sectionOf = new Map(sections.map((s) => [s.id, s]));
+  const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
+  let count = rest.length;
+  for (const s of sections) if (s.pages) for (const path of s.pages.keys()) {
+    const k = pageKey(s, path);
+    count += memo.has(k) ? memo.get(k).length : seen[k][1];
+  }
   return {
-    fresh, staleIds, recount, key: runs.key, get hashed() { return runs.hashed; }, matched: delta ? 'runs' : 'store',
+    fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
+    get hashed() { return hashed; },
+    get pages() { return { dirty: dirty.length + gone.length, read: memo.size }; },
+    /**
+     * Calls `fn(fact, key)` for every fact that can bear on the nodes and edges anchored at
+     * `anchors` (a node id, or an edge's source), in merge order: the pages that hold such a fact
+     * (the anchor's own path, and those `fact_pages` lists), every dirty page and every fact
+     * outside pages. `anchors` null: every fact.
+     */
+    each(anchors, fn) {
+      const want = new Map(sections.map((s) => [s, new Set()]));
+      if (full || anchors === null) {
+        for (const s of sections) if (s.pages) for (const path of s.pages.keys()) want.get(s).add(path);
+      } else {
+        for (const d of dirty) want.get(d.s).add(d.path);
+        for (const a of anchors) {
+          const home = homeOf(a);
+          for (const s of sections) if (s.pages?.has(home)) want.get(s).add(home);
+          for (const r of at.all(a)) {
+            const c = r.page.indexOf(':');
+            const s = sectionOf.get(r.page.slice(0, c));
+            const path = r.page.slice(c + 1);
+            if (s?.pages?.has(path)) want.get(s).add(path);
+          }
+        }
+      }
+      sections.forEach((s, si) => {
+        for (const path of [...want.get(s)].sort(cmp)) for (const f of factsOf(s, path)) fn(f, () => keyOf(f));
+        for (let i = bounds[si][0]; i < bounds[si][1]; i++) fn(rest[i], () => runs.key(i));
+      });
+    },
     save(nextGeneration) {
-      runs.rows(duplicates, !delta);
-      store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, facts.length, runs.order));
+      runs.rows(duplicates, full);
+      const putPage = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)");
+      const dropPage = store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
+      const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
+      const putAt = store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)');
+      if (full) {
+        store.run('DELETE FROM file_index WHERE adapter=?', PAGE);
+        store.run('DELETE FROM fact_pages');
+      } else {
+        for (const k of gone) { dropPage.run(k, PAGE); dropAt.run(k); }
+      }
+      const pages = {};
+      for (const s of sections) {
+        if (!s.pages) continue;
+        for (const [path, p] of s.pages) {
+          const k = pageKey(s, path);
+          pages[k] = [p.sig, memo.has(k) ? memo.get(k).length : seen[k][1], hashes.has(k) || full || !seen[k] ? hashOf(s, path) : seen[k][2]];
+        }
+      }
+      for (const { s, path, k } of full ? sections.flatMap((s) => (s.pages ? [...s.pages.keys()].map((path) => ({ s, path, k: pageKey(s, path) })) : [])) : dirty) {
+        const facts = factsOf(s, path);
+        if (!full) dropAt.run(k);
+        if (!facts.length) { dropPage.run(k, PAGE); continue; }
+        const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
+        facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
+        putPage.run(k, PAGE, RUN_FORMAT, String(facts.length), buf);
+        for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
+      }
+      const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
+      if (Object.keys(pages).length || snap) {
+        putPage.run('', PAGES, RUN_FORMAT, String(nextGeneration), brotliCompressSync(Buffer.from(JSON.stringify({ g: String(nextGeneration), epoch, stamps, pages })), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } }));
+      }
+      store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, rest.length, runs.order));
     },
   };
 }
