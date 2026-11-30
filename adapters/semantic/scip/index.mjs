@@ -9,17 +9,73 @@ import { UnknotError } from '../../../runtime/core/errors.mjs';
 import { resolveInside } from '../../../runtime/core/paths.mjs';
 import { git, isRepo } from '../../../runtime/apply/git.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
-import { analyzeIndex } from './analyze.mjs';
-import { coveredPaths, indexLanguages, indexTrustProblem, locateIndexes, staleCoveredFiles } from './locate.mjs';
+import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { sha256 } from '../../../runtime/core/canonical.mjs';
+import { fullAnalysis, incrementalAnalysis, loadIdentity } from './analyze.mjs';
+import { coveredPaths, indexLanguages, indexTrustProblem, lastCommitTouching, locateIndexes, staleCoveredFiles } from './locate.mjs';
 import { INDEXERS, executableOnPath, indexerArgv, indexersForPaths, presentLanguages, runBudgets } from './indexers.mjs';
 import { matchAny } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.3.3';
+const VERSION = '0.4.0';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
+
+// Bump when what a kept state or row holds changes.
+const STATE = 1;
+// The row holding the index's own tables (analyze.mjs `identity`); no file has an empty path.
+const ID_ROW = '';
+
+/** Which index files, at which size and time: an index written again is analysed in full. */
+const indexKey = (root, entries) => sha256(JSON.stringify([VERSION, root, entries.map((e) => [e.rel, e.size, e.mtimeMs])])).slice(0, 24);
+const digestOf = (s) => sha256(JSON.stringify(s)).slice(0, 16);
+/** A file's verdict as the language adapters read it (`ctx.semantic`), from its kept row's `s`. */
+const semanticOf = (s, digest) => ({ digest, declared: new Map(s.d.map((dependency) => [dependency.to, dependency])), linked: new Set(s.l), types: new Map(s.t) });
+/** The same, read from the row only when a linker asks: `digest` tells a linker whether it changed. */
+function lazySemantic(digest, rowS) {
+  let s = null;
+  const get = () => (s ??= semanticOf(rowS(), digest));
+  return { digest, get declared() { return get().declared; }, get linked() { return get().linked; }, get types() { return get().types; } };
+}
+// `need` lists are ascending: kept as gaps, which compress well.
+const packIdentity = (identity) => ({ ...identity, rev: undefined, need: identity.need.map((list) => list.map((j, n) => (n ? j - list[n - 1] : j))) });
+const unpackIdentity = (raw) => ({ ...raw, need: raw.need.map((gaps) => {
+  let at = 0;
+  return gaps.map((g) => (at += g));
+}) });
+
+/**
+ * The names a language's templates mention: the index does not cover them, so a member named there
+ * may be read (a Razor view reads `Model.SearchModel`) and is never reported unused. Kept by the
+ * templates' paths and blobs, so an unchanged set is not read again.
+ */
+function templateNamesFor(ctx, prev) {
+  const listed = [];
+  for (const row of INDEXERS.filter((r) => r.templates)) {
+    for (const [path, file] of ctx.files ?? []) {
+      if (!matchAny(path, row.templates) || (file?.size ?? 0) > MAX_TEMPLATE_BYTES) continue;
+      listed.push({ row, path, blob: file?.blob ?? null });
+    }
+  }
+  const key = sha256(JSON.stringify(listed.map((t) => [t.row.languages, t.path, t.blob]))).slice(0, 16);
+  if (prev?.tkey === key && prev.tn && listed.every((t) => t.blob)) return { key, saved: prev.tn, names: new Map(Object.entries(prev.tn).map(([language, names]) => [language, new Set(names)])) };
+  const names = new Map();
+  for (const row of INDEXERS.filter((r) => r.templates)) {
+    const found = new Set();
+    for (const t of listed) {
+      if (t.row !== row) continue;
+      let text;
+      try { text = readFileSync(resolveInside(ctx.root, t.path).real, 'utf8'); } catch { continue; }
+      for (const m of text.matchAll(/[A-Za-z_]\w*/g)) found.add(m[0]);
+    }
+    if (found.size) for (const language of row.languages) names.set(language, found);
+  }
+  // A template without a blob (changed in the working tree, not read by an extractor) is read on every map.
+  const sure = listed.every((t) => t.blob);
+  return { key: sure ? key : null, saved: Object.fromEntries([...names].map(([language, found]) => [language, [...found].sort()])), names };
+}
 
 const pv = (path, line) => prov({ source_type: 'lsp', source_ref: `${path}:${line}`, extractor: EXTRACTOR, confidence: 'high' });
 const cacheRel = (entry) => `.unknot/state/adapter-cache/scip/${entry.language}.scip`;
@@ -129,12 +185,46 @@ async function link(ctx) {
     if (entry.size > limit) throw new UnknotError('UK_BUDGET_EXCEEDED', `${entry.rel} is ${entry.size} bytes, over adapters.scip.max_index_bytes (${limit})`);
   }
 
+  // What the last map kept (#145): an unchanged index file is not read again for its paths and languages,
+  // nor its covered files' history again while HEAD stays.
+  const inc = ctx.incremental;
+  const prev = inc?.previous?.v === STATE ? inc.previous : null;
+  let kept = null;
+  let keptId;
+  const keptIdentity = () => {
+    if (keptId === undefined) {
+      keptId = null;
+      if (prev && inc.changed) {
+        kept = inc.kept?.() ?? null;
+        const raw = kept?.get(ID_ROW);
+        if (raw) keptId = loadIdentity(unpackIdentity(raw));
+      }
+    }
+    return keptId;
+  };
+  const keptFile = (entry) => {
+    const f = keptIdentity()?.entries.findIndex(([rel, size, mtimeMs]) => rel === entry.rel && size === entry.size && mtimeMs === entry.mtimeMs) ?? -1;
+    return f < 0 ? null : { f, languages: keptId.entries[f][3] };
+  };
+  const coveredOf = (entry) => {
+    const known = keptFile(entry);
+    return known ? keptId.docs.filter((d) => d[0] === known.f && d[3]).map((d) => d[3]) : coveredPaths(ctx.root, entry);
+  };
+  const head = isRepo(ctx.root) ? git(ctx.root, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() : '';
+  const trustNext = {};
+  const lastFor = (entry, covered) => () => {
+    const was = prev?.trust?.[entry.rel];
+    const last = head && was?.[0] === entry.size && was[1] === entry.mtimeMs && was[2] === head ? was[3] : lastCommitTouching(ctx.root, covered);
+    if (head) trustNext[entry.rel] = [entry.size, entry.mtimeMs, head, last];
+    return last;
+  };
+
   // Covered files a working-tree change made stale: read lexically, the rest of the index stands (#355).
   const stale = new Set();
   let coveredCount = 0;
   const trustProblem = (entry) => {
-    const covered = coveredPaths(ctx.root, entry);
-    const problem = indexTrustProblem(ctx.root, entry, covered);
+    const covered = coveredOf(entry);
+    const problem = indexTrustProblem(ctx.root, entry, covered, lastFor(entry, covered));
     if (!problem) {
       coveredCount += covered.length;
       for (const path of staleCoveredFiles(ctx.root, entry, covered)) if (ctx.files.has(path)) stale.add(path);
@@ -153,7 +243,7 @@ async function link(ctx) {
     }
     supplied.push(entry);
   }
-  const suppliedLanguages = sourceLanguages(supplied);
+  const suppliedLanguages = new Set(supplied.flatMap((entry) => keptFile(entry)?.languages ?? [...sourceLanguages([entry])]));
 
   const marked = indexersForPaths([...ctx.files.keys()], options);
   const coverage = new Map();
@@ -298,56 +388,176 @@ async function link(ctx) {
     if (entry.size > limit) throw new UnknotError('UK_BUDGET_EXCEEDED', `${entry.rel} is ${entry.size} bytes, over adapters.scip.max_index_bytes (${limit})`);
   }
 
-  const mods = new Map();
-  const typeIds = new Map(); // path\0name → id of a type node another adapter already made
-  for (const [path, facts] of ctx.factsByFile) {
-    for (const fact of facts) {
-      if (fact.kind !== 'node') continue;
-      if (fact.type === 'module' && !mods.has(path)) mods.set(path, fact);
-      else if ((fact.type === 'class' || fact.type === 'interface') && !typeIds.has(`${path}\0${fact.name}`)) typeIds.set(`${path}\0${fact.name}`, fact.id);
-    }
-  }
-  // The names a language's templates mention: the index does not cover them, so a member named
-  // there may be read (a Razor view reads `Model.SearchModel`) and is never reported unused.
-  const templateNames = new Map();
-  for (const row of INDEXERS.filter((r) => r.templates)) {
-    const names = new Set();
-    for (const [path, file] of ctx.files ?? []) {
-      if (!matchAny(path, row.templates) || (file?.size ?? 0) > MAX_TEMPLATE_BYTES) continue;
-      let text;
-      try { text = readFileSync(resolveInside(ctx.root, path).real, 'utf8'); } catch { continue; }
-      for (const m of text.matchAll(/[A-Za-z_]\w*/g)) names.add(m[0]);
-    }
-    if (names.size) for (const language of row.languages) templateNames.set(language, names);
-  }
+  // --- the analysis, kept between maps (#145): see analyze.mjs ----------------------------
+  const fbf = ctx.factsByFile;
+  const moduleOf = (facts) => facts?.find((f) => f.kind === 'node' && f.type === 'module');
+  const moduleAt = new Map();
+  const present = (path) => {
+    if (!moduleAt.has(path)) moduleAt.set(path, Boolean(fbf.has(path) && moduleOf(fbf.get(path))));
+    return moduleAt.get(path);
+  };
+  const hasFile = (path) => present(path) && !stale.has(path);
+  const place = (prefix, rel) => {
+    const withPrefix = prefix ? `${prefix}/${rel}` : rel;
+    if (hasFile(withPrefix)) return withPrefix;
+    return prefix && hasFile(rel) ? rel : null;
+  };
   // Lines of DI registrations (link-only candidates the di adapter extracted): the index names the types written there.
-  const sites = new Map();
-  for (const [path, facts] of ctx.factsByFile) for (const f of facts) if (f.kind === 'node' && f.attrs?.di_candidates) sites.set(path, new Set(f.attrs.di_candidates.map((c) => c.line)));
-  const res = analyzeIndex(entries.map((entry) => entry.abs), { root: ctx.root, hasFile: (path) => mods.has(path) && !stale.has(path), templateNames, sites });
-  const tool = res.tools.join(', ');
-  const out = [];
-
-  const linksFrom = new Map();
-  for (const l of res.links) linksFrom.set(l.from, (linksFrom.get(l.from) ?? new Set()).add(l.to));
-  for (const [path, info] of [...res.files].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const mod = mods.get(path);
-    mod.attrs.parse_quality = 'semantic'; // the coverage report reads the module fact as extracted
-    const unref = info.members.filter((member) => !member.refs).map((member) => `${member.owner ? `${member.owner}.` : ''}${member.name}`).sort();
-    out.push(nodeFact('module', path, {
+  const sitesOf = (path) => {
+    let lines = null;
+    for (const f of fbf.get(path) ?? []) if (f.kind === 'node' && f.attrs?.di_candidates) lines = new Set(f.attrs.di_candidates.map((c) => c.line));
+    return lines;
+  };
+  // One file's facts: its module, its types (made here only when no other adapter named them), the
+  // inheritance of those types, and what it references and calls.
+  const pageFacts = (r, tool) => {
+    const typeIds = new Map(); // path → name → id of a type node another adapter already made
+    const idsAt = (path) => {
+      if (!typeIds.has(path)) {
+        const ids = new Map();
+        for (const f of fbf.get(path) ?? []) if (f.kind === 'node' && (f.type === 'class' || f.type === 'interface') && !ids.has(f.name)) ids.set(f.name, f.id);
+        typeIds.set(path, ids);
+      }
+      return typeIds.get(path);
+    };
+    const { path } = r;
+    const unref = r.members.filter((member) => !member.refs).map((member) => `${member.owner ? `${member.owner}.` : ''}${member.name}`).sort();
+    const out = [nodeFact('module', path, {
       name: path,
       path,
       attrs: {
         parse_quality: 'semantic',
-        semantic: { definitions: info.definitions, types: info.types, members: info.members.length, unreferenced: unref.slice(0, MAX_LISTED), unreferenced_count: unref.length, ...(tool && { indexer: tool }) },
+        semantic: { definitions: r.definitions, types: r.types, members: r.members.length, unreferenced: unref.slice(0, MAX_LISTED), unreferenced_count: unref.length, ...(tool && { indexer: tool }) },
       },
-    }, pv(path, 1)));
-    // `linked`: the files this one references in the index, so a lexical edge it confirms is no guess (#77).
-    ctx.semantic?.set(path, { declared: new Map((res.deps.get(path) ?? []).map((dependency) => [dependency.to, dependency])), linked: linksFrom.get(path) ?? new Set(), types: res.sites.get(path) ?? new Map() });
+    }, pv(path, 1))];
+    const idOf = new Map();
+    for (const t of r.typeList) {
+      if (idOf.has(t.name)) continue;
+      let id = idsAt(path).get(t.name);
+      if (!id) {
+        const type = t.interface ? 'interface' : 'class';
+        id = `${type}:${path}#${t.name}`;
+        out.push(nodeFact(type, `${path}#${t.name}`, { name: t.name, path, attrs: { language: r.language ?? null, start_line: t.line } }, pv(path, t.line)));
+        out.push(edgeFact('CONTAINS', `module:${path}`, id, {}, pv(path, t.line)));
+      }
+      idOf.set(t.name, id);
+    }
+    for (const relation of r.inherits) {
+      const { to } = relation;
+      const toId = idsAt(to.path).get(to.name) ?? `${to.interface ? 'interface' : 'class'}:${to.path}#${to.name}`;
+      out.push(edgeFact(relation.edge, idOf.get(relation.from.name), toId, { via: 'scip' }, pv(path, relation.from.line)));
+    }
+    for (const relation of r.links) {
+      if (relation.refs) out.push(edgeFact('REFERENCES', `module:${path}`, `module:${relation.to}`, { via: 'scip', count: relation.refs }, pv(path, relation.line)));
+      if (relation.calls) out.push(edgeFact('CALLS', `module:${path}`, `module:${relation.to}`, { via: 'scip', count: relation.calls }, pv(path, relation.callLine)));
+    }
+    return out;
+  };
+  const templates = templateNamesFor(ctx, prev);
+  const keyNow = indexKey(ctx.root, entries);
+  const indexPaths = entries.map((entry) => entry.abs);
+
+  let identity = keptIdentity();
+  let res = null;
+  let reason = null;
+  if (identity && prev.id === keyNow && templates.key && prev.tkey === templates.key && !identity.always) {
+    // Which documents are mapped now: a file's module comes or goes only when the file changed.
+    const wasPresent = new Set(prev.pm);
+    const included = new Set();
+    const presentNow = [];
+    const changed = new Set();
+    for (let i = 0; i < identity.docs.length; i++) {
+      const [, , , path, cut] = identity.docs[i];
+      if (!path) continue;
+      const touched = inc.changed.has(path);
+      if (touched) changed.add(i);
+      const here = touched ? present(path) : wasPresent.has(i);
+      if (here) presentNow.push(i);
+      if (here && !stale.has(path)) included.add(i);
+      // A prefixed path not mapped can resolve to the bare relative one: only a full analysis follows that.
+      else if (cut && ctx.files?.has(path.slice(cut + 1)) && hasFile(path.slice(cut + 1))) reason ??= `${path} resolves to ${path.slice(cut + 1)}`;
+    }
+    if (!reason) {
+      try {
+        res = incrementalAnalysis(indexPaths, { root: ctx.root, identity, included, was: new Set(prev.inc), changed, row: (path) => kept.get(path), sites: sitesOf, templateNames: templates.names });
+      } catch (err) {
+        res = { full: String(err?.message ?? err) };
+      }
+      reason = res.full ?? null;
+    }
+    if (reason) res = null;
+    else {
+      const dn = [...prev.dn];
+      for (const [i, n] of res.dn) dn[i] = n;
+      Object.assign(res, { included, present: presentNow, dn, sg: [...prev.sg] });
+    }
+  } else identity = null;
+  if (!res) {
+    res = fullAnalysis(indexPaths, { root: ctx.root, place, sites: sitesOf, templateNames: templates.names });
+    identity = { ...res.identity, entries: entries.map((e, f) => [e.rel, e.size, e.mtimeMs, res.languages[f]]) };
+    res.included = new Set(res.included);
+    res.present = identity.docs.flatMap(([, , , path], i) => (path && present(path) ? [i] : []));
+    res.dn = identity.docs.map((d, i) => res.results.get(i)?.definitions ?? 0);
+    res.sg = new Array(identity.docs.length).fill('');
+  }
+  const tool = identity.tools.join(', ');
+  const pathOf = (i) => identity.docs[i][3];
+  const indexOf = new Map(identity.docs.map((d, i) => [d[3], i]));
+  const out = [];
+  out.pages = new Map();
+  const rows = new Map();
+  const counts = new Map();
+  const fresh = new Map(); // path → semantic entry worked out now
+  for (const [i, r] of res.results) {
+    const path = pathOf(i);
+    const facts = pageFacts(r, tool);
+    const s = { d: r.deps, l: r.links.map((l) => l.to), t: [...r.sites] };
+    res.sg[i] = digestOf(s);
+    rows.set(path, { ...(res.rows.get(path) ?? {}), f: facts.map((f) => packFact(f, path, EXTRACTOR)), s });
+    counts.set(path, facts.length);
+    for (const f of facts) out.push(f);
+    out.pages.set(path, facts);
+    fresh.set(path, semanticOf(s, res.sg[i]));
+  }
+  // A row written again without its document worked out again keeps its result while the document is mapped.
+  for (const [path, row] of res.rows) {
+    if (rows.has(path)) continue;
+    const i = indexOf.get(path);
+    const r = { ...row };
+    if (!res.included.has(i)) {
+      delete r.f;
+      delete r.s;
+      res.dn[i] = 0;
+      res.sg[i] = '';
+    }
+    rows.set(path, r);
+    counts.set(path, r.f?.length ?? 0);
+  }
+  if (res.identity) rows.set(ID_ROW, packIdentity(identity));
+  const semanticPaths = new Set();
+  for (const i of res.included) {
+    const path = pathOf(i);
+    semanticPaths.add(path);
+    const row = () => rows.get(path) ?? kept.get(path);
+    ctx.semantic?.set(path, fresh.get(path) ?? lazySemantic(res.sg[i], () => row().s));
+    if (!out.pages.has(path)) out.pages.set(path, rows.has(path) ? rows.get(path).f.map((e) => unpackFact(e, path, EXTRACTOR)) : () => row().f.map((e) => unpackFact(e, path, EXTRACTOR)));
+  }
+  // The coverage report reads the module fact as extracted: a file the index resolves says semantic.
+  // The language adapter's module fact says how it read the file; which module fact comes first varies with the read.
+  const markSemantic = (path, facts) => {
+    if (!semanticPaths.has(path)) return;
+    for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs?.parse_quality) f.attrs.parse_quality = 'semantic';
+  };
+  if (typeof fbf.finish === 'function') fbf.finish(markSemantic);
+  else for (const [path, facts] of fbf) markSemantic(path, facts);
+  if (inc) {
+    inc.saveFiles(rows, counts);
+    inc.save({ v: STATE, id: keyNow, tkey: templates.key, tn: templates.saved, inc: [...res.included].sort((a, b) => a - b), pm: res.present, dn: res.dn, sg: res.sg, trust: trustNext });
   }
 
   // A row can cover several source languages. Only call it semantic when this map actually
   // matched a file of that language; otherwise the lexical fallback and its reason stay visible.
-  const resolvedLanguages = new Set([...res.files.keys()].map((path) => String(ctx.files.get(path)?.language ?? '').toLowerCase()));
+  const resolvedLanguages = new Set([...semanticPaths].map((path) => String(ctx.files.get(path)?.language ?? '').toLowerCase()));
   for (const entry of marked) {
     const source = state.get(entry.language);
     if (!source || !['supplied', 'cache', 'generated'].includes(source.kind)) continue;
@@ -356,42 +566,21 @@ async function link(ctx) {
     }
   }
 
-  // Types: one node per defined type (made here only when no other adapter named it), then inheritance.
-  const idOf = new Map();
-  const typeNode = (typeInfo) => {
-    const key = `${typeInfo.path}\0${typeInfo.name}`;
-    if (idOf.has(key)) return idOf.get(key);
-    let id = typeIds.get(key);
-    if (!id) {
-      const type = typeInfo.interface ? 'interface' : 'class';
-      const typeKey = `${typeInfo.path}#${typeInfo.name}`;
-      id = `${type}:${typeKey}`;
-      out.push(nodeFact(type, typeKey, { name: typeInfo.name, path: typeInfo.path, attrs: { language: res.files.get(typeInfo.path)?.language ?? null, start_line: typeInfo.line } }, pv(typeInfo.path, typeInfo.line)));
-      out.push(edgeFact('CONTAINS', `module:${typeInfo.path}`, id, {}, pv(typeInfo.path, typeInfo.line)));
-    }
-    idOf.set(key, id);
-    return id;
-  };
-  for (const typeInfo of res.types) typeNode(typeInfo);
-  for (const relation of res.inherits) out.push(edgeFact(relation.edge, typeNode(relation.from), typeNode(relation.to), { via: 'scip' }, pv(relation.from.path, relation.from.line)));
-
-  for (const relation of res.links) {
-    if (relation.refs) out.push(edgeFact('REFERENCES', `module:${relation.from}`, `module:${relation.to}`, { via: 'scip', count: relation.refs }, pv(relation.from, relation.line)));
-    if (relation.calls) out.push(edgeFact('CALLS', `module:${relation.from}`, `module:${relation.to}`, { via: 'scip', count: relation.calls }, pv(relation.from, relation.callLine)));
-  }
-
+  const documents = identity.docs.length;
   ctx.stats.scip = {
     indexes: entries.map((entry) => entry.rel),
-    documents: res.stats.documents,
-    covered: res.stats.matched,
-    symbols_defined: res.stats.symbols_defined,
-    ms: res.stats.ms,
+    documents,
+    covered: res.included.size,
+    symbols_defined: res.dn.reduce((n, x) => n + x, 0),
+    ms: res.stats?.ms ?? 0,
     ...(marked.length && { coverage: Object.fromEntries([...coverage].sort(([a], [b]) => (a < b ? -1 : 1))) }),
     ...(tool && { indexer: tool }),
+    ...(!res.identity && { analysed_again: res.again?.size ?? 0 }),
+    ...(reason && { full_analysis: reason }),
   };
   if (stale.size) note(ctx, `scip: ${stale.size} of ${coveredCount} files changed since the index was written are read lexically; run the indexer again`);
-  const unmatched = res.stats.unmatched - stale.size;
-  if (unmatched > 0) note(ctx, `scip: ${unmatched} of ${res.stats.documents} index documents matched no mapped file (generated, ignored, outside the scope or the index is for another checkout)`);
+  const unmatched = documents - res.included.size - stale.size;
+  if (unmatched > 0) note(ctx, `scip: ${unmatched} of ${documents} index documents matched no mapped file (generated, ignored, outside the scope or the index is for another checkout)`);
   return out;
 }
 
@@ -400,6 +589,8 @@ export default {
   version: VERSION,
   kind: 'language',
   capabilities: { files: [], executes: [], network: false },
+  // One kept row per index document (#145): its counts, writes and result.
+  linkInput: { single: true },
   /** What a map reads outside the census (the index files and the cache an indexer wrote): stamped, so a skipped map notices a new index. */
   inputs(ctx, options = {}) {
     let listed = [];

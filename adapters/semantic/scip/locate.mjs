@@ -148,14 +148,14 @@ export function scipChecks(root, options = {}) {
  * as data); one older than a commit to a file it covers describes other code. Either way its
  * facts would be trusted as compiler-resolved, so it is set aside. In a git checkout a
  * working-tree edit sets aside only that file (staleCoveredFiles); elsewhere any covered file
- * written after the index sets the whole index aside.
+ * written after the index sets the whole index aside. `lastCommit` gives lastCommitTouching's answer (a caller may keep it per HEAD).
  */
-export function indexTrustProblem(root, entry, coveredFiles) {
+export function indexTrustProblem(root, entry, coveredFiles, lastCommit = () => lastCommitTouching(root, coveredFiles)) {
   const repo = isRepo(root);
   if (repo && git(root, ['ls-files', '--error-unmatch', '--', `:(literal)${entry.rel}`], { check: false }).status === 0) {
     return `${entry.rel} is committed to the repository; produce it locally and keep it out of git (add it to .gitignore)`;
   }
-  const last = lastCommitTouching(root, coveredFiles);
+  const last = lastCommit();
   if (last && last.time * 1000 > entry.mtimeMs) return `${entry.rel} is older than commit ${last.sha.slice(0, 12)}, which changed files it covers; run the indexer again`;
   if (repo) return null;
   const changed = newerThan(root, entry, coveredFiles)[0];

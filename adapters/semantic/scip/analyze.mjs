@@ -21,11 +21,26 @@
 // occurrence in the declaration of a parameter that is only stored into unused members or never
 // read. Any member reached, method called or type used elsewhere is a real use and F is left alone.
 // The edge F -> M is then declared-only (`unused_evidence: 'semantic'`), naming the members.
+//
+// Kept between maps (#145). A working-tree edit sets one file aside (#355) while the index stays
+// the same, so a re-map works out again only the documents that change could reach:
+// - `fullAnalysis` reads every document, as above. It also returns the index's own tables (`identity`),
+//   which do not depend on which files are mapped: where each document is in the file, and for each
+//   document the others whose pass 1 its result reads (`need`: the definers and relationship listers of
+//   every symbol it names, of its types' bases and of the members it may be read through), the members
+//   whose read count a document's result reads through a base (`via`), and the documents that define a
+//   member another one also defines (`shared`). And, per document, the counts of its members' references,
+//   reads and reads outside the definition (its `counts`), summed over the mapped documents, so a re-map adds and
+//   subtracts only what a changed document contributes; and which of its occurrences a lone `=` makes
+//   writes (`w`), so its old contribution can be taken back after its text changed.
+// - `incrementalAnalysis` takes the documents that came, went or changed, adds or subtracts their
+//   contributions, and works out again those documents, those whose `need` holds one of them, those
+//   whose members' counts became zero or not, and those reading such a member through a base.
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROLE, rangeOf, scipRecords } from './reader.mjs';
+import { ROLE, rangeOf, readDocumentAt, scipRecords } from './reader.mjs';
 import { classify, descriptors } from './symbols.mjs';
 import { annotationRulesFor, documentLanguage } from './indexers.mjs';
 
@@ -35,6 +50,7 @@ const INTERFACE_KINDS = new Set([21, 42, 53]);
 const isLocal = (s) => s.startsWith('local ');
 // SymbolInformation.Kind Parameter.
 const PARAMETER = 37;
+const KIND = { type: 1, method: 2, member: 3 };
 
 const contains = (box, line, col) => (line > box[0] || (line === box[0] && col >= box[1])) && (line < box[2] || (line === box[2] && col <= box[3]));
 const area = (box) => (box[2] - box[0]) * 1e6 + (box[3] - box[1]);
@@ -46,6 +62,9 @@ function innermost(items, line, col) {
 }
 /** A private name by convention: the leading underscore or hash, or an unexported Go name. */
 const privateName = (name, path) => /^[_#]/.test(name) || (/\.go$/.test(path) && /^[a-z]/.test(name));
+const isIface = (t) => INTERFACE_KINDS.has(t.kind) || (!t.kind && /^I[A-Z]/.test(t.name));
+const ZERO = Object.freeze([0, 0, 0]);
+const byNum = (a, b) => a - b;
 
 /** The repository-relative directory the index's paths are relative to ('' when unknown). */
 export function projectPrefix(root, projectRoot) {
@@ -67,238 +86,231 @@ const inside = (outer, o) => {
   return (sl > a || (sl === a && sc >= b)) && (sl < c || (sl === c && sc <= d));
 };
 
-/**
- * @param {string[]} indexPaths absolute paths of SCIP index files
- * @param {{root: string, hasFile: (path: string) => boolean}} opts `hasFile` says whether a repository path is a mapped file
- */
-export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Map(), sites = new Map() }) {
-  const t0 = Date.now();
-  const syms = []; // id → symbol
-  const defs = new Map(); // symbol → id
-  const defFile = [];
-  const defKind = []; // 1 type, 2 method, 3 member
-  const files = []; // fi → { path, language, definitions, types, memberIds }
-  const fileOf = new Map(); // path → fi
-  const types = new Map(); // type symbol → { file, name, kind, line }
-  const rels = []; // [from symbol, to symbol] implementation relationships between types
-  const typeRel = new Map(); // symbol → the symbol of its type, from is_type_definition relationships
-  const tools = new Set();
-  const stats = { indexes: indexPaths.length, documents: 0, matched: 0, unmatched: 0, occurrences: 0, symbols: 0 };
-
-  const resolver = (prefix) => (rel) => {
-    const withPrefix = prefix ? `${prefix}/${rel}` : rel;
-    if (hasFile(withPrefix)) return withPrefix;
-    return prefix && hasFile(rel) ? rel : null;
-  };
-
-  const eachDocument = (fn) => {
-    for (const index of indexPaths) {
-      let path = resolver('');
-      for (const rec of scipRecords(index)) {
-        if (rec.type === 'metadata') {
-          path = resolver(projectPrefix(root, rec.value.project_root));
-          if (rec.value.tool.name) tools.add(`${rec.value.tool.name}${rec.value.tool.version ? `@${rec.value.tool.version}` : ''}`);
-        } else if (rec.type === 'document') fn(rec.value, path(rec.value.relative_path));
+/** What pass 1 reads of one document, whichever other documents are mapped. */
+function staticOf(d) {
+  const kinds = new Map();
+  const rels = [];
+  const typeRel = [];
+  const listed = new Set();
+  for (const s of d.symbols) {
+    kinds.set(s.symbol, s.kind);
+    if (!s.relationships.length || isLocal(s.symbol)) continue;
+    for (const r of s.relationships) {
+      if (r.is_implementation && r.symbol && !isLocal(r.symbol)) {
+        rels.push([s.symbol, r.symbol]);
+        listed.add(s.symbol);
+      }
+      if (r.is_type_definition && r.symbol && !isLocal(r.symbol)) {
+        typeRel.push([s.symbol, r.symbol]);
+        listed.add(s.symbol);
       }
     }
-  };
+  }
+  const defs = [];
+  const seen = new Set();
+  for (const o of d.occurrences) {
+    if (!(o.roles & ROLE.Definition) || !o.symbol || isLocal(o.symbol) || seen.has(o.symbol)) continue;
+    const c = classify(o.symbol);
+    if (!c) continue;
+    seen.add(o.symbol);
+    defs.push({ s: o.symbol, k: KIND[c.kind], name: c.name, line: (o.range[0] ?? 0) + 1, kind: kinds.get(o.symbol) ?? 0 });
+  }
+  return { language: documentLanguage(d), defs, rels, typeRel, listed, own: defs.filter((x) => x.k !== KIND.type).map((x) => x.s), symbols: d.symbols.length, occurrences: d.occurrences.length };
+}
 
-  eachDocument((d, path) => {
-    stats.documents++;
-    if (!path) {
-      stats.unmatched++;
-      return;
+/** Pass 1 over the mapped documents `order` (ascending): first definer of each symbol, relationships in document order. */
+function passOne(order, statics) {
+  const def = new Map();
+  const rels = [];
+  const typeRel = new Map();
+  const supers = new Map();
+  const mine = new Map();
+  const named = new Map();
+  for (const i of order) {
+    const st = statics(i);
+    for (const [from, to] of st.rels) rels.push([from, to]);
+    for (const [s, t] of st.typeRel) typeRel.set(s, t);
+    const m = { definitions: 0, types: 0, members: [], typeDefs: [] };
+    for (const x of st.defs) {
+      if (def.has(x.s)) continue;
+      const t = { f: i, k: x.k, name: x.name, line: x.line, kind: x.kind, s: x.s };
+      def.set(x.s, t);
+      m.definitions++;
+      if (x.k === KIND.type) {
+        m.types++;
+        m.typeDefs.push(t);
+        // A type node is named by its file and name: the first such type (by line) says class or interface.
+        const key = `${i}\0${x.name}`;
+        if (!named.has(key) || t.line < named.get(key).line) named.set(key, t);
+      } else m.members.push(x.s);
     }
-    if (fileOf.has(path)) return; // the same file in two indexes: the first wins
-    stats.matched++;
-    const fi = files.length;
-    const info = { path, language: documentLanguage(d), definitions: 0, types: 0, memberIds: [] };
-    files.push(info);
-    fileOf.set(path, fi);
-    const kinds = new Map();
-    for (const s of d.symbols) {
-      kinds.set(s.symbol, s.kind);
-      if (!s.relationships.length || isLocal(s.symbol)) continue;
-      for (const r of s.relationships) {
-        if (r.is_implementation && r.symbol && !isLocal(r.symbol)) rels.push([s.symbol, r.symbol]);
-        if (r.is_type_definition && r.symbol && !isLocal(r.symbol)) typeRel.set(s.symbol, r.symbol);
-      }
-    }
-    for (const o of d.occurrences) {
-      stats.occurrences++;
-      if (!(o.roles & ROLE.Definition) || !o.symbol || isLocal(o.symbol) || defs.has(o.symbol)) continue;
-      const c = classify(o.symbol);
-      if (!c) continue;
-      const id = syms.length;
-      syms.push(o.symbol);
-      defFile.push(fi);
-      defKind.push(c.kind === 'type' ? 1 : c.kind === 'method' ? 2 : 3);
-      defs.set(o.symbol, id);
-      info.definitions++;
-      if (c.kind === 'type') {
-        info.types++;
-        types.set(o.symbol, { file: fi, name: c.name, kind: kinds.get(o.symbol) ?? 0, line: (o.range[0] ?? 0) + 1 });
-      } else info.memberIds.push(id);
-    }
-    stats.symbols += d.symbols.length;
+    mine.set(i, m);
+  }
+  const relsOf = new Map(); // from → [[to, place in rels]]
+  rels.forEach(([from, to], n) => {
+    (supers.get(from) ?? supers.set(from, []).get(from)).push(to);
+    (relsOf.get(from) ?? relsOf.set(from, []).get(from)).push([to, n]);
   });
+  return { def, rels, relsOf, typeRel, supers, mine, named };
+}
 
-  const atSites = new Map();
-  const refs = new Uint32Array(syms.length);
-  const reads = new Uint32Array(syms.length);
-  const readsOut = new Uint32Array(syms.length); // reads that are not inside the member's own definition
-  const memberLine = new Uint32Array(syms.length);
-  const annotated = new Uint8Array(syms.length); // a member with an annotation (attribute) on it or on the line above
-  const memberTypes = new Map(); // member id → type symbols occurring in its definition range
-  const storedTypes = new Map(); // member id → type symbols of the parameters stored into it
-  const paramState = new Map(); // file + parameter symbol → { other reads, member ids it is stored into }
-  const pairs = new Map(); // "src>tgt" → { src, tgt, refs, calls, line, callLine }
-  eachDocument((d, path) => {
-    const fi = path ? fileOf.get(path) : undefined;
-    if (fi === undefined) return;
-    // A method calling itself is not a use of it from outside: its own enclosing range is skipped.
-    const own = new Map();
-    for (const o of d.occurrences) if (o.enclosing && (o.roles & ROLE.Definition) && defKind[defs.get(o.symbol)] === 2) own.set(o.symbol, o.enclosing);
-    // A write is an occurrence with WriteAccess and no ReadAccess. An indexer that records no access
-    // roles at all (scip-dotnet) leaves only the source: there a write is followed by a lone `=`.
-    const noRoles = !d.occurrences.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
+/**
+ * Pass 2 of document `d` (index `i`). `def(symbol)` is pass 1's first definer; `hold(symbol)`, when
+ * given, the kind of a symbol some document of the index defines (its counts are kept): then `cnt`
+ * holds this document's contribution to those counts. `w` (its writes by a lone `=`) is read from the
+ * text when not given; `local` false skips what only this document's own result reads.
+ */
+function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites = null, local = true }) {
+  const occ = d.occurrences;
+  // A method calling itself is not a use of it from outside: its own enclosing range is skipped.
+  const own = new Map();
+  for (const o of occ) if (o.enclosing && (o.roles & ROLE.Definition) && def(o.symbol)?.k === KIND.method) own.set(o.symbol, o.enclosing);
+  // A write is an occurrence with WriteAccess and no ReadAccess. An indexer that records no access
+  // roles at all (scip-dotnet) leaves only the source: there a write is followed by a lone `=`.
+  const noRoles = !occ.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
+  if (noRoles && !w) {
+    if (!hold) throw new Error('scip: the writes of a document without access roles are not kept');
     let lines = null;
-    const after = (o) => {
+    w = new Set();
+    for (let n = 0; n < occ.length; n++) {
+      const o = occ[n];
+      if (!o.symbol || (o.roles & ROLE.Definition) || isLocal(o.symbol) || !hold(o.symbol)) continue;
       if (lines === null) {
         try { lines = readFileSync(resolve(root, path), 'utf8').split('\n'); } catch { lines = []; }
       }
       const r = rangeOf(o.range);
-      return (lines[r[2]] ?? '').slice(r[3]);
-    };
-    const isWrite = (o) => ((o.roles & ROLE.WriteAccess) ? !(o.roles & ROLE.ReadAccess) : noRoles && /^\s*=(?![=>])/.test(after(o)));
-    // This file's definitions the unused-dependency decision needs: members, parameters, type bodies, and the writes to members.
-    const kindOf = new Map(d.symbols.map((x) => [x.symbol, x.kind]));
-    const boxOf = (o) => (o.enclosing?.length ? rangeOf(o.enclosing) : [o.range[0] ?? 0, 0, o.range[0] ?? 0, Infinity]);
-    const mdefs = [];
-    const pdefs = new Map();
-    const bodies = [];
-    const writes = [];
-    for (const o of d.occurrences) {
-      if (!o.symbol) continue;
-      const id = defs.get(o.symbol);
-      if ((o.roles & ROLE.Definition) && id === undefined && (kindOf.get(o.symbol) === PARAMETER || (!isLocal(o.symbol) && descriptors(o.symbol)?.at(-1)?.suffix === 'param'))) {
-        pdefs.set(o.symbol, { key: `${fi}\0${o.symbol}`, box: boxOf(o), types: new Set(), other: 0, stores: new Set() });
-      }
-      if (id === undefined) continue;
-      if (defKind[id] === 1 && (o.roles & ROLE.Definition) && o.enclosing?.length) bodies.push({ box: rangeOf(o.enclosing) });
-      if (defKind[id] !== 3 || defFile[id] !== fi) continue;
-      if (o.roles & ROLE.Definition) {
-        mdefs.push({ id, box: boxOf(o), types: new Set() });
-        memberLine[id] = (o.range[0] ?? 0) + 1;
-      }
-      if ((o.roles & ROLE.Definition) || isWrite(o)) writes.push({ id, line: o.range[0] ?? 0, col: o.range[1] ?? 0 });
+      if (/^\s*=(?![=>])/.test((lines[r[2]] ?? '').slice(r[3]))) w.add(n);
     }
-    const mdefOf = new Map(mdefs.map((m) => [m.id, m]));
-    const ann = annotationRulesFor(files[fi].language);
-    if (ann && mdefs.length) {
-      const lines = new Set();
-      for (const o of d.occurrences) if (o.symbol && !(o.roles & ROLE.Definition) && ann.annotation.test(o.symbol) && !ann.injection?.test(o.symbol)) lines.add((o.range[0] ?? 0) + 1);
-      for (const m of mdefs) if (lines.has(memberLine[m.id]) || lines.has(memberLine[m.id] - 1)) annotated[m.id] = 1;
-    }
-    for (const o of d.occurrences) {
-      if (!o.symbol || (o.roles & (ROLE.Definition | ROLE.ForwardDefinition))) continue;
-      const pd = pdefs.get(o.symbol);
-      if (pd) {
-        // A parameter read on the line of a write to a member is stored there, not used.
-        const line = o.range[0] ?? 0;
-        const col = o.range[1] ?? 0;
-        let at = null;
-        for (const w of writes) if (w.line === line && w.col < col && (!at || w.col > at.col)) at = w;
-        if (at) pd.stores.add(at.id);
-        else pd.other++;
-        continue;
-      }
-      if (isLocal(o.symbol)) continue;
-      const id = defs.get(o.symbol);
-      if (id === undefined) continue;
-      // The types named on lines a caller asked about (DI registrations): path -> line -> [{ path, name }].
-      if (defKind[id] === 1 && sites.get(path)?.has((o.range[0] ?? 0) + 1)) {
-        const t = types.get(o.symbol);
-        const at = (atSites.get(path) ?? atSites.set(path, new Map()).get(path));
-        (at.get((o.range[0] ?? 0) + 1) ?? at.set((o.range[0] ?? 0) + 1, []).get((o.range[0] ?? 0) + 1)).push({ path: files[t.file].path, name: t.name });
-      }
-      const enclosing = own.get(o.symbol);
-      if (enclosing && inside(enclosing, o.range)) continue;
-      refs[id]++;
-      const writeOnly = isWrite(o);
-      if (!writeOnly) reads[id]++;
-      if (defKind[id] === 3 && !writeOnly) {
-        const m = mdefOf.get(id);
-        if (!m || !contains(m.box, o.range[0] ?? 0, o.range[1] ?? 0)) readsOut[id]++;
-      }
-      const tf = defFile[id];
-      if (tf === fi) continue;
-      const key = `${fi}>${tf}`;
-      let p = pairs.get(key);
-      if (!p) pairs.set(key, (p = { src: fi, tgt: tf, refs: 0, calls: 0, line: 0, callLine: 0, importLike: 0, inMember: new Map(), inParam: new Map() }));
-      {
-        const pl = o.range[0] ?? 0;
-        const pc = o.range[1] ?? 0;
-        if (o.roles & ROLE.Import) p.importLike++;
-        else if (defKind[id] === 1) {
-          const m = innermost(mdefs, pl, pc);
-          const q = m ? null : innermost(pdefs.values(), pl, pc);
-          if (m) {
-            m.types.add(o.symbol);
-            p.inMember.set(m.id, (p.inMember.get(m.id) ?? 0) + 1);
-          } else if (q) {
-            q.types.add(o.symbol);
-            p.inParam.set(q.key, (p.inParam.get(q.key) ?? 0) + 1);
-          } else if (bodies.length && !bodies.some((b) => contains(b.box, pl, pc))) p.importLike++;
-        }
-      }
-      const line = (o.range[0] ?? 0) + 1;
-      if (defKind[id] === 2) {
-        p.calls++;
-        if (!p.callLine || line < p.callLine) p.callLine = line;
-      } else {
-        p.refs++;
-        if (!p.line || line < p.line) p.line = line;
-      }
-    }
-    for (const m of mdefs) if (m.types.size) memberTypes.set(m.id, m.types);
-    for (const pd of pdefs.values()) {
-      paramState.set(pd.key, { other: pd.other, stores: [...pd.stores] });
-      for (const id of pd.stores) {
-        if (!pd.types.size) continue;
-        const set = storedTypes.get(id) ?? new Set();
-        for (const t of pd.types) set.add(t);
-        storedTypes.set(id, set);
-      }
-    }
-  });
-
-  const inherits = [];
-  for (const [from, to] of rels) {
-    const a = types.get(from);
-    const b = types.get(to);
-    if (!a || !b || a.file === undefined) continue;
-    const iface = (t) => INTERFACE_KINDS.has(t.kind) || (!t.kind && /^I[A-Z]/.test(t.name));
-    inherits.push({ from: { path: files[a.file].path, name: a.name, line: a.line }, to: { path: files[b.file].path, name: b.name, line: b.line }, edge: iface(b) && !iface(a) ? 'IMPLEMENTS' : 'EXTENDS' });
   }
-  inherits.sort((x, y) => (`${x.from.path}#${x.from.name}>${x.to.path}#${x.to.name}` < `${y.from.path}#${y.from.name}>${y.to.path}#${y.to.name}` ? -1 : 1));
+  const isWrite = (o, n) => ((o.roles & ROLE.WriteAccess) ? !(o.roles & ROLE.ReadAccess) : noRoles && w.has(n));
+  // This file's definitions the unused-dependency decision needs: members, parameters, type bodies, and the writes to members.
+  const kindOf = new Map(d.symbols.map((x) => [x.symbol, x.kind]));
+  const boxOf = (o) => (o.enclosing?.length ? rangeOf(o.enclosing) : [o.range[0] ?? 0, 0, o.range[0] ?? 0, Infinity]);
+  const mdefs = [];
+  const pdefs = new Map();
+  const bodies = [];
+  const writes = [];
+  const memberLine = new Map();
+  for (let n = 0; n < occ.length; n++) {
+    const o = occ[n];
+    if (!o.symbol) continue;
+    const x = def(o.symbol);
+    if ((o.roles & ROLE.Definition) && x === undefined && (kindOf.get(o.symbol) === PARAMETER || (!isLocal(o.symbol) && descriptors(o.symbol)?.at(-1)?.suffix === 'param'))) {
+      pdefs.set(o.symbol, { key: o.symbol, box: boxOf(o), types: new Set(), other: 0, stores: new Set() });
+    }
+    if (x === undefined) continue;
+    if (x.k === KIND.type && (o.roles & ROLE.Definition) && o.enclosing?.length) bodies.push({ box: rangeOf(o.enclosing) });
+    if (x.k !== KIND.member || x.f !== i) continue;
+    if (o.roles & ROLE.Definition) {
+      mdefs.push({ s: o.symbol, box: boxOf(o), types: new Set() });
+      memberLine.set(o.symbol, (o.range[0] ?? 0) + 1);
+    }
+    if ((o.roles & ROLE.Definition) || isWrite(o, n)) writes.push({ s: o.symbol, line: o.range[0] ?? 0, col: o.range[1] ?? 0 });
+  }
+  const mdefOf = new Map(mdefs.map((m) => [m.s, m]));
+  const annotated = new Set();
+  const ann = annotationRulesFor(language);
+  if (local && ann && mdefs.length) {
+    const lines = new Set();
+    for (const o of occ) if (o.symbol && !(o.roles & ROLE.Definition) && ann.annotation.test(o.symbol) && !ann.injection?.test(o.symbol)) lines.add((o.range[0] ?? 0) + 1);
+    for (const m of mdefs) if (lines.has(memberLine.get(m.s)) || lines.has(memberLine.get(m.s) - 1)) annotated.add(m.s);
+  }
+  const cnt = hold ? new Map() : null;
+  const pairs = new Map(); // target document → { refs, calls, line, callLine, importLike, inMember, inParam }
+  const atSites = new Map(); // line → [{ f, name }]: the types named on lines a caller asked about (DI registrations)
+  for (let n = 0; n < occ.length; n++) {
+    const o = occ[n];
+    if (!o.symbol || (o.roles & (ROLE.Definition | ROLE.ForwardDefinition))) continue;
+    const pd = pdefs.get(o.symbol);
+    if (pd) {
+      // A parameter read on the line of a write to a member is stored there, not used.
+      const line = o.range[0] ?? 0;
+      const col = o.range[1] ?? 0;
+      let at = null;
+      for (const wr of writes) if (wr.line === line && wr.col < col && (!at || wr.col > at.col)) at = wr;
+      if (at) pd.stores.add(at.s);
+      else pd.other++;
+      continue;
+    }
+    if (isLocal(o.symbol)) continue;
+    const x = def(o.symbol);
+    const k = hold ? hold(o.symbol) : 0;
+    if (x === undefined && !k) continue;
+    const line0 = o.range[0] ?? 0;
+    if (local && x?.k === KIND.type && sites?.has(line0 + 1)) (atSites.get(line0 + 1) ?? atSites.set(line0 + 1, []).get(line0 + 1)).push({ f: x.f, name: x.name });
+    const enclosing = own.get(o.symbol);
+    if (enclosing && inside(enclosing, o.range)) continue;
+    const writeOnly = isWrite(o, n);
+    if (k) {
+      const c = cnt.get(o.symbol) ?? [0, 0, 0];
+      c[0]++;
+      if (!writeOnly) c[1]++;
+      if (k === KIND.member && !writeOnly) {
+        const m = mdefOf.get(o.symbol);
+        if (!m || !contains(m.box, line0, o.range[1] ?? 0)) c[2]++;
+      }
+      cnt.set(o.symbol, c);
+    }
+    if (x === undefined || !local) continue;
+    const tf = x.f;
+    if (tf === i) continue;
+    let p = pairs.get(tf);
+    if (!p) pairs.set(tf, (p = { tgt: tf, refs: 0, calls: 0, line: 0, callLine: 0, importLike: 0, inMember: new Map(), inParam: new Map() }));
+    {
+      const pl = line0;
+      const pc = o.range[1] ?? 0;
+      if (o.roles & ROLE.Import) p.importLike++;
+      else if (x.k === KIND.type) {
+        const m = innermost(mdefs, pl, pc);
+        const q = m ? null : innermost(pdefs.values(), pl, pc);
+        if (m) {
+          m.types.add(o.symbol);
+          p.inMember.set(m.s, (p.inMember.get(m.s) ?? 0) + 1);
+        } else if (q) {
+          q.types.add(o.symbol);
+          p.inParam.set(q.key, (p.inParam.get(q.key) ?? 0) + 1);
+        } else if (bodies.length && !bodies.some((b) => contains(b.box, pl, pc))) p.importLike++;
+      }
+    }
+    const line = line0 + 1;
+    if (x.k === KIND.method) {
+      p.calls++;
+      if (!p.callLine || line < p.callLine) p.callLine = line;
+    } else {
+      p.refs++;
+      if (!p.line || line < p.line) p.line = line;
+    }
+  }
+  const out = { cnt, w: noRoles ? [...w].sort(byNum) : null };
+  if (!local) return out;
+  const memberTypes = new Map();
+  for (const m of mdefs) if (m.types.size) memberTypes.set(m.s, m.types);
+  const storedTypes = new Map();
+  const paramState = new Map();
+  for (const pd of pdefs.values()) {
+    paramState.set(pd.key, { other: pd.other, stores: [...pd.stores] });
+    for (const s of pd.stores) {
+      if (!pd.types.size) continue;
+      const set = storedTypes.get(s) ?? new Set();
+      for (const t of pd.types) set.add(t);
+      storedTypes.set(s, set);
+    }
+  }
+  out.local = { pairs, memberTypes, storedTypes, paramState, annotated, memberLine, atSites };
+  return out;
+}
 
-  // Unused dependency members (see the top of this file), per file and the module each one holds.
-  const typeSymbolsOf = (id) => {
-    const rel = typeRel.get(syms[id]);
-    if (rel && types.has(rel)) return [rel];
-    return [...(memberTypes.get(id) ?? storedTypes.get(id) ?? [])];
-  };
+/**
+ * Document `i`'s result from its pass 2 (`local`) and pass 1 (`one`). `counts(symbol)` is
+ * [references, reads, reads outside the definition] over every mapped document.
+ */
+function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
+  const { def, supers, typeRel } = one;
+  const path = pathOf(i);
   // A member is read through an interface or base type of its own that the repository defines
   // and that declares a member of the same name (`INameCompatibility.TableNames` reaches every
   // implementation's TableNames); an annotated member is reached by the framework that reads it.
-  const supers = new Map();
-  for (const [from, to] of rels) {
-    if (!supers.has(from)) supers.set(from, []);
-    supers.get(from).push(to);
-  }
-  const readThroughSuper = (id) => {
-    const sym = syms[id];
+  const readThroughSuper = (sym) => {
     const owner = sym.slice(0, sym.lastIndexOf('#') + 1);
     if (!owner) return false;
     const tail = sym.slice(owner.length);
@@ -308,52 +320,414 @@ export function analyzeIndex(indexPaths, { root, hasFile, templateNames = new Ma
       const u = stack.pop();
       if (seen.has(u)) continue;
       seen.add(u);
-      const cid = defs.get(u + tail);
-      if (cid !== undefined && reads[cid]) return true;
+      if (def.has(u + tail) && counts(u + tail)[1]) return true;
       stack.push(...(supers.get(u) ?? []));
     }
     return false;
   };
-  const namedInTemplates = (id) => Boolean(templateNames.get(files[defFile[id]].language)?.has(classify(syms[id])?.name));
-  const isRead = (id) => Boolean(readsOut[id] || annotated[id] || readThroughSuper(id) || namedInTemplates(id));
-  const deps = new Map();
-  for (const p of pairs.values()) {
-    const unused = files[p.src].memberIds.filter((id) => defKind[id] === 3 && !isRead(id) && typeSymbolsOf(id).some((t) => types.get(t)?.file === p.tgt));
+  const names = templateNames.get(language);
+  const isRead = (sym) => Boolean(counts(sym)[2] || local.annotated.has(sym) || readThroughSuper(sym) || names?.has(classify(sym)?.name));
+  const typeOf = (t) => (def.get(t)?.k === KIND.type ? def.get(t) : undefined);
+  const typeSymbolsOf = (sym) => {
+    const rel = typeRel.get(sym);
+    if (rel && typeOf(rel)) return [rel];
+    return [...(local.memberTypes.get(sym) ?? local.storedTypes.get(sym) ?? [])];
+  };
+  const members = one.mine.get(i).members;
+  const deps = [];
+  for (const p of local.pairs.values()) {
+    const unused = members.filter((s) => def.get(s).k === KIND.member && !isRead(s) && typeSymbolsOf(s).some((t) => typeOf(t)?.f === p.tgt));
     if (!unused.length) continue;
     let excused = p.importLike;
-    for (const [id, n] of p.inMember) if (!isRead(id)) excused += n;
+    for (const [s, n] of p.inMember) if (!isRead(s)) excused += n;
     for (const [key, n] of p.inParam) {
-      const st = paramState.get(key);
-      if (st && !st.other && st.stores.every((id) => !isRead(id))) excused += n;
+      const st = local.paramState.get(key);
+      if (st && !st.other && st.stores.every((s) => !isRead(s))) excused += n;
     }
     if (p.refs + p.calls - excused > 0) continue;
-    const from = files[p.src].path;
-    const names = [...new Set(unused.map((id) => classify(syms[id]).name))].sort();
-    const list = deps.get(from) ?? [];
-    list.push({
-      to: files[p.tgt].path,
-      members: names,
-      visibility: names.every((n) => privateName(n, from)) ? 'private' : 'public',
-      line: Math.min(...unused.map((id) => memberLine[id] || 1)),
-      type: types.get(typeSymbolsOf(unused[0]).find((t) => types.get(t)?.file === p.tgt)).name,
+    const memberNames = [...new Set(unused.map((s) => classify(s).name))].sort();
+    deps.push({
+      to: pathOf(p.tgt),
+      members: memberNames,
+      visibility: memberNames.every((n) => privateName(n, path)) ? 'private' : 'public',
+      line: Math.min(...unused.map((s) => local.memberLine.get(s) || 1)),
+      type: typeOf(typeSymbolsOf(unused[0]).find((t) => typeOf(t)?.f === p.tgt)).name,
     });
-    deps.set(from, list);
   }
-  for (const list of deps.values()) list.sort((a, b) => (a.to < b.to ? -1 : 1));
+  deps.sort((a, b) => (a.to < b.to ? -1 : 1));
+  const links = [...local.pairs.values()]
+    .map((p) => ({ from: path, to: pathOf(p.tgt), refs: p.refs, calls: p.calls, line: p.line, callLine: p.callLine }))
+    .sort((x, y) => (x.to < y.to ? -1 : x.to > y.to ? 1 : 0));
+  const inherits = [];
+  // The relationships of this document's types, in the order pass 1 met them.
+  const own = one.mine.get(i).typeDefs.flatMap((t) => (one.relsOf.get(t.s) ?? []).map(([to, n]) => [t.s, to, n])).sort((x, y) => x[2] - y[2]);
+  for (const [from, to] of own) {
+    const a = typeOf(from);
+    const b = typeOf(to);
+    if (!a || !b || a.f !== i) continue;
+    inherits.push({ from: { path, name: a.name, line: a.line }, to: { path: pathOf(b.f), name: b.name, line: b.line, interface: isIface(one.named.get(`${b.f}\0${b.name}`)) }, edge: isIface(b) && !isIface(a) ? 'IMPLEMENTS' : 'EXTENDS' });
+  }
+  inherits.sort((x, y) => (`${x.from.path}#${x.from.name}>${x.to.path}#${x.to.name}` < `${y.from.path}#${y.from.name}>${y.to.path}#${y.to.name}` ? -1 : 1));
+  const types = [];
+  for (const t of one.mine.get(i).typeDefs) types.push({ path, name: t.name, line: t.line, interface: isIface(t) });
+  types.sort((a, b) => a.line - b.line);
+  const sites = new Map([...local.atSites].map(([line, ts]) => [line, ts.map((t) => ({ path: pathOf(t.f), name: t.name }))]));
+  const m = one.mine.get(i);
+  return {
+    path,
+    language,
+    definitions: m.definitions,
+    types: m.types,
+    members: members.map((s) => ({ ...classify(s), kind: def.get(s).k === KIND.method ? 'method' : 'member', refs: counts(s)[0], reads: counts(s)[1] })),
+    deps,
+    links,
+    inherits,
+    typeList: types,
+    sites,
+  };
+}
 
-  const byPath = new Map();
-  for (const info of files) {
-    byPath.set(info.path, {
-      language: info.language,
-      definitions: info.definitions,
-      types: info.types,
-      members: info.memberIds.map((id) => ({ ...classify(syms[id]), kind: defKind[id] === 2 ? 'method' : 'member', refs: refs[id], reads: reads[id] })),
-    });
+/** Each counted member's [refs, reads, reads outside], flattened in the order its document defines it. */
+const packCounts = (own, counts) => {
+  const out = [];
+  for (const s of own) out.push(...counts(s));
+  return out.every((n) => n === 0) ? null : out;
+};
+
+/**
+ * Every document of `indexPaths`. `place(prefix, rel)` is the mapped file a document resolves to now, or
+ * null; a document's path (`docs[i][3]`) is the index's prefix joined to its relative path.
+ * `sites(path)` the lines a caller asks about; `templateNames` language → names templates mention.
+ * Returns the identity tables, the mapped documents' results, the stats and, per document path, its counts and writes.
+ */
+export function fullAnalysis(indexPaths, { root, place, sites = () => null, templateNames = new Map() }) {
+  const t0 = Date.now();
+  const docs = [];
+  const tools = new Set();
+  const stats = { indexes: indexPaths.length, documents: 0, matched: 0, unmatched: 0, occurrences: 0, symbols: 0 };
+  const statics = [];
+  const definers = new Map(); // symbol → document, or documents in order
+  const listers = new Map(); // symbol → documents listing a relationship of it
+  const relsAll = new Map(); // symbol → bases, every document
+  const typeRelAll = new Map(); // symbol → type symbols, every document
+  const included = [];
+  const languages = indexPaths.map(() => new Set());
+  const taken = new Set();
+  let always = null; // a reason every map reads the whole index
+  const addTo = (m, k, i) => {
+    const v = m.get(k);
+    if (v === undefined) m.set(k, i);
+    else if (typeof v === 'number') { if (v !== i) m.set(k, [v, i]); }
+    else if (v.at(-1) !== i) v.push(i);
+  };
+  const each = (m, k, fn) => {
+    const v = m.get(k);
+    if (v === undefined) return;
+    if (typeof v === 'number') fn(v);
+    else for (const x of v) fn(x);
+  };
+
+  const eachDocument = (fn) => {
+    let n = 0;
+    for (let f = 0; f < indexPaths.length; f++) {
+      let prefix = '';
+      for (const rec of scipRecords(indexPaths[f])) {
+        if (rec.type === 'metadata') {
+          prefix = projectPrefix(root, rec.value.project_root);
+          if (rec.value.tool.name) tools.add(`${rec.value.tool.name}${rec.value.tool.version ? `@${rec.value.tool.version}` : ''}`);
+        } else if (rec.type === 'document') fn(rec, n++, f, prefix);
+      }
+    }
+  };
+
+  eachDocument((rec, i, f, prefix) => {
+    const d = rec.value;
+    const rel = d.relative_path;
+    const canonical = rel ? (prefix ? `${prefix}/${rel}` : rel) : '';
+    const at = rel ? place(prefix, rel) : null;
+    docs.push([f, rec.at, rec.len, canonical, rel && prefix ? prefix.length : 0]);
+    stats.documents++;
+    if (canonical && taken.has(canonical)) always ??= `${canonical} is in the index twice`;
+    if (at && at !== canonical) always ??= `${canonical} resolves to ${at}`;
+    const st = staticOf(d);
+    if (st.language) languages[f].add(st.language);
+    if (!at) stats.unmatched++;
+    else if (!taken.has(at)) {
+      stats.matched++;
+      stats.symbols += st.symbols;
+      included.push(i);
+    }
+    if (canonical) taken.add(canonical);
+    statics.push(st);
+    for (const x of st.defs) addTo(definers, x.s, i);
+    for (const s of st.listed) addTo(listers, s, i);
+    for (const [from, to] of st.rels) (relsAll.get(from) ?? relsAll.set(from, new Set()).get(from)).add(to);
+    for (const [s, t] of st.typeRel) (typeRelAll.get(s) ?? typeRelAll.set(s, new Set()).get(s)).add(t);
+    stats.occurrences += st.occurrences;
+  });
+
+  const isIn = new Set(included);
+  const one = passOne(included, (i) => statics[i]);
+  const holder = (s) => {
+    const v = definers.get(s);
+    return v === undefined ? undefined : typeof v === 'number' ? v : v[0];
+  };
+  // Only members' and methods' counts are read: a type's are not kept.
+  const kindHeld = (s) => {
+    const h = holder(s);
+    const k = h === undefined ? 0 : statics[h].defs.find((x) => x.s === s).k;
+    return k === KIND.type ? 0 : k;
+  };
+  // Every definer has its own kind of the symbol (classify of the same string): the first document's will do.
+  const heldKind = new Map();
+  const hold = (s) => {
+    let k = heldKind.get(s);
+    if (k === undefined) heldKind.set(s, (k = kindHeld(s)));
+    return k;
+  };
+  const need = new Array(docs.length);
+  const via = new Map(); // member symbol → documents that read its count through a base
+  const shared = [];
+  const sum = new Map();
+  const locals = new Map();
+  const writes = new Map();
+  eachDocument((rec, i) => {
+    const d = rec.value;
+    const st = statics[i];
+    // What this document's result can read of pass 1: see the top of this file.
+    const out = new Set();
+    const seen = new Set();
+    const add = (s) => {
+      if (seen.has(s)) return;
+      seen.add(s);
+      each(definers, s, (j) => out.add(j));
+      each(listers, s, (j) => out.add(j));
+    };
+    for (const o of d.occurrences) if (o.symbol && !isLocal(o.symbol)) add(o.symbol);
+    for (const s of d.symbols) {
+      if (!isLocal(s.symbol)) add(s.symbol);
+      for (const r of s.relationships) if (r.symbol && !isLocal(r.symbol)) add(r.symbol);
+    }
+    const tails = new Map();
+    for (const s of st.own) {
+      const owner = s.slice(0, s.lastIndexOf('#') + 1);
+      for (const t of typeRelAll.get(s) ?? []) add(t);
+      if (!owner) continue;
+      (tails.get(owner) ?? tails.set(owner, []).get(owner)).push(s.slice(owner.length));
+    }
+    for (const x of st.defs) if (x.k === KIND.type && !tails.has(x.s)) tails.set(x.s, []);
+    for (const [owner, ts] of tails) {
+      add(owner);
+      const visited = new Set([owner]);
+      const stack = [...(relsAll.get(owner) ?? [])];
+      while (stack.length) {
+        const u = stack.pop();
+        if (visited.has(u)) continue;
+        visited.add(u);
+        add(u);
+        for (const t of ts) {
+          if (!definers.has(u + t)) continue;
+          add(u + t);
+          const list = via.get(u + t) ?? via.set(u + t, []).get(u + t);
+          if (list.at(-1) !== i) list.push(i);
+        }
+        stack.push(...(relsAll.get(u) ?? []));
+      }
+    }
+    out.delete(i);
+    need[i] = [...out].sort(byNum);
+    if (st.own.some((s) => typeof definers.get(s) !== 'number')) shared.push(i);
+    if (!isIn.has(i)) return;
+    const path = docs[i][3];
+    const r = passTwo(d, i, { root, path, language: st.language, def: (s) => one.def.get(s), hold, sites: sites(path) });
+    for (const [s, c] of r.cnt) {
+      const t = sum.get(s);
+      if (t) for (let k = 0; k < 3; k++) t[k] += c[k];
+      else sum.set(s, c);
+    }
+    locals.set(i, r.local);
+    if (r.w) writes.set(i, r.w);
+  });
+
+  const counts = (s) => sum.get(s) ?? ZERO;
+  const pathOf = (i) => docs[i][3];
+  const results = new Map();
+  for (const i of included) results.set(i, finishOne(i, locals.get(i), { one, counts, pathOf, language: statics[i].language, templateNames }));
+  const rows = new Map();
+  for (let i = 0; i < docs.length; i++) {
+    const path = docs[i][3];
+    if (!path || rows.has(path)) continue;
+    const c = packCounts(statics[i].own, (s) => (holder(s) === i ? counts(s) : ZERO));
+    rows.set(path, { ...(c && { c }), ...(writes.has(i) && { w: writes.get(i) }) });
   }
-  const links = [...pairs.values()]
-    .map((p) => ({ from: files[p.src].path, to: files[p.tgt].path, refs: p.refs, calls: p.calls, line: p.line, callLine: p.callLine }))
-    .sort((x, y) => (x.from < y.from ? -1 : x.from > y.from ? 1 : x.to < y.to ? -1 : x.to > y.to ? 1 : 0));
-  const typeList = [...types.values()].map((t) => ({ path: files[t.file].path, name: t.name, line: t.line, interface: INTERFACE_KINDS.has(t.kind) || (!t.kind && /^I[A-Z]/.test(t.name)) }));
-  typeList.sort((a, b) => (a.path === b.path ? a.line - b.line : a.path < b.path ? -1 : 1));
-  return { files: byPath, sites: atSites, links, inherits, deps, types: typeList, tools: [...tools].sort(), stats: { ...stats, symbols_defined: syms.length, ms: Date.now() - t0 } };
+  const identity = {
+    docs,
+    tools: [...tools].sort(),
+    need,
+    via: [...via],
+    shared,
+    ...(always && { always }),
+  };
+  return { identity, included, results, rows, languages: languages.map((l) => [...l].sort()), stats: { ...stats, symbols_defined: [...one.mine.values()].reduce((n, m) => n + m.definitions, 0), ms: Date.now() - t0 } };
+}
+
+/**
+ * A re-map of an unchanged index. `identity` is fullAnalysis's; `included` the documents mapped now and
+ * `was` those mapped by the map that kept `row(path)`; `changed` the documents whose file changed since.
+ * Returns the results of the documents worked out again and the rows to write, or `{ full: reason }`
+ * when only fullAnalysis gives the answer.
+ */
+export function incrementalAnalysis(indexPaths, { root, identity, included, was, changed, row, sites = () => null, templateNames = new Map() }) {
+  const t0 = Date.now();
+  const { docs, need } = identity;
+  const pathOf = (i) => docs[i][3];
+  const flipped = new Set();
+  for (const i of new Set([...included, ...was, ...changed])) if (included.has(i) !== was.has(i) || (changed.has(i) && (included.has(i) || was.has(i)))) flipped.add(i);
+  const rows = new Map(); // path → row to write
+  const kept = new Map();
+  const rowOf = (i) => {
+    const p = pathOf(i);
+    if (!kept.has(p)) kept.set(p, row(p) ?? null);
+    return kept.get(p);
+  };
+  // A document whose file changed loses its row unless written again.
+  for (const i of changed) if (!flipped.has(i) && pathOf(i)) rows.set(pathOf(i), rowOf(i) ?? {});
+  if (!flipped.size) return { results: new Map(), rows, flipped, again: new Set(), dn: new Map(), stats: { parsed: 0, ms: Date.now() - t0 } };
+  const shared = new Set(identity.shared);
+  for (const i of flipped) if (shared.has(i)) return { full: `${pathOf(i)} defines a member another document defines too` };
+
+  const fds = indexPaths.map((p) => openSync(p, 'r'));
+  try {
+    const parsed = new Map();
+    const docOf = (i) => {
+      let p = parsed.get(i);
+      if (!p) {
+        const d = readDocumentAt(fds[docs[i][0]], docs[i][1], docs[i][2]);
+        parsed.set(i, (p = { d, st: staticOf(d) }));
+        for (const x of p.st.defs) {
+          const list = definers.get(x.s);
+          if (!list) definers.set(x.s, [i]);
+          else if (!list.includes(i)) {
+            list.push(i);
+            list.sort(byNum);
+          }
+          if (!kindOf.has(x.s)) kindOf.set(x.s, x.k);
+        }
+      }
+      return p;
+    };
+    // Definers of every symbol a parsed document names: `need` holds them all, so these are parsed first.
+    const definers = new Map();
+    const kindOf = new Map();
+    const known = (i) => {
+      for (const j of need[i]) docOf(j);
+      return docOf(i);
+    };
+    const holder = (s) => definers.get(s)?.[0];
+    const ordinal = new Map(); // document → member → its place in its row's counts
+    const countsAt = (h) => {
+      if (!rows.has(pathOf(h))) {
+        const r = rowOf(h);
+        if (!r && included.has(h)) throw new Error(`no kept SCIP result for ${pathOf(h)}`);
+        rows.set(pathOf(h), { ...(r ?? {}) });
+      }
+      const r = rows.get(pathOf(h));
+      if (!r.c) r.c = new Array(docOf(h).st.own.length * 3).fill(0);
+      return r.c;
+    };
+    const place = (h, s) => {
+      let m = ordinal.get(h);
+      if (!m) ordinal.set(h, (m = new Map(docOf(h).st.own.map((x, n) => [x, n]))));
+      return m.get(s);
+    };
+    const counts = (s) => {
+      const h = holder(s);
+      if (h === undefined) return ZERO;
+      const c = countsAt(h);
+      const n = place(h, s);
+      return [c[3 * n], c[3 * n + 1], c[3 * n + 2]];
+    };
+
+    // Take back what a document that went or changed contributed, and add what one that came or changed does.
+    const status = new Map(); // symbol → zero/non-zero of its counts before
+    const newWrites = new Map();
+    const signs = (c) => `${c[0] ? 1 : 0}${c[1] ? 1 : 0}${c[2] ? 1 : 0}`;
+    for (const x of [...flipped].sort(byNum)) {
+      const { d, st } = known(x);
+      const own = new Map(st.defs.map((y) => [y.s, { f: x, k: y.k, name: y.name, line: y.line, kind: y.kind }]));
+      const base = { root, path: pathOf(x), language: st.language, def: (s) => own.get(s), hold: (s) => (kindOf.get(s) === KIND.type ? 0 : kindOf.get(s) ?? 0), local: false };
+      const apply = (cnt, sign) => {
+        for (const [s, c] of cnt) {
+          const h = holder(s);
+          if (h === undefined || !pathOf(h)) continue;
+          if (!status.has(s)) status.set(s, signs(counts(s)));
+          const at = countsAt(h);
+          const n = place(h, s);
+          for (let k = 0; k < 3; k++) at[3 * n + k] += sign * c[k];
+        }
+      };
+      if (was.has(x)) {
+        const r = rowOf(x);
+        const noRoles = !d.occurrences.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
+        if (!r || (noRoles && !r.w)) return { full: `no kept SCIP result for ${pathOf(x)}` };
+        apply(passTwo(d, x, { ...base, w: r.w && new Set(r.w) }).cnt, -1);
+      }
+      if (included.has(x)) {
+        const r = passTwo(d, x, { ...base, sites: null });
+        apply(r.cnt, 1);
+        if (r.w) newWrites.set(x, r.w);
+      }
+    }
+
+    // What to work out again: see the top of this file.
+    const again = new Set();
+    for (const x of flipped) {
+      if (included.has(x)) again.add(x);
+      for (const e of identity.rev[x] ?? []) if (included.has(e)) again.add(e);
+    }
+    for (const [s, before] of status) {
+      const now = signs(counts(s));
+      if (now === before) continue;
+      for (const j of definers.get(s)) if (included.has(j)) again.add(j);
+      if (now[1] !== before[1]) for (const e of identity.via.get(s) ?? []) if (included.has(e)) again.add(e);
+    }
+    // Most of the index reached: reading it in order is cheaper than document by document.
+    if (again.size > Math.max(1000, docs.length / 3)) return { full: `${again.size} of ${docs.length} documents reached` };
+    const order = [...again].sort(byNum);
+    const support = new Set(order);
+    for (const e of order) for (const j of need[e]) if (included.has(j)) support.add(j);
+    for (const e of order) known(e);
+    const one = passOne([...support].sort(byNum), (i) => docOf(i).st);
+    const results = new Map();
+    for (const e of order) {
+      const { d, st } = docOf(e);
+      const noRoles = !d.occurrences.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
+      const w = newWrites.get(e) ?? rowOf(e)?.w;
+      if (noRoles && !w) return { full: `no kept SCIP writes for ${pathOf(e)}` };
+      const r = passTwo(d, e, { root, path: pathOf(e), language: st.language, def: (s) => one.def.get(s), w: w && new Set(w), sites: sites(pathOf(e)) });
+      results.set(e, finishOne(e, r.local, { one, counts, pathOf, language: st.language, templateNames }));
+      if (!rows.has(pathOf(e))) rows.set(pathOf(e), { ...(rowOf(e) ?? {}) });
+    }
+    for (const x of flipped) {
+      const p = pathOf(x);
+      if (!rows.has(p)) rows.set(p, { ...(rowOf(x) ?? {}) });
+      const r = rows.get(p);
+      if (newWrites.has(x)) r.w = newWrites.get(x);
+      else delete r.w;
+    }
+    for (const r of rows.values()) if (r.c?.every((n) => n === 0)) delete r.c;
+    const dn = new Map(order.map((e) => [e, one.mine.get(e).definitions]));
+    return { results, rows, flipped, again, dn, stats: { parsed: parsed.size, ms: Date.now() - t0 } };
+  } finally {
+    for (const fd of fds) closeSync(fd);
+  }
+}
+
+/** A kept identity made ready: `rev[j]` the documents whose `need` holds j, `via` as a map. */
+export function loadIdentity(identity) {
+  const rev = new Array(identity.docs.length);
+  identity.need.forEach((list, i) => {
+    for (const j of list) (rev[j] ??= []).push(i);
+  });
+  return { ...identity, rev, via: new Map(identity.via) };
 }

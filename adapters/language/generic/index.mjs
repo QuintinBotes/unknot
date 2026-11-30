@@ -517,13 +517,13 @@ const sumsOf = (fbf) => {
 
 /**
  * The summaries a re-map reads instead of every file, and the keys its changed files changed; null to
- * link every file: no kept state of this version, a SCIP index, a manifest or friend assembly that
+ * link every file: no kept state of this version, no SCIP verdict digests to compare, a manifest or friend assembly that
  * changed, framework evidence, or unused-member evidence naming a member the kept summaries dropped.
  */
-function changedSums(ctx) {
+function changedSums(ctx, semd) {
   const inc = ctx.incremental;
   const prev = inc?.previous;
-  if (!inc?.changed || prev?.v !== STATE || ctx.semantic?.size) return null;
+  if (!inc?.changed || prev?.v !== STATE || !semd || !prev.semd) return null;
   const fbf = ctx.factsByFile;
   const names = new Set(prev.names);
   const sums = { ...prev.sums };
@@ -562,7 +562,19 @@ function changedSums(ctx) {
     for (const n of delta) dirty.add(`reach:${n}`);
     for (const s of Object.values(sums)) for (const [n, recvs] of Object.entries(s.m?.acc ?? {})) if (Object.keys(recvs).some((r) => r.startsWith('~') && delta.has(r.slice(1)))) dirty.add(`reach:${n}`);
   }
-  return { sums, names, dirty };
+  // A file whose SCIP verdict changed links again: the verdict reaches no other file's link (#145).
+  const verdicts = new Set([...Object.keys(semd), ...Object.keys(prev.semd)].filter((p) => semd[p] !== prev.semd[p]));
+  return { sums, names, dirty, verdicts };
+}
+
+/** Each file's SCIP verdict digest (scip/index.mjs `digest`); null when one has none to compare. */
+function verdictDigests(semantic) {
+  const out = {};
+  for (const [path, s] of semantic ?? []) {
+    if (typeof s?.digest !== 'string') return null;
+    out[path] = s.digest;
+  }
+  return out;
 }
 
 function link(ctx) {
@@ -572,12 +584,13 @@ function link(ctx) {
   // A re-map summarizes its changed files and links again those and the files whose link looked up
   // a key a changed file declares, now or before (link_refs). Every other file keeps its result,
   // read only when projection asks for it, and is not read at all.
-  let { sums, names, dirty } = changedSums(ctx) ?? {};
+  const semd = verdictDigests(ctx.semantic);
+  let { sums, names, dirty, verdicts } = changedSums(ctx, semd) ?? {};
   let kept = dirty && inc.kept?.();
   let again = null; // the files linked again; null: every file
   if (kept) {
     const reached = inc.refsTo([...dirty]);
-    if (reached) again = new Set([...inc.changed, ...reached]);
+    if (reached) again = new Set([...inc.changed, ...reached, ...verdicts]);
     else kept = null;
   }
   if (!again) ({ sums, names } = sumsOf(fbf));
@@ -1154,7 +1167,7 @@ function link(ctx) {
   if (fbf.finish) fbf.finish(finish);
   else for (const [path, facts] of fbf) finish(path, facts);
   if (inc) {
-    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj });
+    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length };
