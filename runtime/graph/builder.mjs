@@ -794,10 +794,12 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
   const start = Date.now() - d.history_days * 86_400_000;
   const boundary = new Set(shallow ?? []);
   const cut = commits.filter((c) => boundary.has(c.sha) && c.time * 1000 >= start);
-  const cc = coChange(commits, { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits, pathFilter: (p) => sourcePaths.has(p) });
+  // A boundary within the last tenth of the window still covers it: co-change is measured over the commits present (#337).
+  const partial = cut.length > 0 && Math.min(...cut.map((c) => c.time)) * 1000 <= start + 0.1 * d.history_days * 86_400_000;
+  const cc = coChange(commits.filter((c) => !boundary.has(c.sha)), { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits, pathFilter: (p) => sourcePaths.has(p) });
   const need = d.min_shared_commits ?? 0;
   const since = new Date(start - 30 * 86_400_000).toISOString().slice(0, 10);
-  const unmeasured = cut.length ? `the history is shallow (${commits.length} commit(s) read, cut inside the ${d.history_days}-day window), so co-change is unmeasured; fetch it with \`git fetch --shallow-since=${since}\` or \`git fetch --unshallow\``
+  const unmeasured = cut.length && !partial ? `the history is shallow (${commits.length} commit(s) read, cut inside the ${d.history_days}-day window), so co-change is unmeasured; fetch it with \`git fetch --shallow-since=${since}\` or \`git fetch --unshallow\``
     : cc.consideredCommits < need ? `the history is too short: ${cc.consideredCommits} commits touch mapped source files, fewer than the ${need} two files must share to co-change (decomposition.min_shared_commits), so co-change is unmeasured` : null;
   for (const p of unmeasured ? [] : cc.pairs) {
     facts.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
@@ -848,7 +850,7 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     facts.push(nodeFact('module', path, { path, attrs }, pv));
   }
   const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
-  return { facts, commits, stats: { ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }), window_days: d.history_days, window_measured: !windowGap, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
+  return { facts, commits, stats: { ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }), window_days: d.history_days, window_measured: windowGap ? false : partial ? 'partial' : true, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
 }
 
 const PLACEHOLDER_TYPE = (id) => {
