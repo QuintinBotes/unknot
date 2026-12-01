@@ -10,7 +10,7 @@ import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
-import { directories, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { directories, keptPage, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR } from './config.mjs';
 import { joinPath } from './frameworks.mjs';
 import { createResolver, normalize as normalizePath } from './resolver.mjs';
@@ -67,6 +67,7 @@ const pageOf = (rec) => [...(rec.unresolved ?? []), ...(rec.imports ?? []), ...(
   ...(rec.calls ?? []).toSorted((x, y) => cmp(x.type, y.type) || cmp(x.from, y.from) || cmp(x.to, y.to)), ...(rec.tests ?? []),
   ...(rec.renders ?? []).toSorted((a, b) => cmp(a[0], b[0])).map((r) => r[1]), ...(rec.contains ?? []), ...(rec.references ?? []),
   ...(rec.mongo ?? []).filter((f) => f.kind === 'edge')];
+const unpackPage = (record, path) => pageOf(unpack(record, path));
 
 export function linkFacts(ctx) {
   const files = ctx.files;
@@ -551,7 +552,9 @@ export function linkFacts(ctx) {
       counts.set(path, page.length);
       if (page.length) out.pages.set(path, ctx.staging ? records.reader(path, pageOf) : () => page);
     }
-    if (again) for (const [path, n] of kept.index) if (n > 0 && own.has(path) && !again.has(path)) out.pages.set(path, () => pageOf(keptRec(path)));
+    if (again) for (const [path, n] of kept.index) {
+      if (n > 0 && own.has(path) && !again.has(path)) out.pages.set(path, keptPage(kept.get, 'JavaScript', path, unpackPage));
+    }
   }
 
   // Facts no single file owns, in the order one pass over every file emits them: each dependency

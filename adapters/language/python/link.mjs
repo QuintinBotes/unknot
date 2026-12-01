@@ -8,7 +8,7 @@ import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
-import { directories, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { directories, keptPage, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
@@ -85,6 +85,16 @@ function finish(path, facts) {
   }
   if (mod) dropMemberAttrs(mod.attrs);
 }
+
+function pageOf(rec) {
+  const seen = new Set();
+  return [...(rec.imports ?? []), ...(rec.external ?? []), ...(rec.calls ?? []), ...(rec.tests ?? [])].filter((f) => {
+    const key = `${f.type}|${f.from}|${f.to}`;
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
+const unpackPage = (record, path) => pageOf(mapRecord(record, (e) => unpackFact(e, path, EXTRACTOR)));
 
 /**
  * @param {{files: Map<string,object>, factsByFile: Map<string,object[]>, options?: object}} ctx
@@ -520,22 +530,17 @@ export function link(ctx) {
       if (!r) throw new Error(`the kept Python link of ${path} changed during the map: map again`);
       return mapRecord(r, (e) => unpackFact(e, path, EXTRACTOR));
     };
-    const pageOf = (rec) => {
-      const seen = new Set();
-      return [...(rec.imports ?? []), ...(rec.external ?? []), ...(rec.calls ?? []), ...(rec.tests ?? [])].filter((f) => {
-        const key = `${f.type}|${f.from}|${f.to}`;
-        return !seen.has(key) && seen.add(key);
-      });
-    };
     out.pages = new Map();
     const counts = new Map();
     for (const [path, rec] of records) {
       const page = pageOf(rec);
       counts.set(path, page.length);
-      if (page.length) out.pages.set(path, () => page);
+      if (page.length) out.pages.set(path, ctx.staging ? records.reader(path, pageOf) : () => page);
     }
     const moduleSet = new Set(orderedModules);
-    for (const [path, n] of kept.index) if (n > 0 && !again.has(path) && moduleSet.has(path)) out.pages.set(path, () => pageOf(keptRec(path)));
+    for (const [path, n] of kept.index) {
+      if (n > 0 && !again.has(path) && moduleSet.has(path)) out.pages.set(path, keptPage(kept.get, 'Python', path, unpackPage));
+    }
     // Each dependency node from the first module that imports it.
     const deps = { ...prev.deps };
     const gone = new Set([...again, ...[...kept.index.keys()].filter((p) => !moduleSet.has(p))]);

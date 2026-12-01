@@ -11,42 +11,46 @@ export function linkFileCache(store, id, key) {
   const adapter = id + ':link';
   let pages = null;
   const page = pageReader(store.db);
-  return {
-    read(metaKey, stamp) {
-      const files = new Map();
-      pages = [];
-      // Read only pages published with the same linker state. The single SELECT gives
-      // this reader a consistent snapshot while another map can publish its own result.
-      const sql = `SELECT path, facts FROM file_index WHERE adapter=? AND config_digest=?
-        AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`;
-      for (const row of store.iterate(sql, adapter, key, metaKey, stamp)) {
-        try {
-          const json = inflateRawSync(row.facts);
-          const entries = new Map(JSON.parse(json));
-          for (const [path, data] of entries) files.set(path, data);
-          pages.push({ id: row.path, paths: [...entries.keys()], bytes: json.length, packed: row.facts });
-        } catch {
-          // A missing or damaged page is a cache miss for every file that it held.
-          pages.push({ id: row.path, paths: [], bytes: 0 });
-        }
+  function* entries(metaKey, stamp) {
+    pages = [];
+    // Read only pages published with the same linker state. The single SELECT gives
+    // this reader a consistent snapshot while another map can publish its own result.
+    const sql = `SELECT path, facts FROM file_index WHERE adapter=? AND config_digest=?
+      AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`;
+    for (const row of store.iterate(sql, adapter, key, metaKey, stamp)) {
+      try {
+        const json = inflateRawSync(row.facts);
+        const entries = JSON.parse(json);
+        pages.push({ id: row.path, paths: entries.map(([path]) => path), bytes: json.length, packed: row.facts });
+        yield* entries;
+      } catch {
+        // A missing or damaged page is a cache miss for every file that it held.
+        pages.push({ id: row.path, paths: [], bytes: 0 });
       }
-      return files;
-    },
+    }
+  }
+  let readOne;
+  return {
+    read: (metaKey, stamp) => new Map(entries(metaKey, stamp)),
+    entries,
 
     // One row per path (#145 M4), so a result is read alone: `blob` holds how many facts its page projects.
     single: {
       // Rows of another layout (or key) mean the kept results cannot be read by path.
       usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version NOT IN ('3','4') OR config_digest<>?) LIMIT 1", adapter, key),
       index(metaKey, stamp) {
-        const rows = store.all(`SELECT path, blob FROM file_index WHERE adapter=? AND config_digest=?
+        const rows = store.iterate(`SELECT path, blob FROM file_index WHERE adapter=? AND config_digest=?
           AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, metaKey, stamp);
-        return new Map(rows.map((r) => [r.path, Number(r.blob)]));
+        const index = new Map();
+        for (const r of rows) index.set(r.path, Number(r.blob));
+        return index;
       },
       get(path, metaKey, stamp) {
-        const row = store.get(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
+        readOne ??= store.db.prepare(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
           FROM file_index f LEFT JOIN extraction_pages p ON p.id=f.extraction_page
           WHERE f.adapter=? AND f.config_digest=? AND f.path=?
-            AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, path, metaKey, stamp);
+            AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
+        const row = readOne.get(adapter, key, path, metaKey, stamp);
         return row ? readLinkPayload(row, page) : undefined;
       },
       // `stale` (null: every row) is dropped, then `updates` written with `counts`.

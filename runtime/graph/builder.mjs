@@ -90,11 +90,12 @@ const EMPTY_DISCOVERY = Object.freeze([]);
 /**
  * Per-file results of a whole-repository `discover`, kept in file_index (replaced in place) under
  * `adapter` and valid for one blob and one `key` (what else the result depends on). Reads count as
- * cached, writes as scanned. Fetch the rows for one key together and decode hits as needed.
- * `flush` commits the writes in one transaction.
+ * cached, writes as scanned. Large incremental maps look up rows by path and flush writes
+ * in batches. Other maps fetch the rows for one key together and decode hits as needed.
  */
-function fileCache(ctx, adapter, version) {
+function fileCache(ctx, adapter, version, bounded) {
   const read = ctx.store.db.prepare('SELECT path, blob, facts FROM file_index WHERE adapter = ? AND config_digest = ? AND adapter_version = ?');
+  const readOne = bounded && ctx.store.db.prepare('SELECT blob, facts FROM file_index WHERE path = ? AND adapter = ? AND config_digest = ? AND adapter_version = ?');
   const put = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
   let loadedKey, rows;
   const pending = [];
@@ -103,11 +104,11 @@ function fileCache(ctx, adapter, version) {
     cached: 0,
     get(path, blob, key) {
       if (!blob) return undefined;
-      if (!rows || loadedKey !== key) {
+      if (!bounded && (!rows || loadedKey !== key)) {
         rows = new Map(read.all(adapter, key, version).map((row) => [row.path, row]));
         loadedKey = key;
       }
-      const hit = rows.get(path);
+      const hit = bounded ? readOne.get(path, adapter, key, version) : rows.get(path);
       if (hit?.blob !== blob) return undefined;
       c.cached++;
       return hit.facts === '[]' ? EMPTY_DISCOVERY : JSON.parse(hit.facts);
@@ -115,6 +116,7 @@ function fileCache(ctx, adapter, version) {
     put(path, blob, key, value) {
       c.scanned++;
       if (blob) pending.push([path, adapter, version, key, blob, JSON.stringify(value)]);
+      if (bounded && pending.length >= EXTRACTION_BATCH) c.flush();
     },
     flush() {
       if (pending.length) ctx.store.tx(() => { for (const row of pending) put.run(...row); });
@@ -190,7 +192,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   };
   const observedAt = nowISO();
   const cen = census(ctx.root, { config, scope, cache: censusCache(ctx) });
-  const staged = stage(cen.files.length);
+  let staged;
   const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : staged ? ctx.store.tx(fn) : fn();
   lap('census_ms', 'extraction');
   const commit = cen.commit;
@@ -202,19 +204,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   let degradedAny = false; // a degraded batch is retried by the next map, so that map is not skipped
   const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, looked_up: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
-  const cachedRows = extractionRows(ctx.store.db);
-  // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
-  // code (test projects included); an adapter's own path rule only adds to it, so every command sees one classification.
-  const byFile = lazyExtractions(ctx.store.db, {
-    staged,
-    prepare(path, facts) {
-      if (filesByPath.get(path)?.kind === 'test') for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs) f.attrs.is_test = true;
-    },
-    lost: (path, adapter) => failures.push({ path, adapter, error: 'its cache entry changed during the map: map again' }),
-  });
-  const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
-  const stalePage = pageReader(ctx.store.db);
-  const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
 
   // Only an adapter declaring generated-evidence globs may read a generated file. Keep
   // these inputs in the same budget, dirty-file check and per-file cache as its other inputs.
@@ -286,7 +275,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           // Counts of this run: nothing was extracted, linked or scanned (#182).
           adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
           link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
-          facts_read: byFile.counts,
+          facts_read: { files: 0, facts: 0, pages: 0, all: { files: 0, facts: 0, pages: 0 } },
           projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
           discover_files: undefined,
           staging_bytes: undefined,
@@ -299,6 +288,20 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       });
     }
   }
+  staged = stage(cen.files.length);
+  const cachedRows = extractionRows(ctx.store.db);
+  // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
+  // code (test projects included); an adapter's own path rule only adds to it, so every command sees one classification.
+  const byFile = lazyExtractions(ctx.store.db, {
+    staged,
+    prepare(path, facts) {
+      if (filesByPath.get(path)?.kind === 'test') for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs) f.attrs.is_test = true;
+    },
+    lost: (path, adapter) => failures.push({ path, adapter, error: 'its cache entry changed during the map: map again' }),
+  });
+  const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
+  const stalePage = pageReader(ctx.store.db);
+  const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   // `full`: a key no earlier map used, so no cached reference or link state matches.
   const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
   // Where each file's cached results were at the last map (#145 M4): a file whose census entry is the
@@ -400,7 +403,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         misses.push(f);
         // What the file held before this change, for a linker that re-links incrementally (#88): read
         // now, as writing the new result can release a paged row's page.
-        if (hit && !staged) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
+        if (hit && (!staged || staged.incremental)) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
       }
     }
     migrateEmpty();
@@ -564,7 +567,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   inputState.commit();
   linkTimes.inputs = +(linkTimes.inputs + (performance.now() - inputCommitStart)).toFixed(1);
   phases.link_adapters = linkTimes;
-  if (staged) staged.records('inputs').clear();
+  if (staged && !staged.incremental) staged.records('inputs').clear();
   forAdapter = inputState = null;
   const linkedEnd = global.length;
   const pageAt = new Uint8Array(linkedEnd);
@@ -602,7 +605,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           }
         }
       }
-      const files = fileCache(ctx, `${adapter.id}:uses`, adapter.version);
+      const files = fileCache(ctx, `${adapter.id}:uses`, adapter.version, staged?.incremental);
       try {
         let discoveryFacts;
         const out = await adapter.discover({
@@ -633,11 +636,16 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
       }
     } finally {
+      perFile.release();
       discoveryTimes[adapter.id] = +(performance.now() - started).toFixed(1);
     }
   }
   phases.discovery_adapters = discoveryTimes;
   factsFor = null;
+  if (staged?.incremental) {
+    staged.records('inputs').clear();
+    staged.records('inputs:kept').clear();
+  }
   if (tempo.entry) append(tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
@@ -1412,7 +1420,9 @@ export async function mapRepository(ctx, opts) {
     let staged, result, cleanupMs;
     try {
       result = await mapRepositoryInner(ctx, opts, (files) => {
-        staged = usesMapStaging(ctx.store, opts, files) ? mapStaging(ctx.store) : null;
+        if (!usesMapStaging(ctx.store, opts, files)) return null;
+        const incremental = !opts.full && Boolean(ctx.store.meta('generation'));
+        staged = mapStaging(ctx.store, { incremental });
         return staged;
       });
     } finally {

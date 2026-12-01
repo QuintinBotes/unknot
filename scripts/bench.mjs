@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system temp directory) and removed
@@ -292,30 +292,68 @@ function measureVacuum(store) {
   return { wall_ms: Math.round(performance.now() - start), before, after: snapshot() };
 }
 
+function hashRows(rows) {
+  const hash = createHash('sha256');
+  for (const row of rows) hash.update(canonicalJSON(row)).update('\n');
+  return hash.digest('hex');
+}
+
+function graphRows(store) {
+  return {
+    facts: hashRows(store.iterate(`SELECT id,kind,subject,predicate,object,attrs,source_type,source_ref,extractor,
+      confidence,scope,contradicts,path,expires_at,digest FROM facts ORDER BY id`)),
+    nodes: hashRows(store.iterate('SELECT * FROM nodes ORDER BY id')),
+    edges: hashRows(store.iterate('SELECT * FROM edges ORDER BY id')),
+  };
+}
+
 /** Hash the logical output, including fact order independently of its storage encoding. */
 async function graphDigests(ctx, config) {
   const { diagnose } = await import('../runtime/diagnose/engine.mjs');
   const { findings, errors } = await diagnose(ctx, { config });
   if (errors.length) throw new Error(`benchmark diagnose failed: ${JSON.stringify(errors)}`);
-  const hash = (rows) => {
-    const h = createHash('sha256');
-    for (const row of rows) h.update(canonicalJSON(row)).update('\n');
-    return h.digest('hex');
-  };
-  const read = (sql) => hash(ctx.store.iterate(sql));
+  const { store } = ctx;
   return {
-    facts: read(`SELECT id,kind,subject,predicate,object,attrs,source_type,source_ref,extractor,
-      confidence,scope,contradicts,path,expires_at,digest FROM facts ORDER BY id`),
-    fact_order: read('SELECT id FROM fact_rows ORDER BY rowid'),
-    nodes: read('SELECT * FROM nodes ORDER BY id'),
-    edges: read('SELECT * FROM edges ORDER BY id'),
-    derived: read('SELECT kind,key,body FROM derived ORDER BY rowid'),
-    findings: hash(findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint))),
+    ...graphRows(store),
+    fact_order: hashRows(store.iterate('SELECT id FROM fact_rows ORDER BY rowid')),
+    derived: hashRows(store.iterate('SELECT kind,key,body FROM derived ORDER BY rowid')),
+    findings: hashRows(findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint))),
   };
 }
 
+/** Rebuild the edited tree in an empty store and compare every current graph row by logical key. */
+export async function verifyIncremental(ctx, options, work) {
+  const { openStore } = await import('../runtime/state/store.mjs');
+  const { superviseMap } = await import('../runtime/graph/map-supervisor.mjs');
+  const dir = mkdtempSync(join(work, 'uk-bench-reference-'));
+  const store = openStore(join(dir, 'reference.sqlite'));
+  try {
+    const cold = await superviseMap({ ...ctx, store, paths: { ...ctx.paths, cas: join(dir, 'cas') } }, options);
+    if (cold.status !== 'complete' || cold.failure_count) {
+      throw new Error(`reference cold map was incomplete: ${JSON.stringify(cold.failures)}`);
+    }
+    const rows = (state) => {
+      const generation = Number(state.meta('generation'));
+      const { rows, ...done } = JSON.parse(state.get("SELECT body FROM derived WHERE kind='_done' AND generation=?", generation).body);
+      return {
+        ...graphRows(state),
+        derived: hashRows(state.iterate("SELECT kind,key,body FROM derived WHERE generation=? AND kind!='_done' ORDER BY kind,key", rows ?? generation)),
+        derived_config: hashRows([done]),
+      };
+    };
+    const reference = rows(store);
+    const incremental = rows(ctx.store);
+    const differences = Object.keys(reference).filter((key) => reference[key] !== incremental[key]);
+    if (differences.length) throw new Error(`incremental map differs from a cold map of the edited tree: ${differences.join(', ')}`);
+    return incremental;
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum, budget, staged, verify, csharpScip) {
+async function runOne(label, count, work, vacuum, budget, staged, verify, verifyEdited, csharpScip) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   if (csharpScip) {
@@ -354,10 +392,11 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, csharp
     const setupMs = Date.now() - t0;
     log(`setup (generate, git) ${(setupMs / 1000).toFixed(0)} s`);
 
+    const config = staged === undefined ? cfg.config : { ...cfg.config, map: { staged } };
+    const options = { config, configDigest: cfg.digest };
     const stage = async (name, expectedCoverage = covered) => {
       const s0 = Date.now();
-      const config = staged === undefined ? cfg.config : { ...cfg.config, map: { staged } };
-      const r = await superviseMap(ctx, { config, configDigest: cfg.digest });
+      const r = await superviseMap(ctx, options);
       const wall = Date.now() - s0;
       log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
       if (csharpScip && (r.failure_count || r.scip?.covered !== expectedCoverage)) {
@@ -384,6 +423,11 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, csharp
     }
     const changed = await stage(`re-map, ${shape.incrementalTouchedFiles} files changed`, covered - Number(csharpScip));
     const storeBytes = dirSize(join(dir, '.unknot'));
+    if (verifyEdited) {
+      if (changed.status !== 'complete' || changed.failures) throw new Error('incremental map was incomplete');
+      changed.graph_digests = await verifyIncremental(ctx, options, work);
+      log('incremental graph rows match a cold map of the edited tree');
+    }
     return {
       label,
       ...(cold.staging_bytes !== undefined && { staged: true }),
@@ -484,7 +528,7 @@ async function main() {
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--csharp-scip')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -500,7 +544,7 @@ async function main() {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     const heap = opt('--heap-mb');
-    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--csharp-scip'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
     result.gate = gate(result);
