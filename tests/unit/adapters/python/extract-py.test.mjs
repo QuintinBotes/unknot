@@ -89,6 +89,47 @@ test('extract.py records imports with level, module and names', (t) => {
   ]);
 });
 
+test('extract.py records public module bindings alongside a star import', () => {
+  const rec = one('supplier.py', [
+    'from .base import *',
+    'if enabled:',
+    '    def feature():',
+    '        local = 1',
+    '        def nested(): pass',
+    'else:',
+    '    alternative = 0',
+    'try:',
+    '    first, (second, *rest) = values',
+    'except ValueError:',
+    '    fallback = 0',
+    'finally:',
+    '    finished = True',
+    'with resource() as handle:',
+    '    class Result:',
+    '        attribute = 1',
+    '_private = 0',
+  ].join('\n'));
+  assert.equal(rec.barrel, undefined);
+  assert.deepEqual(rec.star_exports, [
+    'Result', 'alternative', 'fallback', 'feature', 'finished', 'first', 'handle', 'rest', 'second',
+  ]);
+});
+
+test('extract.py marks a re-export-only file a barrel though __all__ also lists a name it never binds', () => {
+  assert.equal(one('pkg/__init__.py', 'from .base import First\n__all__ = ["First", "Missing"]\n').barrel, true);
+  assert.equal(one('pkg/__init__.py', 'from .base import First\n__all__ = ["Missing"]\n').barrel, undefined);
+});
+
+test('extract.py includes literal additions to __all__ in star exports', () => {
+  const rec = one('supplier.py', [
+    'from .base import *',
+    '__all__ = ["first"]',
+    'first, _second, omitted = values',
+    '__all__ += ["_second"]',
+  ].join('\n'));
+  assert.deepEqual(rec.star_exports, ['_second', 'first']);
+});
+
 test('extract.py flags security signals and SQL, and skips safe variants', (t) => {
   if (!hasPython) return t.skip('python3 not available');
   const rec = fixtureRecord('flask_app', 'queries.py');

@@ -110,6 +110,8 @@ export function buildFacts(path, raw, text, quality) {
       sql: raw.sql,
       security_signals: raw.security,
       parse_quality: quality,
+      ...(hi && raw.barrel && !entryScript && { barrel: true }),
+      ...(hi && raw.star_exports && { python_star_exports: raw.star_exports }),
       ...(entryScript && { entry_script: true }),
       ...(raw.calls?.length && { top_level_calls: raw.calls.length }),
       ...(dottedStrings(raw, text).length && { dotted_strings: dottedStrings(raw, text) }),
