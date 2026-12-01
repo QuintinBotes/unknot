@@ -146,6 +146,12 @@ A map from a lowercase name (`^[a-z][a-z0-9_]*$`) to an argument vector (list of
 
 Any other name can be run by hand with `unknot exec <name> [args]`. If an obligation needs a command you have not configured, it becomes a human-attestation obligation and says so. `unknot init` detects `build`, `test_unit`, `test_integration`, `lint`, `typecheck` and `format_check` from `package.json`, Python, Go, Cargo, Maven, Gradle and Makefile projects. It reads files and runs nothing.
 
+### `map`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `staged` | `false` | Use SQLite-backed fact reads for cold maps and `map --full`. Cold projection also stages its observations in SQLite before publishing the graph. |
+
 ### `limits`
 
 `null` means no limit.

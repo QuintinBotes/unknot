@@ -256,12 +256,12 @@ function moduleOf(ctx, path, facts) {
   if (!f || !f.attrs.fingerprints.length) return null;
   const kind = ctx.files?.get?.(path)?.kind;
   if (kind === 'generated' || kind === 'vendored') return null;
-  return { path, fps: f.attrs.fingerprints, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) };
+  return { path, fps: f.attrs.fingerprints, count: f.attrs.fingerprints.length, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) };
 }
 
 /** The clone entries of modules `a` and `b` (a's path first) from their matching fingerprints [sa, ea, sb, eb], or null. */
 function clonePair(a, b, matches) {
-  const smaller = Math.min(a.fps.length, b.fps.length);
+  const smaller = Math.min(a.count, b.count);
   if (matches.length < MIN_SHARED && !(matches.length >= 3 && matches.length >= MIN_SHARED_RATIO * smaller)) return null;
   const ranges = mergeMatches(matches);
   if (!ranges.length) return null;
@@ -277,6 +277,104 @@ function cloneFact(path, entries) {
   return nodeFact('module', path, { name: path, path, attrs: { clones: list } }, prov({
     source_type: 'inference', source_ref: `${path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
   }));
+}
+
+// Keep at most MAX_POSTINGS per hash and visit one module's matching peers at a
+// time. Common hashes never enter the join. The warm linker reads the same
+// per-file hashes, posting buckets and cutoff counts as an ordinary cold link.
+function linkStaged(ctx) {
+  const { db, store } = ctx.staging;
+  const rows = ctx.staging.records('quality:rows');
+  db.exec(`CREATE TEMP TABLE map_quality_counts(hash INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+    CREATE TEMP TABLE map_quality_postings(hash INTEGER, mi INTEGER, fi INTEGER, start INTEGER, end INTEGER,
+      PRIMARY KEY(hash,mi,fi)) WITHOUT ROWID`);
+  try {
+    const getCount = db.prepare('SELECT n FROM temp.map_quality_counts WHERE hash=?');
+    const setCount = db.prepare('INSERT OR REPLACE INTO temp.map_quality_counts VALUES(?,?)');
+    const put = db.prepare('INSERT INTO temp.map_quality_postings VALUES(?,?,?,?,?)');
+    const drop = db.prepare('DELETE FROM temp.map_quality_postings WHERE hash=?');
+    const counts = new Map();
+    const mods = [];
+    store.tx(() => {
+      for (const [path, facts] of ctx.factsByFile) {
+        const m = moduleOf(ctx, path, facts);
+        if (!m) continue;
+        const { fps, ...meta } = m;
+        const mi = mods.push(meta) - 1;
+        const hashes = [];
+        for (const [fi, [hash, start, end]] of fps.entries()) {
+          hashes.push(hash);
+          let n = counts.get(hash);
+          if (n === undefined) {
+            n = getCount.get(hash)?.n ?? 0;
+            if (counts.size === 4096) {
+              const [old, count] = counts.entries().next().value;
+              setCount.run(old, count);
+              counts.delete(old);
+            }
+          }
+          counts.set(hash, ++n);
+          if (n <= MAX_POSTINGS) put.run(hash, mi, fi, start, end);
+          else if (n === MAX_POSTINGS + 1) drop.run(hash);
+        }
+        rows.set(path, hashes);
+      }
+      for (const [hash, count] of counts) setCount.run(hash, count);
+    });
+    const common = new Map();
+    for (const { hash, n } of store.iterate('SELECT hash,n FROM temp.map_quality_counts WHERE n>?', MAX_POSTINGS)) common.set(hash, n);
+    db.exec('CREATE INDEX temp.map_quality_module ON map_quality_postings(mi,hash)');
+    const out = [];
+    const kept = Object.create(null);
+    const peers = `SELECT b.mi AS peer,a.start AS sa,a.end AS ea,b.start AS sb,b.end AS eb
+      FROM temp.map_quality_postings a JOIN temp.map_quality_postings b ON b.hash=a.hash AND b.mi<>a.mi
+      WHERE a.mi=? ORDER BY b.mi`;
+    for (const [mi, a] of mods.entries()) {
+      let peer = -1;
+      let matches = [];
+      const clones = [];
+      const finish = () => {
+        if (!matches.length) return;
+        const b = mods[peer];
+        const found = mi < peer ? clonePair(a, b, matches) : clonePair(b, a, matches);
+        if (found) clones.push(found[mi < peer ? 0 : 1]);
+        matches = [];
+      };
+      for (const r of store.iterate(peers, mi)) {
+        if (a.test && mods[r.peer].test) continue;
+        if (r.peer !== peer) {
+          finish();
+          peer = r.peer;
+        }
+        matches.push(mi < peer ? [r.sa, r.ea, r.sb, r.eb] : [r.sb, r.eb, r.sa, r.ea]);
+      }
+      finish();
+      if (clones.length) out.push((kept[a.path] = cloneFact(a.path, clones)));
+    }
+
+    // Write one bucket at a time even when every hash is rare.
+    const buckets = `SELECT hash,mi,count(*) AS n FROM temp.map_quality_postings
+      GROUP BY hash,mi ORDER BY hash % ${POSTING_BUCKETS},hash,mi`;
+    const postings = store.iterate(buckets);
+    try {
+      let next = postings.next();
+      for (let bucket = 0; bucket < POSTING_BUCKETS; bucket++) {
+        const value = {};
+        while (!next.done && next.value.hash % POSTING_BUCKETS === bucket) {
+          const { hash, mi, n } = next.value;
+          const row = value[hash] ??= [0, []];
+          row[0] += n;
+          row[1].push(mods[mi].path);
+          next = postings.next();
+        }
+        rows.set(`${POSTINGS}/${bucket}`, value);
+      }
+    } finally { postings.return(); }
+    rows.set(POSTINGS, 1);
+    return { out, kept, common, rows, relinked: mods.length, modules: mods.length };
+  } finally {
+    db.exec('DROP TABLE temp.map_quality_postings; DROP TABLE temp.map_quality_counts');
+  }
 }
 
 /** Every file's fingerprints read: the clone search over all modules, re-pairing only what a change reaches when `inc` has a usable previous result. */
@@ -512,7 +610,7 @@ export default {
     } catch (err) {
       if (!(err instanceof Stale)) throw err;
     }
-    r ??= linkAll(ctx, inc);
+    r ??= ctx.staging ? linkStaged(ctx) : linkAll(ctx, inc);
     // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
     if (ctx.factsByFile?.finish) ctx.factsByFile.finish(dropFingerprints);
     else for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);

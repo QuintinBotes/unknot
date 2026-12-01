@@ -162,6 +162,10 @@ export default {
       }
       delete module.attrs.di_candidates;
     }
+    if (ctx.factsByFile.staged) ctx.factsByFile.finish((path, facts) => {
+      const module = facts.find((f) => f.kind === 'node' && f.type === 'module' && f.provenance.extractor === EXTRACTOR && f.attrs?.di_candidates);
+      if (module) delete module.attrs.di_candidates;
+    });
     if (ctx.stats && registrations) ctx.stats.di = { registrations, semantic, by_name: registrations - semantic - unresolved, unresolved };
     if (ctx.notes && unresolved) {
       ctx.notes.push(`di: ${unresolved} of ${registrations} container registration(s) name a service or implementation type that could not be resolved to exactly one declared type; those sides have no edge (${semantic} resolved semantically, ${registrations - semantic - unresolved} by name, ${unresolved} unresolved)`);

@@ -321,6 +321,52 @@ function storeGraph(store) {
   return g;
 }
 
+// Only module-to-module imports can be followed by the cycle algorithms.
+// Keep their adjacency in memory and read build units and their dependencies
+// through the store when a component needs them.
+export function derivedGraph(store) {
+  const nodeMap = new Map();
+  // The algorithms and node-level records sort their own module IDs. Decode
+  // attributes while streaming rows instead of expanding them in a SQL sort.
+  for (const { id, path, attrs } of store.iterate("SELECT id,path,attrs FROM nodes WHERE type='module'")) {
+    const { language, is_test, exports, public_members } = JSON.parse(attrs);
+    nodeMap.set(id, { id, path, type: 'module', attrs: { language, is_test, exports, public_members } });
+  }
+  const imports = new Map(), ownership = new Map(), declared = [];
+  const attributes = store.db.prepare("SELECT attrs FROM edges WHERE src=? AND type='IMPORTS' AND dst=?");
+  for (const row of store.iterate("SELECT src,dst,type FROM edges WHERE type IN ('IMPORTS','OWNED_BY') ORDER BY id,src,type,dst")) {
+    const source = nodeMap.get(row.src);
+    const target = nodeMap.get(row.dst);
+    const { type } = row;
+    const from = source?.id ?? row.src, to = target?.id ?? row.dst;
+    if (type === 'IMPORTS') {
+      const { intra_package, lazy, type_only, declared_only, line, unused_member, member_visibility, injected_by } = JSON.parse(attributes.get(row.src, row.dst).attrs);
+      const attrs = { intra_package, lazy, type_only, declared_only, line, unused_member, member_visibility, injected_by };
+      if (declared_only) declared.push({ from, to, attrs });
+      if (!source || !target) continue;
+      if (!imports.has(from)) imports.set(from, []);
+      imports.get(from).push({ from, to, attrs });
+      continue;
+    }
+    if (!source) continue;
+    if (!ownership.has(from)) ownership.set(from, []);
+    ownership.get(from).push({ from, to });
+  }
+  const rest = storeGraph(store);
+  return {
+    nodeMap,
+    node: (id) => nodeMap.get(id) ?? rest.node(id),
+    nodes: (type) => type === 'module' ? [...nodeMap.values()] : rest.nodes(type),
+    edges: () => declared,
+    out(id, type) {
+      if (type === IMPORT || type === 'IMPORTS') return imports.get(id) ?? [];
+      if (type === 'OWNED_BY') return ownership.get(id) ?? [];
+      return rest.out(id, type);
+    },
+    in: rest.in,
+  };
+}
+
 /**
  * Bring the facts of generation `from` to `generation` when projection changed only the rows in
  * `delta` (node ids, and [type, src, dst] of edges written or deleted), reading only what those

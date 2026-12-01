@@ -405,7 +405,7 @@ function readPages(store) {
  * is not the `stamp.now` the last projection saw; any other page is read only when a node or edge
  * it holds evidence for is merged again (`each`).
  */
-export function projectionChanges(store, input, generation, stamp) {
+export function projectionChanges(store, input, generation, stamp, cold = null) {
   const sections = Array.isArray(input) ? [{ id: '', pages: null, rest: input }] : input.sections;
   const epoch = Array.isArray(input) ? '' : input.epoch;
   let hashed = 0;
@@ -432,6 +432,8 @@ export function projectionChanges(store, input, generation, stamp) {
     && (snap ? snap.g === generation : !hasPages);
   const pageKey = (s, path) => `${s.id}:${path}`;
   const memo = new Map();
+  const pageSizes = new Map();
+  let statements;
   const factsOf = (s, path) => {
     const k = pageKey(s, path);
     if (!memo.has(k)) memo.set(k, s.pages.get(path).facts());
@@ -499,24 +501,54 @@ export function projectionChanges(store, input, generation, stamp) {
   }
   const full = !changes;
   if (full) {
-    const all = [];
+    const all = cold ? null : [];
+    const add = cold?.add ?? ((f, key) => all.push({ f, key }));
+    if (cold) {
+      store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
+      store.run('DELETE FROM fact_pages');
+    }
     sections.forEach((s, si) => {
-      if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) for (const f of factsOf(s, path)) all.push({ f, key: keyOf(f) });
-      for (let i = bounds[si][0]; i < bounds[si][1]; i++) all.push({ f: rest[i], key: runs.key(i) });
+      if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) {
+        const k = pageKey(s, path);
+        const facts = factsOf(s, path);
+        for (const f of facts) add(f, keyOf(f));
+        if (cold) {
+          hashOf(s, path);
+          pageSizes.set(k, facts.length);
+          writePage(path, k, facts);
+          memo.delete(k);
+        }
+      }
+      for (let i = bounds[si][0]; i < bounds[si][1]; i++) add(rest[i], runs.key(i));
     });
-    changes = matchStore(store, all, generation !== null);
+    changes = cold ? { duplicates: cold.duplicates() } : matchStore(store, all, generation !== null);
   }
   const { fresh, staleIds, recount, duplicates, lone } = changes;
   const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
   let count = rest.length;
-  for (const { k } of listed) count += memo.has(k) ? memo.get(k).length : seen.get(k)[1];
+  for (const { k } of listed) count += pageSizes.get(k) ?? memo.get(k)?.length ?? seen.get(k)[1];
+  function writePage(path, k, facts, statements = pageStatements()) {
+    const { putPage, dropPage, putAt } = statements;
+    if (!facts.length) { dropPage.run(...pageRow(k)); return; }
+    const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
+    facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
+    putPage.run(...pageRow(k), RUN_FORMAT, String(facts.length), buf);
+    for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
+  }
+  function pageStatements() {
+    return statements ??= {
+      putPage: store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)"),
+      dropPage: store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?'),
+      putAt: store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)'),
+    };
+  }
   return {
     fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
     /** Whether fact `id` is one copy on a page `each` reads anyway (see delta). */
     lone: (id) => Boolean(lone?.has(id)),
     get hashed() { return hashed; },
-    get pages() { return { dirty: dirty.length + gone.length, read: memo.size }; },
+    get pages() { return { dirty: dirty.length + gone.length, read: pageSizes.size + memo.size }; },
     /**
      * Calls `fn(fact, key)` for every fact that can bear on the nodes and edges anchored at
      * `anchors` (a node id, or an edge's source), in merge order: the pages that hold such a fact
@@ -548,14 +580,12 @@ export function projectionChanges(store, input, generation, stamp) {
     },
     save(nextGeneration) {
       runs.rows(duplicates, full);
-      const putPage = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)");
-      const dropPage = store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
+      const { putPage, dropPage } = pageStatements();
       const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
-      const putAt = store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)');
-      if (full) {
+      if (full && !cold) {
         store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
         store.run('DELETE FROM fact_pages');
-      } else {
+      } else if (!cold) {
         for (const k of gone) { dropPage.run(...pageRow(k)); dropAt.run(k); }
       }
       // Each page's entry; a chunk is written again only when an entry in it changed (all of them after a full match).
@@ -568,18 +598,14 @@ export function projectionChanges(store, input, generation, stamp) {
       if (whole) for (let c = 0; c < PAGE_CHUNKS; c++) chunks.set(c, {});
       for (const { s, path, p, k } of listed) {
         const was = seen.get(k);
-        const e = [p.sig, memo.has(k) ? memo.get(k).length : was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
+        const e = [p.sig, pageSizes.get(k) ?? memo.get(k)?.length ?? was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
         if (whole || !was || was[0] !== e[0] || was[1] !== e[1] || was[2] !== e[2]) chunk(k)[k] = e;
       }
       if (!whole) for (const k of gone) delete chunk(k)[k];
-      for (const { s, path, k } of full ? listed : dirty) {
+      for (const { s, path, k } of cold ? [] : full ? listed : dirty) {
         const facts = factsOf(s, path);
         if (!full) dropAt.run(k);
-        if (!facts.length) { dropPage.run(...pageRow(k)); continue; }
-        const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
-        facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
-        putPage.run(...pageRow(k), RUN_FORMAT, String(facts.length), buf);
-        for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
+        writePage(path, k, facts);
       }
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
       if (listed.length || snap) {

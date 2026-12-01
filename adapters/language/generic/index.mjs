@@ -664,6 +664,8 @@ function verdictDigests(semantic) {
   return out;
 }
 
+const unpackPage = (record, path) => record.facts.map((e) => unpackFact(e, path, EXTRACTOR));
+
 function link(ctx) {
   const inc = ctx.incremental;
   const fbf = ctx.factsByFile;
@@ -1004,23 +1006,24 @@ function link(ctx) {
     return qualified.get(path);
   };
   if (again) for (const p of sortedMods) if (!kept.index.has(p)) again.add(p);
-  const linkedNow = new Map();
+  const linkedNow = ctx.staging?.records('generic:packed') ?? new Map();
+  const stagedPages = ctx.staging && !ctx.importsReadGraph;
   const counts = new Map();
-  const readNow = new Map();
+  const readNow = ctx.staging?.records('generic:refs') ?? new Map();
   const rejectedBy = new Map(); // path → what its link refused, before the passes over every file
   // Each file's share: what projection keeps while the file is not linked again (#145 M4).
   out.pages = new Map();
   for (const path of sortedMods) {
     if (again && !again.has(path)) {
-      if (kept.index.get(path) > 0) out.pages.set(path, () => keptRow(path).facts.map((e) => unpackFact(e, path, EXTRACTOR)));
+      if (kept.index.get(path) > 0) out.pages.set(path, () => unpackPage(keptRow(path), path));
       continue;
     }
     reads = inc ? new Set() : null;
     depCalls = [];
     const from = out.length;
     linkOne(path);
-    const page = out.slice(from);
-    out.pages.set(path, page);
+    const page = stagedPages ? out.splice(from) : out.slice(from);
+    if (!stagedPages || page.length) out.pages.set(path, stagedPages ? linkedNow.reader(path, unpackPage) : page);
     const rejected = build.rejected.has(path) ? [...build.rejected.get(path)] : null;
     rejectedBy.set(path, rejected ?? []);
     linkedNow.set(path, {

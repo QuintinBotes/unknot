@@ -4,6 +4,7 @@
 // Resolution is by name and path (no type information), so call and inheritance edges are
 // marked confidence 'medium'.
 
+import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 import { digest } from '../../../runtime/core/canonical.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
@@ -61,6 +62,12 @@ function finish(path, facts) {
   if (mod) dropMemberAttrs(mod);
 }
 
+// A file's share keeps its order relative to every observation of the same node or edge.
+const pageOf = (rec) => [...(rec.unresolved ?? []), ...(rec.imports ?? []), ...(rec.semantic ?? []),
+  ...(rec.calls ?? []).toSorted((x, y) => cmp(x.type, y.type) || cmp(x.from, y.from) || cmp(x.to, y.to)), ...(rec.tests ?? []),
+  ...(rec.renders ?? []).toSorted((a, b) => cmp(a[0], b[0])).map((r) => r[1]), ...(rec.contains ?? []), ...(rec.references ?? []),
+  ...(rec.mongo ?? []).filter((f) => f.kind === 'edge')];
+
 export function linkFacts(ctx) {
   const files = ctx.files;
   const inc = ctx.incremental;
@@ -71,6 +78,12 @@ export function linkFacts(ctx) {
   const symbols = new Map(); // path -> Map<qname, { id, type, node }>
   const load = (path) => {
     if (byFile.has(path)) return byFile.get(path);
+    if (ctx.staging && byFile.size === 128) {
+      const evicted = byFile.keys().next().value;
+      byFile.delete(evicted);
+      mods.delete(evicted);
+      symbols.delete(evicted);
+    }
     const own = (ctx.factsByFile.get(path) ?? []).filter(isOwn);
     byFile.set(path, own);
     for (const f of own) {
@@ -116,11 +129,13 @@ export function linkFacts(ctx) {
   let paths;
   if (lazy) paths = keys;
   else {
-    for (const path of keys) load(path);
-    paths = keys.filter((p) => byFile.get(p).length);
+    paths = [];
     parts = {};
-    for (const path of paths) {
-      const c = contribution(path, byFile.get(path));
+    for (const path of keys) {
+      const facts = load(path);
+      if (!facts.length) continue;
+      paths.push(path);
+      const c = contribution(path, facts);
       if (c) parts[path] = c;
     }
   }
@@ -131,14 +146,14 @@ export function linkFacts(ctx) {
 
   const has = (p) => files.has(p) || own.has(p);
   const aliases = contributors.flatMap((p) => (parts[p].aliases ?? []).map((a) => ({ ...a, dir: dirOf(p) })));
-  const R = createResolver({ has, tsconfigs, packages, aliases });
+  const R = createResolver({ has, tsconfigs, packages, aliases, cacheEntries: ctx.staging ? 4096 : Infinity });
   const P = (path, line, confidence = 'high') => prov({ source_type: 'ast', source_ref: `${path}:${line}`, extractor: EXTRACTOR, confidence });
 
   // What the file being linked reads of other files (#145): the modules it looks into, and the
   // directories its resolutions probed. It is linked again when one of them changes.
   let refs = null;
   let dirs = null;
-  const resolvedImports = new Map(); // path -> Map<specifier, resolution>
+  const resolvedImports = ctx.staging ? new BoundedMap(1024) : new Map();
   function resolutionsOf(path) {
     let m = resolvedImports.get(path);
     if (!m) {
@@ -150,7 +165,7 @@ export function linkFacts(ctx) {
 
   // ---- exports and bindings ----------------------------------------------------
 
-  const bindingCache = new Map();
+  const bindingCache = ctx.staging ? new BoundedMap(1024) : new Map();
   function bindingsOf(path) {
     if (bindingCache.has(path)) return bindingCache.get(path);
     const m = new Map();
@@ -233,7 +248,7 @@ export function linkFacts(ctx) {
   // A type held only through a member nothing reads (members.mjs): every name a file imports from a
   // module must be such a type, and the import must bind names (not run the module for its effects).
   const memberPaths = new Set(lazy ? [] : paths.filter((path) => {
-    const a = mods.get(path);
+    const a = modOf(path);
     return ctx.semantic?.get(path) || (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.refs && a.decl_only);
   }));
   const syn = MEMBER_SYNTAX[LANGUAGE_IDS.TYPESCRIPT];
@@ -243,9 +258,10 @@ export function linkFacts(ctx) {
     const files = [];
     const typeNames = new Set();
     for (const path of paths) {
+      const facts = load(path);
       const a = mods.get(path);
       if (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.acc) files.push({ path, attrs: a });
-      for (const f of byFile.get(path)) if (f.kind === 'node' && (f.type === 'class' || f.type === 'interface')) typeNames.add(f.name.split('.').pop());
+      for (const f of facts) if (f.kind === 'node' && (f.type === 'class' || f.type === 'interface')) typeNames.add(f.name.split('.').pop());
     }
     reach = memberReach(files, typeNames, () => false);
   }
@@ -506,9 +522,9 @@ export function linkFacts(ctx) {
     return keptRecs.get(path);
   };
   const removed = again ? [...kept.index.keys()].filter((p) => !own.has(p)) : [];
-  const records = new Map(); // the files linked now
-  const linkedNow = new Map();
-  const readNow = new Map();
+  const records = ctx.staging?.records('javascript:records') ?? new Map();
+  const linkedNow = ctx.staging?.records('javascript:packed') ?? new Map();
+  const readNow = ctx.staging?.records('javascript:refs') ?? new Map();
   for (const path of paths) {
     if (again && !again.has(path)) continue;
     refs = new Set();
@@ -524,12 +540,6 @@ export function linkFacts(ctx) {
   for (const a of mods.values()) dropMemberAttrs(a);
   if (lazy) ctx.factsByFile.finish?.(finish);
 
-  // Each file's share, as projection keeps it while the file is not linked again (#145 M4). Its facts
-  // keep their order relative to every other fact of the same node or edge.
-  const pageOf = (rec) => [...(rec.unresolved ?? []), ...(rec.imports ?? []), ...(rec.semantic ?? []),
-    ...(rec.calls ?? []).toSorted((x, y) => cmp(x.type, y.type) || cmp(x.from, y.from) || cmp(x.to, y.to)), ...(rec.tests ?? []),
-    ...(rec.renders ?? []).toSorted((a, b) => cmp(a[0], b[0])).map((r) => r[1]), ...(rec.contains ?? []), ...(rec.references ?? []),
-    ...(rec.mongo ?? []).filter((f) => f.kind === 'edge')];
   // In a map (`inc`) a file's share is a page projection reads when it needs it, outside `out`.
   const out = [];
   const counts = new Map();
@@ -538,7 +548,7 @@ export function linkFacts(ctx) {
     for (const [path, rec] of records) {
       const page = pageOf(rec);
       counts.set(path, page.length);
-      if (page.length) out.pages.set(path, () => page);
+      if (page.length) out.pages.set(path, ctx.staging ? records.reader(path, pageOf) : () => page);
     }
     if (again) for (const [path, n] of kept.index) if (n > 0 && own.has(path) && !again.has(path)) out.pages.set(path, () => pageOf(keptRec(path)));
   }
@@ -623,6 +633,9 @@ export function linkFacts(ctx) {
   }
   const ormSource = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
   // With no framework evidence (`contribution`), linking frameworks would only drop route attributes (`finish`).
-  if (!lazy) for (const f of linkFrameworks(ctx.factsByFile, 'javascript@', joinPath, ormSource, (p, line) => P(p, line, 'medium'))) out.push(f);
+  if (!lazy && (!ctx.staging || Object.values(parts).some((c) => c.fw))) {
+    for (const f of linkFrameworks(ctx.factsByFile, 'javascript@', joinPath, ormSource, (p, line) => P(p, line, 'medium'))) out.push(f);
+  }
+  if (ctx.staging && !lazy) ctx.factsByFile.finish(finish);
   return out;
 }

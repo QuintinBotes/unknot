@@ -162,6 +162,94 @@ at the start:
 The rest of each total is the derived step and opening the store. The 250k tier has not been
 re-run with these changes.
 
+### SQLite staging for cold maps (#249)
+
+Set `map.staged: true` in `.unknot/config.yaml` to opt in.
+
+```yaml
+map:
+  staged: true
+```
+
+Cold maps and `map --full` stream extraction into SQLite in input order. Linkers read extraction
+pages by path, and the clone linker reads indexed pairs of matching fingerprints. Cold projection
+sorts observations in SQLite and merges each node and edge in observation order. Full maps over
+an existing generation use the ordinary projection reconciliation. Incremental maps use the
+ordinary mapper and reuse the linker state written by the staged mapper.
+
+The mapper publishes graph rows and derived records in one transaction. Extraction caches can
+survive an interrupted map so that a retry can resume from them. SQLite removes the connection's
+temporary tables on exit. The benchmark reports the size of the SQLite temporary database at
+publication in `staging_bytes` and the time to tear down that database in
+`staging_cleanup_ms`. SQLite's external sorting can allocate additional scratch space.
+
+Use `--staged` to select this path in the benchmark. Use `--verify` to hash fact content, fact
+insertion order, nodes, edges, derived records, and normalized findings independently of the
+timed map. This mode gives both benchmark runs the same fixture commits when run on the same UTC day.
+
+On an 18-core Apple M5 Max with 64 GiB RAM and Node v26.13.1 (darwin arm64),
+the 50k cold map took 138.2 s with the ordinary mapper and 120.2 s with staging,
+a decrease of 13.0%. Peak RSS fell 47.0%. The 10k cold map took 28.6 s ordinary
+and 29.9 s staged. Staged runs used `--heap-mb 1152` and ordinary runs used the
+benchmark's default heap limit. Runs overlapped other local work.
+
+The verified ordinary runs took 24.5 s at 10k and 180.2 s at 50k. Both fixture tiers
+matched all six staged digests, including ordered facts and normalized findings.
+
+Cold peak RSS in MiB, sampled every 100 ms. Process listing was blocked in the
+sandbox, so the phase peaks cover the mapper and its threads.
+
+| Cold phase | 10k ordinary | 10k staged | 50k ordinary | 50k staged |
+| --- | ---: | ---: | ---: | ---: |
+| Startup | 83.3 | 34.7 | 83.7 | 85.6 |
+| Census | 112.5 | 64.4 | 167.2 | 170.0 |
+| Extraction | 618.3 | 427.7 | 1,349.7 | 733.2 |
+| All facts | 487.1 | 345.9 | 1,126.5 | 619.5 |
+| Link | 620.7 | 485.8 | 1,667.2 | 1,246.4 |
+| Quality | 620.2 | 550.4 | 1,664.2 | 1,393.3 |
+| Discovery | 622.6 | 421.6 | 1,619.6 | 1,276.2 |
+| History | 630.5 | 426.2 | 1,673.3 | 1,325.6 |
+| Coverage | 630.5 | 426.3 | 1,673.4 | 1,308.8 |
+| Projection | 846.0 | 571.0 | 2,737.0 | 1,340.0 |
+| Derived | 814.6 | 566.7 | 2,687.5 | 1,171.6 |
+| Publish | 806.2 | 566.8 | 2,654.4 | 1,171.7 |
+| Cleanup | 806.1 | 314.9 | 2,654.0 | 1,171.1 |
+| **OS high-water mark** | **847.7** | **769.8** | **2,737.0** | **1,451.3** |
+
+The staged 50k run allocated 705.3 MiB in the SQLite temporary database at
+publication. Tearing down staging took 12 ms. The persistent store after the
+edited re-map was 400 MiB ordinary and 423 MiB staged. The no-change re-map took
+0.5 s ordinary and 0.8 s staged. A re-map after 10 edits took 1.7 s ordinary and
+2.1 s staged.
+
+At 250k, the first staged attempt exhausted a 1,536 MiB V8 heap during linking.
+The retry with `--heap-mb 2304` completed in 934.3 s and peaked at 7,048.5 MiB.
+The same-host ordinary run took 1,528.7 s and peaked at 11,213.1 MiB. The staged
+peak was 37.1% lower than that run and 35.6% above the historical 5,199 MB entry below.
+Both mapped 975,043 nodes and 3,018,088 edges. The 2 GiB target remains open.
+
+| 250k cold phase | Ordinary peak RSS (MiB) | Staged peak RSS (MiB) |
+| --- | ---: | ---: |
+| Startup | 83.9 | 85.9 |
+| Census | 343.4 | 409.2 |
+| Extraction | 3,844.1 | 1,451.7 |
+| All facts | 3,639.0 | 1,415.1 |
+| Link | 5,918.6 | 3,070.4 |
+| Quality | 5,783.2 | 2,671.0 |
+| Discovery | 5,469.5 | 2,553.2 |
+| History | 5,756.3 | 2,678.6 |
+| Coverage | 5,587.7 | 2,620.2 |
+| Projection | 11,158.9 | 2,924.0 |
+| Derived | 11,213.1 | 7,048.4 |
+| Publish | 7,782.1 | 6,819.3 |
+| Cleanup | 7,779.1 | 6,819.3 |
+| **OS high-water mark** | **11,213.1** | **7,048.5** |
+
+The 250k staged run allocated 3,584.0 MiB in the SQLite temporary database at
+publication. Staging cleanup took 231 ms. These measurements preceded
+the final changes to stream attribute decoding in derivation and discard projection
+scratch with the temporary database.
+
 ### 250k after delta projection, and a same-day comparison (2026-10-18)
 
 `node scripts/bench.mjs --sizes 50k,250k` on the development branch after 0.4.0, same machine.

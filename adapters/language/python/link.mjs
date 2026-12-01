@@ -16,6 +16,7 @@ import { DIST_ALIASES, STDLIB, normalizeDist } from './stdlib.mjs';
 import { resolveFlatSiblingImport } from '../generic/imports.mjs';
 import { MEMBER_SYNTAX } from '../generic/member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberReach, withSemantic } from '../generic/members.mjs';
+import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 
 const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 const join = (dir, rest) => (dir ? `${dir}/${rest}` : rest);
@@ -93,12 +94,13 @@ export function link(ctx) {
   const factsByFile = ctx.factsByFile ?? new Map();
   const out = [];
   const emitted = new Set();
-  const emit = (fact) => {
+  const firstObservation = (fact) => {
     const key = fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`;
-    if (emitted.has(key)) return;
+    if (emitted.has(key)) return false;
     emitted.add(key);
-    out.push(fact);
+    return true;
   };
+  const emit = (fact) => { if (firstObservation(fact)) out.push(fact); };
 
   // --- index python modules, symbols and manifests -----------------------------------
   // Each file's facts are read when first needed (#145 M4): a re-map reads the changed files and the
@@ -107,11 +109,11 @@ export function link(ctx) {
   // index, unused-member evidence (member reach reads every module) or framework evidence.
   const inc = ctx.incremental;
   const prev = inc?.previous;
-  const modules = new Map(); // path -> module fact, null for a file without one
-  const loadModule = (path) => {
+  const modules = ctx.staging ? new BoundedMap(256) : new Map();
+  const loadModule = (path, facts) => {
     if (!modules.has(path)) {
       let mod = null;
-      for (const f of factsByFile.get(path) ?? []) if (f.kind === 'node' && f.type === 'module' && f.attrs.language === LANGUAGE_IDS.PYTHON) mod = f;
+      for (const f of facts ?? factsByFile.get(path) ?? []) if (f.kind === 'node' && f.type === 'module' && f.attrs.language === LANGUAGE_IDS.PYTHON) mod = f;
       modules.set(path, mod);
     }
     return modules.get(path);
@@ -131,17 +133,22 @@ export function link(ctx) {
   else {
     parts = {};
     for (const [path, facts] of factsByFile) {
-      loadModule(path);
+      loadModule(path, facts);
       const c = contribution(path, facts);
       if (c) parts[path] = c;
     }
-    orderedModules = [...modules.keys()].filter((p) => modules.get(p)).sort();
+    orderedModules = Object.keys(parts).filter((p) => parts[p].mod).sort();
   }
   const classNames = new Set();
   let reach = null;
   if (!kept) {
     for (const facts of factsByFile.values()) for (const f of facts) if (f.kind === 'node' && f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
-    reach = memberReach(orderedModules.filter((p) => modules.get(p).attrs.acc).map((path) => ({ path, attrs: modules.get(path).attrs })), classNames, () => false);
+    const accesses = [];
+    for (const path of orderedModules) {
+      const attrs = moduleOf(path).attrs;
+      if (attrs.acc) accesses.push({ path, attrs });
+    }
+    reach = memberReach(accesses, classNames, () => false);
   }
   const contributors = Object.keys(parts).sort();
   const manifests = contributors.flatMap((p) => parts[p].pkg ?? []);
@@ -223,7 +230,7 @@ export function link(ctx) {
   let refs = null;
 
   // --- imports: bindings and their targets, external dependencies ----------------------
-  const bindings = new Map(); // path -> { bind: Map<name, { path, symbol }>, targets, externals, reads } | null
+  const bindings = ctx.staging ? new BoundedMap(1024) : new Map();
   // Another module's bindings are read only after its symbols (resolveName), which records it in refs.
   function bindingsOf(path) {
     if (bindings.has(path)) return bindings.get(path);
@@ -316,7 +323,7 @@ export function link(ctx) {
   // --- name resolution -----------------------------------------------------------------
   // Imports can target census paths without a Python module fact. Build each target's
   // symbol index from all its extractors the first time name resolution needs it.
-  const symbols = new Map();
+  const symbols = ctx.staging ? new BoundedMap(1024) : new Map();
   const symbolsOf = (path) => {
     refs?.add(path);
     if (!symbols.has(path)) {
@@ -476,14 +483,14 @@ export function link(ctx) {
       const moved = new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
       const probed = inc.refsTo([...changed].filter((p) => pythonExtension(p) && moved.has(dirOf(p))).flatMap(layoutKeys));
       const reached = probed && inc.refsTo([...changed, ...probed]);
-      if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => modules.get(p).attrs.decl_only))]);
+      if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => moduleOf(p).attrs.decl_only))]);
     }
   }
   const keptRecs = again && !kept ? inc.files() : null;
   if (kept && again) for (const p of orderedModules) if (!kept.index.has(p)) again.add(p);
-  const records = new Map();
-  const linkedNow = new Map();
-  const readNow = new Map();
+  const records = ctx.staging?.records('python:records') ?? new Map();
+  const linkedNow = ctx.staging?.records('python:packed') ?? new Map();
+  const readNow = ctx.staging?.records('python:refs') ?? new Map();
   for (const path of orderedModules) {
     const prior = keptRecs && !again.has(path) ? keptRecs.get(path) : undefined;
     if (prior) {
@@ -554,10 +561,11 @@ export function link(ctx) {
     // Merge in the order one pass over every module emits. A module's own facts are its page: projection
     // keeps them while the module is not linked again (#145 M4).
     out.pages = new Map();
+    const stagedPages = ctx.staging && !ctx.importsReadGraph;
     const emitAt = (f, path) => {
-      const n = out.length;
-      emit(f);
-      if (out.length > n) (out.pages.get(path) ?? out.pages.set(path, []).get(path)).push(f);
+      if (!firstObservation(f)) return;
+      if (!stagedPages) out.push(f);
+      (out.pages.get(path) ?? out.pages.set(path, []).get(path)).push(f);
     };
     const deps = {};
     for (const path of orderedModules) {
@@ -575,6 +583,13 @@ export function link(ctx) {
     if (inc) {
       inc.save({ env, dirs: listing, parts, deps });
       inc.saveFiles(linkedNow, new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
+    }
+    if (stagedPages) {
+      const saved = ctx.staging.records('python:pages');
+      for (const [path, facts] of out.pages) {
+        saved.set(path, facts);
+        out.pages.set(path, saved.reader(path));
+      }
     }
   }
   if (inc) {
@@ -623,6 +638,9 @@ export function link(ctx) {
   }
   const source = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
   // With no framework evidence (`contribution`), linking frameworks would only drop route attributes (`finish`).
-  if (!kept) for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
+  if (!kept && (!ctx.staging || Object.values(parts).some((c) => c.fw))) {
+    for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
+  }
+  if (ctx.staging && !kept) factsByFile.finish(finish);
   return out;
 }

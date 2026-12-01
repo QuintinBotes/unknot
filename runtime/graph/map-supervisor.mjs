@@ -56,11 +56,13 @@ export function workerExecArgv(execArgv = process.execArgv, nodeOptions = proces
 function runWorker({ root, paths, projectId, store }, { onProgress, ...options }) {
   const budget = options.config.limits?.max_map_rss_mb;
   const budgeted = Number.isFinite(budget);
+  const staged = options.config.map?.staged && (!store.meta('generation') || options.full);
   const child = fork(new URL('./map-worker.mjs', import.meta.url), {
     detached: true,
     execArgv: workerExecArgv(),
     stdio: ['ignore', 'inherit', 'inherit', 'ipc', 'pipe'],
     serialization: 'advanced',
+    ...(staged && { execArgv: [...process.execArgv, '--expose-gc'] }),
   });
 
   return new Promise((resolve, reject) => {
