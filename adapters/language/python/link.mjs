@@ -107,8 +107,8 @@ export function link(ctx) {
   // --- index python modules, symbols and manifests -----------------------------------
   // Each file's facts are read when first needed (#145 M4): a re-map reads the changed files and the
   // modules their links look into. What every module's link reads of the others (manifests, the module
-  // set) is kept per file (`contribution`); every file is read when there is no kept state, a semantic
-  // index, unused-member evidence (member reach reads every module) or framework evidence.
+  // set) is kept per file (`contribution`); every file is read when there is no kept state, local
+  // semantic coverage, unused-member evidence (member reach reads every module) or framework evidence.
   const inc = ctx.incremental;
   const prev = inc?.previous;
   const modules = ctx.staging ? new BoundedMap(256) : new Map();
@@ -121,8 +121,9 @@ export function link(ctx) {
     return modules.get(path);
   };
   const moduleOf = (path) => loadModule(path) ?? undefined;
+  const semantic = ctx.semantic?.size > 0 && [...factsByFile.keys()].some((path) => ctx.semantic.has(path));
   let parts = null, kept = null, orderedModules;
-  if (inc?.changed && prev?.parts && !ctx.semantic?.size) {
+  if (inc?.changed && prev?.parts && prev.semantic === false && !semantic) {
     parts = { ...prev.parts };
     for (const path of inc.changed) {
       delete parts[path];
@@ -480,7 +481,7 @@ export function link(ctx) {
   const env = rootsOf(parts, ctx.options);
   const listing = inc ? directories(pyPaths) : null;
   if (inc) {
-    const changed = prev?.env === env && !ctx.semantic?.size ? inc.changed : null;
+    const changed = prev?.env === env && prev.semantic === false && !semantic ? inc.changed : null;
     if (changed) {
       const moved = new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
       const probed = inc.refsTo([...changed].filter((p) => pythonExtension(p) && moved.has(dirOf(p))).flatMap(layoutKeys));
@@ -557,7 +558,7 @@ export function link(ctx) {
       const name = id.slice('dependency:'.length);
       emit(nodeFact('dependency', name, { name, attrs: { ecosystem: stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, line)));
     }
-    inc.save({ env, dirs: listing, parts, deps });
+    inc.save({ env, dirs: listing, parts, deps, semantic });
     inc.saveFiles(linkedNow, counts);
   } else {
     // Merge in the order one pass over every module emits. A module's own facts are its page: projection
@@ -583,7 +584,7 @@ export function link(ctx) {
     for (const path of orderedModules) for (const f of records.get(path).calls ?? []) emitAt(f, path);
     for (const path of orderedModules) for (const f of records.get(path).tests ?? []) emitAt(f, path);
     if (inc) {
-      inc.save({ env, dirs: listing, parts, deps });
+      inc.save({ env, dirs: listing, parts, deps, semantic });
       inc.saveFiles(linkedNow, new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
     }
     if (stagedPages) {

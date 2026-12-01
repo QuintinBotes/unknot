@@ -28,6 +28,49 @@ function dump(ctx) {
   };
 }
 
+test('a summary edit keeps other chunks and a missing chunk forces a full generic link', async () => {
+  const files = Object.fromEntries(Array.from({ length: 140 }, (_, i) => [
+    `Types/C${String(i).padStart(3, '0')}.cs`, `namespace Lib; public class C${i} { public int Get() { return ${i}; } }\n`,
+  ]));
+  const project = K.makeProject({ files });
+  const only = ['generic'];
+  const chunks = () => new Map(project.ctx.store.all(
+    'SELECT path, facts FROM file_index WHERE adapter=? ORDER BY path', 'generic:summaries:link',
+  ).map(({ path, facts }) => [path, Buffer.from(facts)]));
+  const edit = (path, body) => {
+    files[path] = body;
+    writeFileSync(join(project.dir, path), body);
+  };
+  await map(project, { only });
+  const before = chunks();
+  assert.ok(before.size > 1);
+  project.ctx.store.db.exec(`
+    CREATE TEMP TABLE summary_writes (path TEXT);
+    CREATE TEMP TRIGGER summary_write AFTER INSERT ON main.file_rows
+      WHEN NEW.adapter = (SELECT id FROM store_keys WHERE key = 'generic:summaries:link')
+      BEGIN INSERT INTO summary_writes SELECT path FROM store_paths WHERE id = NEW.path; END;
+  `);
+  edit('Types/C001.cs', 'namespace Lib; public class Renamed { }\n');
+  const warm = await map(project, { only });
+  assert.ok(warm.link.generic.relinked < warm.link.generic.modules);
+  const after = chunks();
+  assert.deepEqual([...after.keys()], [...before.keys()]);
+  const changed = [...after].filter(([path, facts]) => !facts.equals(before.get(path))).map(([path]) => path);
+  assert.equal(changed.length, 1);
+  assert.deepEqual(project.ctx.store.all('SELECT path FROM summary_writes').map((r) => r.path), changed);
+  const cold = K.makeProject({ files });
+  await map(cold, { only });
+  assert.deepEqual(dump(project.ctx), dump(cold.ctx));
+
+  project.ctx.store.run('DELETE FROM file_index WHERE adapter=? AND path=?', 'generic:summaries:link', before.keys().next().value);
+  edit('Types/C139.cs', 'namespace Lib; public class Other { }\n');
+  const recovered = await map(project, { only });
+  assert.equal(recovered.link.generic.full, 'missing summaries');
+  const fresh = K.makeProject({ files });
+  await map(fresh, { only });
+  assert.deepEqual(dump(project.ctx), dump(fresh.ctx));
+});
+
 const csproj = (...refs) => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${refs.map((r) => `<ProjectReference Include="../${r}/${r}.csproj" />`).join('')}</ItemGroup></Project>\n`;
 const ns = (n, body, usings = '') => `${usings}namespace ${n}\n{\n${body}\n}\n`;
 const order = '    public class Order\n    {\n        public int Total() { return 1; }\n    }';

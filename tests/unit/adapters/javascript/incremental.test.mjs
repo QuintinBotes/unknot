@@ -34,7 +34,7 @@ function source(path, r) {
   return lines.join('\n') + '\n';
 }
 
-function link(texts, inc, stats = {}) {
+function link(texts, inc, stats = {}, semantic = new Map()) {
   const files = new Map();
   const factsByFile = new Map();
   for (const [path, text] of [...texts].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
@@ -44,12 +44,13 @@ function link(texts, inc, stats = {}) {
   const parsed = JSON.parse(JSON.stringify([...factsByFile]));
   const run = (inc ?? memory())(new Map(parsed));
   const facts = new Finishing(parsed);
-  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run.inc });
+  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, semantic, incremental: run.inc });
   run.commit();
   return JSON.stringify([withPages(out), [...facts.done()]]);
 }
 
 test('an incremental JavaScript link equals a cold link over random edits (#145)', () => {
+  const semantic = new Map([['Foreign.cs', { declared: new Map() }]]);
   let relinked = 0, linked = 0;
   for (const seed of [1, 2, 3, 4, 5, 6]) {
     const r = rng(seed);
@@ -72,10 +73,28 @@ test('an incremental JavaScript link equals a cold link over random edits (#145)
         else texts.set(p, source(p, r));
       }
       const stats = {};
-      assert.equal(link(texts, inc, stats), link(texts), `seed ${seed}, step ${step}`);
+      assert.equal(link(texts, inc, stats, semantic), link(texts), `seed ${seed}, step ${step}`);
       relinked += stats.link.javascript.relinked;
       linked += stats.link.javascript.files;
     }
   }
   assert.ok(relinked < linked, `some files keep their link (${relinked} of ${linked} linked again)`);
+});
+
+test('JavaScript relinks when a local SCIP verdict appears or disappears without a source edit', () => {
+  const texts = new Map([['a.ts', 'export const a = 1;'], ['b.ts', 'export class Held {}']]);
+  const foreign = new Map([['Foreign.cs', { declared: new Map() }]]);
+  const local = new Map([...foreign, ['a.ts', {
+    declared: new Map([['b.ts', { members: ['held'], visibility: 'public', line: 1, type: 'Held' }]]),
+  }]]);
+  const inc = memory();
+  const lexical = link(texts);
+  const indexed = link(texts, null, {}, local);
+  assert.notEqual(indexed, lexical);
+  assert.equal(link(texts, inc, {}, foreign), lexical);
+  assert.equal(link(texts, inc, {}, local), indexed);
+  assert.equal(link(texts, inc, {}, foreign), lexical);
+  const stats = {};
+  assert.equal(link(texts, inc, stats, foreign), lexical);
+  assert.equal(stats.link.javascript.relinked, 0);
 });

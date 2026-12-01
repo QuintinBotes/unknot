@@ -77,6 +77,27 @@ test('a later linker can publish its snapshot after another map has retired the 
   assert.deepEqual(state([['a', 'old']])('two').changed, new Set());
 });
 
+test('a summary-only publication invalidates concurrent readers of the old chunks', () => {
+  const { state, meta } = setup();
+  const read = () => state([['a', 'same-blob']], ['a'])('one');
+  const first = read();
+  first.saveSummaries(new Map([['a', 1]]), true);
+  publish(first, {});
+  const before = meta('one');
+  const stale = read();
+  const newer = read();
+  assert.equal(stale.summaries().get('a'), 1);
+  assert.equal(newer.summaries().get('a'), 1);
+  newer.saveSummaries(new Map([['a', 2]]));
+  publish(newer, {});
+  assert.equal(meta('one').ref, before.ref);
+  assert.equal(meta('one').inputs, before.inputs);
+  assert.equal(stale.summaries().size, 0);
+  stale.saveSummaries(new Map([['a', 3]]));
+  publish(stale, {});
+  assert.equal(read().summaries().get('a'), 2);
+});
+
 test('a large raw JSON linker publication is reused and replaced by a compressed artifact', () => {
   const { ctx, state, meta } = setup();
   const read = () => state([['a', 'old']])('one');

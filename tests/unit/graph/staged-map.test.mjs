@@ -35,7 +35,7 @@ test('staged publication matches the ordinary graph across build units, cycles a
     'A/A.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../B/B.csproj" /></ItemGroup></Project>',
     'B/B.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../A/A.csproj" /></ItemGroup></Project>',
     'A/Orders.cs': 'using Shop.B;\nnamespace Shop.A { public class Orders { public Invoices One; public Legacy Old; } }',
-    'B/Invoices.cs': 'using Shop.A;\nnamespace Shop.B { public class Invoices { public Orders One; } }',
+    'B/Invoices.cs': 'using Shop.A;\nnamespace Shop.B { public class Invoices { public Orders One; public const string InvoiceMetric = "invoice.read"; } }',
     'B/Legacy.cs': 'namespace Shop.B { public class Legacy { } }',
     'src/orders.js': clone('orders'),
     'src/invoices.js': clone('invoices'),
@@ -45,7 +45,7 @@ test('staged publication matches the ordinary graph across build units, cycles a
   const ordinary = K.cfg({ mode: 'observe' });
   const staged = { ...ordinary, map: { staged: true } };
   const extraStore = K.store.openStore(join(p.ctx.paths.base, 'staged.sqlite'));
-  const candidate = { ...p.ctx, store: extraStore };
+  const candidate = { ...p.ctx, store: extraStore, paths: { ...p.ctx.paths, cas: join(p.ctx.paths.base, 'staged-cas') } };
   const map = (ctx, config, full) => mapRepository(ctx, { config, full, configDigest: 'test', history: false });
   const edge = (from, to) => `IMPORTS|module:${from}|module:${to}`;
   try {
@@ -63,6 +63,19 @@ test('staged publication matches the ordinary graph across build units, cycles a
     assert.ok(edges.has(edge('py/consumer.py', 'py/sample.py')));
     assert.ok(initial.findings.some((f) => f.kind === 'module.dependency-cycle'));
     assert.ok(initial.nodes.some((n) => JSON.parse(n.attrs).clones?.length));
+
+    writeFileSync(join(p.dir, 'A', 'Orders.cs'),
+      'using Shop.B;\nnamespace Shop.A { public class Orders { public Invoices One; public Legacy Old; public string Metric() { return Invoices.InvoiceMetric; } } }');
+    const warmOrdinary = await map(p.ctx, ordinary, false);
+    const warmStaged = await map(candidate, staged, false);
+    for (const warm of [warmOrdinary, warmStaged]) {
+      assert.deepEqual(warm.failures, []);
+      assert.equal(warm.link.generic.relinked, 1);
+      assert.equal(warm.discover_files.literals.scanned, 1);
+    }
+    const edited = await snapshot(candidate, staged);
+    assert.deepEqual(edited, await snapshot(p.ctx, ordinary));
+    assert.ok(edited.facts.some((f) => f.predicate === 'REFERENCES' && JSON.parse(f.attrs).via === 'InvoiceMetric'));
 
     K.git(p.dir, 'rm', 'B/Legacy.cs');
     K.git(p.dir, 'commit', '-qm', 'delete cross-unit target');

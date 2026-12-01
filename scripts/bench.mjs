@@ -4,12 +4,13 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--staged|--ordinary] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
-// Fixtures are generated under --work (default: the system
-// temp directory), never inside this repository, and removed afterwards unless --keep is given.
+// Fixtures are generated under --work (default: the system temp directory) and removed
+// afterwards unless --keep is given.
 // 1m (a million files) runs only when named in --sizes.
+// --csharp-scip uses a C#-heavy fixture with a synthetic SCIP index and one working-tree edit.
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,9 +20,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAP_PHASES } from '../runtime/graph/map-memory.mjs';
 import { canonicalJSON } from '../runtime/core/canonical.mjs';
+import { document, KIND, ROLE, sym, writeIndex } from '../tests/helpers/scip.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SHAPE = JSON.parse(readFileSync(join(here, '..', 'tests', 'fixtures', 'bench', 'shape.json'), 'utf8'));
+const SCIP_SHAPE = { ...SHAPE, languageMix: { cs: 0.9, ts: 0.1 }, incrementalTouchedFiles: 1 };
 
 /** mulberry32: a small seeded PRNG so every machine generates identical repositories. */
 export function prng(seed) {
@@ -171,11 +174,41 @@ export function generateFixture(dir, count, shape = SHAPE) {
       mkdirSync(d, { recursive: true });
       dirs.add(d);
     }
-    writeFileSync(abs, body(f, rnd, deps));
+    let source = body(f, rnd, deps);
+    if (shape === SCIP_SHAPE && f.lang === 'cs') {
+      const metric = `Module${f.m}Metric`;
+      if (f.idx === 0) source = source.replace('{\n', `{\n    public const string ${metric} = "bench.module.${f.m}";\n`);
+      if (f.idx === 1) source = source.replace('{\n', `{\n    public static string MetricName() { return ${peers[0].lay.cls}.${metric}; }\n`);
+    }
+    writeFileSync(abs, source);
   }
   writeFileSync(join(dir, 'go.mod'), 'module example.com/bench\n\ngo 1.22\n');
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'bench-fixture', type: 'module' }));
   return meta.map((f) => f.rel);
+}
+
+function writeCsharpIndex(dir, paths) {
+  const documents = paths.filter((p) => p.endsWith('.cs')).map((path) => {
+    const [, mod, sub, cls] = /^mod(\d+)\/sub(\d+)\/(\w+)\.cs$/.exec(path);
+    const lines = readFileSync(join(dir, path), 'utf8').split('\n');
+    const symbol = sym(`Bench.Mod${mod}.Sub${sub}`, cls);
+    const method = symbol + 'Fn0().';
+    const declaration = (prefix, name, symbol) => {
+      const line = lines.findIndex((l) => l.includes(prefix + name));
+      const start = lines[line].indexOf(name);
+      return { range: [line, start, start + name.length], symbol, roles: ROLE.Definition };
+    };
+    return document({
+      path,
+      occurrences: [declaration('class ', cls, symbol), declaration('int ', 'Fn0', method)],
+      symbols: [
+        { symbol, kind: KIND.Class, displayName: cls },
+        { symbol: method, kind: KIND.Method, displayName: 'Fn0', enclosing: symbol },
+      ],
+    });
+  });
+  writeIndex(join(dir, 'index.scip'), { documents });
+  return documents.length;
 }
 
 function relativeSpec(fromRel, toStem) {
@@ -278,9 +311,13 @@ async function graphDigests(ctx, config) {
 }
 
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum, budget, staged, verify) {
+async function runOne(label, count, work, vacuum, budget, staged, verify, csharpScip) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
+  if (csharpScip) {
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+  }
   delete process.env.CLAUDECODE;
   if (verify) {
     // Both mapper modes use the same commits on a benchmark day.
@@ -291,7 +328,8 @@ async function runOne(label, count, work, vacuum, budget, staged, verify) {
   const dir = mkdtempSync(join(work, 'uk-bench-repo-'));
   try {
     const t0 = Date.now();
-    const paths = generateFixture(dir, count);
+    const shape = csharpScip ? SCIP_SHAPE : SHAPE;
+    const paths = generateFixture(dir, count, shape);
     const generateMs = Date.now() - t0;
     log(`generated ${count} files in ${(generateMs / 1000).toFixed(0)} s`);
     g(dir, 'init', '-q');
@@ -307,32 +345,39 @@ async function runOne(label, count, work, vacuum, budget, staged, verify) {
     g(dir, 'add', '-A');
     g(dir, 'commit', '-qm', 'config');
     const cfg = loadConfig(ctx);
+    const covered = csharpScip ? writeCsharpIndex(dir, paths) : 0;
     const setupMs = Date.now() - t0;
     log(`setup (generate, git) ${(setupMs / 1000).toFixed(0)} s`);
 
-    const stage = async (name) => {
+    const stage = async (name, expectedCoverage = covered) => {
       const s0 = Date.now();
       const config = staged === undefined ? cfg.config : { ...cfg.config, map: { staged } };
       const r = await superviseMap(ctx, { config, configDigest: cfg.digest });
       const wall = Date.now() - s0;
       log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
-      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, status: r.status, failures: r.failure_count,
+      if (csharpScip && (r.failure_count || r.scip?.covered !== expectedCoverage)) {
+        throw new Error(`expected ${expectedCoverage} SCIP-covered files for ${name}: ${JSON.stringify(r.failures?.length ? r.failures : r.scip)}`);
+      }
+      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, link: r.link, discovery_files: r.discover_files, scip: r.scip, status: r.status, failures: r.failure_count,
         ...(r.staging_bytes !== undefined && { staging_bytes: r.staging_bytes, staging_cleanup_ms: r.staging_cleanup_ms }) };
     };
     const cold = await stage('cold map');
     if (verify) cold.graph_digests = await graphDigests(ctx, cfg.config);
     const unchanged = await stage('re-map, no change');
 
-    // A small commit: append a function to files spread across the repository.
-    const rnd = prng(SHAPE.seed + 1);
-    for (let i = 0; i < SHAPE.incrementalTouchedFiles; i++) {
-      const rel = paths[Math.floor(rnd() * paths.length)];
+    // Leave the SCIP edit in the working tree so only the edited file goes lexical.
+    const rnd = prng(shape.seed + 1);
+    const editable = csharpScip ? paths.filter((p) => p.endsWith('.cs') && !p.endsWith('Tests.cs')) : paths;
+    for (let i = 0; i < shape.incrementalTouchedFiles; i++) {
+      const rel = editable[Math.floor(rnd() * editable.length)];
       const abs = join(dir, rel);
       writeFileSync(abs, touch(rel, readFileSync(abs, 'utf8')));
     }
-    g(dir, 'add', '-A');
-    g(dir, 'commit', '-qm', 'small change');
-    const changed = await stage(`re-map, ${SHAPE.incrementalTouchedFiles} files changed`);
+    if (!csharpScip) {
+      g(dir, 'add', '-A');
+      g(dir, 'commit', '-qm', 'small change');
+    }
+    const changed = await stage(`re-map, ${shape.incrementalTouchedFiles} files changed`, covered - Number(csharpScip));
     const storeBytes = dirSize(join(dir, '.unknot'));
     return {
       label,
@@ -344,7 +389,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify) {
       tree_bytes: dirSize(dir, ['.git', '.unknot']),
       cold,
       unchanged,
-      incremental: { ...changed, touched_files: SHAPE.incrementalTouchedFiles },
+      incremental: { ...changed, touched_files: shape.incrementalTouchedFiles },
       ...(vacuum && { vacuum: measureVacuum(ctx.store) }),
     };
   } finally {
@@ -368,9 +413,13 @@ export function toMarkdown(machine, results) {
     return `| ${r.label} | ${r.files.toLocaleString('en-US')} | ${sec(r.cold.wall_ms)} | ${sec(r.unchanged?.wall_ms)} | ${sec(r.incremental.wall_ms)} | ${peak} MiB | ${r.store_mb ?? 'n/a'} MB |`;
   });
   const phaseRows = [];
+  const linkRows = [];
   const memoryRows = [];
   const mb = (value) => value == null ? '—' : value.toFixed(1);
   for (const r of results) {
+    for (const [id, ms] of Object.entries(r.incremental.phases?.link_adapters ?? {})) {
+      linkRows.push(`| ${r.label} | ${id} | ${ms.toFixed(1)} | ${r.incremental.link?.[id]?.relinked ?? '—'} |`);
+    }
     for (const [name, run] of [['cold', r.cold], ['no change', r.unchanged], [`${r.incremental.touched_files} changed`, r.incremental]]) {
       if (run?.phases) phaseRows.push(`| ${r.label} ${name} | ${PHASES.map((p) => sec(run.phases[p])).join(' | ')} |`);
       if (run?.memory) {
@@ -394,6 +443,7 @@ export function toMarkdown(machine, results) {
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...phaseRows,
     '',
+    ...(linkRows.length ? ['| Fixture | Link step after edit | ms | Files relinked |', '| --- | --- | ---: | ---: |', ...linkRows, ''] : []),
     ...(memoryRows.length ? [
       'Peak RSS by phase in MiB. The OS high-water mark covers the map process alone.',
       '',
@@ -420,7 +470,7 @@ async function main() {
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--csharp-scip')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -436,14 +486,14 @@ async function main() {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     const heap = opt('--heap-mb') ?? (staged ? null : 16384);
-    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--csharp-scip'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
     result.gate = gate(result);
     if (flag('--release-gate')) result.release_gate = gate(result, RELEASE_GATES);
     results.push(result);
     // Keep completed tiers available even if a later tier exceeds its budget.
-    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: SHAPE, gates: GATES, results }, null, 2)}\n`);
+    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: flag('--csharp-scip') ? SCIP_SHAPE : SHAPE, gates: GATES, results }, null, 2)}\n`);
     md = toMarkdown(machine, results);
     writeFileSync(join(out, 'results.md'), md);
   }

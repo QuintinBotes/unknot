@@ -373,7 +373,9 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 4;
+const STATE = 5;
+const NO_ITEMS = Object.freeze([]);
+const NO_ATTRS = Object.freeze({});
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
 // The namespaces C# files declare, with their prefixes: a `using` of one links nothing outside the repository (csharp.mjs).
 const namespacesOf = (sums) => new Set(Object.values(sums).flatMap((s) => (s.m && genericSyntax(s.m.l).memberLinker === 'namespace' ? (s.m.n ?? []).flatMap(prefixes) : [])));
@@ -456,13 +458,13 @@ function filterSum(s, names) {
 
 /** The module attributes the link reads of a file it does not link again, from its summary. */
 const modAttrs = (m) => ({
-  language: m.l, is_test: Boolean(m.t), package: m.p ?? null, namespaces: m.n ?? [], namespace: m.n?.[0] ?? null, types: m.y ?? [],
-  imports: m.g ?? [], internals_visible_to: m.iv, decl_public: m.dp, type_bases: m.tb ?? {}, acc: m.acc ?? {}, words: m.w ?? [], ef_tables: m.ef, impls: m.im,
+  language: m.l, is_test: Boolean(m.t), package: m.p ?? null, namespaces: m.n ?? NO_ITEMS, namespace: m.n?.[0] ?? null, types: m.y ?? NO_ITEMS,
+  imports: m.g ?? NO_ITEMS, internals_visible_to: m.iv, decl_public: m.dp, type_bases: m.tb ?? NO_ATTRS, acc: m.acc ?? NO_ATTRS, words: m.w ?? NO_ITEMS, ef_tables: m.ef, impls: m.im,
 });
 const typeOf = (path, t, language) => ({
   kind: 'node', type: t.k, id: t.id ?? `${t.k}:${path}#${t.n}`, name: t.n, path,
   attrs: {
-    language, start_line: t.s, end_line: t.e, exported: Boolean(t.x), extends: t.ex ?? [], implements: t.im ?? [], bases: t.b ?? [],
+    language, start_line: t.s, end_line: t.e, exported: Boolean(t.x), extends: t.ex ?? NO_ITEMS, implements: t.im ?? NO_ITEMS, bases: t.b ?? NO_ITEMS,
     ...(t.pa && { partial: true }), ...(t.ms && { method_set: t.ms }), ...(t.em && { embeds: t.em }),
   },
 });
@@ -539,13 +541,19 @@ const sumsOf = (fbf) => {
  * every type, the latter worked out for a name when it is looked up. Every file's ORM access resolves through them.
  */
 function ormOf(sums) {
-  const declared = new Map(); // type name → [path, type summary], in no order
-  for (const [p, s] of Object.entries(sums)) for (const t of s.t ?? []) (declared.get(t.n) ?? declared.set(t.n, []).get(t.n)).push([p, t]);
+  let declared;
+  const declarations = () => {
+    if (!declared) {
+      declared = new Map(); // type name → [path, type summary], in no order
+      for (const [p, s] of Object.entries(sums)) for (const t of s.t ?? []) (declared.get(t.n) ?? declared.set(t.n, []).get(t.n)).push([p, t]);
+    }
+    return declared;
+  };
   const bases = new Map();
   const typeBases = {
-    has: (n) => declared.has(n),
+    has: (n) => declarations().has(n),
     get(n) {
-      if (!bases.has(n)) bases.set(n, declared.get(n)?.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([, t]) => baseNames({ extends: t.ex, implements: t.im, bases: t.b })));
+      if (!bases.has(n)) bases.set(n, declarations().get(n)?.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([, t]) => baseNames({ extends: t.ex, implements: t.im, bases: t.b })));
       return bases.get(n);
     },
   };
@@ -563,17 +571,26 @@ function ormChanges(changed, prevSums, sums) {
   const members = new Set();
   const mapped = new Set();
   const types = new Set();
+  let recordsChanged = false;
+  const basesOf = (s) => (s?.t ?? []).map((t) => [t.n, t.ex, t.im, t.b]);
   for (const p of changed) {
-    for (const s of [prevSums[p], sums[p]]) {
+    const old = prevSums.get(p);
+    const now = sums[p];
+    if (canonicalJSON([old?.o, old?.o && old.m.l]) !== canonicalJSON([now?.o, now?.o && now.m.l])) recordsChanged = true;
+    if (canonicalJSON(basesOf(old)) !== canonicalJSON(basesOf(now))) {
+      for (const t of old?.t ?? []) types.add(t.n);
+      for (const t of now?.t ?? []) types.add(t.n);
+    }
+    for (const s of [old, now]) {
       for (const e of s?.o?.e ?? []) entities.add(e.n);
       for (const m of s?.o?.m ?? []) {
         members.add(m.n);
         if (!m.nav) mapped.add(m.e);
       }
-      for (const t of s?.t ?? []) types.add(t.n);
     }
   }
-  const was = ormOf(prevSums);
+  if (!recordsChanged && !types.size) return { dirty: new Set(), forced: new Set(), is: null };
+  const was = ormOf(Object.fromEntries(prevSums));
   const is = ormOf(sums);
   const inherited = (idx) => {
     const by = new Map();
@@ -609,15 +626,22 @@ function changedSums(ctx, semd) {
   const prev = inc?.previous;
   if (!inc?.changed || prev?.v !== STATE || !semd || !prev.semd) return { full: 'no kept state' };
   const fbf = ctx.factsByFile;
+  const known = inc.summaries();
+  if (known.size !== prev.summaryCount) return { full: 'missing summaries' };
   const names = new Set(prev.names);
-  const sums = { ...prev.sums };
+  const sums = Object.fromEntries(known);
+  const updates = new Map();
   const dirty = new Set();
   const delta = new Set(); // type names a changed file declares now or before, not both
   for (const path of inc.changed) {
-    const old = prev.sums[path];
+    const old = known.get(path);
     const now = fbf.has(path) ? filterSum(summarize(path, fbf.get(path)), names) : null;
     if (now) sums[path] = now;
     else delete sums[path];
+    for (const ms of Object.values(now?.m?.dp ?? {})) {
+      if (ms.some((m) => !names.has(m))) return { full: 'unused-member name' };
+    }
+    if (canonicalJSON(old ?? null) !== canonicalJSON(now)) updates.set(path, now);
     if (old?.x || now?.x) return { full: 'manifest' };
     if (canonicalJSON(old?.m?.iv ?? null) !== canonicalJSON(now?.m?.iv ?? null)) return { full: 'friend assembly' };
     const ko = keysOf(path, old);
@@ -632,13 +656,10 @@ function changedSums(ctx, semd) {
     const ns = Boolean(old?.m?.n) !== Boolean(now?.m?.n);
     for (const n of [...yo, ...yn]) if (ns || yo.has(n) !== yn.has(n)) delta.add(n);
   }
-  for (const s of Object.values(sums)) {
-    for (const ms of Object.values(s.m?.dp ?? {})) if (ms.some((m) => !names.has(m))) return { full: 'unused-member name' };
-  }
   // A namespace's files read only whether it is declared at all: a file declaring it now or before is no change otherwise.
   const spaces = [...dirty].filter((k) => k.startsWith('cs.ns:')).map((k) => k.slice(6));
   if (spaces.length) {
-    const was = namespacesOf(prev.sums);
+    const was = namespacesOf(Object.fromEntries(known));
     const is = namespacesOf(sums);
     for (const n of spaces) if (was.has(n) === is.has(n)) dirty.delete(`cs.ns:${n}`);
   }
@@ -649,9 +670,9 @@ function changedSums(ctx, semd) {
   // A file whose SCIP verdict changed links again: the verdict reaches no other file's link (#145).
   const verdicts = new Set([...Object.keys(semd), ...Object.keys(prev.semd)].filter((p) => semd[p] !== prev.semd[p]));
   // So does a file whose inherited ORM tables changed; a file whose ORM access looked up a changed key is reached (link_refs).
-  const orm = ormChanges(inc.changed, prev.sums, sums);
+  const orm = ormChanges(inc.changed, known, sums);
   for (const k of orm.dirty) dirty.add(k);
-  return { sums, names, dirty, verdicts: new Set([...verdicts, ...orm.forced]), orm: orm.is };
+  return { sums, names, updates, dirty, verdicts: new Set([...verdicts, ...orm.forced]), orm: orm.is };
 }
 
 /** Each file's SCIP verdict digest (scip/index.mjs `digest`); null when one has none to compare. */
@@ -674,7 +695,7 @@ function link(ctx) {
   // a key a changed file declares, now or before (link_refs). Every other file keeps its result,
   // read only when projection asks for it, and is not read at all.
   const semd = verdictDigests(ctx.semantic);
-  let { sums, names, dirty, verdicts, full, orm } = changedSums(ctx, semd);
+  let { sums, names, updates, dirty, verdicts, full, orm } = changedSums(ctx, semd);
   let kept = dirty && inc.kept?.();
   let again = null; // the files linked again; null: every file
   if (kept) {
@@ -684,6 +705,7 @@ function link(ctx) {
   }
   full ??= again ? undefined : 'no kept results';
   if (!again) {
+    inc?.resetFiles?.();
     ({ sums, names } = sumsOf(fbf));
     orm = null;
   }
@@ -695,7 +717,8 @@ function link(ctx) {
   const receivers = new Map(); // `${dir}|${type}` → method name → { params, dir }, for structural interfaces
   const methodsOf = new Map(); // type name → [{ name, path }], the methods of partial types
   const wiring = new Map(); // implementation → registrations that inject its properties (di-ops propertyWiring)
-  for (const path of Object.keys(sums).sort()) {
+  const summaryPaths = Object.keys(sums).sort();
+  for (const path of summaryPaths) {
     const s = sums[path];
     for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
     for (const f of s.x ?? []) {
@@ -724,7 +747,7 @@ function link(ctx) {
     out.push(fact);
   };
   let depCalls = null; // the dependency() calls of the file being linked, in order
-  const sortedMods = [...mods.keys()].sort();
+  const sortedMods = [...mods.keys()]; // inserted in path order
   const has = (p) => mods.has(p);
   const modulePaths = new Set(sortedMods);
   // While one file is linked, every key it looks up is noted (see `changedSums`).
@@ -752,7 +775,6 @@ function link(ctx) {
   const pkgIndex = noting(new Map(), 'pkg');
   const directoryModules = noting(new Map(), 'dir');
   const phpFq = noting(new Map(), 'nsq');
-  const bySubject = noting(new Map(), 'subj');
   const add = (m, k, v) => {
     if (!m.has(k)) m.set(k, []);
     if (!m.get(k).includes(v)) m.get(k).push(v);
@@ -769,9 +791,19 @@ function link(ctx) {
       if (genericSyntax(a.language).namespaceIndex) for (const t of a.types) add(phpFq, `${ns}\\${t}`, path);
     }
     if (genericSyntax(a.language).directoryIndex && !a.is_test) add(directoryModules, dirname(path), path);
-    // Same-package tests (Go) and naming-convention tests rarely import their subject.
-    if (!a.is_test) add(bySubject, `${mirror(path)}|${stemOf(path).toLowerCase()}`, path);
   }
+  // Only test files look up a subject by name.
+  let bySubject;
+  const subjects = () => {
+    if (!bySubject) {
+      const index = new Map();
+      for (const path of sortedMods) {
+        if (!mods.get(path).attrs.is_test) add(index, `${mirror(path)}|${stemOf(path).toLowerCase()}`, path);
+      }
+      bySubject = noting(index, 'subj');
+    }
+    return bySubject;
+  };
   const modulePackages = pkgs.filter((p) => p.attrs.go_module).sort((a, b) => b.attrs.go_module.length - a.attrs.go_module.length);
   const psr4 = pkgs.flatMap((p) => p.attrs.psr4 ?? []).sort((a, b) => b.prefix.length - a.prefix.length);
   const cargo = pkgs.filter((p) => p.attrs.ecosystem === 'cargo' && p.attrs.crate_root !== null && p.attrs.crate_root !== undefined);
@@ -974,8 +1006,11 @@ function link(ctx) {
   };
 
   // --- imports, tests -----------------------------------------------------------------
-  // Every family's member reach is built from the summaries, before any file is linked.
-  for (const p of sortedMods) if (MEMBER_SYNTAX[mods.get(p).attrs.language]) reachFor(mods.get(p).attrs.language);
+  // The first language in path order supplies the member syntax for each non-C# family.
+  for (const p of sortedMods) {
+    const lang = mods.get(p).attrs.language;
+    if (MEMBER_SYNTAX[lang] && genericSyntax(lang).memberLinker !== 'namespace') reachFor(lang);
+  }
   let resolvedHere;
   // path → qualifier → files of the package it names there: the alias, else the package clause; '' for a dot import.
   const qualified = new Map();
@@ -1114,7 +1149,7 @@ function link(ctx) {
       }
       // Same-package tests (Go) and naming-convention tests rarely import their subject.
       const stem = stemOf(path).replace(/(?:_test|_spec|Tests?|Spec|IT)$/, '').toLowerCase();
-      const same = bySubject.get(`${mirror(path)}|${stem}`);
+      const same = subjects().get(`${mirror(path)}|${stem}`);
       if (same?.length === 1 && same[0] !== path && !resolved.has(same[0])) push(edgeFact('TESTS', mod.id, `module:${same[0]}`, { by: 'name' }, prov_(path, 1, 'low')));
     }
     const owner = build.ownerOf(path);
@@ -1176,12 +1211,14 @@ function link(ctx) {
   // module as its only container. Projects are told apart by manifest: two can share a name.
   const partials = new Map();
   const typesIn = new Map();
-  for (const list of types.values()) for (const t of list) {
-    if (t.attrs.partial && !typesIn.has(t.path)) typesIn.set(t.path, []);
-  }
-  for (const list of types.values()) for (const t of list) typesIn.get(t.path)?.push(t);
+  const partialTypes = [];
   for (const list of types.values()) for (const t of list) {
     if (!t.attrs.partial) continue;
+    partialTypes.push(t);
+    if (!typesIn.has(t.path)) typesIn.set(t.path, []);
+  }
+  if (partialTypes.length) for (const list of types.values()) for (const t of list) typesIn.get(t.path)?.push(t);
+  for (const t of partialTypes) {
     const unit = build.ownerOf(t.path);
     // A nested partial type is merged under its containing type: `Order.Builder`, not every `Builder`.
     const outer = (typesIn.get(t.path) ?? []).filter((o) => o !== t && o.attrs.start_line <= t.attrs.start_line && o.attrs.end_line >= t.attrs.end_line)
@@ -1283,7 +1320,8 @@ function link(ctx) {
   if (fbf.finish) fbf.finish(finish);
   else for (const [path, facts] of fbf) finish(path, facts);
   if (inc) {
-    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
+    inc.saveSummaries(again ? updates : new Map(Object.entries(sums)), !again);
+    inc.save({ v: STATE, summaryCount: summaryPaths.length, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length, ...(full && { full }) };

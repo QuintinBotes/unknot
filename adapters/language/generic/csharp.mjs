@@ -34,6 +34,7 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
   const byName = new Map();
   const full = new Map();
   const known = new Set();
+  const namespaces = new Set();
   const globals = new Map(); // global using spec → its first declaration
   const add = (m, k, v) => {
     if (!m.has(k)) m.set(k, []);
@@ -43,8 +44,11 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
     const a = mods.get(path).attrs;
     if (language(a.language)?.genericSyntax?.memberLinker !== 'namespace') continue;
     for (const ns of a.namespaces ?? []) {
-      const parts = ns.split('.');
-      for (let k = 1; k <= parts.length; k++) known.add(parts.slice(0, k).join('.'));
+      if (!namespaces.has(ns)) {
+        namespaces.add(ns);
+        const parts = ns.split('.');
+        for (let k = 1; k <= parts.length; k++) known.add(parts.slice(0, k).join('.'));
+      }
       for (const t of a.types ?? []) {
         add(byName, t, { ns, path });
         add(full, `${ns}.${t}`, path);
@@ -53,10 +57,20 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
     for (const imp of a.imports ?? []) if (imp.global && imp.kind === 'using' && !globals.has(imp.spec)) globals.set(imp.spec, imp);
   }
 
-  const csFiles = sortedMods.filter((p) => language(mods.get(p).attrs.language)?.genericSyntax?.memberLinker === 'namespace').map((p) => ({ path: p, attrs: mods.get(p).attrs }));
-  const reachAll = memberReach(csFiles, new Set(byName.keys()), () => true);
-  // `rec` notes each key a file's link looks up, for incremental linking (generic/index.mjs).
-  const reach = (path, member, ...rest) => (rec('reach'), rec(`reach:${member}`), reachAll(path, member, ...rest));
+  let reachAll;
+  const reach = (path, member, ...rest) => {
+    if (!reachAll) {
+      const csFiles = [];
+      for (const p of sortedMods) {
+        const attrs = mods.get(p).attrs;
+        if (language(attrs.language)?.genericSyntax?.memberLinker === 'namespace') csFiles.push({ path: p, attrs });
+      }
+      reachAll = memberReach(csFiles, new Set(byName.keys()), () => true);
+    }
+    rec('reach');
+    rec(`reach:${member}`);
+    return reachAll(path, member, ...rest);
+  };
   // A type looked up by namespace and name is noted by its name alone: its namespaces are part of that key.
   for (const [m, key] of [[byName, (k) => `types:${k}`], [full, (k) => `types:${k.slice(k.lastIndexOf('.') + 1)}`], [known, (k) => `cs.ns:${k}`]]) {
     const get = m.get?.bind(m);

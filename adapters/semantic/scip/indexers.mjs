@@ -204,7 +204,9 @@ function selected(entry, requested) {
 /** The project-marker row selection used by the runner. */
 export function indexersForPaths(paths, options = {}) {
   const requested = requestedLanguages(options);
-  return INDEXERS.filter((entry) => selected(entry, requested) && paths.some(matcher(entry.markers)));
+  const entries = INDEXERS.filter((entry) => selected(entry, requested));
+  const markers = paths.filter(matcher(entries.flatMap((entry) => entry.markers)));
+  return entries.filter((entry) => markers.some(matcher(entry.markers)));
 }
 
 /** Rows whose source languages occur in repository paths, narrowed by adapters.scip.languages. */

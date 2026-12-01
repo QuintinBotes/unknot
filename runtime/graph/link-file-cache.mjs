@@ -66,7 +66,8 @@ export function linkFileCache(store, id, key) {
     },
 
     // The caller publishes the linker's state and these pages in the same transaction.
-    write(updates, signatures) {
+    write(updates, signatures, replace = false) {
+      if (replace) pages = null;
       const changed = pages ? new Map(updates) : updates;
       const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
       if (!pages) {
