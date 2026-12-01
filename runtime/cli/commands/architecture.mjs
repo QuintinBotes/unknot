@@ -5,6 +5,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
+import { scopePredicate, unmatchedScopeWarning } from '../../core/scope.mjs';
 import { isSecretPath, resolveInside } from '../../core/paths.mjs';
 import { redact } from '../../core/redact.mjs';
 import { configuredLayers, layersFor, readDerived } from '../../graph/derived.mjs';
@@ -37,6 +38,8 @@ export async function run({ positional, flags }) {
   const res = await withRun(ctx, cfg, 'architecture', { actor, scope: positional }, async () => {
     const graph = Graph.fromStore(ctx.store);
     if (graph.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
+    const warning = unmatchedScopeWarning(graph, scopePredicate(graph, positional));
+    if (warning) process.stderr.write(`unknot: ${warning}\n`);
     readDerived(ctx, 'layers', { graph }); // seeds the stored layers the layered style reads
     const result = architectureViews(graph, { scope: positional, maxNodes: flags.max_nodes ? Number(flags.max_nodes) : 60, container: flags.container ?? null, layers: layersFor(graph, configuredLayers(config)) });
     const pages = new Map();

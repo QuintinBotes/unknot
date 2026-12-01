@@ -8,7 +8,7 @@ import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { validateArtifact } from '../core/schema.mjs';
-import { pathInScope, scopePredicate } from '../core/scope.mjs';
+import { pathInScope, scopePredicate, unmatchedScopeWarning } from '../core/scope.mjs';
 import { head } from '../apply/git.mjs';
 import { committedBaseline } from '../graph/architecture-baseline.mjs';
 import { readDerived } from '../graph/derived.mjs';
@@ -343,7 +343,8 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   };
   appendEvent(ctx, { type: 'finding.upserted', run_id: run?.id, actor: 'runtime:diagnose', payload: { ...stats, errors: errors.length } });
   const named = applyObjective(ranked, objective, { all });
-  return { findings: named?.findings ?? ranked, stats, errors, analysis,
+  const warning = unmatchedScopeWarning(g, scoped);
+  return { findings: named?.findings ?? ranked, stats, errors, analysis, ...(warning && { warning }),
     ...(named && { objective: named.objective, hidden: named.hidden, hidden_kinds: named.hidden_kinds }),
     ...(hotspots && { hotspots: churnHotspots(g.nodes('module'), scoped, history) }) };
 }

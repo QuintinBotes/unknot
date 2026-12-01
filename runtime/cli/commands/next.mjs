@@ -2,10 +2,11 @@
 
 import { selectNext } from '../../plan/next.mjs';
 import { output } from '../util.mjs';
-import { open } from './_shared.mjs';
+import { open, requireCampaign } from './_shared.mjs';
 
 export async function run({ positional, flags }) {
   const { ctx, config } = open(flags);
+  if (positional[0]) requireCampaign(ctx, positional[0]);
   const res = selectNext(ctx, { campaign: positional[0] ?? null, config });
   if (flags.json) return output(res, { json: true });
   // Slices apply would refuse stay visible as plans, never offered as work (#178).

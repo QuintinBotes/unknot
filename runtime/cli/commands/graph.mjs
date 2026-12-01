@@ -104,7 +104,7 @@ export async function run({ positional, flags }) {
   }
   if (sub === 'node') {
     const n = ctx.store.get(`SELECT * FROM nodes WHERE ${textBind('id')}`, arg);
-    if (!n) return output(`no node ${arg}`);
+    if (!n) throw new UnknotError('UK_NOT_FOUND', `no node ${arg}`);
     const out = ctx.store.all(`SELECT type, dst, label FROM edges WHERE ${textBind('src')} LIMIT ?`, arg, limit);
     const inn = ctx.store.all(`SELECT type, src, label FROM edges WHERE ${textBind('dst')} LIMIT ?`, arg, limit);
     const facts = ctx.store.all(`SELECT source_type, source_ref, extractor, confidence FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) ORDER BY object IS NOT NULL, id`, n.fact_ids);

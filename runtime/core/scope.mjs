@@ -121,6 +121,11 @@ export function scopePredicate(graph, entries = [], opts) {
 /** True when a repository path is in scope (for artifacts that carry paths, such as findings). */
 export const pathInScope = (path, predicate) => predicate({ id: `module:${path}`, path });
 
+/** The warning for a report over every kind of node: null when any node is in scope. */
+export function unmatchedScopeWarning(graph, predicate) {
+  return predicate.scope.all || graph.nodes().some(predicate) ? null : emptyScopeWarning(predicate.scope);
+}
+
 /** The warning to show when a scope selects nothing, or null. */
 export function emptyScopeWarning(res, noun = 'modules') {
   if (res.all || res.matched > 0) return res.unresolved?.length ? `seed not found: ${res.unresolved.join(', ')}` : null;

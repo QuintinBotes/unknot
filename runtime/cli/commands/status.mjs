@@ -12,7 +12,7 @@ import { provenDeletion } from '../../policy/proven.mjs';
 import { activeRun } from '../../state/runs.mjs';
 import { output, table } from '../util.mjs';
 import { readMappedScopes } from '../../graph/mapped-scopes.mjs';
-import { open, runOwnerWarning } from './_shared.mjs';
+import { open, requireCampaign, runOwnerWarning } from './_shared.mjs';
 
 /** One line on the identifier-like string constants in the graph: how many, of which sub-kinds, and what was cut. */
 export const constantsLine = (c) => `Constants: ${c.nodes} identifier-like string nodes (${Object.entries(c.by_subkind).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}; sub-kinds inferred)${c.dropped_by_repo_cap ? `; ${c.dropped_by_repo_cap} more cut by the repository cap` : ''}${c.files_capped ? `; ${c.files_capped} file(s) cut by the per-file cap` : ''}`;
@@ -22,7 +22,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   if (flags.estimate) {
     if (positional.length !== 1) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot status <campaign> --estimate');
     const [id] = positional;
-    if (!ctx.store.get('SELECT id FROM campaigns WHERE id = ?', id)) throw new UnknotError('UK_NOT_FOUND', `unknown campaign ${id}`);
+    requireCampaign(ctx, id);
     const slices = ctx.store.all('SELECT body FROM slices WHERE campaign_id = ? ORDER BY id', id).map((s) => JSON.parse(s.body));
     const ratios = settledRatios(ctx.store, new Set(slices.map((s) => s.id)), config.estimates);
     const report = estimateCampaign(id, slices, config.estimates, ratios);
@@ -35,6 +35,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
       `Total: ${report.total.low}–${report.total.high} reviewer-hours`,
     ].join('\n'));
   }
+  if (positional[0]) requireCampaign(ctx, positional[0]);
   const now = new Date().toISOString();
   const run = activeRun(ctx.store);
   const runWarning = runOwnerWarning(run, abandonedRun);

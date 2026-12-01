@@ -8,6 +8,7 @@ import { head } from '../../apply/git.mjs';
 import { nowISO } from '../../core/clock.mjs';
 import { IMPACT, impactOf } from '../../diagnose/impact.mjs';
 import { getFinding } from '../../diagnose/engine.mjs';
+import { UnknotError } from '../../core/errors.mjs';
 import { scopeSignals, globalSignals } from '../../diagnose/signals.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { card, evaluate } from '../../patterns/engine.mjs';
@@ -100,6 +101,7 @@ export function renderExplain(out) {
 
 export async function run({ positional, flags }) {
   const { ctx, config } = open(flags);
+  if (!positional[0]) throw new UnknotError('UK_USAGE', 'usage: unknot explain <F-id>');
   const f = getFinding(ctx, positional[0]);
   const g = Graph.fromStore(ctx.store);
   const sourceByRef = new Map();
