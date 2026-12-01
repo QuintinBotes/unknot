@@ -183,6 +183,7 @@ All notable changes are documented here. The format follows
 - MCP graph tools reuse the loaded graph between calls on one map (released after a minute without calls) instead of loading it for each, and an invalid search pattern is an argument error in the CLI and MCP (#458).
 - Slices and findings that move a module boundary (hubs, cycles, layering and other `module.*` and `architecture.*` findings) are at least medium risk, as documented (#453).
 - Slices from findings about module structure (hubs, cycles, layering and other `module.*` and `architecture.*` findings) are at least medium risk, as documented for module boundary changes (#453).
+- A repository without commits is mapped "at working tree", and a damaged or read-only store is reported with its file and what to do (#457).
 - `plan --from-upgrade` leaves out projects that already target the framework (#455).
 - A decomposition candidate without a shared directory is named by its directories instead of `.`, and `plan` leaves the selected option out of the alternatives (#454).
 - `search` no longer nests parentheses in its scan note (#434).

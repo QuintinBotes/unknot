@@ -383,12 +383,24 @@ export function parseJSONColumns(row, cols) {
 
 const open = new Map();
 
+/** SQLite's own words say neither which file nor what to do about it (result codes: 8 read-only, 11 corrupt, 14 cannot open, 26 not a database). */
+function storeError(err, file) {
+  const code = err?.code === 'ERR_SQLITE_ERROR' ? err.errcode & 0xff : 0;
+  if (code === 11 || code === 26) return new UnknotError('UK_STATE_CONFLICT', `${file} is damaged (${err.message}): move it aside and run unknot map, or restore a backup (approvals and decisions are in it)`);
+  if (code === 8 || code === 14) return new UnknotError('UK_STATE_CONFLICT', `${file} cannot be written (${err.message}): make it and its directory writable for this user`);
+  return err;
+}
+
 /** One Store per database file per process. */
 export function openStore(file, opts) {
   const key = `${file}|${opts?.readOnly ? 'ro' : 'rw'}`;
   let s = open.get(key);
   if (!s) {
-    s = new Store(file, opts);
+    try {
+      s = new Store(file, opts);
+    } catch (err) {
+      throw storeError(err, file);
+    }
     open.set(key, s);
   }
   return s;

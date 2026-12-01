@@ -66,7 +66,7 @@ export function git(cwd, args, { check = true, input, maxBuffer = 256 * 1024 * 1
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-export const head = (cwd) => git(cwd, ['rev-parse', 'HEAD'], { check: false }).stdout.trim() || null;
+export const head = (cwd) => git(cwd, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() || null;
 
 export function isRepo(cwd) {
   return git(cwd, ['rev-parse', '--is-inside-work-tree'], { check: false }).stdout.trim() === 'true';
