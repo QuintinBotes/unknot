@@ -6,6 +6,7 @@
 
 import { clientPath, operations, parseArgs, readMarker, typeBase } from '../http-ops.mjs';
 import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
+import { efRelationships } from './ef-relationships.mjs';
 import { ASSIGN_SYNTAX, MARKER_SYNTAX, PARENT_SYNTAX, accessCandidates, mapEntities, ormAttrs, ormLanguages, pluralize, snake } from '../orm-maps.mjs';
 import { scanRouteGroups } from './route-groups.mjs';
 import { routeMetadata, teamReader } from './dotnet-ownership.mjs';
@@ -275,17 +276,32 @@ function ormTables(lx, an, lang, path) {
   if (!ormLanguages(lang)) return { tables: [], links: {} };
   const view = ormView(lx, an, lang, path);
   const { mappings, members, classes } = mapEntities(view);
+  const { tables: fluentTables, ...ef } = lang === LANGUAGE_IDS.CSHARP ? efRelationships(lx, an) : {};
+  for (const m of fluentTables ?? []) {
+    if (mappings.some((x) => x.deferred && x.qualified === m.qualified && x.table === m.table)) continue;
+    const convention = mappings.findIndex((x) => x.basis === 'convention' && x.qualified === m.qualified);
+    if (convention < 0) mappings.push(m);
+    else mappings[convention] = m;
+  }
   const tables = [];
   for (const m of mappings) {
     if (tables.some((t) => t.name === m.table)) continue;
     tables.push({
       name: m.table, line: m.line, confidence: m.basis === 'declared' ? 'medium' : 'low', orm: m.orm, basis: m.basis,
-      model: m.entity, ...(m.deferred && { entity: m.entity }),
+      model: m.entity,
     });
   }
   const entities = mappings.map((m) => ({ n: m.entity.split(/::|\./).pop(), t: m.table, o: m.orm }));
   const exposed = members.map((m) => ({ n: m.member, e: m.entity, ...(m.owner && { c: m.owner }), ...(m.nav && { nav: 1 }) }));
-  return { tables, links: ormAttrs(entities, exposed, accessCandidates(lx.plain, lang, (off) => lx.lineOf(off)), classes) };
+  const links = ormAttrs(entities, exposed, accessCandidates(lx.plain, lang, (off) => lx.lineOf(off)), classes);
+  if (lang === LANGUAGE_IDS.CSHARP) {
+    ef.mappings = mappings.filter((m) => m.orm === 'efcore').map((m) => ({
+      entity: m.qualified ?? m.entity, table: m.table, line: m.line,
+      ...(m.ref && { ownerLine: m.ref.startLine }), ...(m.deferred && { fluent: true }),
+    }));
+    if (ef.mappings.length || ef.properties.length || ef.registrations.length || ef.ignores.length) links.ef_relationships = ef;
+  }
+  return { tables, links };
 }
 
 // ---- attribute and annotation operations (one rule, per-language table in ../http-ops.mjs) ----

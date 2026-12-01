@@ -5,7 +5,7 @@
 import { clusterMetrics, modularity, robustness } from '../graph/community.mjs';
 import { cycleBreakdown } from '../graph/algorithms.mjs';
 import { MAX_CYCLES, cycleView, sccsOf } from '../graph/derived.mjs';
-import { exposesWithin, moduleOf } from './affinity.mjs';
+import { efRelationshipFilter, efTablesOf, exposesWithin, moduleOf, pairKey } from './affinity.mjs';
 import { maxOf, minOf } from '../core/arrays.mjs';
 import { distinctNames, underRoot } from '../core/paths.mjs';
 import { foldReason, foldSiblings } from './fold.mjs';
@@ -309,12 +309,36 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
     'boundary.interface_count': [...ifn].sort(),
   };
   m['boundary.size'] = members.size;
+  const relationships = new Map();
+  const relationshipEvidence = new Set();
+  const usableRelationship = efRelationshipFilter(graph, tableOwners, cache);
+  const events = new Set();
+  for (const id of members) {
+    for (const stack = [id]; stack.length;) {
+      const node = stack.pop();
+      if (graph.node(node)?.type === 'event') events.add(node);
+      for (const e of graph.out(node, ['PUBLISHES', 'CONSUMES'])) events.add(e.id);
+      for (const c of graph.children(node)) stack.push(c.id);
+      for (const e of [...graph.out(node, 'REFERENCES'), ...graph.in(node, 'REFERENCES')]) {
+        if (relationshipEvidence.has(e.id) || !usableRelationship(e)) continue;
+        if (members.has(moduleOf(graph, e.from, cache)) === members.has(moduleOf(graph, e.to, cache))) continue;
+        relationshipEvidence.add(e.id);
+        const key = pairKey(e.from, e.to);
+        (relationships.get(key) ?? relationships.set(key, []).get(key)).push(e);
+      }
+    }
+  }
+  m['boundary.orm_relationships'] = relationships.size;
+  m['boundary.events_present'] = Number(events.size > 0);
+  details.evidence['boundary.orm_relationships'] = [...relationshipEvidence].sort();
+  details.evidence['boundary.events_present'] = [...events].sort();
   // SW and CBJ from table ownership: a table is owned by whoever writes it most.
   let shared = 0;
   const sharedTables = [];
   const sharedAccesses = [];
   const relatedTables = new Set();
   const ownedHere = new Set();
+  const ownedElsewhere = new Set();
   let anyTables = false;
   for (const [table, users] of tableOwners) {
     if (graph.node(table)?.attrs?.runtime_usage) {
@@ -340,16 +364,47 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
       counts.set(c, (counts.get(c) ?? 0) + 1);
     }
     const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
-    if (top && top[0] === self) ownedHere.add(table);
+    if (top[0] === self) ownedHere.add(table);
+    else ownedElsewhere.add(table);
   }
   if (anyTables) {
     m['boundary.shared_table_writers'] = shared;
     details.evidence['boundary.shared_table_writers'] = [...sharedTables, ...sharedAccesses.map((e) => e.id).sort()];
     if (sharedAccesses.length) details.freshness['boundary.shared_table_writers'] = freshnessOf(sharedAccesses.map((e) => e.attrs), now);
-    let cbj = 0;
-    for (const t of ownedHere) for (const e of [...graph.out(t, 'JOINS_WITH'), ...graph.in(t, 'JOINS_WITH')]) if (!ownedHere.has(e.from === t ? e.to : e.from)) cbj++;
-    m['boundary.cross_joins'] = cbj;
-  } else gaps.push('no table access facts: shared_table_writers and cross_joins unknown');
+  } else gaps.push('no table access facts: shared_table_writers unknown');
+  const fkEvidence = [];
+  const fkTablePairs = new Set();
+  const joinEvidence = new Set();
+  let fkRelationships = 0;
+  let joins = 0;
+  for (const edges of relationships.values()) {
+    const keys = edges.filter((e) => e.attrs.foreign_keys?.length);
+    if (!keys.length) continue;
+    fkRelationships++;
+    fkEvidence.push(...keys.map((e) => e.id));
+    const { from, to } = keys[0];
+    let crosses = false;
+    for (const a of efTablesOf(graph, from)) for (const b of efTablesOf(graph, to)) {
+      if (!(ownedHere.has(a) && ownedElsewhere.has(b)) && !(ownedHere.has(b) && ownedElsewhere.has(a))) continue;
+      fkTablePairs.add(pairKey(a, b));
+      crosses = true;
+    }
+    if (crosses) {
+      joins++;
+      for (const e of keys) joinEvidence.add(e.id);
+    }
+  }
+  m['boundary.orm_foreign_keys'] = fkRelationships;
+  details.evidence['boundary.orm_foreign_keys'] = fkEvidence.sort();
+  if (anyTables || relationships.size) {
+    for (const t of ownedHere) for (const e of [...graph.out(t, 'JOINS_WITH'), ...graph.in(t, 'JOINS_WITH')]) {
+      if (ownedHere.has(e.from) === ownedHere.has(e.to) || joinEvidence.has(e.id)) continue;
+      if (!fkTablePairs.has(pairKey(e.from, e.to))) joins++;
+      joinEvidence.add(e.id);
+    }
+    m['boundary.cross_joins'] = joins;
+    details.evidence['boundary.cross_joins'] = [...joinEvidence].sort();
+  } else gaps.push('no table access or EF relationship facts: cross_joins unknown');
   // CBT: transactions spanning tables owned by different candidates (needs transaction facts).
   // Imported transaction facts carry a window and an expiry: expired ones still count, marked stale (#239).
   const tx = graph.edges('SHARES_TRANSACTION_WITH');

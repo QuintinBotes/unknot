@@ -165,6 +165,14 @@ const dependencyCycle = define({
     // Lazy (function-body) and type-only imports do not form a runtime cycle: the derived
     // runtime components, the same ones `graph cycles` marks as reported.
     const strict = strictView(graph);
+    const navigationByModule = new Map();
+    for (const e of graph.edges('REFERENCES')) {
+      if (e.attrs.orm !== 'efcore' || !e.attrs.navigations?.length) continue;
+      const from = `module:${graph.node(e.from)?.path}`;
+      const to = `module:${graph.node(e.to)?.path}`;
+      if (from === to || !modIds.has(from) || !modIds.has(to)) continue;
+      (navigationByModule.get(from) ?? navigationByModule.set(from, []).get(from)).push({ from, to, edge: e });
+    }
     // A package cycle over exactly the files of a file cycle is one subject: it folds into that finding (#76).
     const fileCycles = new Map();
     for (const comp of derivedFor(graph, 'scc_strict').map((r) => r.body.members)) {
@@ -197,6 +205,21 @@ const dependencyCycle = define({
       const outsideEvidence = outside.length ? [{ ref: members[0], label: 'observed', summary: `${outside.length} member${outside.length === 1 ? '' : 's'} outside the scope close${outside.length === 1 ? 's' : ''} this cycle: ${outside.slice(0, 20).join(', ')}${outside.length > 20 ? ', ...' : ''}`, source_ref: null }] : [];
       // Links that only declare a field or property nobody uses (attrs.declared_only).
       const inComp = new Set(members);
+      const navigationEvidence = [];
+      for (const id of members) {
+        const targets = new Set(strict.out(id, IMPORT).map((e) => e.to));
+        for (const { to, edge } of navigationByModule.get(id) ?? []) {
+          if (!inComp.has(to) || !targets.has(to)) continue;
+          for (const nav of edge.attrs.navigations) {
+            if (navigationEvidence.length >= 10) break;
+            navigationEvidence.push({
+              ref: edge.id, label: 'inferred',
+              summary: `EF Core navigation property ${graph.node(edge.from).name}.${nav.member} depends on ${graph.node(edge.to).name} (${pathOf(graph, to)})`,
+              source_ref: nav.source_ref,
+            });
+          }
+        }
+      }
       const unusedLinks = [];
       for (const id of members) for (const e of strict.out(id, IMPORT)) if (e.attrs?.declared_only && inComp.has(e.to)) unusedLinks.push(e);
       const survives = !unusedLinks.length || hasCycle(members, (id) => strict.out(id, IMPORT).filter((e) => !e.attrs?.declared_only));
@@ -222,7 +245,7 @@ const dependencyCycle = define({
           label: 'observed',
           summary: `${lang ? 'depends on' : 'imports'} ${pathOf(graph, cycle[(i + 1) % cycle.length])}`,
           source_ref: `${pathOf(graph, id)}:${strict.out(id, IMPORT).find((e) => e.to === cycle[(i + 1) % cycle.length])?.attrs?.line ?? 1}`,
-        })).concat(cutEvidence, outsideEvidence, unusedEvidence),
+        })).concat(navigationEvidence, cutEvidence, outsideEvidence, unusedEvidence),
         measurements: { 'cycle.size': members.length, 'cycle.cut_edges': breakdown.cut.length, 'cycle.cut_declared_only': breakdown.cut.filter((e) => e.declared_only).length, ...(breakdown.cut_heuristic && { 'cycle.cut_heuristic': true }), ...(outside.length && { 'cycle.outside_scope': outside.length }), 'tests.present': tests, ...(unusedLinks.length && { 'cycle.unused_links': unusedLinks.length }) },
         thresholds: { min_size: o.min_size, 'min_size.note': 'a cycle of two or more modules is a defect in the acyclic-dependencies sense; no heuristic threshold' },
         why_accidental: 'Modules in a cycle cannot be understood, tested, versioned or released independently; the cycle is rarely a design choice.',

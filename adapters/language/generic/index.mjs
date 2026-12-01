@@ -23,6 +23,7 @@ import { httpKeys, httpLinker, httpSummary, rewriteHttp } from './http-link.mjs'
 import { baseNames, inheritedFacts, ormIndex, resolveAccess, tableFacts } from '../orm-maps.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpEventFacts } from '../messaging-ops.mjs';
+import { linkEfRelationships } from './ef-relationships.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
@@ -30,7 +31,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.30';
+const VERSION = '0.1.32';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -201,6 +202,7 @@ function extract(file, text, ctx) {
         exported: t.exported, extends: t.extends, implements: t.implements, bases: t.bases, methods: methodCounts.get(t.name) ?? 0,
         ...(t.methodSet && { method_set: t.methodSet }),
         ...(t.partial && { partial: true }),
+        ...(t.csNamespace !== undefined && { cs_namespace: t.csNamespace }),
         ...(t.embeds?.length && { embeds: t.embeds }),
       },
     }, prov_(path, t.startLine)));
@@ -290,9 +292,8 @@ function extract(file, text, ctx) {
   }
   for (const t of fw.tables) {
     const pv = prov_(path, t.line, t.confidence, 'inference');
-    // A fluent mapping names an entity whose file may differ from this one: link() adds that owner.
-    if (t.entity) (attrs.ef_tables ??= []).push({ entity: t.entity, table: t.name, line: t.line });
-    body.push(...tableFacts(t, { key: t.name, spec: { name: t.name, attrs: { orm: t.orm, ...(t.model && { model: t.model }) } }, from: t.entity ? null : modId, edgeAttrs: { orm: t.orm }, pv }));
+    // EF ownership is linked across files so explicit mappings can override a DbSet convention.
+    body.push(...tableFacts(t, { key: t.name, spec: { name: t.name, attrs: { orm: t.orm, ...(t.model && { model: t.model }) } }, from: t.orm === 'efcore' ? null : modId, edgeAttrs: { orm: t.orm }, pv }));
   }
   if (lang === LANGUAGE_IDS.CSHARP) {
     body.push(...csharpEventFacts(path, lx, an.types, ctx?.options?.events, (line) => prov_(path, line, 'medium', 'inference')));
@@ -394,7 +395,7 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 6;
+const STATE = 8;
 const NO_ITEMS = Object.freeze([]);
 const NO_ATTRS = Object.freeze({});
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
@@ -445,7 +446,7 @@ function summarize(path, facts) {
       if (tb.length) m.tb = Object.fromEntries(tb);
       if (a.acc) m.acc = a.acc;
       if (a.words) m.w = a.words;
-      if (a.ef_tables) m.ef = a.ef_tables;
+      if (a.ef_relationships) m.er = a.ef_relationships;
       if (a.impls) m.im = a.impls;
       (s ??= {}).m = m;
       if (a.orm_entities?.length || a.orm_members?.length || a.orm_classes?.length) s.o = { e: a.orm_entities, m: a.orm_members, c: a.orm_classes };
@@ -457,6 +458,7 @@ function summarize(path, facts) {
       if (a.implements?.length) t.im = a.implements;
       if (a.bases?.length) t.b = a.bases;
       if (a.partial) t.pa = 1;
+      if (a.cs_namespace !== undefined) t.ns = a.cs_namespace;
       if (a.method_set) t.ms = a.method_set;
       if (a.embeds) t.em = a.embeds;
       ((s ??= {}).t ??= []).push(t);
@@ -488,13 +490,13 @@ function filterSum(s, names) {
 /** The module attributes the link reads of a file it does not link again, from its summary. */
 const modAttrs = (m) => ({
   language: m.l, is_test: Boolean(m.t), package: m.p ?? null, namespaces: m.n ?? NO_ITEMS, namespace: m.n?.[0] ?? null, types: m.y ?? NO_ITEMS,
-  imports: m.g ?? NO_ITEMS, internals_visible_to: m.iv, decl_public: m.dp, type_bases: m.tb ?? NO_ATTRS, acc: m.acc ?? NO_ATTRS, words: m.w ?? NO_ITEMS, ef_tables: m.ef, impls: m.im,
+  imports: m.g ?? NO_ITEMS, internals_visible_to: m.iv, decl_public: m.dp, type_bases: m.tb ?? NO_ATTRS, acc: m.acc ?? NO_ATTRS, words: m.w ?? NO_ITEMS, ef_relationships: m.er, impls: m.im,
 });
 const typeOf = (path, t, language) => ({
   kind: 'node', type: t.k, id: t.id ?? `${t.k}:${path}#${t.n}`, name: t.n, path,
   attrs: {
     language, start_line: t.s, end_line: t.e, exported: Boolean(t.x), extends: t.ex ?? NO_ITEMS, implements: t.im ?? NO_ITEMS, bases: t.b ?? NO_ITEMS,
-    ...(t.pa && { partial: true }), ...(t.ms && { method_set: t.ms }), ...(t.em && { embeds: t.em }),
+    ...(t.pa && { partial: true }), ...(t.ns !== undefined && { cs_namespace: t.ns }), ...(t.ms && { method_set: t.ms }), ...(t.em && { embeds: t.em }),
   },
 });
 
@@ -549,7 +551,7 @@ function finish(path, facts) {
   for (const f of facts) {
     if (f.kind !== 'node' || f.type !== 'module' || !String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
     if (f.provenance.extractor === EXTRACTOR) dropMemberAttrs(f.attrs);
-    for (const k of ['route_calls', 'route_mounts', 'controller_routes', ...ORM_KEYS]) delete f.attrs[k];
+    for (const k of ['route_calls', 'route_mounts', 'controller_routes', 'ef_relationships', ...ORM_KEYS]) delete f.attrs[k];
   }
 }
 
@@ -1264,16 +1266,7 @@ function link(ctx) {
   }
 
   // --- passes over every file, from the summaries ------------------------------------
-  // Fluent EF mappings: the table is owned by the file declaring the entity (this file when it is not found).
-  for (const path of sortedMods) {
-    const m = mods.get(path);
-    for (const t of m.attrs.ef_tables ?? []) {
-      const own = (types.get(t.entity) ?? []).filter((c) => c.path === path);
-      const decl = own.length ? own : (types.get(t.entity) ?? []);
-      const owner = decl.length === 1 ? mods.get(decl[0].path).id : m.id;
-      push(edgeFact('OWNS_DATA', owner, `table:${t.table}`, { orm: 'efcore' }, prov_(path, t.line, 'medium', 'inference')));
-    }
-  }
+  for (const f of linkEfRelationships(mods, types, build, (path, line, confidence = 'medium') => prov_(path, line, confidence, 'inference'))) push(f);
 
   // --- inheritance across files ------------------------------------------------------
   for (const list of types.values()) {

@@ -14,8 +14,11 @@ applicability_signals:
     description: Another boundary writes the same tables.
     predicate: { metric: boundary.shared_table_writers, op: '>', value: 0 }
   - id: cross-joins
-    description: Queries join tables owned by different candidates.
+    description: Queries or foreign keys link tables on different sides of the boundary.
     predicate: { metric: boundary.cross_joins, op: '>', value: 0 }
+  - id: orm-foreign-keys
+    description: EF Core foreign keys cross the candidate boundary.
+    predicate: { metric: boundary.orm_foreign_keys, op: '>', value: 0 }
 required_evidence:
   - Table by module read/write matrix and the foreign-key graph crossing the boundary
   - Transaction scopes and a tested restore

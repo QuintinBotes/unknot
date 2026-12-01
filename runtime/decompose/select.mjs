@@ -25,6 +25,8 @@ export const SATISFIES = Object.freeze({
   T9: ['team_autonomy', 'independent_deploy'],
 });
 
+export const EXPOSE_EVENTS_CARD = 'migration.expose-events';
+
 const BACKEND = ['T0', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T9'];
 const FRONTEND = ['T0', 'T7', 'T8', 'T9', 'T2'];
 
@@ -72,7 +74,9 @@ const EVIDENCE_FOR = {
   'ownership.alignment': 'CODEOWNERS, a service catalog (evidence.catalogs), or configured C# ownership attributes',
   'boundary.cross_transactions': 'transaction-boundary facts (SQL or ORM adapters)',
   'boundary.shared_table_writers': 'table access facts (SQL, ORM or endpoint-to-table runtime imports)',
-  'boundary.cross_joins': 'table access facts (SQL or ORM adapters)',
+  'boundary.cross_joins': 'table access facts or mapped EF Core foreign keys',
+  'boundary.orm_relationships': 'mapped EF Core foreign keys or navigation properties',
+  'boundary.orm_foreign_keys': 'cross-boundary EF Core foreign keys',
   'module.co_change_leak': 'commit history with enough co-changing commits',
   'ci.per_unit_pipeline': 'CI workflow facts with path filters',
   'contracts.present': 'contract files, HTTP/RPC/query clients, messaging channels or a catalog naming the endpoints',
@@ -129,6 +133,13 @@ export function readinessFor({ target, signals, thresholds = {}, treatments, fre
     }
   }
   return rows;
+}
+
+const DATA_FIRST_SIGNALS = ['boundary.orm_foreign_keys', 'boundary.shared_table_writers', 'boundary.cross_joins'];
+
+/** Database decomposition is a prerequisite for service extraction on fresh shared data evidence. */
+export function requiresDataFirst(treatment, signals, stale) {
+  return treatment === 'T3' && DATA_FIRST_SIGNALS.some((metric) => signals[metric] > 0 && !stale.has(metric));
 }
 
 /**
@@ -205,19 +216,25 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
   const pool = drivers.length && servesDriver.length ? servesDriver : viable.filter((v) => DRIVER_FREE.has(v.treatment) || v.serves.length);
   pool.sort((a, b) => INVASIVENESS[a.treatment] - INVASIVENESS[b.treatment] || a.treatment.localeCompare(b.treatment));
   let chosen = pool[0] ?? null;
-  // T3 with shared data goes through T6 first: data ownership before the network seam.
-  let sequence = chosen ? [chosen.treatment] : ['T0'];
-  if (chosen?.needs_characterization) sequence = ['characterization', ...sequence];
-  if (chosen?.treatment === 'T3' && ((signals['boundary.shared_table_writers'] ?? 0) > 0 || (signals['boundary.cross_joins'] ?? 0) > 0)) {
-    const t6 = evaluations.find((e) => e.treatment === 'T6');
-    if (t6 && t6.fit !== 'contraindicated') sequence = ['T6', 'T3'];
-    else {
-      rejected.push({ treatment: 'T3', reason: 'shared tables must be decomposed first and T6 is contraindicated' });
-      chosen = pool.find((p) => p.treatment !== 'T3') ?? null;
-      sequence = chosen ? [chosen.treatment] : ['T0'];
-      if (chosen?.needs_characterization) sequence = ['characterization', ...sequence];
+  // Data ownership comes before extraction when the boundary shares data.
+  const positive = (metric) => signals[metric] > 0 && !stale.has(metric);
+  const orm = positive('boundary.orm_relationships');
+  const needsData = (t) => requiresDataFirst(t, signals, stale);
+  const t6 = evaluations.find((e) => e.treatment === 'T6');
+  if (needsData(chosen?.treatment) && t6?.fit === 'contraindicated') {
+    for (const p of pool.filter((p) => needsData(p.treatment))) {
+      rejected.push({ treatment: p.treatment, reason: 'resolve shared data coupling first (T6 is contraindicated)' });
     }
+    chosen = pool.find((p) => !needsData(p.treatment)) ?? null;
   }
+  const dataFirst = needsData(chosen?.treatment);
+  if (dataFirst) {
+    const index = rejected.findIndex((r) => r.treatment === 'T6');
+    if (index >= 0) rejected.splice(index, 1);
+  }
+  let sequence = chosen ? [chosen.treatment] : ['T0'];
+  if (dataFirst) sequence.unshift('T6');
+  if (chosen?.needs_characterization) sequence.unshift('characterization');
   // With a recorded driver but nothing safe to do yet, the right first step is to gather
   // the evidence the decision is missing — contracts, runtime observability, ownership —
   // not to change structure or move data (spec §32 Scenario B).
@@ -228,26 +245,33 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
     if (signals['ownership.alignment'] === undefined) prepare.push('ownership');
     if (prepare.length) sequence = prepare;
   }
+  const events = chosen && chosen.treatment !== 'T0' && target === 'backend' && (orm || positive('boundary.shared_table_writers')) && signals['boundary.events_present'] === 0
+    ? evaluate(card(EXPOSE_EVENTS_CARD), signals) : null;
+  const eventSignals = events && events.fit !== 'contraindicated'
+    ? events.checked.filter((c) => c.kind === 'applicability' && c.result === 'true' && positive(c.predicate.metric)) : [];
+  if (eventSignals.length) sequence.splice(sequence[0] === 'characterization' ? 1 : 0, 0, 'expose-events');
   const retain = evaluations.find((e) => e.treatment === 'T0');
-  const treatment = chosen ? chosen.treatment === 'T3' && sequence[0] === 'T6' ? 'T6' : chosen.treatment : 'T0';
+  const treatment = dataFirst ? 'T6' : chosen?.treatment ?? 'T0';
   const drivers_not_served = driversNotServed({ treatment: chosen?.treatment ?? 'T0', serves: chosen?.serves ?? [], drivers, evaluations, rejected });
   const gaps = [...new Set(evaluations.flatMap((e) => e.gaps))];
-  const favouring = chosen ? chosen.checked.filter((c) => c.kind === 'applicability' && c.result === 'true') : [];
+  const selectedSignals = (dataFirst ? t6 : chosen)?.checked.filter((c) => c.kind === 'applicability' && c.result === 'true') ?? [];
+  const favouring = [...new Map([...selectedSignals, ...eventSignals].map((c) => [c.predicate.metric, c])).values()];
   const confidence = !chosen ? 'medium' : favouring.length >= 2 && gaps.length <= 2 ? 'high' : favouring.length >= 1 ? 'medium' : 'low';
   return {
     treatment,
     sequence,
-    card: chosen?.card ?? retain?.card ?? 'decomposition.retain',
+    card: (dataFirst ? t6 : chosen)?.card ?? retain?.card ?? 'decomposition.retain',
     serves: chosen?.serves ?? [],
     drivers_not_served,
     favoring_signals: favouring.map((c) => ({ signal: c.predicate.metric, value: c.value, source: `measured (${c.id})`, ...(stale.has(c.predicate.metric) ? { stale: true } : {}) })),
-    contraindications_checked: (chosen ?? retain)?.checked.filter((c) => c.kind === 'contraindication').map((c) => ({ id: c.id, result: c.result === 'true' ? 'fail' : c.result === 'false' ? 'pass' : 'unknown', value: c.value })) ?? [],
+    contraindications_checked: (dataFirst ? t6 : chosen ?? retain)?.checked.filter((c) => c.kind === 'contraindication').map((c) => ({ id: c.id, result: c.result === 'true' ? 'fail' : c.result === 'false' ? 'pass' : 'unknown', value: c.value })) ?? [],
     rejected_treatments: rejected,
     evidence_gaps: gaps,
     confidence,
     evaluations: evaluations.map(({ treatment: t, fit, reasons }) => ({ treatment: t, fit, reasons })),
     prepare,
-    selection_reason: chosen ? selectionReason({ treatment, chosen, favouring, drivers }) : null,
+    selection_reason: dataFirst ? `T6 establishes data ownership before ${chosen.treatment} because ${selectedSignals.map((c) => c.predicate.metric).join(', ')} cross the boundary`
+      : chosen ? selectionReason({ treatment, chosen, favouring: selectedSignals, drivers }) : null,
     retain_reason: chosen ? null : retainBecause ?? (prepare.length ? `retain until the evidence exists: ${prepare.join(', ')} come first, then decomposition is re-evaluated` : 'no treatment both fits the measured evidence and serves a recorded driver; retaining is the least risky correct answer until that changes'),
   };
 }

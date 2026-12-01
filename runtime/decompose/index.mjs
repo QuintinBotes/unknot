@@ -25,7 +25,7 @@ import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuote
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
 import { compareReadiness, extractionReadiness } from './readiness.mjs';
 import { sequenceCandidates, valueTierMatcher } from './sequence.mjs';
-import { readinessFor, relativeLimits, selectTreatment } from './select.mjs';
+import { EXPOSE_EVENTS_CARD, readinessFor, relativeLimits, selectTreatment } from './select.mjs';
 
 const OBLIGATION_KINDS = new Set(['characterization', 'parse', 'lint', 'typecheck', 'unit', 'integration', 'contract', 'architecture-fitness', 'architecture-rules', 'security-scan', 'secrets-scan', 'migration-rehearsal', 'reconciliation', 'infra-plan', 'performance', 'smoke', 'rollback-rehearsal', 'human-review', 'api-compatibility', 'no-new-cycles', 'diff-budget', 'scope-check']);
 
@@ -45,6 +45,7 @@ function firstSlice(treatment, cand, sel) {
     T8: { objective: `Introduce feature/layer import rules for ${where} in warn mode with a baseline`, changes: 'lint rules only' },
     T9: { objective: `Add one read-only BFF endpoint for one screen, proxying existing APIs`, changes: 'new endpoint only; clients switch behind a flag later' },
   };
+  const exposure = sel.sequence.find((step) => step !== 'characterization') === 'expose-events' ? card(EXPOSE_EVENTS_CARD) : null;
   if (treatment === 'T0' && sel.prepare?.length) {
     return {
       treatment,
@@ -60,9 +61,10 @@ function firstSlice(treatment, cand, sel) {
   }
   return {
     treatment,
-    objective: templates[treatment].objective,
-    change_shape: templates[treatment].changes,
-    pattern_step: step,
+    objective: exposure ? `Expose events first for ${where} with a versioned event contract and transactional outbox` : templates[treatment].objective,
+    change_shape: exposure ? 'versioned event contract, outbox write and relay' : templates[treatment].changes,
+    pattern_step: exposure ? exposure.transformations[0] : step,
+    ...(exposure && { pattern: exposure.id }),
     scope: { include: cand.modules.map((m) => m.slice(7)), exclude: [] },
       include_total: cand.modules.length,
       truncated: false,
@@ -73,7 +75,8 @@ function firstSlice(treatment, cand, sel) {
 
 function obligationsFor(sel) {
   const c = card(sel.card);
-  const kinds = (c.proof_obligations ?? []).filter((k) => OBLIGATION_KINDS.has(k));
+  const patterns = sel.sequence.includes('expose-events') ? [card(EXPOSE_EVENTS_CARD), c] : [c];
+  const kinds = patterns.flatMap((p) => p.proof_obligations ?? []).filter((k) => OBLIGATION_KINDS.has(k));
   if (!kinds.includes('characterization') && sel.treatment !== 'T0') kinds.unshift('characterization');
   if (sel.treatment !== 'T0' && !kinds.includes('no-new-cycles')) kinds.push('no-new-cycles');
   return [...new Set(kinds)];
@@ -400,7 +403,8 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       contraindications_checked: sel.contraindications_checked,
       rejected_treatments: rejectedTreatments,
       readiness: extractionReadiness(signals, cand.modules.length, Boolean(cand.robust)),
-      readiness_checks: readinessFor({ target: t, signals, thresholds: d.thresholds, relative, treatments: [...rejectedTreatments.map((r) => r.treatment), 'T3', 'T2'], freshness }),
+      readiness_checks: readinessFor({ target: t, signals, thresholds: d.thresholds, relative, treatments: [...rejectedTreatments.map((r) => r.treatment), 'T3', 'T2', 'T6'], freshness })
+        .map((r) => r.met && r.kind === 'applicability' && r.treatment === 'T6' ? { ...r, evidence: evidenceFor(r.signal, cand) } : r),
       evidence_gaps: [...new Set([...(cand.metrics.gaps ?? []), ...(partialDependencies ? ['External dependency evidence is partial. Additional edges may cross this boundary.'] : []), ...seamGaps(cand, signals), ...(fe?.gaps ?? []), ...sel.evidence_gaps.map((g) => `${g} not measured`), ...(cap.capped ? [cap.reason] : []), ...(lowered ? [lowered] : []), ...(historyGap ? [historyGap] : [])])],
       confidence,
       ...(historyGap && { unmeasured: ['evolutionary'] }),
