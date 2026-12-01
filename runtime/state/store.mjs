@@ -386,8 +386,8 @@ const open = new Map();
 /** SQLite's own words say neither which file nor what to do about it (result codes: 8 read-only, 11 corrupt, 14 cannot open, 26 not a database). */
 function storeError(err, file) {
   const code = err?.code === 'ERR_SQLITE_ERROR' ? err.errcode & 0xff : 0;
-  if (code === 11 || code === 26) return new UnknotError('UK_STATE_CONFLICT', `${file} is damaged (${err.message}): move it aside and run unknot map, or restore a backup (approvals and decisions are in it)`);
-  if (code === 8 || code === 14) return new UnknotError('UK_STATE_CONFLICT', `${file} cannot be written (${err.message}): make it and its directory writable for this user`);
+  if (code === 11 || code === 26) return new UnknotError('UK_INTEGRITY', `${file} is damaged (${err.message}): move it aside and run unknot map, or restore a backup (approvals and decisions are in it)`);
+  if (code === 8 || code === 14) return new UnknotError('UK_TOOL_FAILED', `${file} cannot be written (${err.message}): make it and its directory writable for this user`);
   return err;
 }
 

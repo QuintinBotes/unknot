@@ -19,12 +19,12 @@ test('a damaged or read-only store is named, with what to do (#457)', () => {
     const ro = unknot(p, 'status');
     chmodSync(db, 0o600);
     assert.equal(ro.status, 1);
-    assert.match(ro.stderr, /UK_STATE_CONFLICT: .*unknot\.db cannot be written/);
+    assert.match(ro.stderr, /UK_TOOL_FAILED: .*unknot\.db cannot be written/);
   }
   writeFileSync(db, 'garbage '.repeat(2000));
   const bad = unknot(p, 'status');
   assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /UK_STATE_CONFLICT: .*unknot\.db is damaged .*move it aside/);
+  assert.match(bad.stderr, /UK_INTEGRITY: .*unknot\.db is damaged .*move it aside/);
   writeFileSync(db, good);
 });
 
