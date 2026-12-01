@@ -901,6 +901,7 @@
               "null"
             ]
           },
+          "evidence": { "type": "array", "items": { "type": "string" } },
           "missing_evidence": {
             "type": [
               "string",

@@ -194,6 +194,52 @@ test('Entity Framework: fluent ToTable names the table, owned by the entity file
   assert.deepEqual(owns('orders'), [], 'explicit mapping replaces the DbSet name guess');
 });
 
+test('Entity Framework: relationship inference uses mapped auto-properties and explicit fluent members', () => {
+  const { edges } = build({
+    'Employee.cs': `using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations.Schema;
+namespace Models;
+[Table("staff")]
+public class Employee {
+    public Employee Manager { get; set; }
+    public int ManagerId { get; set; }
+    public Team Team { get; private init; }
+    public Team Calculated => Team;
+    public Team GetterOnly { get; }
+    public Team Computed { get { return Team; } set { } }
+    public Team Ignored { get; set; }
+    public Team AlsoIgnored { get; set; }
+    [NotMapped]
+    public Team Preview { get; set; }
+    public IgnoredEntity IgnoredTarget { get; set; }
+    public List<string> Tags { get; set; }
+    public Draft Unmapped { get; set; }
+    private Team _configured;
+}
+public class EmployeeContext : DbContext {
+    public DbSet<Models.Employee> Employees { get; set; }
+    public DbSet<Models.Team> Teams { get; set; }
+    public DbSet<Models.IgnoredEntity> IgnoredEntities { get; set; }
+    protected override void OnModelCreating(ModelBuilder builder) {
+        builder.Ignore<Models.IgnoredEntity>();
+        builder.Entity<Models.Employee>(b => b.Ignore(e => e.Ignored).Ignore(e => e.AlsoIgnored));
+        builder.Entity<Models.Employee>().HasOne(e => e._configured).WithMany();
+    }
+}`,
+    'Team.cs': 'namespace Models; public class Team { }',
+    'IgnoredEntity.cs': 'namespace Models; public class IgnoredEntity { }',
+    'Draft.cs': 'namespace Models; public class Draft { public Team Team { get; set; } }',
+    'Service.cs': 'namespace Models; public class Service { public Team Team { get; set; } }',
+  });
+  const refs = edges('REFERENCES').filter((e) => e.attrs.orm === 'efcore');
+  const relationships = refs.filter((e) => e.attrs.relation !== 'table_mapping');
+  assert.deepEqual(relationships.map((e) => [e.from, e.to, e.attrs.navigations.map((n) => n.member)]), [
+    ['class:Employee.cs#Employee', 'class:Team.cs#Team', ['Team', '_configured']],
+  ]);
+  assert.deepEqual(refs.filter((e) => e.attrs.relation === 'table_mapping').map((e) => e.to).sort(), ['table:staff', 'table:teams']);
+  assert.deepEqual(edges('OWNS_DATA').map((e) => e.to).sort(), ['table:staff', 'table:teams']);
+});
+
 test('Entity Framework: Add on a DbSet member is a write, Add on an ordinary collection of the same name is not', () => {
   const ctx = 'namespace Shop.Data\n{\n    public class Ctx : DbContext\n    {\n        public DbSet<Message> Messages { get; set; }\n        public void Post(Message m) { Messages.Add(m); }\n    }\n}\n';
   const g = build({

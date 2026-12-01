@@ -1,0 +1,47 @@
+schema_version: "1.0"
+id: migration.expose-events
+name: Expose Domain Events First
+aliases:
+  - expose events
+category: migration
+problem: Code that shares entity relationships or table writes needs an explicit change contract before consumers can decouple from the monolith's data model.
+forces:
+  - Existing writes and reads must keep working while consumers migrate.
+  - Event delivery must survive retries and application failures.
+applicability_signals:
+  - id: orm-relationships
+    description: Foreign keys or navigation properties cross the candidate boundary.
+    predicate: { metric: boundary.orm_relationships, op: '>', value: 0 }
+  - id: shared-writers
+    description: Writers on both sides use the same table.
+    predicate: { metric: boundary.shared_table_writers, op: '>', value: 0 }
+required_evidence:
+  - The owning write transaction, cross-boundary dependencies and expected consumers
+preconditions:
+  - id: no-event-evidence
+    description: The candidate has no mapped event evidence.
+    predicate: { metric: boundary.events_present, op: '==', value: 0 }
+contraindications:
+  - id: duplicate-effects
+    description: Consumers cannot safely deduplicate repeated delivery.
+    predicate: { metric: data.idempotency, op: '==', value: 0 }
+    hard: true
+benefits:
+  - Consumers gain a change contract while the monolith remains the system of record.
+liabilities:
+  - Asynchronous consumers must tolerate lag and duplicate delivery.
+introduced_complexity:
+  - Versioned event contract, outbox records, relay and monitoring
+architecture_invariants:
+  - The owning transaction commits the business change and outbox record together.
+  - Published payloads describe domain changes without exposing ORM entities.
+transformations:
+  - Publish one versioned domain event from an owning write via a transactional outbox.
+  - Verify delivery and replay before moving a consumer off a shared data dependency.
+proof_obligations: [characterization, contract, integration, reconciliation, rollback-rehearsal]
+rollback_strategies: [revert, roll_forward]
+composes_with: [distributed.transactional-outbox, decomposition.database-decomposition]
+conflicts_with: [anti-pattern.dual-write-hazard]
+removal_recipe:
+  - Disable the relay after consumers revert to the prior access path and pending events are drained.
+version: 1.0.0

@@ -52,8 +52,9 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (c.test_unit) out.push(ob('unit', 'Unit tests pass on the changed worktree (and passed on the baseline)', { command: c.test_unit }));
     else out.push(ob('unit', 'No unit test command is configured: a human confirms behaviour is preserved', { requires_human: true }));
     if (c.test_integration && risk.risk !== 'low') out.push(ob('integration', 'Integration tests pass', { command: c.test_integration }));
-    if (c.contract && ['T3', 'T5', 'T7', 'T9'].includes(slice.treatment)) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract }));
-    else if (['T3', 'T5', 'T7', 'T9'].includes(slice.treatment)) out.push(ob('contract', 'No contract test command is configured: a human confirms consumers are unaffected', { requires_human: true }));
+    const changesContract = ['T3', 'T5', 'T7', 'T9'].includes(slice.treatment) || slice.patterns?.includes('migration.expose-events');
+    if (changesContract && c.contract) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract }));
+    else if (changesContract) out.push(ob('contract', 'No contract test command is configured: a human confirms consumer compatibility', { requires_human: true }));
   }
   if (((slice.sources ?? []).length || (c.test_coverage && slice.kind === 'code' && !plannedDocsOnly(slice))) && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
     if (c.test_coverage) out.push(ob('characterization', TOUCHED_COVERAGE_DESCRIPTION,

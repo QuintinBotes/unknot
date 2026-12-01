@@ -66,6 +66,9 @@ function showText(rec) {
     const { pain, depends_on, enable } = rec.sequencing;
     lines.push(`Sequence: wave ${rec.wave}, pain ${pain}${depends_on.length ? `, depends on ${depends_on.join(', ')}` : ''}${enable.length ? `, enable ${enable.join(' and ')} first` : ''}`);
   }
+  if (rec.first_slice?.sequence?.includes('expose-events')) {
+    lines.push(`Treatment steps: ${rec.first_slice.sequence.join(' → ')}`, rec.first_slice.objective);
+  }
   const sharedQuotes = new Set();
   for (const p of rec.driver_provenance ?? []) {
     if (p.quote_unspecific && p.quote) sharedQuotes.add(p.quote.trim().replace(/\s+/g, ' '));

@@ -16,7 +16,8 @@ export function terms(text) {
     .filter((t) => t.length > 2 && !STOP.has(t) && !/^\d+$/.test(t));
 }
 
-const pairKey = (a, b) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+export const pairKey = (a, b) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+const MAX_DATA_USERS = 40;
 
 /** The module a node belongs to (functions/methods/classes roll up through CONTAINS). */
 export function moduleOf(graph, id, cache = new Map()) {
@@ -34,6 +35,29 @@ export function moduleGroup(graph, id) {
   if (pkg) return pkg.from;
   const p = (graph.node(id)?.path ?? id.slice(7)).split('/');
   return `dir:${p.slice(0, p.length > 2 ? 2 : 1).join('/')}`;
+}
+
+const isEfRelationship = (e) => e.attrs.orm === 'efcore' && (e.attrs.navigations?.length || e.attrs.foreign_keys?.length);
+export const efTablesOf = (graph, id) => graph.out(id, 'REFERENCES')
+  .filter((e) => e.attrs.orm === 'efcore' && e.attrs.relation === 'table_mapping').map((e) => e.to);
+
+/** Skip high fan-out entities and entities mapped to tables with too many users. */
+export function efRelationshipFilter(graph, tableUsers, cache) {
+  const hubs = new Map();
+  const isHub = (id) => {
+    if (!hubs.has(id)) {
+      const owner = moduleOf(graph, id, cache);
+      const users = new Set();
+      for (const e of [...graph.out(id, 'REFERENCES'), ...graph.in(id, 'REFERENCES')]) {
+        if (!isEfRelationship(e)) continue;
+        const m = moduleOf(graph, e.from === id ? e.to : e.from, cache);
+        if (m && m !== owner) users.add(m);
+      }
+      hubs.set(id, users.size > MAX_DATA_USERS || efTablesOf(graph, id).some((table) => tableUsers.get(table)?.size > MAX_DATA_USERS));
+    }
+    return hubs.get(id);
+  };
+  return (e) => e.from !== e.to && isEfRelationship(e) && !isHub(e.from) && !isHub(e.to);
 }
 
 /** EXPOSES edges of a node and everything it contains: a Spring or ASP.NET handler is a method inside a class inside the module. */
@@ -111,10 +135,10 @@ export function buildAffinity(graph, { modules, weights }) {
   // S: imports between modules, and calls rolled up to their modules.
   for (const e of graph.edges('IMPORTS')) add(comp.S, e.from, e.to, Math.max(1, e.attrs.names?.length ?? 1));
   for (const e of graph.edges('CALLS')) add(comp.S, moduleOf(graph, e.from, cache), moduleOf(graph, e.to, cache), 1);
-  // D: shared tables, writes weighted above reads.
+  // D: EF relationships and shared tables, with writes weighted above reads.
   const touch = new Map();
   const touchBy = (table, module, weight) => {
-    if (!set.has(module)) return;
+    if (!module) return;
     let t = touch.get(table);
     if (!t) touch.set(table, (t = new Map()));
     t.set(module, Math.max(t.get(module) ?? 0, weight));
@@ -130,9 +154,23 @@ export function buildAffinity(graph, { modules, weights }) {
     for (const m of runtimeOwnersOf(graph, e.from)) touchBy(e.to, m, e.attrs.write_count > 0 ? 1 : 0.5);
   }
   for (const users of touch.values()) {
-    const list = [...users.entries()];
-    if (list.length > 40) continue; // a table everything touches is a hub, not affinity
-    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) add(comp.D, list[i][0], list[j][0], list[i][1] * list[j][1]);
+    // Keep the table affinity cap relative to the selected modules.
+    const list = [...users].filter(([m]) => set.has(m));
+    if (list.length > MAX_DATA_USERS) continue;
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const [a, wa] = list[i];
+      const [b, wb] = list[j];
+      add(comp.D, a, b, wa * wb);
+    }
+  }
+  const usableRelationship = efRelationshipFilter(graph, touch, cache);
+  const relationshipPairs = new Set();
+  for (const e of graph.edges('REFERENCES')) {
+    if (!usableRelationship(e)) continue;
+    const key = pairKey(e.from, e.to);
+    if (relationshipPairs.has(key)) continue;
+    relationshipPairs.add(key);
+    add(comp.D, moduleOf(graph, e.from, cache), moduleOf(graph, e.to, cache), 1);
   }
   // E: co-change degree (already filtered for changeset size and minimum shared commits).
   for (const e of graph.edges('CO_CHANGES')) add(comp.E, e.from, e.to, e.attrs.degree ?? 0);

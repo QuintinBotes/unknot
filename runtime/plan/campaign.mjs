@@ -177,6 +177,18 @@ function draftsFromDecomposition(ctx, decId) {
   }
   for (const step of steps) {
     if (step === 'T0') continue;
+    if (step === 'expose-events') {
+      drafts.push({
+        objective: rec.first_slice.objective,
+        kind: 'database',
+        scope: { include: [...new Set([...include, ...dirs.map((d) => `${d}**`), '**/migrations/**', '**/Migrations/**'])], exclude: [] },
+        invariants: ['The owning transaction commits the business change and outbox record together', 'Existing consumers keep their current behavior'],
+        sources: [decId],
+        patterns: ['migration.expose-events', 'distributed.transactional-outbox'],
+        rationale: `From ${decId}: expose a domain event before decoupling shared data`,
+      });
+      continue;
+    }
     if (PREPARE[step]) {
       drafts.push({
         objective: PREPARE[step].objective,
@@ -191,7 +203,7 @@ function draftsFromDecomposition(ctx, decId) {
     }
     const isChar = step === 'characterization';
     drafts.push({
-      objective: isChar ? `Add characterization tests pinning current behaviour of ${rec.candidate.name}` : step === rec.treatment ? rec.first_slice.objective : `First safe slice of ${step} for ${rec.candidate.name}`,
+      objective: isChar ? `Add characterization tests pinning current behaviour of ${rec.candidate.name}` : step === rec.treatment && !steps.includes('expose-events') ? rec.first_slice.objective : `First safe slice of ${step} for ${rec.candidate.name}`,
       kind: step === 'T6' ? 'database' : isChar ? 'code' : 'decomposition',
       treatment: isChar ? undefined : step,
       scope: { include: isChar ? [...include.map((p) => p.replace(/[^/]+$/, '')).filter(Boolean).map((d) => `${d}**`), '**/test*/**', '**/*.test.*', '**/*_test.*', '**/test_*.*'] : include, exclude: [] },

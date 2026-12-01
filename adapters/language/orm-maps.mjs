@@ -132,16 +132,16 @@ export const ORM_SYNTAX = [
     convention: 'snake',
     texts: [
       // `modelBuilder.Entity<T>().ToTable("x")` and `modelBuilder.Entity<T>(e => e.ToTable("x"))`.
-      { re: /\.Entity<\s*([\w.]+)\s*>\s*\(\s*(?:\)|\w+\s*=>\s*\w+)\s*\.ToTable\(\s*@?"([^"]*)"/g, entity: 1, table: 2, deferred: true },
+      { re: /\.Entity<\s*([\w.:]+)\s*>\s*\(\s*(?:\)|\w+\s*=>\s*\w+)\s*\.ToTable\(\s*@?"([^"]*)"/g, entity: 1, table: 2, deferred: true },
       // `Configure(EntityTypeBuilder<T> b) { b.ToTable("x"); }` in an IEntityTypeConfiguration<T>.
       {
-        re: /\bConfigure\s*\(\s*EntityTypeBuilder<\s*([\w.]+)\s*>\s+(\w+)\s*\)/g, entity: 1, deferred: true,
+        re: /\bConfigure\s*\(\s*EntityTypeBuilder<\s*([\w.:]+)\s*>\s+(\w+)\s*\)/g, entity: 1, deferred: true,
         follow: (m) => new RegExp(`\\b${m[2]}\\s*\\.ToTable\\(\\s*@?"([^"]*)"`), followWindow: 4000, followTable: 1,
       },
     ],
-    collections: { re: /\bDbSet<\s*([\w.]+)\s*>\s+(\w+)/g, entity: 1, member: 2, convention: 'snake', type: /^I?DbSet\s*</ },
+    collections: { re: /\bDbSet\s*<\s*([\w.:]+)\s*>\s+(\w+)/g, entity: 1, member: 2, convention: 'snake', type: /^I?DbSet\s*</ },
     // A collection navigation property (`virtual ICollection<Line> Lines { get; set; }`): adding to it on a tracked entity writes `Line`'s table.
-    navigations: { re: /\b(?:I?Collection|I?List|HashSet|I?Set|IEnumerable|IReadOnlyCollection|IReadOnlyList)<\s*([\w.]+)\s*>\s+(\w+)\s*(?:\{|=>)/g, entity: 1, member: 2, verbs: ['Add', 'AddRange', 'Remove'] },
+    navigations: { re: /\b(?:I?Collection|I?List|HashSet|I?Set|IEnumerable|IReadOnlyCollection|IReadOnlyList)<\s*([\w.:]+)\s*>\s+(\w+)\s*(?:\{|=>)/g, entity: 1, member: 2, verbs: ['Add', 'AddRange', 'Remove'] },
     access: {
       member: {
         [WRITE]: ['Add', 'AddAsync', 'AddRange', 'AddRangeAsync', 'Remove', 'RemoveRange', 'Update', 'UpdateRange', 'Attach'],
@@ -414,7 +414,7 @@ export function mapEntities(view) {
             if (model) { push({ entity, table: conv(model), basis: 'convention', line, deferred: tx.deferred }); continue; }
           }
         }
-        if (table) push({ entity, table, basis: 'declared', line, deferred: tx.deferred });
+        if (table) push({ entity, table, basis: 'declared', line, deferred: tx.deferred, ...(tx.deferred && { qualified: found }) });
         else if (!tx.follow) push({ entity, table: conv(tx.model ? m[tx.model] : entity), basis: 'convention', line, deferred: tx.deferred });
       }
     }
@@ -435,7 +435,7 @@ export function mapEntities(view) {
         const owner = ownerAt(view.lineOf(m.index));
         members.push({ orm: row.orm, entity, member: m[c.member], ...(owner && { owner }) });
         if (seen.has(entity)) continue;
-        push({ entity, table: CONVENTIONS[c.convention](m[c.member], view), basis: 'convention', line: view.lineOf(m.index) });
+        push({ entity, qualified: m[c.entity], table: CONVENTIONS[c.convention](m[c.member], view), basis: 'convention', line: view.lineOf(m.index) });
       }
     }
   }

@@ -105,8 +105,10 @@ export async function run({ positional, flags }) {
   const evidence = f.evidence.map((e) => {
     if (!sourceByRef.has(e.ref)) {
       const node = ctx.store.get('SELECT label, fact_ids FROM nodes WHERE id = ?', e.ref);
-      const provenance = node ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts WHERE id IN (SELECT value FROM json_each(?)) LIMIT 5', node.fact_ids) : [];
-      sourceByRef.set(e.ref, { node_label: node?.label ?? 'unknown', provenance });
+      const edge = g.edgeMap.get(e.ref);
+      const facts = node?.fact_ids ?? (edge && JSON.stringify(edge.fact_ids));
+      const provenance = facts ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts WHERE id IN (SELECT value FROM json_each(?)) LIMIT 5', facts) : [];
+      sourceByRef.set(e.ref, { node_label: node?.label ?? edge?.label ?? 'unknown', provenance });
     }
     return { ...e, ...sourceByRef.get(e.ref) };
   });
