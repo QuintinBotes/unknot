@@ -1,3 +1,7 @@
+export function usesMapStaging(store, { config, full }) {
+  return config.map?.staged && (!store.meta('generation') || full);
+}
+
 // The connection owns these tables, so an interrupted mapper leaves no staging
 // rows to reclaim. Paged extraction results live in the regular extraction cache.
 export function mapStaging(store) {
@@ -9,17 +13,68 @@ export function mapStaging(store) {
     PRAGMA temp.cache_size=-65536;
     PRAGMA temp.journal_mode=MEMORY;
     CREATE TEMP TABLE map_input(path TEXT, adapter TEXT, facts TEXT NOT NULL, PRIMARY KEY(path, adapter)) WITHOUT ROWID;
-    CREATE TEMP TABLE map_records(group_id TEXT, path TEXT, value TEXT NOT NULL, UNIQUE(group_id,path))`);
+    CREATE TEMP TABLE map_records(group_id TEXT, path TEXT, value TEXT NOT NULL, UNIQUE(group_id,path));
+    CREATE TEMP TABLE map_seen(group_id TEXT, key TEXT, PRIMARY KEY(group_id,key)) WITHOUT ROWID;
+    CREATE TEMP TABLE map_output(seq INTEGER PRIMARY KEY, facts TEXT NOT NULL)`);
   const put = db.prepare('INSERT OR REPLACE INTO temp.map_input VALUES(?,?,?)');
   const get = db.prepare('SELECT facts FROM temp.map_input WHERE path=? AND adapter=?');
   const putRecord = db.prepare('INSERT INTO temp.map_records VALUES(?,?,?) ON CONFLICT(group_id,path) DO UPDATE SET value=excluded.value');
   const getRecord = db.prepare('SELECT value FROM temp.map_records WHERE group_id=? AND path=?');
   const dropRecords = db.prepare('DELETE FROM temp.map_records WHERE group_id=?');
+  const putOutput = db.prepare('INSERT INTO temp.map_output VALUES(?,?)');
+  const readOutput = db.prepare('SELECT seq,facts FROM temp.map_output WHERE seq<? ORDER BY seq DESC LIMIT 1');
+  const readOutputs = db.prepare('SELECT seq,facts FROM temp.map_output WHERE seq>=? AND seq<? ORDER BY seq');
+  const putSeen = db.prepare('INSERT INTO temp.map_seen VALUES(?,?)');
+  const hasSeen = db.prepare('SELECT 1 FROM temp.map_seen WHERE group_id=? AND key=?');
   return {
     db,
     store,
+    preparePublication() { db.exec('PRAGMA temp.journal_mode=DELETE'); },
     put(path, adapter, json) { put.run(path, adapter, json); },
     get(path, adapter) { return get.get(path, adapter)?.facts; },
+    seen(group) {
+      const pending = new Set();
+      return (key) => {
+        if (pending.has(key) || hasSeen.get(group, key)) return false;
+        pending.add(key);
+        if (pending.size === 256) {
+          store.tx(() => { for (const k of pending) putSeen.run(group, k); });
+          pending.clear();
+        }
+        return true;
+      };
+    },
+    output() {
+      let size = 0;
+      return {
+        get length() { return size; },
+        append(facts) {
+          let next = size;
+          store.tx(() => {
+            let batch = [];
+            for (const f of facts) {
+              batch.push(f);
+              if (batch.length < 128) continue;
+              putOutput.run(next, JSON.stringify(batch));
+              next += batch.length;
+              batch = [];
+            }
+            if (batch.length) {
+              putOutput.run(next, JSON.stringify(batch));
+              next += batch.length;
+            }
+          });
+          size = next;
+        },
+        *range(start, end) {
+          if (start >= end) return;
+          const previous = readOutput.get(start);
+          if (previous) yield* JSON.parse(previous.facts).slice(start - previous.seq, end - previous.seq);
+          for (const { seq, facts } of readOutputs.iterate(start, end)) yield* JSON.parse(facts).slice(0, end - seq);
+        },
+        [Symbol.iterator]() { return this.range(0, size); },
+      };
+    },
     records(group) {
       const pending = [];
       const flush = () => {
@@ -65,9 +120,10 @@ export function mapStaging(store) {
       // Discard the temporary database as a unit. Dropping the projection
       // table in the publication transaction can journal its entire contents.
       if (tempStore === 1) {
-        db.exec(`PRAGMA temp.journal_mode=DELETE;
+        db.exec(`DROP TABLE IF EXISTS temp.map_derived_nodes;
+          DROP TABLE IF EXISTS temp.map_projection_pages;
           DROP TABLE IF EXISTS temp.map_projection;
-          DROP TABLE temp.map_input; DROP TABLE temp.map_records`);
+          DROP TABLE temp.map_input; DROP TABLE temp.map_records; DROP TABLE temp.map_seen; DROP TABLE temp.map_output`);
       }
       db.exec(`PRAGMA temp_store=${tempStore}; PRAGMA main.cache_size=${cacheSize}`);
     },

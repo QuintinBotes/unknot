@@ -17,7 +17,8 @@
 //                (`configured`), else the directory names the layered style knows (`directory`)
 
 import { packText, unpackText } from '../core/packed-text.mjs';
-import { cycleBreakdown, stronglyConnected } from './algorithms.mjs';
+import { BoundedMap } from '../core/bounded-map.mjs';
+import { cycleBreakdown, stronglyConnected, stronglyConnectedIds } from './algorithms.mjs';
 import { language } from './languages.mjs';
 import { globToRegExp } from '../core/glob.mjs';
 import { packageName } from '../core/paths.mjs';
@@ -299,11 +300,13 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
 
 /** The stored graph read one node and one adjacency list at a time, in the order `Graph.fromStore` gives them. */
 function storeGraph(store) {
-  const nodes = new Map();
+  const nodes = new BoundedMap(4096);
   const getNode = store.db.prepare('SELECT * FROM nodes WHERE id = ?');
   const edge = (r) => ({ id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
   const out = store.db.prepare('SELECT * FROM edges WHERE src = ? ORDER BY id');
   const inn = store.db.prepare('SELECT * FROM edges WHERE dst = ? ORDER BY id');
+  const outType = store.db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? ORDER BY id');
+  const inType = store.db.prepare('SELECT * FROM edges WHERE dst = ? AND type = ? ORDER BY id');
   const pick = (rows, type) => (type ? rows.filter((r) => (Array.isArray(type) ? type.includes(r.type) : r.type === type)) : rows).map(edge);
   const g = {
     node(id) {
@@ -315,56 +318,52 @@ function storeGraph(store) {
     },
     // Only package names (packageName) list nodes by type; there are few.
     nodes: (type) => store.all('SELECT id FROM nodes WHERE type = ? ORDER BY id', type).map((r) => g.node(r.id)),
-    out: (id, type) => pick(out.all(id), type),
-    in: (id, type) => pick(inn.all(id), type),
+    out: (id, type) => typeof type === 'string' ? outType.all(id, type).map(edge) : pick(out.all(id), type),
+    in: (id, type) => typeof type === 'string' ? inType.all(id, type).map(edge) : pick(inn.all(id), type),
   };
   return g;
 }
 
-// Only module-to-module imports can be followed by the cycle algorithms.
-// Keep their adjacency in memory and read build units and their dependencies
-// through the store when a component needs them.
-export function derivedGraph(store) {
-  const nodeMap = new Map();
-  // The algorithms and node-level records sort their own module IDs. Decode
-  // attributes while streaming rows instead of expanding them in a SQL sort.
-  for (const { id, path, attrs } of store.iterate("SELECT id,path,attrs FROM nodes WHERE type='module'")) {
-    const { language, is_test, exports, public_members } = JSON.parse(attrs);
-    nodeMap.set(id, { id, path, type: 'module', attrs: { language, is_test, exports, public_members } });
+/** Derive inside the candidate publication, keeping only component IDs across passes. */
+export function writeStagedDerived(store, generation, spec) {
+  const graph = storeGraph(store);
+  const imports = store.db.prepare("SELECT dst,attrs FROM edges WHERE src=? AND type='IMPORTS' ORDER BY dst");
+  const out = graph.out;
+  graph.out = (id, type) => type === IMPORT || type === 'IMPORTS'
+    ? imports.all(id).map((r) => ({ from: id, to: r.dst, attrs: JSON.parse(r.attrs) }))
+    : out(id, type);
+  const modules = [];
+  for (const { id } of store.iterate("SELECT id FROM nodes WHERE type='module'")) modules.push(id);
+  modules.sort();
+  const view = cycleView(graph);
+  const components = stronglyConnectedIds(view, modules, IMPORT);
+  const strict = stronglyConnectedIds(strictView(graph), modules, IMPORT);
+  const compOf = new Map();
+  for (const members of components) for (const id of members) compOf.set(id, members[0]);
+  const strictByComponent = Map.groupBy(strict, (members) => compOf.get(members[0]));
+  const ins = store.db.prepare('INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)');
+  const write = (kind, key, body) => ins.run(generation, kind, key, dump(kind, body));
+  store.run('DELETE FROM derived');
+  for (const members of components) write('scc', members[0], sccBody(graph, view, members, strictByComponent.get(members[0]) ?? []));
+  for (const members of strict) write('scc_strict', members[0], { members });
+  compOf.size && globalThis.gc?.();
+  // JavaScript sorts these rows by concatenated endpoints in UTF-16 order.
+  store.db.function('map_utf16_key', { deterministic: true }, (value) => Buffer.from(value, 'utf16le').swap16());
+  for (const r of store.iterate(`SELECT src,dst,attrs FROM edges WHERE type='IMPORTS' AND src<>dst
+    AND json_extract(attrs,'$.declared_only') ORDER BY map_utf16_key(src||dst),id,src,dst`)) {
+    const component = compOf.get(r.src);
+    const { key, body } = declaredRow(graph, { from: r.src, to: r.dst, attrs: JSON.parse(r.attrs) }, component === compOf.get(r.dst) ? component ?? null : null);
+    write('declared_only', key, body);
   }
-  const imports = new Map(), ownership = new Map(), declared = [];
-  const attributes = store.db.prepare("SELECT attrs FROM edges WHERE src=? AND type='IMPORTS' AND dst=?");
-  for (const row of store.iterate("SELECT src,dst,type FROM edges WHERE type IN ('IMPORTS','OWNED_BY') ORDER BY id,src,type,dst")) {
-    const source = nodeMap.get(row.src);
-    const target = nodeMap.get(row.dst);
-    const { type } = row;
-    const from = source?.id ?? row.src, to = target?.id ?? row.dst;
-    if (type === 'IMPORTS') {
-      const { intra_package, lazy, type_only, declared_only, line, unused_member, member_visibility, injected_by } = JSON.parse(attributes.get(row.src, row.dst).attrs);
-      const attrs = { intra_package, lazy, type_only, declared_only, line, unused_member, member_visibility, injected_by };
-      if (declared_only) declared.push({ from, to, attrs });
-      if (!source || !target) continue;
-      if (!imports.has(from)) imports.set(from, []);
-      imports.get(from).push({ from, to, attrs });
-      continue;
-    }
-    if (!source) continue;
-    if (!ownership.has(from)) ownership.set(from, []);
-    ownership.get(from).push({ from, to });
+  // Keep the existing kind-major row order while reading the module bodies once.
+  store.db.exec('CREATE TEMP TABLE map_derived_nodes(kind INTEGER, seq INTEGER, key TEXT, body ANY, PRIMARY KEY(kind,seq)) WITHOUT ROWID');
+  const stage = store.db.prepare('INSERT INTO temp.map_derived_nodes VALUES (?,?,?,?)');
+  const kinds = [...NODE_KINDS];
+  for (const [seq, id] of modules.entries()) {
+    for (const [kind, body] of moduleRows(graph, graph.node(id), spec)) stage.run(kinds.indexOf(kind), seq, id, dump(kind, body));
   }
-  const rest = storeGraph(store);
-  return {
-    nodeMap,
-    node: (id) => nodeMap.get(id) ?? rest.node(id),
-    nodes: (type) => type === 'module' ? [...nodeMap.values()] : rest.nodes(type),
-    edges: () => declared,
-    out(id, type) {
-      if (type === IMPORT || type === 'IMPORTS') return imports.get(id) ?? [];
-      if (type === 'OWNED_BY') return ownership.get(id) ?? [];
-      return rest.out(id, type);
-    },
-    in: rest.in,
-  };
+  for (const [i, kind] of kinds.entries()) store.run('INSERT INTO derived SELECT ?,?,key,body FROM temp.map_derived_nodes WHERE kind=? ORDER BY seq', generation, kind, i);
+  store.run("INSERT INTO derived(generation,kind,key,body) VALUES (?,'_done','',?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: generation, layers: spec }));
 }
 
 /**

@@ -22,8 +22,13 @@ function universe(graph, nodeTypes, nodeFilter) {
  * (node => boolean) restricts the graph to the nodes it accepts: cycles of that subgraph.
  */
 export function stronglyConnected(graph, { edgeTypes = DEFAULT_EDGES, nodeTypes, nodeFilter } = {}) {
-  const ids = universe(graph, nodeTypes, nodeFilter);
-  const idx = new Map(ids.map((id, i) => [id, i]));
+  return stronglyConnectedIds(graph, universe(graph, nodeTypes, nodeFilter), edgeTypes);
+}
+
+/** Tarjan over sorted IDs when the node bodies are stored separately. */
+export function stronglyConnectedIds(graph, ids, edgeTypes = DEFAULT_EDGES) {
+  const idx = new Map();
+  for (const [i, id] of ids.entries()) idx.set(id, i);
   const n = ids.length;
   const succOf = (v) => {
     const out = [];
