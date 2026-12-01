@@ -233,8 +233,8 @@ describe('selection and readiness', () => {
   });
 
   test('a summary line names the top reason the next more invasive treatment was rejected', () => {
-    const line = summaryLine({ id: 'DEC-0001', treatment: 'T1', confidence: 'low', candidate: { name: 'Orders', modules: ['a', 'b'] }, rejected_treatments: [{ treatment: 'T3', reason: 'no driver' }, { treatment: 'T2', reason: 'cycle' }, { treatment: 'T0', reason: 'n/a' }] });
-    assert.deepEqual(line, { id: 'DEC-0001', name: 'Orders', size: 2, treatment: 'T1', confidence: 'low', next_rejected: 'T2: cycle' });
+    const line = summaryLine({ id: 'DEC-0001', readiness: 0.5, treatment: 'T1', confidence: 'low', candidate: { name: 'Orders', modules: ['a', 'b'] }, rejected_treatments: [{ treatment: 'T3', reason: 'no driver' }, { treatment: 'T2', reason: 'cycle' }, { treatment: 'T0', reason: 'n/a' }] });
+    assert.deepEqual(line, { id: 'DEC-0001', name: 'Orders', size: 2, treatment: 'T1', confidence: 'low', readiness: 0.5, next_rejected: 'T2: cycle' });
   });
 
   test('the fingerprint depends on target, drivers and members, not on their order', () => {
@@ -331,7 +331,7 @@ describe('decompose command', () => {
     }
     assert.equal(rec.first_slice.scope.include.length, rec.candidate.modules.length);
     assert.equal(rec.first_slice.include_total, rec.candidate.modules.length);
-    assert.ok(rec.readiness.some((row) => row.treatment === 'T3') && rec.readiness.some((row) => row.treatment === 'T2'));
+    assert.ok(rec.readiness_checks.some((row) => row.treatment === 'T3') && rec.readiness_checks.some((row) => row.treatment === 'T2'));
     assert.ok(rec.evidence_gaps.some((g) => /no routable seam/.test(g)));
   });
 

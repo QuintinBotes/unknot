@@ -252,7 +252,7 @@ describe('decompose with imported runtime data', () => {
     const later = await at('2026-10-30T00:00:00.000Z');
     const expires = '2026-10-10T00:00:00.000Z';
     assert.deepEqual(fresh.evidence_age['runtime.cross_boundary_calls'], { age_days: 10, expires_at: expires, stale: false });
-    const row = (rec) => rec.readiness.find((x) => x.signal === 'traces.available');
+    const row = (rec) => rec.readiness_checks.find((x) => x.signal === 'traces.available');
     assert.deepEqual([row(fresh).age_days, row(fresh).expires_at, row(fresh).stale], [10, expires, false]);
     assert.ok(!fresh.evidence_gaps.some((g) => /expired/.test(g)));
     assert.equal(fresh.confidence_lowered, undefined);

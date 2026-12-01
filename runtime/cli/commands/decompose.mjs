@@ -54,8 +54,18 @@ function showText(rec) {
   const lines = [
     `${rec.id}  ${c.name}  (${rec.target}, ${size}, naming basis: ${c.name_basis ?? 'path'})${rec.stale ? '  STALE: the graph was rebuilt since this was written' : ''}${rec.superseded ? `  SUPERSEDED: ${rec.superseded}` : ''}${rec.supersedes ? `  (replaces ${rec.supersedes}, ${Math.round((rec.supersedes_overlap ?? 0) * 100)}% of members shared)` : ''}`,
     `Treatment ${rec.treatment}, confidence ${rec.confidence}. ${rec.selection_reason ?? rec.retain_reason ?? ''}`,
+    `Extraction readiness: ${rec.readiness}`,
     `Drivers: ${rec.driver.join(', ') || 'none recorded'}`,
   ];
+  if (rec.value_tier) {
+    const { tier, matched, treatment_note, provenance } = rec.value_tier;
+    lines.push(`Value tier: ${tier} (${matched} of ${c.modules.length} files). ${treatment_note}`);
+    for (const { match, source, quote } of provenance) lines.push(`  ${match.join(', ')}${source ? `  [${source}]` : ''}${quote ? `  "${quote}"` : ''}`);
+  }
+  if (rec.sequencing) {
+    const { pain, depends_on, enable } = rec.sequencing;
+    lines.push(`Sequence: wave ${rec.wave}, pain ${pain}${depends_on.length ? `, depends on ${depends_on.join(', ')}` : ''}${enable.length ? `, enable ${enable.join(' and ')} first` : ''}`);
+  }
   const sharedQuotes = new Set();
   for (const p of rec.driver_provenance ?? []) {
     if (p.quote_unspecific && p.quote) sharedQuotes.add(p.quote.trim().replace(/\s+/g, ' '));
@@ -98,7 +108,7 @@ function showText(rec) {
     for (const r of rec.rejected_treatments) lines.push(`  ${r.treatment}: ${r.reason}`);
   }
   // The full table is in the record (--json); the text view shows the two extraction steps.
-  const rows = (rec.readiness ?? []).filter((r) => r.treatment === 'T3' || r.treatment === 'T2')
+  const rows = (rec.readiness_checks ?? []).filter((r) => r.treatment === 'T3' || r.treatment === 'T2')
     .map((r) => ({ treatment: r.treatment, kind: r.kind, signal: r.signal, value: cell(r.value), need: `${r.op} ${r.threshold}`, met: r.met === null ? '?' : r.met ? 'yes' : 'no', age: r.age_days === undefined ? '' : `${r.age_days ?? 'unknown'}${r.age_days === null ? '' : 'd'}${r.stale ? ' (expired)' : ''}`, missing_evidence: r.missing_evidence ?? '' }));
   if (rows.length) lines.push('', 'Readiness (contraindications are met when the predicate holds; age is of the imported evidence):', table(rows, ['treatment', 'kind', 'signal', 'value', 'need', 'met', 'age', 'missing_evidence']));
   const aged = Object.entries(rec.evidence_age ?? {});
@@ -230,7 +240,7 @@ export async function run({ positional, flags }) {
   if (sub === 'list') {
     const rows = listRecords(ctx);
     if (flags.json) return output(rows, { json: true });
-    return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'files', 'stale', 'superseded', 'replaces', 'why']));
+    return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'readiness', 'files', 'stale', 'superseded', 'replaces', 'why']));
   }
   if (sub === 'prune') {
     const res = pruneRecords(ctx, { dryRun: Boolean(flags.dry_run) });
@@ -254,8 +264,11 @@ export async function run({ positional, flags }) {
       for (const n of notices) process.stderr.write(`unknot: ${n}\n`);
       return output(lines, { json: true });
     }
-    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
-    return output([...notices, ...(provenanceNotice(res) ? [provenanceNotice(res)] : []), ...(res.warning ? [res.warning] : []), ...(out.length ? out : ['(no candidates)'])].join('\n'));
+    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}  readiness ${l.readiness}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
+    const sequence = res.sequence.map((s) => s.step === 'enable'
+      ? `  Wave 0  ${s.id}  ${s.name}  enable ${s.enable.join(' and ')}`
+      : `  Wave ${s.wave}  ${s.id}  ${s.name}  ${s.treatment}  pain ${s.pain}${s.depends_on.length ? `  depends on ${s.depends_on.join(', ')}` : ''}${s.cycle ? '  coordinate cycle members' : ''}`);
+    return output([...notices, ...(provenanceNotice(res) ? [provenanceNotice(res)] : []), ...(res.warning ? [res.warning] : []), ...(out.length ? out : ['(no candidates)']), '', 'Sequence:', ...(sequence.length ? sequence : ['  (no candidates)'])].join('\n'));
   }
   if (flags.json) return output({ ...(flags.full ? res : { ...res, details: undefined }), notices }, { json: true });
   const lines = [...notices, ...(notices.length ? [''] : [])];
@@ -272,7 +285,7 @@ export async function run({ positional, flags }) {
       for (const { a, b, shared, degree } of pairs.slice(0, 10)) lines.push(`    ${names.get(a) ?? a} ↔ ${names.get(b) ?? b}  ${shared} shared commits, degree ${degree.toFixed(3)}`);
     }
   }
-  lines.push('', table(res.recommendations.map((r) => ({ ...r, files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'sequence', 'confidence']));
+  lines.push('', table(res.recommendations.map((r) => ({ ...r, files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'readiness', 'sequence', 'confidence']));
   lines.push('', res.dry_run ? 'Dry run: ids shown are the records a real run would overwrite; "new" gets an id when written.' : 'Details: unknot decompose show <DEC-id> · .unknot/decompositions/<DEC-id>.json · Next: /unknot:plan "<objective>" to turn a recommendation into a campaign.');
   output(lines.join('\n'));
 }
