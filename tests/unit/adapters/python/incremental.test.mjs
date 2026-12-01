@@ -45,7 +45,7 @@ function source(path, r, members) {
 }
 
 // `tests` stands in for the census classifying a module as test code.
-function link(texts, tests, inc, stats = {}) {
+function link(texts, tests, inc, stats = {}, semantic = new Map()) {
   const files = new Map();
   const factsByFile = new Map();
   for (const [path, text] of [...texts].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
@@ -57,13 +57,14 @@ function link(texts, tests, inc, stats = {}) {
   const parsed = JSON.parse(JSON.stringify([...factsByFile]));
   const run = (inc ?? memory())(new Map(parsed));
   const facts = new Finishing(parsed);
-  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, incremental: run.inc });
+  const out = adapter.link({ files, factsByFile: facts, options: {}, stats, semantic, incremental: run.inc });
   run.commit();
   // A page is read in path order, as projection merges pages before the rest.
   return JSON.stringify([out.filter((f) => !new Set([...out.pages.values()].flatMap((v) => (typeof v === 'function' ? [] : v))).has(f)), withPages(Object.assign([], { pages: out.pages })), [...facts.done()]]);
 }
 
 test('an incremental Python link equals a cold link over random edits (#145)', () => {
+  const semantic = new Map([['Foreign.cs', { declared: new Map() }]]);
   let relinked = 0, linked = 0;
   for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     const r = rng(seed);
@@ -94,10 +95,29 @@ test('an incremental Python link equals a cold link over random edits (#145)', (
         } else texts.set(p, source(p, r, members));
       }
       const stats = {};
-      assert.equal(link(texts, tests, inc, stats), link(texts, tests), `seed ${seed}, step ${step}`);
+      assert.equal(link(texts, tests, inc, stats, semantic), link(texts, tests), `seed ${seed}, step ${step}`);
       relinked += stats.link.python.relinked;
       linked += stats.link.python.files;
     }
   }
   assert.ok(relinked < linked * 0.7, `files keep their link (${relinked} of ${linked} linked again)`);
+});
+
+test('Python relinks when a local SCIP verdict appears or disappears without a source edit', () => {
+  const texts = new Map([['a.py', 'a = 1\n'], ['b.py', 'class Held:\n    pass\n']]);
+  const tests = new Set();
+  const foreign = new Map([['Foreign.cs', { declared: new Map() }]]);
+  const local = new Map([...foreign, ['a.py', {
+    declared: new Map([['b.py', { members: ['held'], visibility: 'public', line: 1, type: 'Held' }]]),
+  }]]);
+  const inc = memory();
+  const lexical = link(texts, tests);
+  const indexed = link(texts, tests, null, {}, local);
+  assert.notEqual(indexed, lexical);
+  assert.equal(link(texts, tests, inc, {}, foreign), lexical);
+  assert.equal(link(texts, tests, inc, {}, local), indexed);
+  assert.equal(link(texts, tests, inc, {}, foreign), lexical);
+  const stats = {};
+  assert.equal(link(texts, tests, inc, stats, foreign), lexical);
+  assert.equal(stats.link.python.relinked, 0);
 });

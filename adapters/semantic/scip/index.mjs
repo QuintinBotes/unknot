@@ -541,7 +541,12 @@ async function link(ctx) {
   const tool = identity.tools.join(', ');
   const pathOf = (i) => identity.docs[i][3];
   const indexOf = new Map();
-  if (res.rows.size) for (const [i, d] of identity.docs.entries()) if (!d[5] && res.rows.has(d[3])) indexOf.set(d[3], i);
+  if (res.rows.size) {
+    for (let i = 0; i < identity.docs.length; i++) {
+      const doc = identity.docs[i];
+      if (!doc[5] && res.rows.has(doc[3])) indexOf.set(doc[3], i);
+    }
+  }
   const out = [];
   out.pages = new Map();
   const rows = new Map();

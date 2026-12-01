@@ -232,9 +232,8 @@ export default {
     const key = createHash('sha1').update([...unique.keys()].sort().join('\n')).digest('hex');
     for (const f of census) {
       if ((f.kind !== 'source' && f.kind !== 'test') || f.too_large || f.context || !EXT_RE.test(f.path)) continue;
-      const hit = cache?.get(f.path, f.blob, key);
-      const seen = new Map(hit);
-      if (!hit) {
+      let hits = cache?.get(f.path, f.blob, key);
+      if (!hits) {
         let text;
         try {
           text = readText(f.path);
@@ -242,6 +241,7 @@ export default {
           continue;
         }
         if (text.length > MAX_TEXT) continue;
+        const seen = new Map();
         const lines = text.split('\n');
         for (let i = 0; i < lines.length; i++) {
           if (lines[i].length > MAX_LINE || COMMENT.test(lines[i])) continue;
@@ -254,12 +254,14 @@ export default {
             seen.set(m[0], s);
           }
         }
-        cache?.put(f.path, f.blob, key, [...seen]);
+        hits = [...seen];
+        cache?.put(f.path, f.blob, key, hits);
       }
+      if (!hits.length) continue;
       const own = new Set((factsByFile.get(f.path) ?? []).filter((x) => x.kind === 'edge' && x.type === 'DEFINES').map((x) => x.attrs.name));
-      for (const [name, s] of seen) {
+      for (const [name, s] of hits) {
         if (own.has(name) && s.n < 2) continue;
-        users.set(name, [...(users.get(name) ?? []), { path: f.path, line: s.line }]);
+        (users.get(name) ?? users.set(name, []).get(name)).push({ path: f.path, line: s.line });
       }
     }
     const out = [];

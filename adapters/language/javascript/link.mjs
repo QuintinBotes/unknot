@@ -101,16 +101,17 @@ export function linkFacts(ctx) {
 
   // A re-map reads only the changed files (#145 M4): what every file's link reads of the others is
   // kept per file (`contribution`), and the files to link again and their reads come from link_refs.
-  // Every file is read when there is no kept state, a semantic index, unused-member evidence (member
+  // Every file is read when there is no kept state, local semantic coverage, unused-member evidence (member
   // reach reads every file) or framework evidence (route groups, ORM, clients read every file).
   const keys = [...ctx.factsByFile.keys()].sort(cmp);
+  const semantic = ctx.semantic?.size > 0 && keys.some((path) => ctx.semantic.has(path));
   const envOf = (ps) => {
     const cs = Object.keys(ps).sort(cmp);
     return digest({ tsconfigs: cs.filter((p) => ps[p].ts).map((p) => [p, ps[p].ts]), packages: cs.flatMap((p) => ps[p].pkg ?? []), aliases: cs.flatMap((p) => (ps[p].aliases ?? []).map((a) => ({ ...a, dir: dirOf(p) }))) });
   };
   const listing = inc ? directories(files.keys()) : null;
   let parts = null, again = null, kept = null;
-  if (inc?.changed && prev?.parts && !ctx.semantic?.size) {
+  if (inc?.changed && prev?.parts && prev.semantic === false && !semantic) {
     parts = { ...prev.parts };
     for (const path of inc.changed) {
       delete parts[path];
@@ -616,7 +617,7 @@ export function linkFacts(ctx) {
     for (const path of Object.keys(mongo).sort(cmp)) for (const f of mongo[path]) table(f);
   }
   if (inc) {
-    inc.save({ env: envOf(parts), dirs: listing, parts, deps, mongo });
+    inc.save({ env: envOf(parts), dirs: listing, parts, deps, mongo, semantic });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).javascript = { relinked: linkedNow.size, files: paths.length };

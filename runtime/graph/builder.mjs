@@ -85,22 +85,32 @@ const evidenceStampOf = (ctx, config) => Object.values(config.evidence ?? {}).fl
   }
 });
 
+const EMPTY_DISCOVERY = Object.freeze([]);
+
 /**
  * Per-file results of a whole-repository `discover`, kept in file_index (replaced in place) under
  * `adapter` and valid for one blob and one `key` (what else the result depends on). Reads count as
- * cached, writes as scanned; `flush` commits the writes in one transaction.
+ * cached, writes as scanned. Fetch the rows for one key together and decode hits as needed.
+ * `flush` commits the writes in one transaction.
  */
 function fileCache(ctx, adapter, version) {
-  const get = ctx.store.db.prepare('SELECT facts FROM file_index WHERE path = ? AND adapter = ? AND blob = ? AND config_digest = ? AND adapter_version = ?');
+  const read = ctx.store.db.prepare('SELECT path, blob, facts FROM file_index WHERE adapter = ? AND config_digest = ? AND adapter_version = ?');
   const put = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
+  let loadedKey, rows;
   const pending = [];
   const c = {
     scanned: 0,
     cached: 0,
     get(path, blob, key) {
-      const hit = blob ? get.get(path, adapter, blob, key, version) : null;
-      if (hit) c.cached++;
-      return hit ? JSON.parse(hit.facts) : undefined;
+      if (!blob) return undefined;
+      if (!rows || loadedKey !== key) {
+        rows = new Map(read.all(adapter, key, version).map((row) => [row.path, row]));
+        loadedKey = key;
+      }
+      const hit = rows.get(path);
+      if (hit?.blob !== blob) return undefined;
+      c.cached++;
+      return hit.facts === '[]' ? EMPTY_DISCOVERY : JSON.parse(hit.facts);
     },
     put(path, blob, key, value) {
       c.scanned++;
@@ -498,15 +508,18 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const outputSize = () => output?.length ?? global.length;
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
+  const linkStart = performance.now();
   let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
   // What each linker reads of each file, kept between maps (#145 M4).
   let inputState = forAdapter('inputs');
   let factsFor = linkInputs(inputState, perFile, loaded, staged);
+  const linkTimes = { inputs: performance.now() - linkStart };
   // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
   const segments = [];
   const inPage = new Set();
   for (const adapter of loaded) {
     if (!adapter.link) continue;
+    const started = performance.now();
     const quality = adapter.id === 'quality';
     if (quality) onPhase?.('quality');
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
@@ -530,9 +543,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
     perFile.release();
     if (staged && adapter.linkInput?.single) globalThis.gc?.();
+    linkTimes[adapter.id] = +(performance.now() - started).toFixed(1);
     if (quality) onPhase?.('link');
   }
+  const inputCommitStart = performance.now();
   inputState.commit();
+  linkTimes.inputs = +(linkTimes.inputs + (performance.now() - inputCommitStart)).toFixed(1);
+  phases.link_adapters = linkTimes;
   if (staged) staged.records('inputs').clear();
   forAdapter = inputState = null;
   const linkedEnd = global.length;
@@ -546,55 +563,63 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Discovery is cached like extraction: keyed by everything its result can depend on
   // (adapter version and options, the blobs of the files it reads, the evidence files'
   // size and mtime). Rendering charts or importing traces is not repeated on a re-map.
+  const discoveryTimes = {};
   for (const adapter of loaded) {
     if (!adapter.discover) continue;
-    const reads = matcher(adapter.capabilities?.files);
-    const relevant = cen.files.filter((f) => reads(f.path)).map((f) => `${f.path}@${f.blob ?? f.size}`);
-    const cacheKey = digest({ adapter: adapter.id, version: adapter.version, options: config.adapters?.[adapter.id] ?? {}, relevant, evidence: evidenceStamp });
-    const cached = ctx.store.meta(`discover:${adapter.id}`);
-    const previous = cached ? JSON.parse(cached) : null;
-    if (previous) {
-      const { key, ref } = previous;
-      if (key === cacheKey) {
-        try {
-          append(JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')));
-          stats.discover_cached = (stats.discover_cached ?? 0) + 1;
-          continue;
-        } catch {
-          // Cache blob missing or unreadable: rediscover.
+    const started = performance.now();
+    try {
+      const reads = matcher(adapter.capabilities?.files);
+      const relevant = cen.files.filter((f) => reads(f.path)).map((f) => `${f.path}@${f.blob ?? f.size}`);
+      const cacheKey = digest({ adapter: adapter.id, version: adapter.version, options: config.adapters?.[adapter.id] ?? {}, relevant, evidence: evidenceStamp });
+      const cached = ctx.store.meta(`discover:${adapter.id}`);
+      const previous = cached ? JSON.parse(cached) : null;
+      if (previous) {
+        const { key, ref } = previous;
+        if (key === cacheKey) {
+          try {
+            append(JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')));
+            stats.discover_cached = (stats.discover_cached ?? 0) + 1;
+            continue;
+          } catch {
+            // Cache blob missing or unreadable: rediscover.
+          }
         }
       }
-    }
-    const files = fileCache(ctx, `${adapter.id}:uses`, adapter.version);
-    try {
-      const out = await adapter.discover({
-        files,
-        root: ctx.root,
-        census: cen.files,
-        readText,
-        exec,
-        options: config.adapters?.[adapter.id] ?? {},
-        evidence: config.evidence,
-        now: observedAt,
-        factsByFile: factsFor(adapter),
-      });
-      files.flush();
-      if (files.scanned + files.cached) (stats.discover_files ??= {})[adapter.id] = { scanned: files.scanned, cached: files.cached };
-      const discovered = (out ?? []).map((f) => redactDeep(assertFact(f)));
-      append(discovered);
-      const discFailures = out?.failures ?? [];
-      for (const f of discFailures) failures.push({ path: f.path ?? f.file ?? '<evidence>', adapter: adapter.id, error: String(f.error ?? f.reason ?? f.message ?? 'failed') });
-      if (!discFailures.length) {
-        const { casDrop, casPut } = await import('../state/cas.mjs');
-        const label = `discover.${adapter.id}`;
-        const ref = casPut(ctx, JSON.stringify(discovered), { mediaType: 'application/json', label });
-        ctx.store.meta(`discover:${adapter.id}`, JSON.stringify({ key: cacheKey, ref }));
-        if (previous && previous.ref !== ref) casDrop(ctx, previous.ref, label);
+      const files = fileCache(ctx, `${adapter.id}:uses`, adapter.version);
+      try {
+        let discoveryFacts;
+        const out = await adapter.discover({
+          files,
+          root: ctx.root,
+          census: cen.files,
+          readText,
+          exec,
+          options: config.adapters?.[adapter.id] ?? {},
+          evidence: config.evidence,
+          now: observedAt,
+          get factsByFile() { return (discoveryFacts ??= factsFor(adapter)); },
+        });
+        files.flush();
+        if (files.scanned + files.cached) (stats.discover_files ??= {})[adapter.id] = { scanned: files.scanned, cached: files.cached };
+        const discovered = (out ?? []).map((f) => redactDeep(assertFact(f)));
+        append(discovered);
+        const discFailures = out?.failures ?? [];
+        for (const f of discFailures) failures.push({ path: f.path ?? f.file ?? '<evidence>', adapter: adapter.id, error: String(f.error ?? f.reason ?? f.message ?? 'failed') });
+        if (!discFailures.length) {
+          const { casDrop, casPut } = await import('../state/cas.mjs');
+          const label = `discover.${adapter.id}`;
+          const ref = casPut(ctx, JSON.stringify(discovered), { mediaType: 'application/json', label });
+          ctx.store.meta(`discover:${adapter.id}`, JSON.stringify({ key: cacheKey, ref }));
+          if (previous && previous.ref !== ref) casDrop(ctx, previous.ref, label);
+        }
+      } catch (err) {
+        failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
       }
-    } catch (err) {
-      failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
+    } finally {
+      discoveryTimes[adapter.id] = +(performance.now() - started).toFixed(1);
     }
   }
+  phases.discovery_adapters = discoveryTimes;
   factsFor = null;
   if (tempo.entry) append(tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity

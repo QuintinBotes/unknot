@@ -79,6 +79,34 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Warm maps rewrite only the generic summary chunks affected by an edit. JavaScript and Python can reuse links when SCIP covers only files from other languages. Literal discovery loads cached observations in a batch and rescans cache misses. Map JSON reports per-adapter durations in `phases.link_adapters` and `phases.discovery_adapters` (#145).
+
+  Run `node scripts/bench.mjs --csharp-scip --sizes 10k,50k` for the synthetic C#-heavy fixture. These single runs used an Apple M5 Max with Node 26.13.1. Background test load varied. The fixture contains C# and TypeScript source, so Python timings measure linker overhead. JavaScript relinked 751 files at 10k and 5,001 at 50k on main, and zero at either tier with the port. Generic and quality each relinked one file, and literal discovery rescanned one file. Both tiers remain above the 2× warm edit target.
+
+  | Measurement | 10k main | 10k with port | 50k main | 50k with port |
+  | --- | ---: | ---: | ---: | ---: |
+  | Unchanged map (ms) | 525 | 328 | 789 | 877 |
+  | One-file edit (ms) | 1677 | 795 | 3999 | 2741 |
+  | Edit / unchanged | 3.19× | 2.42× | 5.07× | 3.13× |
+  | Total link (ms) | 601 | 239 | 1667 | 1011 |
+  | Total discovery (ms) | 343 | 30 | 1032 | 160 |
+  | Literal discovery (ms) | 328.9 | 20.0 | 991.0 | 104.0 |
+  | Shared link inputs (ms) | 24.7 | 16.7 | 102.8 | 82.0 |
+  | scip link (ms) | 182.6 | 104.8 | 360.7 | 453.4 |
+  | javascript link (ms) | 133.1 | 7.5 | 495.9 | 27.7 |
+  | python link (ms) | 24.6 | 12.4 | 55.6 | 41.4 |
+  | generic link (ms) | 220.8 | 89.1 | 627.6 | 389.9 |
+  | literals link (ms) | 1.4 | 0.9 | 3.1 | 2.7 |
+  | quality link (ms) | 11.6 | 5.7 | 18.7 | 12.9 |
+  | database link (ms) | 0.5 | 0.3 | 0.4 | 0.3 |
+  | iac link (ms) | 0.3 | 0.2 | 0.3 | 0.2 |
+  | k8s link (ms) | 0.4 | 0.3 | 0.3 | 0.3 |
+  | delivery link (ms) | 0.2 | 0.3 | 0.2 | 0.1 |
+  | wiring link (ms) | 0.1 | 0.1 | 0.1 | 0.0 |
+  | contracts link (ms) | 0.2 | 0.1 | 0.2 | 0.1 |
+  | di link (ms) | 0.2 | 0.2 | 0.2 | 0.1 |
+  | ownership link (ms) | 0.2 | 0.2 | 0.2 | 0.2 |
+
 - SCIP remaps reuse the index directory and read dependency blocks, document bytes and saved rows only as needed. Equivalent duplicate documents no longer trigger a full analysis. Razor template changes revisit files whose member names resolve differently. A replacement index is detected even if it keeps the same size and modification time (#145).
 
 - Import and build changes update the derived records they reach. Stored component membership localizes cycle splits and merges, and adding or removing a row keeps unrelated rows in place. Existing maps rebuild the SCIP link cache and derived records once (#145).

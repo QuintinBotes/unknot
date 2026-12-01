@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { after, test } from 'node:test';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkTmp } from '../../helpers/tmp.mjs';
@@ -12,6 +12,7 @@ import { encodeExtraction, readExtraction } from '../../../runtime/state/extract
 import { readHistoryCache, saveHistoryCache } from '../../../runtime/graph/history-cache.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
+import { rng } from '../../helpers/incremental-link.mjs';
 
 after(() => K.cleanup());
 
@@ -101,6 +102,48 @@ test('a one-file edit rescans one file for constant uses, and the result equals 
   await map(fresh);
   const strip = (rows) => rows.map(({ id, object, attrs }) => ({ id, object, attrs }));
   assert.deepEqual(strip(uses(p.ctx)), strip(uses(fresh.ctx)));
+});
+
+test('literal discovery matches cold fact rows and adapter order over random edits', async () => {
+  const pick = (r, xs) => xs[Math.floor(r() * xs.length)];
+  const definitions = ['src/defs.ts', 'src/other.ts'];
+  const users = ['src/one.ts', 'src/two.ts', 'src/three.ts', 'src/four.ts'];
+  const variants = {
+    def: [null, 'export const METRIC_KEY = "checkout.latency";\n', 'export const METRIC_KEY = "orders.latency";\n',
+      'export const QUEUE_KEY = "orders.queue";\n'],
+    use: [null, 'export const value = 1;\n', 'export const value = QUEUE_KEY + METRIC_KEY;\n',
+      '\nexport const value = METRIC_KEY + QUEUE_KEY;\n'],
+  };
+  const rows = ({ ctx }) => ctx.store.all(`SELECT id, kind, subject, predicate, object, attrs, source_type,
+    source_ref, extractor, confidence, scope, contradicts, path, expires_at, digest FROM facts ORDER BY id`);
+  const observations = ({ ctx }) => JSON.parse(K.cas.casGet(ctx, JSON.parse(ctx.store.meta('discover:literals')).ref));
+  for (const seed of [85, 145]) {
+    const r = rng(seed);
+    const files = { [definitions[0]]: variants.def[1], [users[0]]: variants.use[2] };
+    const warm = K.makeProject({ files });
+    const options = { only: ['literals'], config: K.cfg({ mode: 'plan', adapters: { literals: { max_name_users: 2 } } }) };
+    await map(warm, options);
+    for (let step = 0; step < 16; step++) {
+      const def = r() < 0.35;
+      const path = pick(r, def ? definitions : users);
+      const value = pick(r, def ? variants.def : variants.use);
+      if (files[path] === value || (!files[path] && value === null)) continue;
+      if (value === null) {
+        delete files[path];
+        rmSync(join(warm.dir, path));
+      } else {
+        files[path] = value;
+        writeFileSync(join(warm.dir, path), value);
+      }
+      if (step % 2) commit(warm, `edit ${step}`);
+      const edit = await map(warm, options);
+      const fresh = K.makeProject({ files });
+      const cold = await map(fresh, options);
+      assert.equal(edit.failure_count + cold.failure_count, 0);
+      assert.deepEqual(rows(warm), rows(fresh), `seed ${seed}, step ${step}`);
+      assert.deepEqual(observations(warm), observations(fresh), `discovery order at seed ${seed}, step ${step}`);
+    }
+  }
 });
 
 test('re-maps replace superseded discovery blobs and leave the write-ahead log empty', async () => {

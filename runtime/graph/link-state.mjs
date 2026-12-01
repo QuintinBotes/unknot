@@ -47,6 +47,8 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
     const metaKey = `link:${id}`;
     const label = `link.${id}`;
     const fileCache = linkFileCache(store, id, key);
+    let summaryCache;
+    const summaries = () => (summaryCache ??= linkFileCache(store, id + ':summaries', key));
     let loaded = false, stamp, stored, previous = null, changed = null;
     let reusable;
     function load() {
@@ -65,12 +67,20 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
-    let next, nextFiles, nextCounts, nextRefs, selective = false, published = null, committed = false;
+    let next, nextFiles, nextCounts, nextRefs, nextSummaries, replaceSummaries;
+    let selective = false, published = null, committed = false;
+    const singleUsable = () => stored?.single === true || fileCache.single.usable();
     return {
+      // Summary chunks and link results belong to the same publication.
+      summaries() {
+        load();
+        return changed ? summaries().read(metaKey, stamp) : new Map();
+      },
+      saveSummaries(entries, replace) { nextSummaries = entries; replaceSummaries = replace; },
       files() {
         load();
         // Rows of another layout than `single` asks for are rewritten whole.
-        selective = Boolean(changed) && (!single || fileCache.single.usable());
+        selective = Boolean(changed) && (!single || singleUsable());
         return selective ? fileCache.read(metaKey, stamp) : new Map();
       },
       saveFiles(entries, counts) { nextFiles = entries; nextCounts = counts; },
@@ -80,7 +90,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       // `get(path)` reads one. Null when they cannot be reused; asking for them links selectively.
       kept() {
         load();
-        if (!changed || !single || !fileCache.single.usable()) return null;
+        if (!changed || !single || !singleUsable()) return null;
         selective = true;
         // Read after commit too (projection): the rows of files not linked again stay, under the stamp published.
         // `index` reads every row's count: built only when asked for.
@@ -127,19 +137,28 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         packed ??= brotliCompressSync(Buffer.from(JSON.stringify(inputs())), compress);
         const json = Buffer.from(JSON.stringify({ adapter: id, data: next }));
         const data = reusable?.json.equals(json) ? reusable.bytes : packCacheJSON(json);
+        const writeSummaries = nextSummaries?.size || replaceSummaries;
+        // The metadata must change even if only summary chunks changed.
+        const summaryRevision = (stored?.summaryRevision ?? 0) + (writeSummaries ? 1 : 0);
         const done = store.tx(() => {
           if (store.meta(metaKey) !== stamp) return null;
           if (nextFiles && single) fileCache.single.write(nextFiles, nextCounts, selective ? new Set([...changed, ...nextFiles.keys()]) : null);
           else if (nextFiles) fileCache.write(nextFiles, inputs());
+          if (writeSummaries) summaries().write(nextSummaries, inputs(), replaceSummaries);
           if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null);
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
           const ref = putCacheJSON(ctx, data, label);
-          store.meta(metaKey, JSON.stringify({ key, ref, inputs: inputRef }));
-          return { ref, inputRef };
+          const publication = JSON.stringify({
+            key, ref, inputs: inputRef,
+            ...(single && nextFiles && { single: true }),
+            ...(summaryRevision && { summaryRevision }),
+          });
+          store.meta(metaKey, publication);
+          return { ref, inputRef, publication };
         });
-        published = done ? store.meta(metaKey) : null;
+        published = done?.publication ?? null;
         if (!done || !stored) return;
         // Retire old refs after commit, under a writer lock. casDrop preserves blobs
         // another linker's current metadata still references.
