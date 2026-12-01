@@ -109,6 +109,8 @@ export function parseOsv(text, root) {
 
 const outputOf = (r) => (typeof r === 'string' ? r : String(r?.stdout ?? ''));
 
+const semgrepRules = (options) => typeof options.semgrep_config === 'string' && !options.semgrep_config.startsWith('-') && options.semgrep_config;
+
 export default {
   id: ID,
   version: VERSION,
@@ -118,6 +120,7 @@ export default {
     executes: ['gitleaks', 'semgrep', 'trivy', 'osv-scanner'],
     network: false,
   },
+  discoverFiles: (options) => options.gitleaks || semgrepRules(options) || options.osv_offline_db ? ['**/*'] : [],
 
   /** @param {{path: string, size?: number, kind?: string}} file @param {string} text */
   extract(file, text) {
@@ -170,8 +173,8 @@ export default {
     if (options.gitleaks) await run('gitleaks', ['gitleaks', 'detect', '--no-git', '--redact', '--report-format', 'json', '--report-path', '/dev/stdout', '--source', root], parseGitleaks);
     else skipped.push({ tool: 'gitleaks', reason: 'opt-in during mapping: set adapters.security.gitleaks: true' });
 
-    const rules = options.semgrep_config;
-    if (typeof rules === 'string' && rules && !rules.startsWith('-')) {
+    const rules = semgrepRules(options);
+    if (rules) {
       await run('semgrep', ['semgrep', '--config', rules, '--json', '--metrics=off', root], parseSemgrep);
     } else {
       skipped.push({ tool: 'semgrep', reason: 'needs options.semgrep_config pointing at local rules (--config auto uses the network)' });

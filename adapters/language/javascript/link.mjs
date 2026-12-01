@@ -10,7 +10,7 @@ import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
-import { directories, keptPage, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { directories, linkedPages, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR } from './config.mjs';
 import { joinPath } from './frameworks.mjs';
 import { createResolver, normalize as normalizePath } from './resolver.mjs';
@@ -126,7 +126,8 @@ export function linkFacts(ctx) {
     const cs = Object.keys(ps).sort(cmp);
     return digest({ tsconfigs: cs.filter((p) => ps[p].ts).map((p) => [p, ps[p].ts]), packages: cs.flatMap((p) => ps[p].pkg ?? []), aliases: cs.flatMap((p) => (ps[p].aliases ?? []).map((a) => ({ ...a, dir: dirOf(p) }))) });
   };
-  const listing = inc ? directories(files.keys()) : null;
+  const layout = inc && digest([...files.keys()]);
+  const listing = inc ? (prev?.layout === layout ? prev.dirs : directories(files.keys())) : null;
   let parts = null, again = null, kept = null;
   if (inc?.changed && prev?.parts && prev.semantic === false && !semantic) {
     parts = { ...prev.parts };
@@ -136,7 +137,7 @@ export function linkFacts(ctx) {
       if (c) parts[path] = c;
     }
     if (envOf(parts) === prev.env) {
-      const moved = [...new Set([...Object.keys(prev.dirs), ...Object.keys(listing)])].filter((d) => prev.dirs[d] !== listing[d]);
+      const moved = prev.dirs === listing ? [] : [...new Set([...Object.keys(prev.dirs), ...Object.keys(listing)])].filter((d) => prev.dirs[d] !== listing[d]);
       const probed = inc.refsTo(moved.map((d) => `${d}/`));
       const reached = probed && inc.refsTo([...inc.changed, ...probed]);
       if (reached) kept = inc.kept?.();
@@ -541,12 +542,11 @@ export function linkFacts(ctx) {
     }
     return keptRecs.get(path);
   };
-  const removed = again ? [...kept.index.keys()].filter((p) => !own.has(p)) : [];
+  const removed = again && !lazy ? [...kept.index.keys()].filter((p) => !own.has(p)) : [];
   const records = ctx.staging?.records('javascript:records') ?? new Map();
   const linkedNow = ctx.staging?.records('javascript:packed') ?? new Map();
   const readNow = ctx.staging?.records('javascript:refs') ?? new Map();
-  for (const path of paths) {
-    if (again && !again.has(path)) continue;
+  for (const path of again ? [...again].filter((p) => own.has(p)).sort(cmp) : paths) {
     refs = new Set();
     dirs = new Set();
     const rec = linkOne(path);
@@ -570,9 +570,7 @@ export function linkFacts(ctx) {
       counts.set(path, page.length);
       if (page.length) out.pages.set(path, ctx.staging ? records.reader(path, pageOf) : () => page);
     }
-    if (again) for (const [path, n] of kept.index) {
-      if (n > 0 && own.has(path) && !again.has(path)) out.pages.set(path, keptPage(kept.get, 'JavaScript', path, unpackPage));
-    }
+    if (again) out.pages = linkedPages(out.pages, kept, new Set([...again, ...removed]), 'JavaScript', unpackPage);
   }
 
   // Facts no single file owns, in the order one pass over every file emits them: each dependency
@@ -638,7 +636,7 @@ export function linkFacts(ctx) {
     for (const path of Object.keys(mongo).sort(cmp)) for (const f of mongo[path]) table(f);
   }
   if (inc) {
-    inc.save({ env: envOf(parts), dirs: listing, parts, deps, mongo, semantic });
+    inc.save({ env: envOf(parts), dirs: listing, layout, parts, deps, mongo, semantic });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).javascript = { relinked: linkedNow.size, files: paths.length };

@@ -92,17 +92,17 @@ export function largeChangeset(files, limit) {
  * `minDegree` are dropped. Pairs sort by degree, shared, then path, so output is stable.
  * Cost is O(sum of k^2) over commits with k <= maxChangeset files.
  */
-export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, minDegree = 0, pathFilter, keepChanges = false } = {}) {
-  const revisions = new Map();
-  const shared = new Map();
-  const changes = [];
-  let ignoredCommits = 0;
-  let consideredCommits = 0;
+export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, minDegree = 0, pathFilter, keepChanges = false, previous, save } = {}) {
+  const revisions = new Map(previous?.revisions);
+  const shared = new Map(previous?.shared);
+  const addedChanges = [];
+  let ignoredCommits = previous?.ignoredCommits ?? 0;
+  let consideredCommits = previous?.consideredCommits ?? 0;
   for (const c of commits) {
     if (largeChangeset(c.files, maxChangeset)) { ignoredCommits++; continue; }
     const paths = touched(c, pathFilter);
     if (!paths.length) continue;
-    if (keepChanges) changes.push(paths);
+    if (keepChanges) addedChanges.push(paths);
     consideredCommits++;
     for (const p of paths) revisions.set(p, (revisions.get(p) ?? 0) + 1);
     for (let i = 0; i < paths.length; i++) {
@@ -112,6 +112,8 @@ export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, mi
       }
     }
   }
+  const changes = previous ? [...addedChanges, ...previous.changes] : addedChanges;
+  if (save) save({ revisions: [...revisions], shared: [...shared], changes, ignoredCommits, consideredCommits });
   return { revisions, pairs: changePairs(shared, revisions, minSharedCommits, minDegree), ignoredCommits, consideredCommits, options: { maxChangeset, minSharedCommits, minDegree }, ...(keepChanges && { changes }) };
 }
 
@@ -177,17 +179,28 @@ export function coChangeBoundaries({ pairs, internal }) {
 }
 
 /** Per-path commit count, lines added/deleted and the latest commit time. */
-export function churn(commits) {
+export function churn(commits, previous, paths) {
   const out = new Map();
   for (const c of commits) {
     const seen = new Set();
     for (const f of c.files) {
+      if (paths && !paths.has(f.path)) continue;
       let e = out.get(f.path);
       if (!e) out.set(f.path, (e = { commits: 0, added: 0, deleted: 0, last_time: 0 }));
       if (!seen.has(f.path)) { e.commits++; seen.add(f.path); }
       e.added += f.added;
       e.deleted += f.deleted;
       if (c.time > e.last_time) e.last_time = c.time;
+    }
+  }
+  for (const [path, prior] of previous ?? []) {
+    const current = out.get(path);
+    if (!current) out.set(path, prior);
+    else {
+      current.commits += prior.commits;
+      current.added += prior.added;
+      current.deleted += prior.deleted;
+      current.last_time = Math.max(current.last_time, prior.last_time);
     }
   }
   return out;

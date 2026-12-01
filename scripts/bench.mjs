@@ -402,7 +402,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
       if (csharpScip && (r.failure_count || r.scip?.covered !== expectedCoverage)) {
         throw new Error(`expected ${expectedCoverage} SCIP-covered files for ${name}: ${JSON.stringify(r.failures?.length ? r.failures : r.scip)}`);
       }
-      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, link: r.link, link_inputs: r.link_inputs, facts_read: r.facts_read, projection: r.projection, discovery_files: r.discover_files, scip: r.scip, status: r.status, failures: r.failure_count,
+      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, link: r.link, link_inputs: r.link_inputs, facts_read: r.facts_read, projection: r.projection, history: r.history, discovery_files: r.discover_files, scip: r.scip, status: r.status, failures: r.failure_count,
         ...(r.staging_bytes !== undefined && { staging_bytes: r.staging_bytes, staging_cleanup_ms: r.staging_cleanup_ms }) };
     };
     const cold = await stage('cold map');

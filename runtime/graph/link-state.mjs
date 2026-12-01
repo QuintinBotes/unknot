@@ -2,7 +2,7 @@
 // Linkers in the same map share the snapshot, but can have different previous snapshots
 // after a partial map. A missing artifact means that linker must recompute its result.
 import { storePathId, textBind } from '../state/dictionary-keys.mjs';
-import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+import { brotliDecompressSync } from 'node:zlib';
 import { BoundedMap } from '../core/bounded-map.mjs';
 import { sha256 } from '../core/canonical.mjs';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
@@ -15,7 +15,6 @@ import { linkFileCache } from './link-file-cache.mjs';
 // Bound the extra memory retained until publication when a linker can reuse a compressed state.
 const MAX_REUSE_BYTES = 8 * 1024 * 1024;
 const INPUTS_LABEL = 'link.inputs.v3';
-const compress = { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } };
 
 function keptReader(cache, key, stamp, publication) {
   return (path) => publication.committed && !publication.stamp
@@ -32,6 +31,29 @@ export function keptPage(get, id, path, decode) {
   };
 }
 
+/** A linker's newly linked pages overlay the previous publication without opening its rows. */
+export function linkedPages(fresh, kept, changed, id, decode) {
+  const carried = (path, count) => count > 0 && !changed.has(path);
+  return {
+    fresh,
+    get size() {
+      let n = fresh.size;
+      for (const [path, count] of kept.index) if (carried(path, count)) n++;
+      return n;
+    },
+    get(path) {
+      return fresh.get(path) ?? (carried(path, kept.index.get(path)) ? keptPage(kept.get, id, path, decode) : undefined);
+    },
+    *keys() {
+      const paths = [...fresh.keys()];
+      for (const [path, count] of kept.index) if (carried(path, count)) paths.push(path);
+      yield* paths.sort(cmp);
+    },
+    *values() { for (const path of this.keys()) yield this.get(path); },
+    *[Symbol.iterator]() { for (const path of this.keys()) yield [path, this.get(path)]; },
+  };
+}
+
 // changed includes additions, removals, reclassifications and files freshly extracted
 // in this run. A null set requests a full link. previous and files() belong to the
 // same publication. A linker can stage data with save()/saveFiles(), and the mapper
@@ -40,35 +62,39 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
   const { store } = ctx;
   const diffs = new Map();
   let signatures, packed;
-  function inputs() {
+  function inputs(visit) {
     if (signatures) return signatures;
     signatures = Object.create(null);
     for (const path of perFile.keys()) {
       const f = filesByPath.get(path);
       signatures[path] = f ? `${f.blob}|${f.kind}|${f.is_test ? 1 : 0}|${f.context ? 1 : 0}` : '';
+      visit?.(path, signatures[path]);
     }
     return signatures;
   }
-  function changedSince(ref) {
+  function changedSince(ref, format) {
     if (!diffs.has(ref)) {
-      const prev = JSON.parse(brotliDecompressSync(casGet(ctx, ref)));
-      const current = inputs();
+      const bytes = casGet(ctx, ref);
+      const prev = JSON.parse(format === 1 ? cacheJSONBytes(bytes) : brotliDecompressSync(bytes));
       const paths = new Set(extractedPaths);
-      for (const path of perFile.keys()) if (current[path] !== prev[path]) paths.add(path);
+      const check = (path, sig) => { if (sig !== prev[path]) paths.add(path); };
+      if (signatures) for (const path of perFile.keys()) check(path, signatures[path]);
+      const current = inputs(check);
       for (const path of Object.keys(prev)) if (!Object.hasOwn(current, path)) paths.add(path);
       diffs.set(ref, paths);
     }
     // Adapter code owns its copy of the set.
     return new Set(diffs.get(ref));
   }
-  return function forAdapter(id, { single = id === 'inputs' } = {}) {
+  return function forAdapter(id, { single = id === 'inputs', indexed = false } = {}) {
     const metaKey = `link:${id}`;
     const label = `link.${id}`;
     const fileCache = linkFileCache(store, id, key);
     let summaryCache;
     const summaries = () => (summaryCache ??= linkFileCache(store, id + ':summaries', key));
     let loaded = false, stamp, stored, previous = null, changed = null;
-    let reusable;
+    let reusable, pageIndex;
+    const indexOf = () => (pageIndex ??= fileCache.single.index(metaKey, stamp));
     function load() {
       if (loaded) return;
       loaded = true;
@@ -80,8 +106,9 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         const json = cacheJSONBytes(bytes);
         const state = JSON.parse(json.toString('utf8'));
         if (state.adapter !== id) return;
-        changed = changedSince(stored.inputs);
+        changed = changedSince(stored.inputs, stored.inputsFormat);
         previous = state.data;
+        if (indexed && state.pages) pageIndex = new Map(state.pages);
         if (json !== bytes && json.length + bytes.length <= MAX_REUSE_BYTES) reusable = { json, bytes };
       } catch { /* missing or unreadable cache: link in full */ }
     }
@@ -118,9 +145,8 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         selective = true;
         // Read after commit too (projection): the rows of files not linked again stay, under the stamp published.
         // `index` reads every row's count: built only when asked for.
-        let index;
         return {
-          get index() { return (index ??= fileCache.single.index(metaKey, stamp)); },
+          get index() { return indexOf(); },
           get: keptReader(fileCache.single, metaKey, stamp, publication),
         };
       },
@@ -162,8 +188,17 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
           return;
         }
         load();
-        packed ??= brotliCompressSync(Buffer.from(JSON.stringify(inputs())), compress);
-        const json = Buffer.from(JSON.stringify({ adapter: id, data: next }));
+        packed ??= packCacheJSON(Buffer.from(JSON.stringify(inputs())));
+        let pages;
+        if (indexed && nextFiles) {
+          // Keep the index in the same publication as the results. Only the changed
+          // paths' counts are replaced, so reading the index never scans the link rows.
+          const index = selective ? new Map(indexOf()) : new Map();
+          if (selective) for (const path of changed) index.delete(path);
+          for (const path of nextFiles.keys()) index.set(path, nextCounts?.get(path) ?? 0);
+          pages = [...index];
+        }
+        const json = Buffer.from(JSON.stringify({ adapter: id, data: next, pages }));
         const data = reusable?.json.equals(json) ? reusable.bytes : packCacheJSON(json);
         const writeSummaries = nextSummaries?.size || replaceSummaries;
         // The metadata must change even if only summary chunks changed.
@@ -179,7 +214,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
           const ref = putCacheJSON(ctx, data, label);
           const nextStamp = JSON.stringify({
-            key, ref, inputs: inputRef,
+            key, ref, inputs: inputRef, inputsFormat: 1,
             ...(single && nextFiles && { single: true }),
             ...(summaryRevision && { summaryRevision }),
           });
@@ -290,6 +325,7 @@ export function linkInputs(state, perFile, adapters, staged, counts = { checked:
     if (!spec.reads && !spec.own) return perFile.every();
     const since = spec.changed && incremental ? spec.changed(incremental) : null;
     if (spec.changed && !since) return perFile.every();
+    if (spec.own && !spec.reads && !since) return perFile.subset(perFile.extractedBy(id), spec.part && id);
     const paths = new Set(spec.own ? perFile.extractedBy(id) : []);
     for (const p of since ?? []) if (perFile.has(p)) paths.add(p);
     if (spec.reads) {

@@ -219,6 +219,7 @@ export default {
   version: VERSION,
   kind: 'language',
   capabilities: { files: [`**/*.{${EXTS}}`], executes: [], network: false },
+  discoverFiles: (_, stats) => stats.literal_names?.length === 0 ? [] : [`**/*.{${EXTS}}`],
 
   extract(file, text, ctx = {}) {
     const path = file.path;

@@ -29,7 +29,7 @@ export default {
 
   // Link reads only the files this adapter extracted, each when needed (#145 M4).
   linkFactSource: { extractor: EXTRACTOR },
-  linkInput: { own: true, single: true },
+  linkInput: { own: true, single: true, indexed: true },
 
   /** Cross-file linking over the cached per-file facts. */
   link(ctx) {

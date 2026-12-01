@@ -91,7 +91,7 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
-- A re-map keeps extraction references for partial batches and checks link inputs only for changed files. Literal linking uses reverse references to recompute the affected strings, and projection opens only the metadata chunks reached by changed pages when its previous publication matches. Map JSON reports those reads alongside the extraction and projection counters (#145).
+- A re-map reuses extraction and analysis coverage from the census, relinks JavaScript and Python files reached by an edit, and projects affected pages when the previous publication matches. Git history reuses churn and co-change totals when new commits extend the saved history window. Map JSON reports extraction, linking, history and projection work (#145).
 
 - JavaScript and TypeScript barrel imports count toward the modules supplying the exports in hub rankings and decomposition coupling. Graph queries retain the original imports, and decomposition keeps barrels in candidate and slice scope. Decomposition excludes private tooling-only JavaScript workspace packages without production consumers and reports their paths (#386).
 

@@ -6,14 +6,13 @@
 // map reports `partial` rather than pretending to be complete.
 
 import { edgeNameId, storePathId, textBind } from '../state/dictionary-keys.mjs';
-import { dropHistoryCache, publishHistoryChanges, readHistoryCache, readHistoryChangesCache, saveHistoryCache } from './history-cache.mjs';
+import { dropHistoryCache, historyPages, historyProvenance, packChurn, publishHistoryChanges, readHistoryChangesCache, readHistoryCommits, readHistorySnapshot, saveHistoryCache, unpackChurn } from './history-cache.mjs';
 import { projectCold } from './cold-projection.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { brotliDecompressSync } from 'node:zlib';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -47,7 +46,6 @@ import { assertFact, edgeFact, edgeId, ID_LEN, NODE_TYPES, nodeFact, prov } from
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived, writeStagedDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
-import { readChunked, writeChunked } from './chunked-map.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, largeChangeset, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
@@ -132,10 +130,18 @@ function fileCache(ctx, adapter, version, bounded) {
  */
 function censusCache(ctx) {
   const db = ctx.store.db;
+  let rule;
   return {
     load(rulesKey) {
+      rule = rulesKey;
       const known = new Map();
-      for (const r of ctx.store.iterate("SELECT path, blob, facts FROM file_index WHERE adapter = 'census:entry' AND config_digest = ?", rulesKey)) known.set(r.path, { ...JSON.parse(r.facts), path: r.path, blob: r.blob });
+      for (const r of ctx.store.iterate("SELECT path, blob, facts, adapter_version FROM file_index WHERE adapter = 'census:entry' AND config_digest = ?", rulesKey)) {
+        const entry = JSON.parse(r.facts);
+        entry.path = r.path;
+        entry.blob = r.blob;
+        entry.extractionProfile = r.adapter_version;
+        known.set(r.path, entry);
+      }
       return known;
     },
     save(rulesKey, entries) {
@@ -143,6 +149,11 @@ function censusCache(ctx) {
       ctx.store.tx(() => {
         for (const { path, blob, context: _, ...rest } of entries) put.run(path, rulesKey, blob, JSON.stringify(rest));
       });
+    },
+    saveExtractionProfiles(entries) {
+      const put = db.prepare(`UPDATE file_index_by_path SET adapter_version=?
+        WHERE path_id=${storePathId} AND adapter='census:entry' AND config_digest=? AND (blob=? OR ?='1')`);
+      for (const [file, profile] of entries) put.run(profile, file.path, rule, file.blob, profile);
     },
   };
 }
@@ -190,7 +201,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     onPhase?.(next);
   };
   const observedAt = nowISO();
-  const cen = census(ctx.root, { config, scope, cache: censusCache(ctx) });
+  const censusEntries = censusCache(ctx);
+  const cen = census(ctx.root, { config, scope, cache: censusEntries });
   let staged;
   const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : staged ? ctx.store.tx(fn) : fn();
   lap('census_ms', 'extraction');
@@ -279,6 +291,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           ...(checkout && { checkout }),
           notices: notices.length ? notices : undefined,
           cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1, looked_up: 0 },
+          ...(saved.history && { history: { ...saved.history, commits_read: 0, commits_walked: 0 } }),
           census: { files: cen.files.length, cached: cen.cached },
           // Counts of this run: nothing was extracted, linked or scanned (#182).
           adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
@@ -300,14 +313,17 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const mode = full || !ctx.store.meta('generation') ? 'full' : 'incremental';
   staged = stage(cen.files.length);
   const cachedRows = extractionRows(ctx.store.db);
+  const cachedPart = ctx.store.db.prepare(`SELECT blob, adapter_version, config_digest, extraction_page, facts
+    FROM file_index_by_path WHERE adapter=? AND path_id=${storePathId}`);
   const cacheKeys = new Map();
   // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
   // code (test projects included); an adapter's own path rule only adds to it, so every command sees one classification.
   const byFile = lazyExtractions(ctx.store.db, {
     staged,
-    restore(file, adapter, [page, slot]) {
+    restore(file, adapter) {
       const { version, keyOf } = cacheKeys.get(adapter);
-      return { blob: file.blob, adapter_version: version, config_digest: keyOf(file), extraction_page: page, facts: String(slot) };
+      const row = cachedPart.get(adapter, file.path);
+      if (row?.blob === file.blob && row.adapter_version === version && row.config_digest === keyOf(file)) return row;
     },
     prepare(path, facts) {
       if (filesByPath.get(path)?.kind === 'test') for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs) f.attrs.is_test = true;
@@ -322,20 +338,30 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   // `full`: a key no earlier map used, so no cached reference or link state matches.
   const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
-  // Where each file's cached results were at the last map (#145 M4): a file whose census entry is the
-  // same is not looked up again. A stale reference is read again by its key (lazyExtractions).
-  const refs = cacheRefs(ctx.store, linkKey);
-  const fileSig = (f) => f?.blob && `${f.blob.slice(-16)}${f.kind.slice(0, 2)}${f.is_test ? 1 : 0}${f.context ? 1 : 0}`;
+  // The published census profile says which adapters read a file and which have facts.
+  // An unchanged profile needs no extraction cache lookup until someone asks for facts.
+  const refs = cacheRefs(ctx.store, linkKey, loaded.map((a) => a.id), filesByPath, censusEntries);
+  const fileSig = (f) => f?.blob && `${f.blob}:${f.kind}:${f.is_test ? 1 : 0}${f.context ? 1 : 0}`;
   const unchecked = [];
-  const reused = new Map();
+  const covered = new Map();
+  const missingCoverage = [];
   for (const file of cen.files) {
-    const kept = refs.reuse(file.path, fileSig(file));
+    const kept = refs.reuse(file);
     if (kept) {
-      byFile.reuse(file, kept);
-      for (const id of Object.keys(kept)) reused.set(id, (reused.get(id) ?? 0) + 1);
-    } else unchecked.push(file);
+      if (kept.readers.length) byFile.reuse(file, kept.positive);
+      if (kept.coverage) covered.set(file.path, kept.coverage);
+      else if (coveredSource(file)) missingCoverage.push(file);
+    } else {
+      unchecked.push(file);
+      if (coveredSource(file)) missingCoverage.push(file);
+    }
   }
-  const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.known.size > 0);
+  // A dirty or untracked file can replace the result for an old Git blob before
+  // projection publishes. Invalidate its clean profile before extraction starts.
+  const dirty = cen.repo ? unchecked.filter((file) => !file.blob) : [];
+  if (dirty.length) ctx.store.tx(() => censusEntries.saveExtractionProfiles(dirty.map((file) => [file, '1'])));
+  const reused = refs.counts();
+  const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.published);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
     const options = extractionOptions(adapter, config);
@@ -371,7 +397,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
     const emptyCache = empty.forAdapter(adapter.id, od);
     const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot, row) => {
-      if (page !== null) refs.keep(path, fileSig(filesByPath.get(path)), adapter.id, [page, slot]);
+      refs.keep(path, adapter.id, true, page !== null);
       if (!staged || row.original !== undefined) return;
       byFile.add(path, adapter.id, page === null ? { json: row.json } : { row: {
         blob: row.blob, adapter_version: row.version, config_digest: row.config, extraction_page: page, facts: String(slot),
@@ -382,7 +408,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (emptyHits.length) ctx.store.tx(() => {
         for (const f of emptyHits) {
           emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
-          refs.keep(f.path, fileSig(f), adapter.id, 0);
+          refs.keep(f.path, adapter.id, false);
         }
       });
       emptyHits.length = 0;
@@ -402,7 +428,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         }
         if (!full && emptyCache.has(f.path, f.blob, kindOf(f))) {
           byFile.add(f.path, adapter.id);
-          refs.keep(f.path, fileSig(f), adapter.id, 0);
+          refs.keep(f.path, adapter.id, false);
           stats.cached++;
           continue;
         }
@@ -414,14 +440,17 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (!full && hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
         if (hit.extraction_page != null) {
           byFile.add(f.path, adapter.id, { row: hit });
-          refs.keep(f.path, fileSig(f), adapter.id, [hit.extraction_page, Number(hit.facts)]);
+          refs.keep(f.path, adapter.id, true);
         }
         else {
           const json = extractionJSON(hit.facts);
           if (json === '[]') {
             emptyHits.push(f);
             if (emptyHits.length === COMMIT_CHUNK) migrateEmpty();
-          } else positives.add({ path: f.path, version: adapter.version, config: keyOf(f), blob: f.blob, json, original: hit.facts, page: null });
+          } else {
+            refs.keep(f.path, adapter.id, true, false);
+            positives.add({ path: f.path, version: adapter.version, config: keyOf(f), blob: f.blob, json, original: hit.facts, page: null });
+          }
           byFile.add(f.path, adapter.id, { json });
         }
         stats.cached++;
@@ -469,7 +498,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
               positives.add({ path: r.path, version: adapter.version, config: keyOf(entry), blob, json: text });
             } else {
               emptyCache.put(r.path, blob, kindOf(entry));
-              refs.keep(r.path, fileSig(entry), adapter.id, 0);
+              refs.keep(r.path, adapter.id, false);
             }
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
@@ -539,7 +568,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   if (staged) globalThis.gc?.();
   lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
-  const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
+  const failedExtractions = new Set(failures.map((f) => f.path));
+  for (const f of missingCoverage) {
+    const cached = !extractedPaths.has(f.path) && !failedExtractions.has(f.path) && refs.cachedCoverage(f);
+    const entry = cached || coverageOf(f, byFile);
+    covered.set(f.path, entry);
+    refs.cover(f.path, entry, Boolean(cached));
+  }
   // Every file's facts in path order, whatever order cache hits and extractions arrived in, so a
   // re-map links, dedupes and merges exactly as a cold map of the same tree does; each decoded when read (#145 M4).
   const perFile = byFile.facts();
@@ -567,20 +602,20 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const started = performance.now();
     const quality = adapter.id === 'quality';
     if (quality) onPhase?.('quality');
-    const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
+    const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single), indexed: adapter.linkInput?.indexed });
     const start = outputSize();
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph, checkout: { repo: cen.repo, commit } });
       if (output && linked?.pages) {
         const pageFacts = new Set();
-        for (const page of linked.pages.values()) if (Array.isArray(page)) for (const f of page) pageFacts.add(f);
+        for (const page of (linked.pages.fresh ?? linked.pages).values()) if (Array.isArray(page)) for (const f of page) pageFacts.add(f);
         append(checkedLinkFacts(linked, pageFacts));
       } else if (output) append(checkedLinkFacts(linked));
       else append(Array.from(linked ?? [], assertFact));
       incremental.commit();
       if (linked?.pages) {
         // A page given as a function is read when projection asks for it; its facts are not in `linked` (#145 M4).
-        if (!output) for (const facts of linked.pages.values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
+        if (!output) for (const facts of (linked.pages.fresh ?? linked.pages).values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
         segments.push({ id: adapter.id, start, end: outputSize(), pages: linked.pages, source: adapter.linkFactSource, relinked: incremental.relinked, stamp: incremental.stamps });
       }
     } catch (err) {
@@ -619,9 +654,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (!adapter.discover) continue;
     const started = performance.now();
     try {
-      const reads = matcher(adapter.capabilities?.files);
-      const relevant = cen.files.filter((f) => reads(f.path)).map((f) => `${f.path}@${f.blob ?? f.size}`);
-      const cacheKey = digest({ adapter: adapter.id, version: adapter.version, options: config.adapters?.[adapter.id] ?? {}, relevant, evidence: evidenceStamp });
+      const options = config.adapters?.[adapter.id] ?? {};
+      const globs = adapter.discoverFiles ? adapter.discoverFiles(options, stats) : adapter.capabilities?.files;
+      const reads = matcher(globs);
+      const relevant = globs?.length ? cen.files.filter((f) => reads(f.path)).map((f) => `${f.path}@${f.blob ?? f.size}`) : EMPTY_DISCOVERY;
+      const cacheKey = digest({ adapter: adapter.id, version: adapter.version, options, relevant, evidence: evidenceStamp });
       const cached = ctx.store.meta(`discover:${adapter.id}`);
       const previous = cached ? JSON.parse(cached) : null;
       if (previous) {
@@ -645,7 +682,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           census: cen.files,
           readText,
           exec,
-          options: config.adapters?.[adapter.id] ?? {},
+          options,
           evidence: config.evidence,
           now: observedAt,
           stats,
@@ -767,39 +804,44 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   lap('discovery_ms', 'history');
   let historyStats = null;
   let historyChanges;
+  let historySection;
   const replacedHistory = [];
   if (history && cen.repo) {
     try {
       const sources = new Set(cen.files.filter((f) => f.kind === 'source' || f.kind === 'test').map((f) => f.path));
       // A clone deepened since the last map has the same HEAD: its shallow boundary is part of the key.
-      const hkey = digest({ version: FAST_VERSION, day: nowISO().slice(0, 10), concentration: contributorAnalysisEnabled(config), commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
+      const inputs = digest({ configDigest, concentration: contributorAnalysisEnabled(config), shallow, decomposition: config.decomposition, sources: [...sources].sort() });
+      const hkey = digest({ version: FAST_VERSION, day: observedAt.slice(0, 10), commit, inputs });
       const hc = ctx.store.meta('history:cache');
+      const previousHistory = JSON.parse(hc || 'null');
+      let snapshot;
       let h = null;
-      if (hc) {
-        const { key, ref, changesRef, stats: st } = JSON.parse(hc);
-        if (key === hkey) {
-          try {
-            h = { facts: readHistoryCache(ctx, ref), packedChanges: readHistoryChangesCache(ctx, changesRef), stats: { ...st, commits_read: 0, cached: true } };
-          } catch {
-            h = null;
+      if (previousHistory) {
+        const { key, ref, changesRef, stats: st } = previousHistory;
+        try {
+          snapshot = readHistorySnapshot(ctx, ref);
+          if (key === hkey) {
+            h = { snapshot, packedChanges: readHistoryChangesCache(ctx, changesRef),
+              stats: { ...st, commits_read: 0, commits_walked: 0, cached: true }, changedPaths: new Set() };
           }
-        }
+        } catch { /* an absent snapshot is rebuilt */ }
       }
       if (!h) {
         // A commit never changes: each one's parsed changes are kept by sha, so a new commit costs
         // reading that commit, not the whole window again. Only the window's commits are kept.
         const kc = ctx.store.meta('history:commits');
-        const prev = kc ? JSON.parse(kc) : null;
-        let known = new Map();
-        if (prev?.v === COMMITS_VERSION) {
-          try { known = new Map(readHistoryCache(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
-        }
-        h = historyFacts(ctx.root, config, sources, shallow, known, commit);
+        const prev = JSON.parse(kc || 'null');
+        const cached = prev?.v === COMMITS_VERSION ? prev : null;
+        h = historyFacts(ctx, config, sources, shallow, cached, commit, inputs, snapshot, previousHistory?.stats);
         if (!h.stats.commits_unreadable) h.packedChanges = saveHistoryCache(ctx, {
           key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc,
         });
       }
-      append(h.facts);
+      historySection = {
+        id: 'history', ...historyPages(h.snapshot, h.aggregate, h.changedPaths),
+        stamp: { was: previousHistory?.key, now: hkey },
+        changed: h.changedPaths,
+      };
       historyStats = h.stats;
       historyChanges = h.packedChanges;
     } catch (err) {
@@ -873,6 +915,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       at = g.end;
     }
     sections.push({ id: null, pages: null, rest: restRange(at, outputSize()) });
+    if (historySection) sections.push(historySection);
     return sections;
   }
   const cleanFilePages = !failures.length && !semantic.size && !mutated.size && !perFile.hasPageRewrites;
@@ -893,7 +936,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     global.length = segments.length = 0;
     inPage.clear();
     repack(ctx.store, byFile.repack);
-    refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
+    refs.save(new Set(failures.map((f) => f.path)));
     if (staged) {
       ctx.store.db.exec('PRAGMA shrink_memory');
       globalThis.gc?.();
@@ -980,95 +1023,119 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
 }
 
 /**
- * Where each file's cached extraction results were when the last map published `generation`, under
- * `key` (the adapters, their versions and options): path → [census signature, adapter → [page, slot],
- * or 0 for an empty result], for every adapter that read the file. `of` is a file's entries while its
- * signature holds; `keep` records one for the next map, which `save` publishes without the paths in
- * `drop` and those some `reader` has no entry for.
+ * The last map's extraction profile travels with each retained census entry. A profile holds
+ * one character per adapter for an empty or positive result. Its token binds it to the published
+ * adapter configuration and the census row already verifies the blob and classification.
+ * Coverage values are shared by files with the same adapter, parse quality and analyses.
  */
-function cacheRefs(store, key) {
+function cacheRefs(store, key, adapters, files, censusEntries) {
   const stamp = () => `${store.meta('generation')}|${store.meta(KEYS_STAMP)}`;
-  let prior = null;
-  // Any map by a release that does not keep them rewrites the projection stamp.
-  let known = new Map();
-  try {
-    prior = readChunked(store, 'cache:refs.chunked', key, stamp());
-    // The one row an earlier release kept of every file.
-    const row = !prior && store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter='cache:refs' AND config_digest=?", key);
-    known = prior?.entries ?? (row?.blob === stamp() ? new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts)))) : known);
-  } catch { /* looked up again */ }
+  const read = () => {
+    const row = store.get("SELECT blob, facts FROM file_index WHERE path='' AND adapter='cache:refs.chunked' AND adapter_version='3' AND config_digest=?", key);
+    if (!row) return null;
+    try {
+      const { token, coverage } = JSON.parse(row.facts);
+      return typeof token === 'string' && Array.isArray(coverage) ? { stamp: row.blob, token, coverage } : null;
+    } catch { return null; }
+  };
+  const head = read();
+  const published = head?.stamp === stamp();
+  const token = published ? head.token : randomUUID();
+  const profilesAt = token.length + 1;
+  const coverageAt = profilesAt + adapters.length;
   const next = new Map();
   const readers = new Map();
+  const patterns = new Map();
+  const prefix = (file) => token + (file.context ? '1' : '0');
+  const recordFor = (path) => next.get(path) ?? next.set(path, { results: Object.create(null) }).get(path);
+  const coverageKey = (file) => `${key}|${file.kind}|${file.language}|${file.is_test ? 1 : 0}|${file.context ? 1 : 0}`;
+  let coverageRead, coverageWrite;
   return {
-    known,
-    reuse(path, sig) {
-      const entry = known.get(path);
-      if (!sig || entry?.[0] !== sig) return undefined;
-      next.set(path, entry);
-      return entry[1];
+    published,
+    reuse(file) {
+      const profile = file.extractionProfile;
+      if (!published || !profile || profile.length < coverageAt || profile[token.length] !== (file.context ? '1' : '0') || !profile.startsWith(token)) return null;
+      const code = profile.slice(profilesAt);
+      let pattern = patterns.get(code);
+      if (!pattern) {
+        const coverage = code.length > adapters.length ? head.coverage[Number.parseInt(code.slice(adapters.length), 36)] : undefined;
+        if (!coverage && coveredSource(file)) return null;
+        pattern = { readers: adapters.filter((_, i) => code[i] !== '0'), positive: adapters.filter((_, i) => code[i] === '2'), coverage, count: 0 };
+        patterns.set(code, pattern);
+      }
+      pattern.count++;
+      return pattern;
+    },
+    counts() {
+      const counts = new Map();
+      for (const { readers, count } of patterns.values()) {
+        for (const id of readers) counts.set(id, (counts.get(id) ?? 0) + count);
+      }
+      return counts;
     },
     reader: (path) => readers.set(path, (readers.get(path) ?? 0) + 1),
-    keep(path, sig, adapter, ref) {
-      if (!sig) return;
-      let e = next.get(path);
-      if (e?.[0] !== sig) next.set(path, (e = [sig, {}]));
-      e[1][adapter] = ref;
+    keep(path, adapter, positive, paged = true) {
+      recordFor(path).results[adapter] = positive ? (paged ? '2' : 'u') : '1';
     },
+    // Worktree files and files with an unpaged result may need extraction lookups
+    // despite retaining coverage for this exact blob and classification.
+    cachedCoverage(file) {
+      if (!file.blob) return null;
+      coverageRead ??= store.db.prepare(`SELECT facts FROM file_index_by_path WHERE path_id=${storePathId}
+        AND adapter='coverage:unprofiled' AND config_digest=? AND blob=?`);
+      const row = coverageRead.get(file.path, coverageKey(file), file.blob);
+      try { return row && JSON.parse(row.facts); } catch { return null; }
+    },
+    cover(path, coverage, unchanged) { Object.assign(recordFor(path), { coverage, unchanged }); },
     save(drop) {
-      for (const p of drop) next.delete(p);
-      // Only a file every reading adapter has an entry for: its entry also says which adapters read it.
-      for (const [p, n] of readers) {
-        const entry = next.get(p);
-        if (entry && Object.keys(entry[1]).length !== n) next.delete(p);
-      }
-      store.tx(() => store.run("DELETE FROM file_index WHERE adapter='cache:refs'"));
-      writeChunked(store, 'cache:refs.chunked', key, stamp(), next, prior);
+      store.tx(() => {
+        const current = read();
+        const coverage = (current?.token === token ? current : published ? head : null)?.coverage ?? [];
+        const ids = new Map(coverage.map((value, i) => [JSON.stringify(value), i]));
+        const updates = [];
+        for (const [path, { results, coverage: value, unchanged }] of next) {
+          if (drop.has(path) || Object.keys(results).length !== (readers.get(path) ?? 0)) continue;
+          const file = files.get(path);
+          if (!file?.blob) continue;
+          if (!file.blob.startsWith('git:') || Object.values(results).includes('u')) {
+            if (value && !unchanged) {
+              coverageWrite ??= store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,'coverage:unprofiled','1',?,?,?)");
+              coverageWrite.run(path, coverageKey(file), file.blob, JSON.stringify(value));
+            }
+            continue;
+          }
+          let id = '';
+          if (value) {
+            const text = JSON.stringify(value);
+            if (!ids.has(text)) {
+              ids.set(text, coverage.length);
+              coverage.push(value);
+            }
+            id = ids.get(text).toString(36);
+          }
+          updates.push([file, prefix(file) + adapters.map((a) => results[a] ?? '0').join('') + id]);
+        }
+        for (const path of drop) if (files.has(path)) updates.push([files.get(path), '1']);
+        censusEntries.saveExtractionProfiles(updates);
+        store.run("DELETE FROM file_index WHERE adapter IN ('cache:refs','coverage:files','coverage:files.chunked') OR (adapter='cache:refs.chunked' AND adapter_version<>'3')");
+        store.run("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES('','cache:refs.chunked','3',?,?,?)",
+          key, stamp(), JSON.stringify({ token, coverage }));
+      });
     },
   };
 }
 
-// Bump when what coverageFiles keeps per file changes.
-const COVERAGE_VERSION = 1;
-
 /**
- * What coverage counts of each source file's extracted facts: the adapter of its module fact, its
- * parse quality and its analyses (analysis-coverage.mjs). Kept between maps, so a re-map decodes
- * only the files that changed or were extracted (`fresh`) (#145). A file's facts are a function of
- * its blob, census classification and language under one `key` (adapters, versions, options).
+ * What coverage counts of one source file: its module adapter, parse quality and analyses.
+ * The census profile retains this result under the same validity conditions as extraction.
  */
-function coverageFiles(ctx, key, files, byFile, fresh) {
-  key = `${COVERAGE_VERSION}:${key}`;
-  let prior = null;
-  let kept = new Map();
-  try {
-    prior = readChunked(ctx.store, 'coverage:files.chunked', key, '');
-    // The one row an earlier release kept of every file.
-    const row = !prior && ctx.store.get("SELECT facts FROM file_index WHERE path='' AND adapter='coverage:files' AND config_digest=?", key);
-    kept = prior?.entries ?? (row ? new Map(Object.entries(JSON.parse(brotliDecompressSync(row.facts)))) : kept);
-  } catch { /* worked out again */ }
-  const out = new Map();
-  const next = new Map();
-  let dirty = !prior;
-  for (const f of files) {
-    if (!coveredSource(f)) continue;
-    const sig = `${f.blob?.slice(0, 16)}|${f.kind}|${f.is_test ? 1 : 0}|${f.language}`;
-    let entry = kept.get(f.path);
-    if (entry?.[0] !== sig || !f.blob || fresh.has(f.path)) {
-      const facts = byFile.of(f.path);
-      const mod = facts.find((x) => x.kind === 'node' && x.type === 'module');
-      const pq = mod?.attrs?.parse_quality;
-      const { ran, candidates } = fileAnalysis(facts, f.language);
-      entry = [sig, byFile.moduleAdapter(f.path) ?? 'none', !mod ? 'not analysed' : pq === 'lexical' ? 'lexical' : pq === 'degraded' ? 'degraded' : pq === 'semantic' ? 'semantic' : 'syntax_tree', ran, candidates];
-      dirty ||= JSON.stringify(entry) !== JSON.stringify(kept.get(f.path));
-    }
-    next.set(f.path, entry);
-    out.set(f.path, { adapter: entry[1], quality: entry[2], ran: entry[3], candidates: entry[4] });
-  }
-  if (dirty || next.size !== kept.size) {
-    ctx.store.tx(() => ctx.store.run("DELETE FROM file_index WHERE adapter='coverage:files'"));
-    writeChunked(ctx.store, 'coverage:files.chunked', key, '', next, prior, 4);
-  }
-  return out;
+function coverageOf(f, byFile) {
+  const facts = byFile.of(f.path);
+  const mod = facts.find((x) => x.kind === 'node' && x.type === 'module');
+  const pq = mod?.attrs?.parse_quality;
+  const { ran, candidates } = fileAnalysis(facts, f.language);
+  const quality = !mod ? 'not analysed' : pq === 'lexical' ? 'lexical' : pq === 'degraded' ? 'degraded' : pq === 'semantic' ? 'semantic' : 'syntax_tree';
+  return { adapter: byFile.moduleAdapter(f.path) ?? 'none', quality, ran, candidates };
 }
 
 /** Write sparse extraction pages' members to fresh pages, so the sparse pages are released. */
@@ -1128,20 +1195,62 @@ function shallowBoundary(root) {
   }
 }
 
-function historyFacts(root, config, sourcePaths, shallow, known, head) {
+// An extension must leave the order and membership of the old listing intact. A linear
+// chain does so even with equal or skewed timestamps. For a merge, every incoming branch
+// must join the old graph at the old HEAD and sort ahead of its listed commits.
+function historyExtension(root, head, inputs, start, previous, maxBuffer) {
+  if (!head || previous?.inputs !== inputs || previous.head === head || !(previous.windowOldest >= start)
+    || !previous.windowShas) return null;
+  const range = git(root, ['rev-list', '--timestamp', '--parents', `${previous.head}..${head}`], { check: false, maxBuffer });
+  if (range.status !== 0 || !range.stdout) return null;
+  const rows = range.stdout.trimEnd().split('\n').map((line) => line.split(' '));
+  if (rows.some(([time]) => +time * 1000 < start)) return null;
+  const linear = rows.every(([, , parent, extra], i) => !extra && parent === (rows[i + 1]?.[1] ?? previous.head));
+  if (!linear) {
+    if (!Number.isFinite(previous.newest) || rows.some(([time]) => +time <= previous.newest)) return null;
+    const newShas = new Set(rows.map(([, sha]) => sha));
+    const oldParents = new Set(rows.flatMap(([, , ...parents]) => parents.length ? parents.filter((sha) => !newShas.has(sha)) : ['']));
+    if (oldParents.size !== 1 || !oldParents.has(previous.head)) return null;
+  }
+  return {
+    shas: rows.filter((row) => row.length === 3).map(([, sha]) => sha),
+    walked: rows.length,
+    oldest: rows.reduce((time, [at]) => Math.min(time, +at * 1000), previous.windowOldest),
+  };
+}
+
+function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, previous, previousStats) {
+  const { root } = ctx;
   const d = config.decomposition;
   const maxBuffer = 512 * 1024 * 1024;
   const collectAuthors = contributorAnalysisEnabled(config);
   const logArgs = collectAuthors ? GIT_LOG_ARGS : [...GIT_LOG_ARGS, '--format=%x1e%H%x1f%ct'];
   const list = (args) => head ? git(root, [...GIT_LIST_ARGS, ...args, head], { check: false, maxBuffer }).stdout.trim().split('\n').filter(Boolean) : [];
-  const recentShas = list([`--since=${d.history_days} days ago`]);
+  // Git's commit times have second precision.
+  const start = Math.floor(Date.now() / 1000) * 1000 - d.history_days * 86_400_000;
+  const partialConfig = git(root, ['config', '--get-regexp', '^(extensions\\.partialclone|remote\\..*\\.promisor)$'], { check: false });
+  const completeClone = partialConfig.status === 1;
+  const range = !shallow && completeClone && cached && historyExtension(root, head, inputs, start, previous, maxBuffer);
+  const extension = range?.shas;
+  // Large commit batches remain sealed while small batches are consolidated.
+  const keepCommitBatches = extension && cached.bytes >= 64 * 1024 && (cached.bases?.length ?? 0) < 64;
+  const known = keepCommitBatches ? new Map() : readHistoryCommits(ctx, cached);
+  // Keep the oldest walked timestamp including merges: when one expires, Git may prune
+  // its parents even if all the non-merge commits we actually measured still fit.
+  const recentRows = !range && head
+    ? git(root, ['log', '--format=%ct%x1f%H%x1f%P', `--since=${new Date(start).toISOString()}`, head], { check: false, maxBuffer })
+      .stdout.trimEnd().split('\n').filter(Boolean).map((r) => r.split('\x1f'))
+    : [];
+  const recentShas = extension ? [...extension, ...previous.shas]
+    : recentRows.filter(([, , parents]) => !parents.includes(' ')).map(([, sha]) => sha);
+  const windowOldest = range?.oldest ?? recentRows.reduce((time, [at]) => Math.min(time, +at * 1000), Infinity);
   let shas = recentShas;
   // A quiet repository has too few recent commits for co-change to say anything (an
   // unknown-repository test: 116 commits in a year, no pairs). Read the most recent
   // history_min_commits instead, and say so.
   const floor = d.history_min_commits ?? 0;
   let extended = false;
-  if (floor > shas.length) {
+  if (!extension && floor > shas.length) {
     const more = list([`-n${floor}`]);
     if (more.length > shas.length) {
       shas = more;
@@ -1149,12 +1258,13 @@ function historyFacts(root, config, sourcePaths, shallow, known, head) {
     }
   }
   const listed = extended ? [...new Set([...shas, ...recentShas])] : shas;
-  const missing = listed.filter((sha) => !known.has(sha));
+  const missing = (keepCommitBatches ? extension : listed).filter((sha) => !known.has(sha));
   let promisor = false;
   let gitError = null;
   if (missing.length) {
     const result = git(root, [...logArgs, '--no-walk=unsorted', '--stdin'], { check: false, maxBuffer, input: `${missing.join('\n')}\n` });
     if (result.status !== 0) {
+      if (extension) return historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, null, null);
       // Missing history degrades co-change to unmeasured with the reason; it never fails the map.
       if (/from promisor remote/.test(result.stderr)) promisor = true;
       else gitError = result.stderr.trim().split('\n').pop() || `git exited with ${result.status}`;
@@ -1164,20 +1274,25 @@ function historyFacts(root, config, sourcePaths, shallow, known, head) {
     for (const c of parsed) known.set(c.sha, c);
   }
   const commitsOf = (ids) => ids.map((sha) => known.get(sha)).filter(Boolean);
-  const commits = commitsOf(shas);
+  const unreadable = (keepCommitBatches ? extension : listed).filter((sha) => !known.has(sha)).length;
+  if (extension && unreadable) return historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, null, null);
+  const commits = commitsOf(keepCommitBatches ? extension : shas);
+  const commitCount = keepCommitBatches ? shas.length : commits.length;
   const recent = extended ? commitsOf(recentShas) : commits;
-  const unreadable = listed.length - listed.filter((sha) => known.has(sha)).length;
-  const pv = prov({ source_type: 'vcs', source_ref: 'git log', extractor: 'history@0.2.0', confidence: 'high' });
-  const facts = [];
+  const pv = historyProvenance;
+  const preface = [];
   // A shallow clone cut inside the window, or a history too short for any pair, measures nothing: its pairs would read as no coupling (#78).
   // A boundary commit older than the window start (a fetch with --shallow-since before it) leaves the window whole.
-  const start = Date.now() - d.history_days * 86_400_000;
   const boundary = new Set(shallow ?? []);
   const cut = commits.filter((c) => boundary.has(c.sha) && c.time * 1000 >= start);
   // A boundary within the last tenth of the window still covers it: co-change is measured over the commits present (#337).
   const partial = cut.length > 0 && Math.min(...cut.map((c) => c.time)) * 1000 <= start + 0.1 * d.history_days * 86_400_000;
   const eligible = commits.filter((c) => !boundary.has(c.sha));
-  const cc = coChange(eligible, { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits, pathFilter: (p) => sourcePaths.has(p), keepChanges: true });
+  const delta = extension ? commitsOf(extension) : eligible;
+  let coupling;
+  const cc = coChange(delta, { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits,
+    pathFilter: (p) => sourcePaths.has(p), keepChanges: true, previous: extension ? previous.coupling : undefined,
+    save: (state) => { coupling = state; } });
   const need = d.min_shared_commits ?? 0;
   const since = new Date(start - 30 * 86_400_000).toISOString().slice(0, 10);
   const unmeasured = unreadable && !promisor ? `git could not read the changes of ${unreadable} of ${listed.length} listed commits (${gitError ?? 'no output for them'}), so co-change is unmeasured`
@@ -1185,17 +1300,24 @@ function historyFacts(root, config, sourcePaths, shallow, known, head) {
     : cut.length && !partial ? `the history is shallow (${commits.length} commit(s) read, cut inside the ${d.history_days}-day window), so co-change is unmeasured; fetch it with \`git fetch --shallow-since=${since}\` or \`git fetch --unshallow\``
     : cc.consideredCommits < need ? `the history is too short: ${cc.consideredCommits} commits touch mapped source files, fewer than the ${need} two files must share to co-change (decomposition.min_shared_commits), so co-change is unmeasured` : null;
   for (const p of unmeasured ? [] : cc.pairs) {
-    facts.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
+    preface.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
   }
   // Keep the requested calendar window separate from the extended co-change window.
-  const window = recent.filter((c) => !boundary.has(c.sha) && !largeChangeset(c.files, d.max_changeset)
+  const window = (extension ? delta : recent).filter((c) => !boundary.has(c.sha) && !largeChangeset(c.files, d.max_changeset)
     && c.files.some((f) => sourcePaths.has(f.path)));
-  const windowGap = unmeasured ?? (window.length < need ? `only ${window.length} eligible commits in the ${d.history_days}-day window` : null);
-  const activity = churn(windowGap ? [] : window);
+  const windowShas = extension ? [...window.map((c) => c.sha), ...previous.windowShas] : window.map((c) => c.sha);
+  const windowGap = unmeasured ?? (windowShas.length < need ? `only ${windowShas.length} eligible commits in the ${d.history_days}-day window` : null);
+  const windowActivity = churn(window, extension ? unpackChurn(previous.activity) : undefined, sourcePaths);
+  const activity = windowGap ? new Map() : windowActivity;
   let contributors = new Map();
   let contributorGap = windowGap ?? (shallow ? 'shallow history omits earlier module contributors' : null);
   if (!contributorGap && collectAuthors) {
-    const missing = window.filter((c) => !c.author);
+    if (keepCommitBatches && previous.windowShas.length) {
+      for (const [sha, c] of readHistoryCommits(ctx, cached)) known.set(sha, c);
+      if (previous.windowShas.some((sha) => !known.has(sha))) return historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, null, null);
+    }
+    const contributorsWindow = extension ? commitsOf(windowShas) : window;
+    const missing = contributorsWindow.filter((c) => !c.author);
     if (missing.length) {
       const authors = commitAuthors(git(root, ['log', '--no-walk=unsorted', '--format=%H%x1f%ae', '--stdin'],
         { maxBuffer, input: missing.map((c) => c.sha).join('\n') + '\n' }).stdout);
@@ -1213,42 +1335,47 @@ function historyFacts(root, config, sourcePaths, shallow, known, head) {
         if (input) args.push('--stdin');
         const paths = git(root, args, { input, maxBuffer }).stdout;
         for (const [path, count] of inactiveContributorCounts(active, paths, quiet)) {
-          facts.push(nodeFact('module', path, { path, attrs: { inactive_contributors: count, contributor_window_days: d.history_days } }, pv));
+          preface.push(nodeFact('module', path, { path, attrs: { inactive_contributors: count, contributor_window_days: d.history_days } }, pv));
         }
       } catch {
         contributorGap = 'Git could not read complete contributor history';
       }
     }
-    if (!contributorGap) contributors = contributorCounts(window);
+    if (!contributorGap) contributors = contributorCounts(contributorsWindow);
   }
   // A boundary commit lists every file as added: it is no change.
-  for (const [path, c] of churn(unreadable ? [] : eligible)) {
-    if (!sourcePaths.has(path)) continue;
-    const w = activity.get(path);
-    const attrs = {
-      churn_commits: c.commits, churn_lines: c.added + c.deleted, last_change: new Date(c.last_time * 1000).toISOString(),
-      ...(w && { window_commits: w.commits, window_last_change: new Date(w.last_time * 1000).toISOString() }),
-      ...contributors.get(path),
-    };
-    facts.push(nodeFact('module', path, { path, attrs }, pv));
-  }
-  const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
+  const total = churn(unreadable ? [] : delta, extension ? unpackChurn(previous.total) : undefined, sourcePaths);
+  const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), extension ? previous.oldest / 1000 : Infinity);
+  const newest = commits.reduce((m, c) => Math.max(m, c.time ?? -Infinity), extension ? (previous.newest ?? -Infinity) : -Infinity);
   const stats = {
     ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }),
     window_days: d.history_days,
     window_measured: windowGap ? false : partial ? 'partial' : true,
     ...(windowGap && { window_gap: windowGap }),
-    commits: commits.length,
+    commits: commitCount,
     commits_listed: listed.length,
     commits_unreadable: unreadable,
     commits_read: missing.length,
+    commits_walked: range?.walked ?? recentRows.length + (listed.length - recentShas.length),
     ignored_large_commits: cc.ignoredCommits,
     co_change_pairs: unmeasured ? null : cc.pairs.length,
     ...(unmeasured && { unmeasured }),
     window: extended ? `extended to the latest ${shas.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`,
     ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }),
   };
-  return { facts, commits, changes: unmeasured ? null : cc.changes, stats };
+  const state = !extended && !shallow && completeClone && !unreadable && Number.isFinite(oldest) && Number.isFinite(newest)
+    ? { inputs, head, oldest: oldest * 1000, newest, windowOldest, shas, windowShas, coupling }
+    : null;
+  const snapshot = { format: 'history-paths-1', preface, ...state, total: packChurn(total), activity: packChurn(windowActivity),
+    windowMeasured: !windowGap, contributors: [...contributors].filter(([p]) => sourcePaths.has(p)) };
+  // When contributor evidence is measured, another author's activity can affect quiet paths.
+  // Changing window availability can also add or remove attributes on any historic path.
+  const changedPaths = extension && !unreadable && Boolean(windowGap) === Boolean(previousStats?.window_gap)
+    && (!collectAuthors || (contributorGap && previousStats?.contributor_gap))
+    ? new Set(delta.flatMap((c) => c.files.filter((f) => sourcePaths.has(f.path)).map((f) => f.path)))
+    : null;
+  return { snapshot, aggregate: { total, window: activity, contributors }, commits, keepCommitBatches,
+    changes: unmeasured ? null : cc.changes, stats, changedPaths };
 }
 
 // The most facts a projection's change adds, drops or recounts for it to narrow what it merges again (prepareProjection).
