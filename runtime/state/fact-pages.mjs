@@ -216,7 +216,10 @@ export function migrateFactPages(db) {
   const block = db.prepare('INSERT INTO fact_blocks(body) VALUES(?)');
   const refs = db.prepare('INSERT INTO fact_block_refs(id) VALUES(?)');
   const put = db.prepare('INSERT INTO fact_lookup(id_key,generation,observation_id,subject_key,object_key,expires_at,block,slot,source_type,path,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)');
-  const name = db.prepare('INSERT INTO edge_names(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET name=excluded.name RETURNING n');
+  // Look up before inserting: stores from the schema-20 compaction forbid inserting an existing name (#429).
+  const findName = db.prepare('SELECT n FROM edge_names WHERE name=?');
+  const addName = db.prepare('INSERT INTO edge_names(name) VALUES(?) RETURNING n');
+  const name = { get: (value) => findName.get(value) ?? addName.get(value) };
   let first = Number.MIN_SAFE_INTEGER;
   for (let last; (last = boundary.get(first).last) !== null; first = last) {
     // A row-count bound alone still permits a large batch of attribute strings.

@@ -961,6 +961,8 @@ test('schema 23 preserves fact queries and reuses the extraction page on the nex
     nodeFact('module', path, { path, attrs: { language: 'C#' } }, p),
     edgeFact('IMPORTS', 'module:' + path, 'module:src/b.cs', { name: '名' }, p),
     edgeFact('CALLS', 'module:' + path, 'missing', { count: 2 }, p),
+    // An object already interned as a graph name (#429).
+    edgeFact('READS', 'module:' + path, 'module:src/b.cs', {}, p),
   ];
   const byKind = 'SELECT kind,predicate,count(*) AS n FROM facts GROUP BY kind,predicate ORDER BY kind,predicate';
   const allFacts = 'SELECT * FROM facts ORDER BY id';
@@ -970,7 +972,7 @@ test('schema 23 preserves fact queries and reuses the extraction page on the nex
     old.run(`INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,predicate,object_key,object,attrs,
       source_inline,source_ref,observation_id,digest) VALUES(unhex(substr(?,3)),1,?,1,?,?,?,?,?,?,1,?)`,
     factId(f), f.kind === 'node' ? 0 : 1, f.kind === 'edge' ? f.type : null, f.type === 'IMPORTS' ? 2 : null,
-    f.type === 'CALLS' ? f.to : null, JSON.stringify(f.attrs), JSON.stringify(['ast', 'fixture', 'high']),
+    ['CALLS', 'READS'].includes(f.type) ? f.to : null, JSON.stringify(f.attrs), JSON.stringify(['ast', 'fixture', 'high']),
     p.source_ref, factSignature(f));
   }
   old.run("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,'fixture','1',?,?,?)", path, configDigest, blob, JSON.stringify(extracted));
