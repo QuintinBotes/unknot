@@ -770,6 +770,49 @@ Compaction and checkpointing took 2.380 s. The database fell from 634,277,888 by
 433,315,840 bytes and the freelist fell to zero. The scratch allocation and compaction are
 measured separately from the table above.
 
+### Linker cache and fact ID index (schema 20, #145)
+
+The schema 19 snapshot of a 31,004-file C# repository held 168 MiB of compressed linker
+payloads in `file_rows`. Of that, 125.23 MiB belonged to the quality linker. Its per-file
+rows repeated hashes from extraction pages, and its reverse lookup buckets recorded each
+eligible hash's occurrence count and the files containing it. Schema 20 reuses the extraction
+page when its full hash sequence matches the linker's publication, and packs the reverse lookup
+buckets with binary hashes and bucket-local path ordinals. The quality payloads fell to
+67.53 MiB, and 25,513 of its 26,559 rows share an extraction page.
+
+The 22.02 MiB of SCIP state includes document and symbol relations and per-file link results.
+The 20.71 MiB of generic state includes resolved and rejected references, dependencies and
+per-file link results. Extraction pages contain inputs to those linkers. The `link_refs`
+table records which inputs a link looked up. Neither supplies the complete kept results of
+these two linkers.
+
+In the schema 19 snapshot, overflow pages in `file_rows` had 57.48 MiB of unused space.
+The rowid table in schema 20 keeps larger records on the main table pages. The fact ID index
+stores 12-byte keys and serves the incremental projection's prefix lookups. The graph views
+reconstruct the textual IDs and decompress large node and fact attributes.
+
+On the real snapshot, a schema 19 to 20 migration on Node 22.13.0 reduced SQLite from
+1,188,114,432 to 978,206,720 bytes. The tracked tree was 227,287,801 bytes, giving ratios of
+5.23× and 4.30×. The 3× target remains open. Ordered row digests matched for all 1,595,860
+facts, 212,746 nodes, 1,251,760 edges, 44,784 derived rows and 7,570 findings.
+
+| SQLite table or index | Schema 19 (MiB) | Schema 20 (MiB) |
+| --- | ---: | ---: |
+| `file_rows` and its adapter/path key | 278.46 | 173.29 |
+| `fact_rows` | 190.68 | 163.20 |
+| Fact ID index | 53.80 | 32.16 |
+| `node_rows` | 130.68 | 93.62 |
+
+For the synthetic tiers, `node scripts/bench.mjs --sizes 10k,50k --keep` built schema 19
+stores on Node 26.13.1. The table compares each closed store with its copy after the in-place
+migration. Both sizes include the whole `.unknot` directory and exclude live SQLite
+sidecars. Both tiers retained the same node and edge counts.
+
+| Tier | Source tree bytes | Schema 19 store bytes | Schema 19 store / tree | Schema 20 store bytes | Schema 20 store / tree |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10k | 4,937,589 | 93,757,992 | 18.99× | 78,180,904 | 15.83× |
+| 50k | 24,481,117 | 474,338,013 | 19.38× | 403,456,733 | 16.48× |
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

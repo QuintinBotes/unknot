@@ -32,6 +32,7 @@ import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { graphAttributeKeys } from '../state/graph-attributes.mjs';
 import { sourceTail } from '../state/fact-source-refs.mjs';
+import { unpackCacheFacts } from '../state/cache-payloads.mjs';
 import { factIdKey } from '../state/compact-graph.mjs';
 import { edgeWriter, unusedGraphName } from '../state/edge-endpoints.mjs';
 import { factProfileWriter } from '../state/fact-source-profiles.mjs';
@@ -1046,9 +1047,12 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
   };
   for (const { f } of fresh) touch(f.kind, f.kind === 'node' ? f.id : f.from, f.type, f.to);
-  const getStale = store.db.prepare('SELECT kind, subject, predicate, object FROM facts WHERE id = ?');
+  const getStale = store.db.prepare(`SELECT f.kind, s.name AS subject, f.predicate,
+    CASE WHEN f.object_key IS NULL THEN f.object ELSE o.name END AS object
+    FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key
+    LEFT JOIN edge_names o ON o.n=f.object_key WHERE f.id_key=?`);
   for (const id of [...staleIds, ...recount]) {
-    const r = getStale.get(id);
+    const r = getStale.get(factIdKey(id));
     if (r) touch(r.kind, r.subject, r.predicate, r.object);
   }
   const changed = !!(fresh.length || staleIds.length || recount.length) || gen0 == null;
@@ -1133,11 +1137,11 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const insertFact = db.prepare(
     `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
       attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_attr(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
   );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const shareKeptFact = db.prepare("UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND attrs=?");
+  const shareKeptFact = db.prepare(`UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id_key=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND ${unpackCacheFacts('attrs')}=?`);
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
@@ -1147,9 +1151,9 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     const observation = fresh.length ? observationId(db, observedAt, commit) : null;
     const profile = fresh.length ? factProfileWriter(db) : null;
     const removed = [];
-    const delFact = db.prepare('DELETE FROM fact_rows WHERE id = ? RETURNING subject_key,object_key');
+    const delFact = db.prepare('DELETE FROM fact_rows WHERE id_key = ? RETURNING subject_key,object_key');
     for (const id of staleIds) {
-      const row = delFact.get(id);
+      const row = delFact.get(factIdKey(id));
       if (row) removed.push(row.subject_key, row.object_key);
     }
     // Nodes: a touched id, or an endpoint of a touched edge, may now be real, a placeholder, or gone.
@@ -1169,7 +1173,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
         // Losing another source may make a previously inline, surviving fact shareable.
         const sources = nodes.get(id)?.fact_ids;
         if (have && sources?.length === 1 && Buffer.byteLength(want.attrs) >= MIN_NODE_ATTR_BYTES) {
-          shareKeptFact.run(sources[0], id, want.attrs);
+          shareKeptFact.run(factIdKey(sources[0]), id, want.attrs);
         }
         delta.nodes.set(id, [have ?? null, want]);
         if (!have) dn++;
