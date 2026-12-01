@@ -194,6 +194,6 @@ export function writeRefGroups(store, adapter, entries, stale, idOf, removed) {
   write(sentinel, marker);
   for (const [target, sources] of affected) {
     if (sources.size) putReverse.run(target, adapter, packRefs(sorted(sources)));
-    else dropReverse.run(target, adapter);
+    else dropReverse.run(adapter, target);
   }
 }

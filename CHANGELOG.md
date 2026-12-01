@@ -173,6 +173,7 @@ All notable changes are documented here. The format follows
 ### Fixed
 
 - Migration 23 no longer fails with `graph names are immutable` on stores that went through the schema-20 compaction: it looks a name up before inserting it (#429).
+- An incremental map no longer fails the JavaScript link after a package loses its last importer and another file imports it: emptied reverse references are dropped. The first map after the upgrade links in full once (#441).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - A map whose worker published successfully is no longer reported as `UK_TOOL_FAILED: map worker exited during cleanup`: the worker waits for its final message to be flushed before disconnecting (#422).
