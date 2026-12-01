@@ -36,6 +36,7 @@ export async function run({ positional, flags }) {
     summary.unchanged
       ? `Unchanged since the last map: reused generation ${summary.generation}${summary.generated_at ? ` from ${summary.generated_at}` : ''} (${summary.files} files at ${summary.commit?.slice(0, 12) ?? 'working tree'} → ${summary.nodes} nodes, ${summary.edges} edges; ${summary.duration_ms} ms).`
       : `Mapped ${summary.files} files at ${summary.commit?.slice(0, 12) ?? 'working tree'} → ${summary.nodes} nodes, ${summary.edges} edges (generation ${summary.generation}, ${summary.duration_ms} ms).`,
+    `Mode: ${summary.mode} (${summary.staged ? 'staged' : 'not staged'}).`,
     ...(summary.full ? ['Full rebuild: reuse skipped, every file extracted and linked from scratch.'] : []),
     `Covers: ${coverLine(summary.scope)}.`,
     `Cache: ${summary.cache.hits} reused, ${summary.cache.extracted} extracted.`,

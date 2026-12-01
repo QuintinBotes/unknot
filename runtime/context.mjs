@@ -27,7 +27,7 @@ export function openProject(cwd = process.cwd(), { create = false, readOnly = fa
   const paths = projectPaths(root);
   if (!isInitialized(root)) {
     if (!create) {
-      throw new UnknotError('UK_NOT_INITIALIZED', `no .unknot directory at ${root}; run /unknot:init. It writes only a proposal, and a read-only assessment (map, diagnose, decompose, explain) needs nothing else`, {
+      throw new UnknotError('UK_NOT_INITIALIZED', `no .unknot directory at ${root}, so run /unknot:init. Init only writes a proposed config. After init, map, diagnose, decompose and explain need no approval.`, {
         details: { root },
       });
     }

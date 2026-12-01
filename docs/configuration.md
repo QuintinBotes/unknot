@@ -150,7 +150,7 @@ Any other name can be run by hand with `unknot exec <name> [args]`. If an obliga
 
 | Key | Default | Meaning |
 |---|---|---|
-| `staged` | `false` | Use SQLite-backed fact reads for cold maps and `map --full`. Cold projection also stages its observations in SQLite before publishing the graph. |
+| `staged` | Automatic | Use SQLite staging for cold and full maps with at least 1,000 census files and incremental maps with at least 100,000 census files. Set `true` to also stage smaller cold or full maps, or `false` to disable staging at any size. Reused maps skip staging. |
 
 ### `limits`
 

@@ -8,6 +8,7 @@
 //   --drivers-file <json>          drivers with their source and quote
 
 import { existsSync, readFileSync } from 'node:fs';
+import recommendationSchema from '../../../schemas/decomposition-recommendation.schema.json' with { type: 'json' };
 import { UnknotError } from '../../core/errors.mjs';
 import { findProjectRoot, projectPaths } from '../../core/project.mjs';
 import { readManifest } from '../local-evidence.mjs';
@@ -19,7 +20,9 @@ import { output, table, withRun } from '../util.mjs';
 import { progressFor } from '../progress.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]';
+const DRIVER_IDS = recommendationSchema.$defs.driver.enum;
+const DRIVER_LIST = DRIVER_IDS.join(', ');
+export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
 
 const BOOLEAN_FLAGS = ['json', 'full', 'summary', 'dry_run'];
 
@@ -150,6 +153,13 @@ const driverNotices = (res) => [...(res.drivers?.length ? [] : [
 ]), ...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
 
 export async function run({ positional, flags }) {
+  for (const id of flags['driver[]'] ?? []) {
+    if (DRIVER_IDS.includes(id)) continue;
+    const underscored = String(id).replaceAll('-', '_');
+    const hint = DRIVER_IDS.includes(underscored) ? ` Did you mean --driver ${underscored}?` : '';
+    const message = id === true ? '--driver needs an id' : `unknown --driver ${JSON.stringify(id)}`;
+    throw new UnknotError('UK_USAGE', `${message}. Valid IDs: ${DRIVER_LIST}.${hint}`);
+  }
   if (['workflows', 'compare'].includes(positional[0])) {
     if (positional.length !== 2) throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
     const paths = projectPaths(findProjectRoot(flags.cwd));

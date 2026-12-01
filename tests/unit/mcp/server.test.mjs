@@ -301,9 +301,10 @@ test('an uninitialised project yields an isError result pointing at /unknot:init
   const empty = mkTmp(join(tmpdir(), 'uk-mcp-empty-'));
   const c2 = client(empty);
   const r = await c2.call('status');
+  await c2.close();
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /unknot:init/);
-  await c2.close();
+  assert.match(r.structuredContent.message, /After init, map, diagnose, decompose and explain need no approval\./);
 });
 
 test('oversized results are truncated and say so', async () => {

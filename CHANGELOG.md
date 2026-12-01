@@ -158,6 +158,9 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Initialization errors point to `unknot init` in the terminal and `/unknot:init` in Claude Code. They explain that read-only assessment needs no approval after init (#387).
+- `decompose` lists its driver IDs in help and rejects unknown `--driver` values before analysis, with a suggestion when the underscore form is valid (#382).
+- `map` reports the current run's mode and whether it staged in SQLite. An unchanged map following `--full` reports reuse (#397).
 - Standalone maps use a fresh run budget on each invocation. The CLI ends runs whose owner process is confirmed dead as `abandoned` and records the recovery in the audit ledger. Explicitly opened runs still share their budgets across commands (#378).
 - Incremental maps of at least 100,000 files keep decoded link inputs, generic language summaries and clone summaries in SQLite scratch space (#377). Linkers reuse their existing per-file results, and discovery reads cached scans one file at a time.
 

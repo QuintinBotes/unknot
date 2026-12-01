@@ -2,7 +2,7 @@
 // does not pay for the planner. Errors leave as the structured error model (spec §25).
 
 import { toErrorJSON } from '../core/errors.mjs';
-import { currentActor, isHuman, parseArgs } from './util.mjs';
+import { parseArgs } from './util.mjs';
 
 export const COMMANDS = {
   init: 'Detect tools and propose .unknot/config.proposed.yaml',
@@ -108,11 +108,12 @@ export async function main(argv) {
     return typeof code === 'number' ? code : 0;
   } catch (err) {
     const e = toErrorJSON(err);
-    // A person at a terminal types `unknot init`; the skill form (/unknot:init) is for an agent session.
-    if (isHuman(currentActor())) e.message = e.message.replace(/\/unknot:(\w+)/g, 'unknot $1');
+    // CLI syntax applies outside Claude Code, including when output is redirected.
+    if (!process.env.CLAUDECODE && !process.env.CLAUDE_CODE_ENTRYPOINT) e.message = e.message.replace(/\/unknot:(\w+)/g, 'unknot $1');
     if (args.flags.json) process.stdout.write(`${JSON.stringify({ error: e }, null, 2)}\n`);
     else process.stderr.write(`unknot ${name}: ${e.code}: ${e.message}\n`);
     if (process.env.UNKNOT_DEBUG && err?.stack) process.stderr.write(`${err.stack}\n`);
+    if (e.code === 'UK_USAGE') return 2;
     return ['UK_POLICY_DENIED', 'UK_APPROVAL_REQUIRED', 'UK_INSUFFICIENT_EVIDENCE', 'UK_SANDBOX_REQUIRED', 'UK_KIND_NOT_ALLOWED'].includes(e.code) ? 3 : 1;
   }
 }
