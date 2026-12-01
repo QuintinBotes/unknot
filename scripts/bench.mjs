@@ -433,8 +433,14 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
       changed.graph_digests = await verifyIncremental(ctx, options, work);
       log('incremental graph rows match a cold map of the edited tree');
     }
-    const sqliteBytes = Object.fromEntries(ctx.store.all('SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY name')
-      .map(({ name, bytes }) => [name, bytes]));
+    // shortcut: node:sqlite builds without SQLITE_ENABLE_DBSTAT_VTAB (Node 22.13) have no dbstat, so the breakdown is omitted there.
+    let sqliteBytes;
+    try {
+      sqliteBytes = Object.fromEntries(ctx.store.all('SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY name')
+        .map(({ name, bytes }) => [name, bytes]));
+    } catch (error) {
+      if (!/no such table: dbstat/.test(error.message)) throw error;
+    }
     return {
       label,
       ...(cold.staging_bytes !== undefined && { staged: true }),
