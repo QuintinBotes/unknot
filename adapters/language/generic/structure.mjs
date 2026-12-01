@@ -313,6 +313,24 @@ export function csharpMemberDeclarations(code, { pm, bm, brackets }, type) {
   return found;
 }
 
+/** The members of a C# enum. */
+export function csharpEnumMembers(code, { bm, brackets }, type) {
+  const found = [];
+  const open = code.indexOf('{', type.nameOff);
+  if (open < 0 || open > type.end || bm[open] < 0) return found;
+  let named = false;
+  for (let i = open + 1; i < bm[open]; i++) {
+    if (code[i] === '[' && brackets[i] > i) i = brackets[i];
+    else if (code[i] === ',') named = false;
+    else if (!named && /[A-Za-z_@]/.test(code[i])) {
+      const name = /^@?(\w+)/.exec(code.slice(i, bm[open]))[1];
+      found.push([name, 'term']);
+      named = true;
+    }
+  }
+  return found;
+}
+
 /** Number of top-level comma-separated parameters; `self`/`this` receivers are not counted. */
 export function countParams(text, lang) {
   const t = text.trim();

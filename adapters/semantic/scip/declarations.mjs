@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolveInside } from '../../../runtime/core/paths.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
 import { lex } from '../../language/generic/lexer.mjs';
-import { analyze, csharpMemberDeclarations, matchPairs } from '../../language/generic/structure.mjs';
+import { analyze, csharpEnumMembers, csharpMemberDeclarations, matchPairs } from '../../language/generic/structure.mjs';
 import { descriptors } from './symbols.mjs';
 
 const key = (namespace, parts) => JSON.stringify([namespace, parts]);
@@ -20,11 +20,19 @@ function csharpMatcher(root, path) {
   const scopes = [];
   for (const t of structure.types) {
     while (scopes.length && scopes.at(-1).type.end <= t.start) scopes.pop();
-    const parent = scopes.at(-1)?.parts ?? [];
-    const types = [...parent, [t.csArity ? `${t.name}\`${t.csArity}` : t.name, 'type']];
+    const parents = scopes.at(-1)?.parts ?? [[]];
+    // scip-dotnet leaves out a generic type's arity; other indexers write it.
+    const spellings = t.csArity ? [t.name, `${t.name}\`${t.csArity}`] : [t.name];
+    const types = parents.flatMap((parent) => spellings.map((name) => [...parent, [name, 'type']]));
     scopes.push({ type: t, parts: types });
-    names.add(key(t.csNamespace, types));
-    for (const member of csharpMemberDeclarations(lx.code, structure, t)) names.add(key(t.csNamespace, [...types, member]));
+    const members = t.typeKind === 'enum' ? csharpEnumMembers(lx.code, structure, t) : csharpMemberDeclarations(lx.code, structure, t);
+    const segments = (t.csNamespace ?? '').split('.');
+    for (const own of types) {
+      for (const parts of [own, ...members.map((member) => [...own, member])]) {
+        // scip-dotnet names only the innermost segment of a namespace.
+        for (let i = 0; i < segments.length; i++) names.add(key(segments.slice(i).join('.'), parts));
+      }
+    }
   }
   return (symbol) => {
     const parts = descriptors(symbol);
