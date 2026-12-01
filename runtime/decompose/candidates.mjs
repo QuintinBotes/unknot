@@ -10,7 +10,7 @@ import { maxOf, minOf } from '../core/arrays.mjs';
 import { distinctNames, underRoot } from '../core/paths.mjs';
 import { foldReason, foldSiblings } from './fold.mjs';
 import { contractEvidence } from './contracts.mjs';
-import { ageGaps, freshnessOf, runtimeBoundary } from './runtime-evidence.mjs';
+import { ageGaps, freshnessOf, runtimeBoundary, runtimeOwnersOf, runtimeTableEvidence } from './runtime-evidence.mjs';
 
 /** The size band a repository of `n` modules gets when the configuration sets none: [5, 20] at 100 modules, growing with its square root. */
 export const sizeBandFor = (n) => [Math.max(2, Math.round(Math.sqrt(n) / 2)), Math.max(3, Math.round(Math.sqrt(n) * 2))];
@@ -211,15 +211,20 @@ export function disambiguate(candidates) {
 export function ownersOfTables(graph, cache) {
   // table → Map(module → 'w'|'r')
   const owners = new Map();
+  const add = (table, module, write) => {
+    let t = owners.get(table);
+    if (!t) owners.set(table, (t = new Map()));
+    if (write || !t.has(module)) t.set(module, write ? 'w' : 'r');
+  };
   for (const type of ['MUTATES', 'WRITES', 'OWNS_DATA', 'QUERIES', 'READS']) {
     for (const e of graph.edges(type)) {
       const m = moduleOf(graph, e.from, cache);
-      if (!m) continue;
-      let t = owners.get(e.to);
-      if (!t) owners.set(e.to, (t = new Map()));
-      const write = type !== 'QUERIES' && type !== 'READS';
-      if (write || !t.has(m)) t.set(m, write ? 'w' : 'r');
+      if (m) add(e.to, m, type !== 'QUERIES' && type !== 'READS');
     }
+  }
+  for (const e of graph.edges('RUNTIME_TABLE_ACCESS')) {
+    if (e.attrs.count <= 0) continue;
+    for (const m of runtimeOwnersOf(graph, e.from)) add(e.to, m, e.attrs.write_count > 0);
   }
   return owners;
 }
@@ -277,9 +282,18 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   // SW and CBJ from table ownership: a table is owned by whoever writes it most.
   let shared = 0;
   const sharedTables = [];
+  const sharedAccesses = [];
+  const relatedTables = new Set();
   const ownedHere = new Set();
   let anyTables = false;
   for (const [table, users] of tableOwners) {
+    if (graph.node(table)?.attrs?.runtime_usage) {
+      for (const mod of users.keys()) {
+        if (!members.has(mod)) continue;
+        relatedTables.add(table);
+        break;
+      }
+    }
     const writers = [...users].filter(([, k]) => k === 'w').map(([mod]) => mod);
     if (!writers.length) continue;
     anyTables = true;
@@ -288,6 +302,7 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
     if (here && elsewhere) {
       shared++;
       sharedTables.push(table);
+      sharedAccesses.push(...graph.in(table, 'RUNTIME_TABLE_ACCESS').filter((e) => e.attrs.write_count > 0 && runtimeOwnersOf(graph, e.from).size));
     }
     const counts = new Map();
     for (const w of writers) {
@@ -299,7 +314,8 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   }
   if (anyTables) {
     m['boundary.shared_table_writers'] = shared;
-    details.evidence['boundary.shared_table_writers'] = sharedTables;
+    details.evidence['boundary.shared_table_writers'] = [...sharedTables, ...sharedAccesses.map((e) => e.id).sort()];
+    if (sharedAccesses.length) details.freshness['boundary.shared_table_writers'] = freshnessOf(sharedAccesses.map((e) => e.attrs), now);
     let cbj = 0;
     for (const t of ownedHere) for (const e of [...graph.out(t, 'JOINS_WITH'), ...graph.in(t, 'JOINS_WITH')]) if (!ownedHere.has(e.from === t ? e.to : e.from)) cbj++;
     m['boundary.cross_joins'] = cbj;
@@ -525,5 +541,14 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   Object.assign(details.freshness, rt.freshness);
   gaps.push(...rt.gaps);
   if (rt.runtime) details.runtime = rt.runtime;
+  const tableEvidence = runtimeTableEvidence(graph, members, relatedTables, now);
+  if (tableEvidence) {
+    details.tableAccess = tableEvidence.summary;
+    if (tableEvidence.summary.edges.length) {
+      m['runtime.table_accesses'] = tableEvidence.summary.accesses;
+      details.freshness['runtime.table_accesses'] = tableEvidence.freshness;
+    }
+    gaps.push(...ageGaps('table usage evidence', tableEvidence.freshness, now));
+  }
   return { metrics: m, gaps, details };
 }

@@ -1,0 +1,7 @@
+{
+  "rows": [
+    { "endpoint": "endpoint:POST /stock", "table": "Orders", "operation": "write", "count": 12, "window": "PT1H" },
+    { "endpoint": "POST /stock", "table": "public.inventory", "count": 5 },
+    { "table": "PUBLIC.ORDERS", "count": 11, "window": "1d" }
+  ]
+}

@@ -1,15 +1,14 @@
-// Documented runtime import (docs/runtime-evidence.md, "Import table"): rows of
-// caller, callee, operation, count, p95_ms, error_rate, window. This module validates the
-// rows, resolves each caller and callee onto graph nodes, and turns the matches into
-// RUNTIME_CALLS facts. It reads no file and touches no store; the command and the graph
-// builder supply the text, the graph and the clock.
+// Validate and resolve imported call volumes and table usage. The command and graph
+// builder supply the export text, graph and clock.
 
 import { edgeFact, nodeFact, prov } from '../../runtime/graph/facts.mjs';
+import { tableResolver } from '../database/stats/imports.mjs';
 import { csvRecords } from './metrics.mjs';
 import { EXTRACTOR, cleanCodeRoot, expiry, round, safeName, toIso, ttlOf } from './util.mjs';
 
 export const IMPORT_COLUMNS = Object.freeze(['caller', 'callee', 'operation', 'count', 'p95_ms', 'error_rate', 'window']);
 const REQUIRED = ['caller', 'callee', 'count', 'window'];
+export const TABLE_USAGE_COLUMNS = Object.freeze(['endpoint', 'table', 'operation', 'count', 'window']);
 export const MAX_IMPORT_ROWS = 100_000;
 const MAX_OPERATIONS = 10;
 const DURATION_UNITS = { w: 604_800_000, d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
@@ -66,6 +65,21 @@ function normaliseRow(raw, now) {
   return { caller, callee, operation: blank(raw.operation) ? null : safeName(raw.operation, 200), count, p95_ms: p95, error_rate: rate, window: parseWindow(raw.window, now) };
 }
 
+function normaliseTableRow(raw, now) {
+  if (!blank(raw.caller) || !blank(raw.callee)) throw new Error('table usage cannot include a caller or callee');
+  const table = typeof raw.table === 'string' ? raw.table.trim() : '';
+  if (!table) throw new Error('table must be a non-empty name');
+  if (!blank(raw.endpoint) && typeof raw.endpoint !== 'string') throw new Error('endpoint must be a route or node id');
+  const endpoint = blank(raw.endpoint) ? null : raw.endpoint.trim();
+  const operation = blank(raw.operation) ? null : typeof raw.operation === 'string' ? raw.operation.trim().toLowerCase() : raw.operation;
+  if (operation !== null && operation !== 'read' && operation !== 'write') throw new Error('operation must be read or write');
+  const count = num(raw.count);
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('count must be a non-negative safe integer');
+  const window = blank(raw.window) ? { start: now, end: now } : parseWindow(raw.window, now);
+  if (!window.start || !window.end) throw new Error('window falls outside the supported date range');
+  return { endpoint, table, operation, count, window };
+}
+
 /**
  * @param {string} text CSV with a header, a JSON array of row objects, or `{"rows": [...]}`
  * @param {{now: string}} env the instant a duration window ends at
@@ -74,6 +88,7 @@ function normaliseRow(raw, now) {
 export function parseImport(text, { now }) {
   const body = String(text ?? '').replace(/^﻿/, '');
   let raws;
+  let tableUsage;
   if (/^\s*[[{]/.test(body)) {
     let doc;
     try {
@@ -83,26 +98,29 @@ export function parseImport(text, { now }) {
     }
     raws = Array.isArray(doc) ? doc : doc?.rows;
     if (!Array.isArray(raws)) throw new Error('JSON must be an array of rows or an object with a "rows" array');
+    tableUsage = raws.some((r) => r && Object.hasOwn(r, 'table') && !(Object.hasOwn(r, 'caller') && Object.hasOwn(r, 'callee')));
   } else {
     const recs = csvRecords(body);
     if (!recs.length) throw new Error('the file has no header row');
     const head = recs[0].map((h) => h.trim().toLowerCase());
-    const missing = REQUIRED.filter((c) => !head.includes(c));
-    if (missing.length) throw new Error(`header lacks column(s) ${missing.join(', ')}; expected ${IMPORT_COLUMNS.join(', ')}`);
+    tableUsage = head.includes('table') && !(head.includes('caller') && head.includes('callee'));
+    const missing = (tableUsage ? ['count'] : REQUIRED).filter((c) => !head.includes(c));
+    if (missing.length) throw new Error(`header lacks column(s) ${missing.join(', ')}; expected ${(tableUsage ? TABLE_USAGE_COLUMNS : IMPORT_COLUMNS).join(', ')}`);
     raws = recs.slice(1).map((r) => Object.fromEntries(head.map((h, i) => [h, r[i]])));
   }
   if (raws.length > MAX_IMPORT_ROWS) throw new Error(`${raws.length} rows is over the limit of ${MAX_IMPORT_ROWS}`);
   const rows = [];
   const invalid = [];
+  const normalise = tableUsage ? normaliseTableRow : normaliseRow;
   raws.forEach((raw, i) => {
     try {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('row is not an object');
-      rows.push({ ...normaliseRow(raw, now), line: i + 1 });
+      rows.push({ ...normalise(raw, now), line: i + 1 });
     } catch (err) {
       invalid.push({ row: i + 1, error: err.message });
     }
   });
-  return { rows, invalid, total: raws.length };
+  return { rows, invalid, total: raws.length, ...(tableUsage ? { format: 'table-usage' } : {}) };
 }
 
 // ---- matching -----------------------------------------------------------------------
@@ -203,7 +221,101 @@ export function matchRows(graph, rows, { serviceMap = null } = {}) {
   return { matched, unmatched };
 }
 
+export function matchTableRows(graph, rows) {
+  return tableMatcher(graph)(rows);
+}
+
+function tableMatcher(graph) {
+  const resolveTable = tableResolver(graph);
+  const endpoints = new Map();
+  for (const n of graph.nodes('endpoint')) {
+    if (n.fact_ids?.length === 0) continue;
+    const path = n.attrs?.route ?? n.attrs?.path;
+    const route = (path && n.attrs?.method && routeKey(`${n.attrs.method} ${path}`))
+      || routeKey(n.id.slice('endpoint:'.length)) || routeKey(n.name ?? '');
+    if (!route?.method) continue;
+    const key = `${route.method} ${route.path}`;
+    (endpoints.get(key) ?? endpoints.set(key, []).get(key)).push(n.id);
+  }
+  return (rows) => {
+    const matched = [];
+    const unmatched = [];
+    for (const row of rows) {
+      const to = resolveTable(row.table);
+      if (!to) {
+        unmatched.push({ row, why: `no unique table for ${row.table}` });
+        continue;
+      }
+      let from = null;
+      if (row.endpoint) {
+        const node = graph.node(row.endpoint);
+        const route = routeKey(row.endpoint);
+        const byRoute = route?.method ? endpoints.get(`${route.method} ${route.path}`) : null;
+        const ids = node?.type === 'endpoint' && node.fact_ids?.length !== 0 ? [node.id] : byRoute ?? [];
+        if (ids.length !== 1) {
+          unmatched.push({ row, why: ids.length ? `${row.endpoint} matches ${ids.length} endpoints (use a node id)` : `no endpoint for ${row.endpoint}` });
+          continue;
+        }
+        [from] = ids;
+      }
+      matched.push({ ...row, from, to });
+    }
+    return { matched, unmatched };
+  };
+}
+
 // ---- facts --------------------------------------------------------------------------
+
+// Same evidence source as trace facts, so summaries list imports and their windows.
+const importProvenance = (sources, locator) => prov({
+  source_type: 'trace', source_ref: `import:${[...sources].sort().join('+')}#${locator}`, extractor: EXTRACTOR, confidence: 'medium',
+});
+
+export function tableUsageFacts(imports, graph, { options = {} } = {}) {
+  if (!imports.length) return [];
+  const ttlDays = ttlOf(options);
+  const tables = new Map();
+  const pairs = new Map();
+  const add = (groups, key, row, imp) => {
+    const { start, end } = row.window;
+    if (!groups.has(key)) groups.set(key, {
+      from: row.from, to: row.to, count: 0, read_count: 0, write_count: 0, unknown_count: 0,
+      rows: 0, sources: new Set(), imported_at: imp.imported_at, observed_window: { start, end },
+    });
+    const a = groups.get(key);
+    a.count += row.count;
+    a[`${row.operation ?? 'unknown'}_count`] += row.count;
+    a.rows++;
+    a.sources.add(imp.source);
+    if (imp.imported_at > a.imported_at) a.imported_at = imp.imported_at;
+    if (start < a.observed_window.start) a.observed_window.start = start;
+    if (end > a.observed_window.end) a.observed_window.end = end;
+  };
+  const match = tableMatcher(graph);
+  for (const imp of imports) {
+    for (const row of match(imp.rows).matched) {
+      add(tables, row.to, row, imp);
+      if (row.from) add(pairs, `${row.from}\0${row.to}`, row, imp);
+    }
+  }
+  const attrsOf = ({ from, to, sources, ...usage }) => ({
+    ...usage, sources: [...sources].sort(), imported: true, expires_at: expiry(usage.observed_window.end, ttlDays),
+  });
+  const facts = [];
+  for (const to of [...tables.keys()].sort()) {
+    const { name, path } = graph.node(to);
+    const usage = attrsOf(tables.get(to));
+    facts.push(nodeFact('table', to.slice('table:'.length), {
+      name, path, attrs: { runtime_hits: usage.count, runtime_usage: usage, expires_at: usage.expires_at },
+    }, importProvenance(usage.sources, `table/${to}`)));
+  }
+  for (const key of [...pairs.keys()].sort()) {
+    const pair = pairs.get(key);
+    const attrs = attrsOf(pair);
+    facts.push(edgeFact('RUNTIME_TABLE_ACCESS', pair.from, pair.to, attrs, importProvenance(attrs.sources, `edge/${pair.from}->${pair.to}`)));
+  }
+  return facts;
+}
 
 /**
  * One RUNTIME_CALLS edge per caller and callee pair across all imports (the graph keeps a
@@ -238,12 +350,10 @@ export function importFacts(imports, graph, { options = {} } = {}) {
       if (imp.imported_at > p.at) p.at = imp.imported_at;
     }
   }
-  // Same extractor as trace facts, so `runtime` summaries list imports and their windows.
-  const prv = (sources, locator) => prov({ source_type: 'trace', source_ref: `import:${[...sources].sort().join('+')}#${locator}`, extractor: EXTRACTOR, confidence: 'medium' });
   const latest = [...pairs.values()].map((p) => p.end).sort().pop() ?? imports[0]?.imported_at;
   const all = new Set(imports.map((i) => i.source));
   for (const sv of [...services.values()].sort((a, b) => (a.name < b.name ? -1 : 1))) {
-    facts.push(nodeFact('service', sv.name, { name: sv.name, attrs: { code_root: sv.code_root, observed_window: { start: latest, end: latest }, expires_at: expiry(latest, ttlDays) } }, prv(all, `service/${sv.name}`)));
+    facts.push(nodeFact('service', sv.name, { name: sv.name, attrs: { code_root: sv.code_root, observed_window: { start: latest, end: latest }, expires_at: expiry(latest, ttlDays) } }, importProvenance(all, `service/${sv.name}`)));
   }
   for (const p of [...pairs.values()].sort((a, b) => (`${a.from}\0${a.to}` < `${b.from}\0${b.to}` ? -1 : 1))) {
     const attrs = {
@@ -258,7 +368,7 @@ export function importFacts(imports, graph, { options = {} } = {}) {
       observed_window: { start: p.start, end: p.end },
       expires_at: expiry(p.end, ttlDays),
     };
-    facts.push(edgeFact('RUNTIME_CALLS', p.from, p.to, attrs, prv(p.sources, `edge/${p.from}->${p.to}`)));
+    facts.push(edgeFact('RUNTIME_CALLS', p.from, p.to, attrs, importProvenance(p.sources, `edge/${p.from}->${p.to}`)));
   }
   return facts;
 }

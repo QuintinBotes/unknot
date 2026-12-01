@@ -4,12 +4,16 @@
 
 import { TEMPO_KEY } from './tempo-import.mjs';
 import { DEPENDENCY_KEY } from './dependency-imports.mjs';
+import { UnknotError } from '../core/errors.mjs';
 
 const KEY = 'runtime_imports';
 
 /** @returns {{source: string, file: string, digest: string, imported_at: string, rows: object[]}[]} */
 export function loadImports(store) {
-  const raw = store.meta(KEY);
+  return decodeImports(store.meta(KEY));
+}
+
+function decodeImports(raw) {
   if (!raw) return [];
   try {
     const list = JSON.parse(raw);
@@ -19,10 +23,23 @@ export function loadImports(store) {
   }
 }
 
-/** Store `entry`, replacing the one with the same source. */
-export function saveImport(store, entry) {
-  const rest = loadImports(store).filter((e) => e.source !== entry.source);
-  store.meta(KEY, JSON.stringify([...rest, entry].sort((a, b) => (a.source < b.source ? -1 : 1))));
+/** Publish changed runtime imports in the same transaction as their graph facts. */
+export function runtimeImportSnapshot(store, replacement) {
+  const raw = store.meta(KEY);
+  let entries = decodeImports(raw);
+  if (replacement) {
+    const { entry, previous } = replacement;
+    const current = entries.find((e) => e.source === entry.source);
+    if ((current?.digest ?? null) !== previous) throw new UnknotError('UK_STATE_CONFLICT', 'Runtime import changed, retry');
+    entries = [...entries.filter((e) => e.source !== entry.source), entry].sort((a, b) => a.source < b.source ? -1 : 1);
+  }
+  return {
+    entries,
+    commit() {
+      if (store.meta(KEY) !== raw) throw new UnknotError('UK_STATE_CONFLICT', 'Runtime imports changed during the map, retry');
+      if (replacement) store.meta(KEY, JSON.stringify(entries));
+    },
+  };
 }
 
 // Imported database statistics (`unknot import database-stats`) are kept the same way.

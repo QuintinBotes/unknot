@@ -52,6 +52,12 @@ function showText(rec) {
   const outbound = c.outbound_dependency_targets ?? c.reverse_dependency_targets;
   if (outbound?.length) lines.push(`The candidate depends on (outbound): ${outbound.map((t) => `${t.module.replace(/^module:/, '')} x${t.edges}`).join(', ')}`);
   lines.push('', contractsText(c, m));
+  if (rec.table_access_evidence) {
+    const access = rec.table_access_evidence;
+    lines.push('', `Table usage (observed, ${access.window.start} to ${access.window.end}): ${access.accesses} endpoint-attributed hits from ${access.sources.join(', ')}.`);
+    for (const { table, hits } of access.tables) lines.push(`  ${table}: ${hits} total hits`);
+    for (const edge of access.edges) lines.push(`  ${edge}`);
+  }
   if (rec.delivery_evidence) {
     const d = rec.delivery_evidence;
     lines.push('', `Delivery (observed, ${d.window.start} to ${d.window.end}; sources: ${d.sources.join(', ') || '-'}):`);

@@ -152,6 +152,8 @@ Runtime call edges, whether from imported traces or from a table loaded with `un
 
 The record's `runtime_evidence` labels these `observed`, with the window the rows cover (earliest start, latest end), the sources, the coverage and whether the cap lifted. Each runtime signal also carries the age of the edges it was measured on (see "Evidence age" below). Evidence past its expiry (window end plus `ttl_days`, default 14) is still used and reported, marked stale.
 
+[Imported table usage](runtime-evidence.md#import-table-usage) contributes to data affinity through the modules that expose the observed endpoints. Positive write counts contribute to shared-writer checks for T3 and T6. Positive reads and operations of unknown kind contribute access evidence. The recommendation's `table_access_evidence` cites up to 50 endpoint-to-table edges and 50 associated tables with their hit totals. It records the sources and observation window. The `runtime.table_accesses` metric counts all endpoint-attributed hits for the candidate. Call coverage and its confidence cap still use cross-module call observations.
+
 **Coverage** is the share of the candidate's boundary edges that runtime rows connect. A boundary edge is a static import between a module in the candidate and a module outside it, in either direction; it is covered when some runtime edge joins the two modules (or things that belong to them). The cap lifts when coverage is at least `COVERAGE_THRESHOLD` (0.5) and at least one runtime edge crosses the boundary. Both the definition and the threshold live in `runtime/decompose/runtime-evidence.mjs` and nowhere else. A candidate with no static boundary edge has no coverage to measure and keeps the cap.
 
 ### How a treatment is chosen

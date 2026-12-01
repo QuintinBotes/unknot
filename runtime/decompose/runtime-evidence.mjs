@@ -16,7 +16,7 @@ export const STATIC_CAP = 'medium';
 const ownerCache = new WeakMap();
 
 /** The modules a runtime endpoint stands for: itself, its file, the code behind a route, or a service's code root. */
-function ownersOf(graph, id) {
+export function runtimeOwnersOf(graph, id) {
   let cache = ownerCache.get(graph);
   if (!cache) ownerCache.set(graph, (cache = new Map()));
   if (cache.has(id)) return cache.get(id);
@@ -61,7 +61,7 @@ export function runtimeBoundary(graph, members, { now = new Date().toISOString()
   if (!all.length) return { metrics: {}, gaps: [], runtime: null };
   // Expired edges are still used: their signals are reported stale and lower confidence one step (#239).
   const gaps = [];
-  const sides = all.map((e) => ({ e, a: ownersOf(graph, e.from), b: ownersOf(graph, e.to) })).filter((s) => s.a.size && s.b.size);
+  const sides = all.map((e) => ({ e, a: runtimeOwnersOf(graph, e.from), b: runtimeOwnersOf(graph, e.to) })).filter((s) => s.a.size && s.b.size);
   const crossing = sides.filter(({ a, b }) => (hit(a, members) && !hit(b, members)) || (hit(b, members) && !hit(a, members)));
   // Boundary edges, and which of them a runtime edge connects (either direction).
   const boundary = [];
@@ -119,6 +119,47 @@ export function runtimeBoundary(graph, members, { now = new Date().toISOString()
       coverage_threshold: COVERAGE_THRESHOLD,
       cap: lifted ? 'lifted' : 'applies',
     },
+  };
+}
+
+const tableAccessIndex = new WeakMap();
+
+/** Counts and citations for a candidate's endpoints and the tables its modules access. */
+export function runtimeTableEvidence(graph, members, relatedTables, now) {
+  let byModule = tableAccessIndex.get(graph);
+  if (!byModule) {
+    tableAccessIndex.set(graph, (byModule = new Map()));
+    for (const edge of graph.edges('RUNTIME_TABLE_ACCESS')) {
+      for (const id of runtimeOwnersOf(graph, edge.from)) {
+        (byModule.get(id) ?? byModule.set(id, []).get(id)).push(edge);
+      }
+    }
+  }
+  const edges = new Set();
+  for (const id of members) for (const edge of byModule.get(id) ?? []) edges.add(edge);
+  const tableIds = new Set([...relatedTables, ...Array.from(edges, (e) => e.to)]);
+  const tables = [];
+  const attrs = Array.from(edges, (e) => e.attrs);
+  for (const table of [...tableIds].sort()) {
+    const usage = graph.node(table)?.attrs?.runtime_usage;
+    if (!usage) continue;
+    tables.push({ table, hits: usage.count });
+    attrs.push(usage);
+  }
+  if (!attrs.length) return null;
+  const starts = attrs.map((a) => a.observed_window.start).sort();
+  const ends = attrs.map((a) => a.observed_window.end).sort();
+  const sources = [...new Set(attrs.flatMap((a) => a.sources))].sort().map((source) => `import:${source}`);
+  return {
+    summary: {
+      label: 'observed',
+      window: { start: starts[0], end: ends.at(-1) },
+      sources,
+      accesses: [...edges].reduce((n, e) => n + e.attrs.count, 0),
+      edges: Array.from(edges, (e) => e.id).sort().slice(0, 50),
+      tables: tables.slice(0, 50),
+    },
+    freshness: freshnessOf(edges.size ? Array.from(edges, (e) => e.attrs) : attrs, now),
   };
 }
 

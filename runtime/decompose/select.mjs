@@ -55,7 +55,7 @@ const EVIDENCE_FOR = {
   'boundary.calls_per_request_p95': 'import runtime traces with per-request call counts (evidence.traces)',
   'ownership.alignment': 'CODEOWNERS or a service catalog (evidence.catalogs)',
   'boundary.cross_transactions': 'transaction-boundary facts (SQL or ORM adapters)',
-  'boundary.shared_table_writers': 'table access facts (SQL or ORM adapters)',
+  'boundary.shared_table_writers': 'table access facts (SQL, ORM or endpoint-to-table runtime imports)',
   'boundary.cross_joins': 'table access facts (SQL or ORM adapters)',
   'module.co_change_leak': 'commit history with enough co-changing commits',
   'ci.per_unit_pipeline': 'CI workflow facts with path filters',
