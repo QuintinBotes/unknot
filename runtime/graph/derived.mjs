@@ -31,7 +31,8 @@ export const DERIVED_EDGE_TYPES = ['IMPORTS', 'CONTAINS', 'DEPENDS_ON', 'OWNED_B
 // generation names it (`rows`), so a map that changes a few rows does not rewrite the others (#145).
 // 4: layers, and the `_done` row names the layer configuration they were worked out for (#245).
 // 5: scc stores `closing_edges` and `cut` edges with `from`/`to` as indexes into `members` (#145); `unpackScc` restores them.
-const DERIVED_VERSION = 5;
+// 6: the component membership lookup accompanies the derived rows.
+const DERIVED_VERSION = 6;
 
 const edgesOf = (edges, f) => edges?.map((e) => ({ ...e, from: f(e.from), to: f(e.to) }));
 const remap = (b, f) => (b.cut ? { ...b, ...(b.closing_edges && { closing_edges: edgesOf(b.closing_edges, f) }), cut: edgesOf(b.cut, f) } : b);
@@ -209,14 +210,13 @@ export function computeDerived(graph, spec = []) {
   const strict = stronglyConnected(strictView(graph), { edgeTypes: IMPORT, nodeTypes: ['module'] });
   const compOf = new Map();
   for (const c of sccs) for (const id of c) compOf.set(id, c[0]);
-
+  const strictByComponent = Map.groupBy(strict, (members) => compOf.get(members[0]));
   const scc = sccs.map((members) => {
-    const inComp = new Set(members);
-    return { key: members[0], body: sccBody(graph, view, members, strict.filter((c) => inComp.has(c[0]))) };
+    return { key: members[0], body: sccBody(graph, view, members, strictByComponent.get(members[0]) ?? []) };
   });
 
   const declared = graph.edges('IMPORTS').filter((e) => e.attrs?.declared_only && e.from !== e.to)
-    .sort((a, b) => (a.from + a.to < b.from + b.to ? -1 : 1))
+    .sort(compareDeclared)
     .map((e) => declaredRow(graph, e, compOf.get(e.from) !== undefined && compOf.get(e.from) === compOf.get(e.to) ? compOf.get(e.from) : null));
 
   return {
@@ -249,6 +249,12 @@ function moduleRows(graph, m, spec) {
 }
 
 const bodies = (rows) => rows.map((r) => r.body);
+function writeMembership(store, components, strict) {
+  const strictOf = new Map();
+  for (const members of strict) for (const id of members) strictOf.set(id, members[0]);
+  const insert = store.db.prepare('INSERT INTO derived_members(member, component, strict) VALUES (?, ?, ?)');
+  for (const members of components) for (const id of members) insert.run(id, members[0], strictOf.get(id) ?? null);
+}
 const tag = (d, generation, spec = []) => Object.defineProperties(d, { generation: { value: generation }, layerSpec: { value: spec } });
 const NODE_KINDS = new Set(['public_surface', 'test_code', 'ownership', 'layers']);
 const nodeCache = new WeakMap();
@@ -291,8 +297,11 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
   cache.set(graph, tag(d, generation, spec));
   const ins = ctx.store.db.prepare('INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)');
   ctx.store.tx(() => {
+    ctx.store.run('CREATE TABLE IF NOT EXISTS derived_members (member TEXT PRIMARY KEY, component TEXT NOT NULL, strict TEXT) WITHOUT ROWID');
+    ctx.store.run('DELETE FROM derived_members');
     ctx.store.run('DELETE FROM derived');
     for (const kind of DERIVED_KINDS) for (const r of d[kind]) ins.run(generation, kind, r.key, dump(kind, r.body));
+    writeMembership(ctx.store, d.scc.map((r) => r.body.members), d.scc_strict.map((r) => r.body.members));
     ctx.store.run("INSERT OR REPLACE INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: generation, layers: spec }));
   });
   return d;
@@ -312,7 +321,7 @@ function storeGraph(store) {
     node(id) {
       if (!nodes.has(id)) {
         const r = getNode.get(id);
-        nodes.set(id, r ? { id: r.id, type: r.type, name: r.name, path: r.path, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) } : null);
+        nodes.set(id, r ? { ...r, id, attrs: JSON.parse(r.attrs) } : null);
       }
       return nodes.get(id);
     },
@@ -366,77 +375,182 @@ export function writeStagedDerived(store, generation, spec) {
   store.run("INSERT INTO derived(generation,kind,key,body) VALUES (?,'_done','',?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: generation, layers: spec }));
 }
 
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const compareDeclared = (a, b) => compare(a.from + a.to, b.from + b.to) || compare(`${a.from}|${a.to}`, `${b.from}|${b.to}`);
+const cycleShape = (a) => a && [a.intra_package, a.lazy, a.type_only, a.line, a.declared_only, a.unused_member];
+const declarationShape = (a) => a?.declared_only && [a.line, a.unused_member, a.member_visibility, a.injected_by];
+const inCycleView = (a) => a && !a.intra_package;
+
+function reachable(start, neighbours, allowed = () => true) {
+  const seen = new Set([start]);
+  for (const id of seen) for (const next of neighbours(id)) if (allowed(next)) seen.add(next);
+  return seen;
+}
+
+/** Find exactly the region where import components may have changed. */
+function componentChanges(store, graph, at, memberOf, seeds, additions, next) {
+  const view = cycleView(graph);
+  const old = store.db.prepare("SELECT body FROM derived WHERE generation=? AND kind='scc' AND key=?");
+  const region = new Set();
+  const oldComponents = new Set();
+  function include(id) {
+    region.add(id);
+    const key = memberOf(id)?.component;
+    if (key === undefined || oldComponents.has(key)) return;
+    oldComponents.add(key);
+    const { members } = load('scc', old.get(at, key).body);
+    for (const member of members) region.add(member);
+  }
+  for (const id of seeds) include(id);
+  const isModule = (id) => graph.node(id)?.type === 'module';
+  const after = (id) => view.out(id, 'IMPORTS').map((e) => e.to).filter(isModule);
+  const predecessors = (id) => graph.in(id, 'IMPORTS').filter((e) => !e.attrs.intra_package).map((e) => e.from).filter(isModule);
+  // A new component using src→dst is exactly the nodes dst can reach that can get back
+  // to src. Removed edges can only split an old component, already in the region.
+  for (const [src, dst] of additions) {
+    if (!isModule(src) || !isModule(dst)) continue;
+    const component = memberOf(src)?.component;
+    if (component !== undefined && component === memberOf(dst)?.component && region.has(src)) continue;
+    const downstream = reachable(dst, after);
+    if (downstream.has(src)) for (const id of reachable(src, predecessors, (id) => downstream.has(id))) include(id);
+  }
+  const componentOf = new Map();
+  if (!region.size) return { region, componentOf, loose: [], strict: [] };
+  for (const key of oldComponents) next.get('scc').set(key, null);
+  for (const id of region) {
+    const key = memberOf(id)?.strict;
+    if (key != null) next.get('scc_strict').set(key, null);
+  }
+  const local = Object.create(graph);
+  local.nodeMap = new Map([...region].map((id) => [id, graph.node(id)]).filter(([, n]) => n?.type === 'module'));
+  const opts = { edgeTypes: IMPORT, nodeTypes: ['module'] };
+  const loose = stronglyConnected(cycleView(local), opts);
+  const strict = stronglyConnected(strictView(local), opts);
+  for (const members of loose) for (const id of members) componentOf.set(id, members[0]);
+  const strictByComponent = Map.groupBy(strict, (members) => componentOf.get(members[0]));
+  for (const members of strict) next.get('scc_strict').set(members[0], { members });
+  for (const members of loose) next.get('scc').set(members[0], sccBody(graph, view, members, strictByComponent.get(members[0]) ?? []));
+  return { region, componentOf, loose, strict };
+}
+
+function saveChanges(store, at, next) {
+  const put = store.db.prepare(`INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)
+    ON CONFLICT(generation, kind, key) DO UPDATE SET body=excluded.body WHERE derived.body<>excluded.body`);
+  const drop = store.db.prepare('DELETE FROM derived WHERE generation = ? AND kind = ? AND key = ?');
+  for (const [kind, changes] of next) {
+    for (const [key, body] of changes) {
+      if (body === null) drop.run(at, kind, key);
+      else put.run(at, kind, key, dump(kind, body));
+    }
+  }
+}
+
 /**
- * Bring the facts of generation `from` to `generation` when projection changed only the rows in
- * `delta` (node ids, and [type, src, dst] of edges written or deleted), reading only what those
- * reach (#145). Components and their strict parts depend on IMPORTS edges alone, and the build
- * check on package containment, packages and their references: a change to any of these returns
- * false, and the caller recomputes everything. Otherwise every component and declared-only edge
- * stays; only the rows of changed modules, and the components and declared-only edges holding
- * one, are worked out again. Rows keep their order (readers take them by rowid, in key order).
- * Layers `spec` other than the stored facts were worked out for returns false too.
+ * Bring derived facts forward from the previous publication. A before/after projection
+ * delta identifies changed import edges and build evidence. Old membership localizes
+ * deletions and edge payload changes, while new edges can also connect old components.
  */
 export function updateDerived(ctx, delta, from, generation, spec = []) {
-  const at = rowsGeneration(ctx, from);
-  if (at === null || !sameSpec(doneOf(ctx, from).layers, spec)) return false;
+  const { store } = ctx;
+  const done = doneOf(ctx, from);
+  if (done.v !== DERIVED_VERSION || !sameSpec(done.layers, spec)) return false;
+  const at = done.rows;
+  if (!store.get("SELECT 1 AS present FROM sqlite_schema WHERE name='derived_members'")) return false;
   const typeOf = (id) => id.slice(0, id.indexOf(':'));
-  // What a component or declared-only row reads of a node: whether it is one, its type, path, test flag and language.
-  const seen = (row) => {
-    if (!row) return null;
-    const a = JSON.parse(row.attrs);
-    return JSON.stringify([row.type, row.path, a.is_test ?? null, a.language ?? null]);
+  const graph = storeGraph(store);
+  const touched = new Set();
+  const nodesChanged = new Set();
+  const seeds = new Set();
+  const additions = [];
+  const memberRows = new Map();
+  const getMember = store.db.prepare('SELECT component, strict FROM derived_members WHERE member=?');
+  const memberOf = (id) => {
+    if (!memberRows.has(id)) memberRows.set(id, getMember.get(id));
+    return memberRows.get(id);
   };
-  const touched = new Set(); // modules whose node-level rows may differ
-  const mods = new Set(); // nodes whose components and declared-only rows may differ
+  const declared = new Map();
+  const addDeclared = (src, dst, attrs) => {
+    if (src !== dst) declared.set(`${src}>${dst}`, { from: src, to: dst, attrs });
+  };
+  const build = new Set();
+  const packageNames = new Set();
   for (const [id, [before, after]] of delta.nodes) {
-    if (typeOf(id) === 'package') return false;
-    if (typeOf(id) === 'module') touched.add(id);
-    if (seen(before) !== seen(after)) mods.add(id);
+    if (before === after) return false; // The delta does not describe a replacement.
+    const a = before && JSON.parse(before.attrs);
+    const b = after && JSON.parse(after.attrs);
+    if (typeOf(id) === 'package') {
+      if (!before || !after || before.name !== after.name || before.path !== after.path || a.dir !== b.dir) {
+        if (before) packageNames.add(before.name ?? id.slice(8));
+        if (after) packageNames.add(after.name ?? id.slice(8));
+      }
+      if (!a || !b || a.parse_error !== b.parse_error || a.ecosystem !== b.ecosystem || a.references_unresolved !== b.references_unresolved) build.add(id);
+    }
+    const wasModule = before?.type === 'module';
+    const isModule = after?.type === 'module';
+    if (wasModule || isModule) touched.add(id);
+    if (before?.type !== after?.type || (a?.is_test === true) !== (b?.is_test === true)) nodesChanged.add(id);
+    if (wasModule !== isModule || ((wasModule || isModule) && (before?.path !== after?.path || a?.language !== b?.language || nodesChanged.has(id)))) {
+      if (memberOf(id)) seeds.add(id);
+      if (!wasModule && isModule) for (const e of graph.out(id, 'IMPORTS')) if (inCycleView(e.attrs)) additions.push([id, e.to]);
+    }
   }
-  const owned = new Set();
-  for (const [type, src, dst] of delta.edges) {
-    if (type === 'IMPORTS' || type === 'DEPENDS_ON' || (type === 'CONTAINS' && typeOf(dst) === 'module')) return false;
-    if (type === 'OWNED_BY' && typeOf(src) === 'module') owned.add(src);
+  if (packageNames.size) for (const p of graph.nodes('package')) if (packageNames.has(p.name ?? p.id.slice(8))) build.add(p.id);
+
+  for (const [type, src, dst, before, after] of delta.edges) {
+    if (type === 'OWNED_BY' && graph.node(src)?.type === 'module') touched.add(src);
+    if (type === 'CONTAINS' && typeOf(dst) === 'module') {
+      if (before === undefined) return false;
+      if (typeOf(src) === 'package' && (before === null) !== (after === null) && memberOf(dst)) seeds.add(dst);
+    }
+    if (type === 'DEPENDS_ON') {
+      if (before === undefined) return false;
+      if ((before === null) !== (after === null)) {
+        for (const id of reachable(src, (id) => graph.in(id, 'DEPENDS_ON').map((e) => e.from))) build.add(id);
+      }
+    }
+    if (type !== 'IMPORTS') continue;
+    if (before === undefined) return false;
+    const a = before && JSON.parse(before);
+    const b = after && JSON.parse(after);
+    if (JSON.stringify(declarationShape(a)) !== JSON.stringify(declarationShape(b))) addDeclared(src, dst, b);
+    if (JSON.stringify(cycleShape(a)) === JSON.stringify(cycleShape(b))) continue;
+    const component = memberOf(src)?.component;
+    if (component !== undefined && component === memberOf(dst)?.component && (inCycleView(a) || inCycleView(b))) seeds.add(src);
+    if (!inCycleView(a) && inCycleView(b)) additions.push([src, dst]);
   }
-  const graph = storeGraph(ctx.store);
-  const next = new Map(DERIVED_KINDS.map((k) => [k, new Map()])); // kind → key → body, null when gone
-  for (const id of new Set([...touched, ...owned])) {
+  // Build reachability starts at the packages containing cycle members. Only such
+  // members whose package could reach a changed reference can have a new build verdict.
+  for (const id of build) {
+    if (typeOf(id) !== 'package') continue;
+    for (const e of graph.out(id, 'CONTAINS')) if (memberOf(e.to)) seeds.add(e.to);
+  }
+
+  const next = new Map(DERIVED_KINDS.map((kind) => [kind, new Map()]));
+  for (const id of touched) {
     const n = graph.node(id);
     const now = new Map(n?.type === 'module' ? moduleRows(graph, n, spec) : []);
     for (const kind of NODE_KINDS) next.get(kind).set(id, now.get(kind) ?? null);
   }
-  const stored = (kind) => ctx.store.all('SELECT key, body FROM derived WHERE generation = ? AND kind = ?', at, kind).map((r) => ({ key: r.key, body: load(kind, r.body) }));
-  if (mods.size) {
-    const strict = stored('scc_strict').map((r) => r.body.members);
-    const view = cycleView(graph);
-    for (const { key, body } of stored('scc')) {
-      if (!body.members.some((id) => mods.has(id))) continue;
-      const inComp = new Set(body.members);
-      next.get('scc').set(key, sccBody(graph, view, body.members, strict.filter((c) => inComp.has(c[0]))));
-    }
-    for (const { key, body } of stored('declared_only')) {
-      if (!mods.has(body.from) && !mods.has(body.to)) continue;
-      next.get('declared_only').set(key, declaredRow(graph, graph.out(body.from, 'IMPORTS').find((e) => e.to === body.to), body.component).body);
-    }
+  const { region, componentOf, loose, strict } = componentChanges(store, graph, at, memberOf, seeds, additions, next);
+  for (const id of region) if (memberOf(id)?.component !== componentOf.get(id)) nodesChanged.add(id);
+  const component = (id) => region.has(id) ? componentOf.get(id) : memberOf(id)?.component;
+  for (const id of nodesChanged) {
+    for (const e of [...graph.out(id, 'IMPORTS'), ...graph.in(id, 'IMPORTS')]) if (e.attrs.declared_only) addDeclared(e.from, e.to, e.attrs);
   }
-  const has = ctx.store.db.prepare('SELECT 1 AS ok FROM derived WHERE generation = ? AND kind = ? AND key = ?');
-  const set = ctx.store.db.prepare('UPDATE derived SET body = ? WHERE generation = ? AND kind = ? AND key = ?');
-  const ins = ctx.store.db.prepare('INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)');
-  ctx.store.tx(() => {
-    ctx.store.run("DELETE FROM derived WHERE kind = '_done'");
-    ctx.store.run("INSERT INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: at, layers: spec }));
-    for (const [kind, changes] of next) {
-      if (!changes.size) continue;
-      if ([...changes].every(([key, body]) => (body !== null) === Boolean(has.get(at, kind, key)))) {
-        for (const [key, body] of changes) if (body !== null) set.run(dump(kind, body), at, kind, key);
-        continue;
-      }
-      // A row comes or goes: the kind is written again in key order (only node-level kinds can).
-      const rows = new Map(ctx.store.all('SELECT key, body FROM derived WHERE generation = ? AND kind = ?', at, kind).map((r) => [r.key, r.body]));
-      for (const [key, body] of changes) if (body === null) rows.delete(key); else rows.set(key, dump(kind, body));
-      ctx.store.run('DELETE FROM derived WHERE generation = ? AND kind = ?', at, kind);
-      for (const key of [...rows.keys()].sort((a, b) => (a < b ? -1 : 1))) ins.run(at, kind, key, rows.get(key));
+  for (const [key, e] of declared) {
+    const c = component(e.from);
+    next.get('declared_only').set(key, e.attrs?.declared_only ? declaredRow(graph, e, c !== undefined && c === component(e.to) ? c : null).body : null);
+  }
+
+  store.tx(() => {
+    saveChanges(store, at, next);
+    if (region.size) {
+      const drop = store.db.prepare('DELETE FROM derived_members WHERE member=?');
+      for (const id of region) if (memberOf(id)) drop.run(id);
+      writeMembership(store, loose, strict);
     }
+    store.run("DELETE FROM derived WHERE kind = '_done'");
+    store.run("INSERT INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: at, layers: spec }));
   });
   return true;
 }
@@ -452,7 +566,10 @@ export function readDerived(ctx, kind, { graph }) {
   if (!d || d.generation !== generation) {
     if (derivedDone(ctx, generation)) {
       d = Object.fromEntries(DERIVED_KINDS.map((k) => [k, []]));
-      for (const r of ctx.store.iterate("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", rowsGeneration(ctx, generation))) d[r.kind].push({ key: r.key, body: load(r.kind, r.body) });
+      for (const r of ctx.store.iterate("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done'", rowsGeneration(ctx, generation))) d[r.kind].push({ key: r.key, body: load(r.kind, r.body) });
+      // Publication updates rows in place and appends new keys. Readers keep the same
+      // order as a cold calculation, regardless of the order changes were made.
+      for (const k of DERIVED_KINDS) d[k].sort((a, b) => k === 'declared_only' ? compareDeclared(a.body, b.body) : compare(a.key, b.key));
       cache.set(graph, tag(d, generation, doneOf(ctx, generation).layers ?? []));
     } else {
       try {

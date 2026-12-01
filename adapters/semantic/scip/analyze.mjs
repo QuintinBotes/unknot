@@ -400,7 +400,7 @@ const packCounts = (own, counts) => {
  * `sites(path)` the lines a caller asks about; `templateNames` language → names templates mention.
  * Returns the identity tables, the mapped documents' results, the stats and, per document path, its counts and writes.
  */
-export function fullAnalysis(indexPaths, { root, place, sites = () => null, templateNames = new Map() }) {
+export function fullAnalysis(indexPaths, { root, place, sites = () => null, templateNames = new Map(), templateLanguages = new Set() }) {
   const t0 = Date.now();
   const docs = [];
   const tools = new Set();
@@ -412,7 +412,8 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
   const typeRelAll = new Map(); // symbol → type symbols, every document
   const included = [];
   const languages = indexPaths.map(() => new Set());
-  const taken = new Set();
+  const taken = new Map(); // canonical path → first document
+  const repeated = new Set();
   let always = null; // a reason every map reads the whole index
   const addTo = (m, k, i) => {
     const v = m.get(k);
@@ -445,19 +446,31 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
     const rel = d.relative_path;
     const canonical = rel ? (prefix ? `${prefix}/${rel}` : rel) : '';
     const at = rel ? place(prefix, rel) : null;
-    docs.push([f, rec.at, rec.len, canonical, rel && prefix ? prefix.length : 0]);
     stats.documents++;
-    if (canonical && taken.has(canonical)) always ??= `${canonical} is in the index twice`;
     if (at && at !== canonical) always ??= `${canonical} resolves to ${at}`;
     const st = staticOf(d);
     if (st.language) languages[f].add(st.language);
+    const first = canonical ? taken.get(canonical) : undefined;
+    docs.push([f, rec.at, rec.len, canonical, rel && prefix ? prefix.length : 0, first !== undefined]);
     if (!at) stats.unmatched++;
     else if (!taken.has(at)) {
       stats.matched++;
       stats.symbols += st.symbols;
       included.push(i);
     }
-    if (canonical) taken.add(canonical);
+    if (canonical && first === undefined) taken.set(canonical, i);
+    if (first !== undefined && (!at || at === canonical)) {
+      // Only the first copy can be mapped to this path. An inactive copy with the same
+      // definitions and relationships adds nothing to the dependency lookup.
+      const signature = (s) => JSON.stringify([s.defs, s.rels, s.typeRel]);
+      if (signature(st) === signature(statics[first])) {
+        statics.push(null);
+        stats.occurrences += st.occurrences;
+        return;
+      }
+      repeated.add(first);
+      repeated.add(i);
+    }
     statics.push(st);
     for (const x of st.defs) addTo(definers, x.s, i);
     for (const s of st.listed) addTo(listers, s, i);
@@ -494,6 +507,7 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
   eachDocument((rec, i) => {
     const d = rec.value;
     const st = statics[i];
+    if (!st) return;
     // What this document's result can read of pass 1: see the top of this file.
     const out = new Set();
     const seen = new Set();
@@ -560,15 +574,26 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
     const c = packCounts(statics[i].own, (s) => (holder(s) === i ? counts(s) : ZERO));
     rows.set(path, { ...(c && { c }), ...(writes.has(i) && { w: writes.get(i) }) });
   }
-  const identity = {
-    docs,
-    tools: [...tools].sort(),
-    need,
-    via: [...via],
-    shared,
-    ...(always && { always }),
-  };
-  return { identity, included, results, rows, languages: languages.map((l) => [...l].sort()), stats: { ...stats, symbols_defined: [...one.mine.values()].reduce((n, m) => n + m.definitions, 0), ms: Date.now() - t0 } };
+  // Store index-only lookups by document ordinal. A warm link opens just the blocks
+  // containing documents whose counts or relationships it needs.
+  const dependencies = docs.map(() => ({}));
+  const templateDocuments = new Map();
+  for (const [i, st] of statics.entries()) {
+    if (!templateLanguages.has(st?.language)) continue;
+    for (const name of new Set(st.defs.filter((x) => x.k !== KIND.type).map((x) => x.name))) {
+      const key = JSON.stringify([st.language, name]);
+      (templateDocuments.get(key) ?? templateDocuments.set(key, []).get(key)).push(i);
+    }
+  }
+  need.forEach((list, i) => {
+    if (list.length) dependencies[i].need = list;
+    for (const j of list) (dependencies[j].reverse ??= []).push(i);
+  });
+  for (const i of shared) dependencies[i].shared = true;
+  for (const i of repeated) dependencies[i].repeated = true;
+  for (const [symbol, readers] of via) (dependencies[holder(symbol)].via ??= Object.create(null))[symbol] = readers;
+  const identity = { docs, tools: [...tools].sort(), ...(always && { always }) };
+  return { identity, dependencies, templateDocuments, included, results, rows, languages: languages.map((l) => [...l].sort()), stats: { ...stats, symbols_defined: [...one.mine.values()].reduce((n, m) => n + m.definitions, 0), ms: Date.now() - t0 } };
 }
 
 /**
@@ -577,9 +602,8 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
  * Returns the results of the documents worked out again and the rows to write, or `{ full: reason }`
  * when only fullAnalysis gives the answer.
  */
-export function incrementalAnalysis(indexPaths, { root, identity, included, was, changed, row, sites = () => null, templateNames = new Map() }) {
+export function incrementalAnalysis(indexPaths, { root, docs, dependencies, included, was, changed, templateChanged, row, sites = () => null, templateNames = new Map() }) {
   const t0 = Date.now();
-  const { docs, need } = identity;
   const pathOf = (i) => docs[i][3];
   const flipped = new Set();
   for (const i of new Set([...included, ...was, ...changed])) if (included.has(i) !== was.has(i) || (changed.has(i) && (included.has(i) || was.has(i)))) flipped.add(i);
@@ -592,17 +616,19 @@ export function incrementalAnalysis(indexPaths, { root, identity, included, was,
   };
   // A document whose file changed loses its row unless written again.
   for (const i of changed) if (!flipped.has(i) && pathOf(i)) rows.set(pathOf(i), rowOf(i) ?? {});
-  if (!flipped.size) return { results: new Map(), rows, flipped, again: new Set(), dn: new Map(), stats: { parsed: 0, ms: Date.now() - t0 } };
-  const shared = new Set(identity.shared);
-  for (const i of flipped) if (shared.has(i)) return { full: `${pathOf(i)} defines a member another document defines too` };
+  if (!flipped.size && !templateChanged.size) return { results: new Map(), rows, flipped, again: new Set(), dn: new Map(), stats: { parsed: 0, ms: Date.now() - t0 } };
+  for (const i of flipped) if (dependencies(i).shared) return { full: `${pathOf(i)} defines a member another document defines too` };
 
-  const fds = indexPaths.map((p) => openSync(p, 'r'));
+  const fds = new Map();
   try {
     const parsed = new Map();
     const docOf = (i) => {
       let p = parsed.get(i);
       if (!p) {
-        const d = readDocumentAt(fds[docs[i][0]], docs[i][1], docs[i][2]);
+        if (dependencies(i).repeated) throw new Error(`${pathOf(i)} has different documents in the index`);
+        const [file, offset, length] = docs[i];
+        if (!fds.has(file)) fds.set(file, openSync(indexPaths[file], 'r'));
+        const d = readDocumentAt(fds.get(file), offset, length);
         parsed.set(i, (p = { d, st: staticOf(d) }));
         for (const x of p.st.defs) {
           const list = definers.get(x.s);
@@ -620,7 +646,7 @@ export function incrementalAnalysis(indexPaths, { root, identity, included, was,
     const definers = new Map();
     const kindOf = new Map();
     const known = (i) => {
-      for (const j of need[i]) docOf(j);
+      for (const j of dependencies(i).need ?? []) docOf(j);
       return docOf(i);
     };
     const holder = (s) => definers.get(s)?.[0];
@@ -680,22 +706,22 @@ export function incrementalAnalysis(indexPaths, { root, identity, included, was,
     }
 
     // What to work out again: see the top of this file.
-    const again = new Set();
+    const again = new Set(templateChanged);
     for (const x of flipped) {
       if (included.has(x)) again.add(x);
-      for (const e of identity.rev[x] ?? []) if (included.has(e)) again.add(e);
+      for (const e of dependencies(x).reverse ?? []) if (included.has(e)) again.add(e);
     }
     for (const [s, before] of status) {
       const now = signs(counts(s));
       if (now === before) continue;
       for (const j of definers.get(s)) if (included.has(j)) again.add(j);
-      if (now[1] !== before[1]) for (const e of identity.via.get(s) ?? []) if (included.has(e)) again.add(e);
+      if (now[1] !== before[1]) for (const e of dependencies(holder(s)).via?.[s] ?? []) if (included.has(e)) again.add(e);
     }
     // Most of the index reached: reading it in order is cheaper than document by document.
     if (again.size > Math.max(1000, docs.length / 3)) return { full: `${again.size} of ${docs.length} documents reached` };
     const order = [...again].sort(byNum);
     const support = new Set(order);
-    for (const e of order) for (const j of need[e]) if (included.has(j)) support.add(j);
+    for (const e of order) for (const j of dependencies(e).need ?? []) if (included.has(j)) support.add(j);
     for (const e of order) known(e);
     const one = passOne([...support].sort(byNum), (i) => docOf(i).st);
     const results = new Map();
@@ -719,15 +745,6 @@ export function incrementalAnalysis(indexPaths, { root, identity, included, was,
     const dn = new Map(order.map((e) => [e, one.mine.get(e).definitions]));
     return { results, rows, flipped, again, dn, stats: { parsed: parsed.size, ms: Date.now() - t0 } };
   } finally {
-    for (const fd of fds) closeSync(fd);
+    for (const fd of fds.values()) closeSync(fd);
   }
-}
-
-/** A kept identity made ready: `rev[j]` the documents whose `need` holds j, `via` as a map. */
-export function loadIdentity(identity) {
-  const rev = new Array(identity.docs.length);
-  identity.need.forEach((list, i) => {
-    for (const j of list) (rev[j] ??= []).push(i);
-  });
-  return { ...identity, rev, via: new Map(identity.via) };
 }

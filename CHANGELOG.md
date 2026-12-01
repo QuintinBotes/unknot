@@ -79,6 +79,27 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- SCIP remaps reuse the index directory and read dependency blocks, document bytes and saved rows only as needed. Equivalent duplicate documents no longer trigger a full analysis. Razor template changes revisit files whose member names resolve differently. A replacement index is detected even if it keeps the same size and modification time (#145).
+
+- Import and build changes update the derived records they reach. Stored component membership localizes cycle splits and merges, and adding or removing a row keeps unrelated rows in place. Existing maps rebuild the SCIP link cache and derived records once (#145).
+
+  On a synthetic C# repository with 20,000 source files and a 517 MB SCIP index, a duplicate document caused the old adapter to stream and decode the full index twice during each edit map. The new adapter decoded two documents and read one dependency block per edit. The fixture pads the documents with an ignored protobuf field to reach the target index size. The median wall time below is from four matched, alternating one-file edit and revert runs using Node 26.13.1 on an 18-CPU host. The one-minute load ranged from 6.63 to 6.75. The fixture and runner are in `tests/bench-scip-remap.mjs`.
+
+  | Phase (ms) | Before | After |
+  | --- | ---: | ---: |
+  | Total | 3,121.5 | 788 |
+  | Census | 139.5 | 142 |
+  | Extraction | 91.5 | 87.5 |
+  | All facts | 21.5 | 24.5 |
+  | Link | 2,094 | 339.5 |
+  | SCIP link, within link | 690.5 | 105 |
+  | SCIP analysis, within SCIP link | 492 | 2.5 |
+  | Discovery | 24.5 | 18 |
+  | History (disabled) | 0 | 0 |
+  | Coverage | 11 | 10.5 |
+  | Projection | 213 | 158.5 |
+  | Derived facts | 528 | 2 |
+
 - Generic linking tracks the files that supply and use cross-file route-group prefixes and HTTP client interfaces. An edit relinks affected files and reuses the other files' HTTP results (#145).
 
 - Store schema 20 indexes packed fact IDs, compresses large graph attributes and reduces wasted SQLite space in file caches (#145). The quality linker shares matching extraction fingerprints and packs its reverse lookup buckets. Existing stores migrate in place without re-extraction. Runtimes that support only earlier schemas refuse to write the upgraded store.

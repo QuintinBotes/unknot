@@ -512,7 +512,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
     const start = outputSize();
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph });
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph, checkout: { repo: cen.repo, commit } });
       const facts = (linked ?? []).map(assertFact);
       if (output && linked?.pages) {
         const pageFacts = new Set();
@@ -1256,7 +1256,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
-  const delta = { nodes: new Map(), edges: [] }; // rows written or deleted (node id → [before, after]), for derived facts
+  const delta = { nodes: new Map(), edges: [] }; // rows written or deleted, with before and after values for derived facts
   return { gen0, stamp, publish() {
     commitEvidence?.();
     const removed = [];
@@ -1297,13 +1297,13 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       const [type, from, to] = e ? [e.type, e.from, e.to] : touchedEdges.get(eid);
       const have = writer.get(from, type, to);
       if (!e || !exists.get(e.from) || !exists.get(e.to)) {
-        if (have) { writer.delete(from, type, to); delta.edges.push([type, from, to]); de--; }
+        if (have) { writer.delete(from, type, to); delta.edges.push([type, from, to, have.attrs, null]); de--; }
         continue;
       }
       const want = { type: e.type, src: e.from, dst: e.to, attrs: canonicalJSON(e.attrs), label: labelOf(e.sources), fact_ids: JSON.stringify(e.fact_ids.slice(0, 50)) };
       if (!have || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
         writer.put(want);
-        delta.edges.push([type, from, to]);
+        delta.edges.push([type, from, to, have?.attrs ?? null, want.attrs]);
         if (!have) de++;
       }
     }

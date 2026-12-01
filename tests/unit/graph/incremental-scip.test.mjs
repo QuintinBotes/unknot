@@ -7,7 +7,7 @@
 // registrations the index resolves, a template naming a member, and an index document of no mapped file.
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
 import * as S from '../../helpers/scip.mjs';
@@ -144,7 +144,15 @@ function tree(variants) {
   for (const [path, text] of Object.entries(variants.extra ?? {})) files[path] = text;
   return files;
 }
-const indexOf = (variants) => ({ documents: [...Object.entries(SLOTS).flatMap(([path, vs]) => (vs[variants[path] ?? 0] ? [render(path, vs[variants[path] ?? 0]).doc] : [])), GENERATED] });
+function indexOf(variants) {
+  const documents = Object.entries(SLOTS).flatMap(([path, vs]) => {
+    const spec = vs[variants[path] ?? 0];
+    if (!spec) return [];
+    const doc = render(path, spec).doc;
+    return path === 'Shop/Svc2.cs' ? [doc, doc] : [doc];
+  });
+  return { documents: [...documents, GENERATED], tool: { name: 'scip-test', version: `0.0.${variants.indexRevision ?? 1}` } };
+}
 
 function dump(ctx) {
   const all = (sql) => ctx.store.all(sql).map((r) => ({ ...r }));
@@ -152,6 +160,7 @@ function dump(ctx) {
     nodes: all('SELECT * FROM nodes ORDER BY id'),
     edges: all('SELECT * FROM edges ORDER BY id'),
     facts: all('SELECT id, kind, subject, predicate, object, attrs, source_type, source_ref, extractor, confidence, scope, contradicts, path, expires_at, digest FROM facts ORDER BY id'),
+    derived: all("SELECT kind, key, body FROM derived WHERE kind != '_done' ORDER BY kind, key, body"),
   };
 }
 
@@ -164,14 +173,16 @@ function writeTree(dir, files, before = {}) {
   }
 }
 const writeIndex = (dir, variants) => {
-  S.writeIndex(join(dir, 'index.scip'), indexOf(variants));
-  const later = new Date(Date.now() + 86_400_000);
-  utimesSync(join(dir, 'index.scip'), later, later);
+  const path = join(dir, 'index.scip');
+  S.writeIndex(`${path}.next`, indexOf(variants));
+  const later = new Date('2040-01-01T00:00:00Z');
+  utimesSync(`${path}.next`, later, later);
+  renameSync(`${path}.next`, path);
 };
 
 // Seeds, the variants they start from, and steps they take before the random ones.
 const SEEDS = [
-  [5, {}, []],
+  [5, {}, [['replace-index'], ['template'], ['template'], ['edit', 'Shop/Svc2.cs', 1], ['revert', 'Shop/Svc2.cs']]],
   // The partial class defines its member in both parts.
   [23, { 'Shop/Order.Part.cs': 1 }, [['edit', 'Shop/Order.Part.cs', 0], ['revert', 'Shop/Order.Part.cs']]],
   // Implementations' Name read through IRepo; a write by `=` whose line moves when the file changes;
@@ -215,6 +226,14 @@ test('a re-map with an unchanged SCIP index stores what a cold map of the same c
         work = { ...work, extra };
       } else if (op === 'template') work = { ...work, template: 1 - (work.template ?? 0) };
       writeTree(p.dir, tree(work), before);
+      if (op === 'replace-index') {
+        const index = join(p.dir, 'index.scip');
+        const previous = statSync(index);
+        indexed = { ...indexed, indexRevision: 2 };
+        writeIndex(p.dir, indexed);
+        const current = statSync(index);
+        assert.deepEqual([current.size, current.mtimeMs], [previous.size, previous.mtimeMs]);
+      }
       if (op === 'regenerate' || op === 'commit-edit') {
         // Committed: a commit-edit leaves the index as it was, still newer than every commit, so trusted.
         K.git(p.dir, 'add', '-A');
@@ -227,6 +246,11 @@ test('a re-map with an unchanged SCIP index stores what a cold map of the same c
       }
       const label = `seed ${seed}, step ${step} (${op} ${path})`;
       const got = await map(p);
+      if (op === 'replace-index') assert.equal(got.scip?.indexer, 'scip-test@0.0.2');
+      if (seed === 5 && script[step]) {
+        if (op === 'template') assert.equal(got.scip?.analysed_again, 1, label);
+        if (op === 'edit' || op === 'revert') assert.ok(got.scip?.documents_read < got.scip?.documents, label);
+      }
       if (got.scip?.full_analysis) fallbacks++;
       else if (got.scip?.analysed_again === undefined) full++;
       else incremental++;
@@ -241,6 +265,6 @@ test('a re-map with an unchanged SCIP index stores what a cold map of the same c
     }
   }
   assert.ok(incremental >= 50, `most re-maps analyse only what changed (${incremental})`);
-  assert.ok(full >= 4, `an index written again or a changed template is analysed in full (${full})`);
+  assert.ok(full >= 4, `an index written again is analysed in full (${full})`);
   assert.ok(fallbacks >= 1, `a document defining a member another one defines falls back on a full analysis (${fallbacks})`);
 });
