@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { diagnose } from '../../../runtime/diagnose/engine.mjs';
+import { mapRepository } from '../../../runtime/graph/builder.mjs';
+import * as K from '../../helpers/kernel.mjs';
+
+after(() => K.cleanup());
+
+const clone = (name) => readFileSync(new URL(`../../fixtures/detectors/clones/${name}.js`, import.meta.url), 'utf8');
+
+async function snapshot(ctx, config) {
+  const { store } = ctx;
+  const { findings, errors } = await diagnose(ctx, { config });
+  assert.deepEqual(errors, []);
+  return {
+    facts: store.all(`SELECT f.id,f.kind,f.subject,f.predicate,f.object,f.attrs,f.source_type,
+      f.source_ref,f.extractor,f.confidence,f.scope,f.contradicts,f.path,f.expires_at,f.digest
+      FROM facts f JOIN fact_rows r ON r.id=f.id ORDER BY r.rowid`),
+    nodes: store.all('SELECT * FROM nodes ORDER BY id'),
+    edges: store.all('SELECT * FROM edges ORDER BY id'),
+    derived: store.all('SELECT kind,key,body FROM derived ORDER BY rowid'),
+    findings: findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint)),
+  };
+}
+
+test('staged publication matches the ordinary graph across build units, cycles and deletion', async () => {
+  const p = K.makeProject({ files: {
+    'A/A.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../B/B.csproj" /></ItemGroup></Project>',
+    'B/B.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../A/A.csproj" /></ItemGroup></Project>',
+    'A/Orders.cs': 'using Shop.B;\nnamespace Shop.A { public class Orders { public Invoices One; public Legacy Old; } }',
+    'B/Invoices.cs': 'using Shop.A;\nnamespace Shop.B { public class Invoices { public Orders One; } }',
+    'B/Legacy.cs': 'namespace Shop.B { public class Legacy { } }',
+    'src/orders.js': clone('orders'),
+    'src/invoices.js': clone('invoices'),
+    'py/sample.py': 'def sample():\n    return 17\n',
+    'py/consumer.py': 'from py.sample import sample\n\ndef consumer():\n    return sample()\n',
+  } });
+  const ordinary = K.cfg({ mode: 'observe' });
+  const staged = { ...ordinary, map: { staged: true } };
+  const extraStore = K.store.openStore(join(p.ctx.paths.base, 'staged.sqlite'));
+  const candidate = { ...p.ctx, store: extraStore };
+  const map = (ctx, config, full) => mapRepository(ctx, { config, full, configDigest: 'test', history: false });
+  const edge = (from, to) => `IMPORTS|module:${from}|module:${to}`;
+  try {
+    const reference = await map(p.ctx, ordinary, false);
+    const result = await map(candidate, staged, false);
+    assert.deepEqual(reference.failures, []);
+    assert.deepEqual(result.failures, []);
+    assert.ok(result.staging_bytes > 0);
+    const initial = await snapshot(candidate, staged);
+    assert.deepEqual(initial, await snapshot(p.ctx, ordinary));
+    const edges = new Set(initial.edges.map((e) => e.id));
+    assert.ok(edges.has(edge('A/Orders.cs', 'B/Invoices.cs')));
+    assert.ok(edges.has(edge('B/Invoices.cs', 'A/Orders.cs')));
+    assert.ok(edges.has(edge('A/Orders.cs', 'B/Legacy.cs')));
+    assert.ok(edges.has(edge('py/consumer.py', 'py/sample.py')));
+    assert.ok(initial.findings.some((f) => f.kind === 'module.dependency-cycle'));
+    assert.ok(initial.nodes.some((n) => JSON.parse(n.attrs).clones?.length));
+
+    K.git(p.dir, 'rm', 'B/Legacy.cs');
+    K.git(p.dir, 'commit', '-qm', 'delete cross-unit target');
+    assert.deepEqual((await map(p.ctx, ordinary, true)).failures, []);
+    assert.deepEqual((await map(candidate, staged, true)).failures, []);
+    const changed = await snapshot(candidate, staged);
+    assert.deepEqual(changed, await snapshot(p.ctx, ordinary));
+    assert.ok(!changed.nodes.some((n) => n.id === 'module:B/Legacy.cs'));
+    assert.ok(!changed.edges.some((e) => e.id === edge('A/Orders.cs', 'B/Legacy.cs')));
+  } finally {
+    extraStore.close();
+  }
+});
+
+test('a rejected staged publication leaves the previous graph readable and cleans up scratch data', async () => {
+  const { ctx, dir } = K.makeProject();
+  const config = K.cfg({ mode: 'observe', map: { staged: true } });
+  const opts = { config, configDigest: 'test', history: false };
+  await mapRepository(ctx, opts);
+  const reader = K.store.openStore(ctx.store.file, { readOnly: true });
+  const generation = reader.meta('generation');
+  const nodes = reader.all('SELECT * FROM nodes ORDER BY id');
+  writeFileSync(join(dir, 'src', 'c.js'), 'export const c = 3;\n');
+  K.git(dir, 'add', 'src/c.js');
+  K.git(dir, 'commit', '-qm', 'change staged graph');
+  const rejection = new Error('test publication rejection');
+  try {
+    await assert.rejects(mapRepository(ctx, {
+      ...opts,
+      full: true,
+      async beforePublish() {
+        assert.ok(Number(ctx.store.meta('generation')) > Number(generation));
+        assert.equal(reader.meta('generation'), generation);
+        assert.deepEqual(reader.all('SELECT * FROM nodes ORDER BY id'), nodes);
+        throw rejection;
+      },
+    }), (error) => error === rejection);
+    assert.equal(reader.meta('generation'), generation);
+    assert.deepEqual(reader.all('SELECT * FROM nodes ORDER BY id'), nodes);
+    assert.deepEqual(ctx.store.all("SELECT name FROM sqlite_temp_schema WHERE name LIKE 'map_%'"), []);
+    assert.deepEqual((await mapRepository(ctx, { ...opts, full: true })).failures, []);
+  } finally {
+    reader.close();
+  }
+});

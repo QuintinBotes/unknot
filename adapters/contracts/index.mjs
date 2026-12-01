@@ -117,6 +117,12 @@ export default {
       delete module.attrs.messaging_candidates;
       delete module.attrs.query_clients;
     }
+    if (ctx.factsByFile.staged) ctx.factsByFile.finish((path, facts) => {
+      const module = facts.find((f) => f.kind === 'node' && f.type === 'module' && f.provenance.extractor === EXTRACTOR);
+      if (!module) return;
+      delete module.attrs.messaging_candidates;
+      delete module.attrs.query_clients;
+    });
     const key = (id) => id.slice('endpoint:'.length);
 
     for (const [id, n] of [...code].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {

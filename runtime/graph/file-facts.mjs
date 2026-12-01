@@ -5,28 +5,45 @@
 export class FileFacts extends Map {
   #src; #paths; #finishers = []; #handed = new Map();
   #pageRewrites = new Map();
+  #staged; #edits = new Map();
   /** `src` is lazyExtractions' reader; `paths` the mapped paths, sorted. */
-  constructor(src, paths) {
+  constructor(src, paths, staged) {
     super();
     this.#src = src;
     this.#paths = paths;
+    this.#staged = staged;
   }
   get size() { return this.#paths.length; }
   has(path) { return super.has(path) || this.#src.has(path); }
   get(path) {
     if (super.has(path)) return super.get(path);
     if (!this.#src.has(path)) return undefined;
-    let facts = this.#src.of(path);
-    for (const { fn, rewrite } of this.#finishers) {
+    const edit = this.#edits.get(path);
+    let facts = edit === undefined ? this.#src.of(path) : JSON.parse(this.#staged.get(path, ''));
+    for (const { fn, rewrite } of this.#finishers.slice(edit ?? 0)) {
       if (rewrite) facts = rewrite.has(path) ? fn(path, facts) : facts;
       else fn(path, facts);
     }
     super.set(path, facts);
-    this.#handed.set(path, [facts, facts.length]);
+    if (!this.#staged) this.#handed.set(path, [facts, facts.length]);
+    else if (super.size > 64) super.delete(super.keys().next().value);
     return facts;
   }
+  set(path, facts) {
+    if (this.#staged) {
+      this.#staged.put(path, '', JSON.stringify(facts));
+      this.#edits.set(path, this.#finishers.length);
+    }
+    return super.set(path, facts);
+  }
+  release() { if (this.#staged) super.clear(); }
+  get staged() { return Boolean(this.#staged); }
   keys() { return this.#paths.values(); }
   *entries() {
+    if (this.#staged) {
+      for (const path of this.#paths) yield [path, this.#src.asAll(() => this.get(path))];
+      return;
+    }
     this.#src.decodeAll(this.#paths.filter((p) => !super.has(p)));
     for (const path of this.#paths) yield [path, this.get(path)];
   }
@@ -61,6 +78,7 @@ export class FileFacts extends Map {
   }
   /** Files read whose fact list a linker replaced or extended. */
   mutated() {
+    if (this.#staged) return new Set(this.#edits.keys());
     const out = new Set();
     for (const [path, facts] of super.entries()) {
       const h = this.#handed.get(path);
@@ -70,6 +88,7 @@ export class FileFacts extends Map {
   }
   /** Adapter `id`'s facts of `path` alone: the same objects the file's facts hold once read (#145 M4). */
   part(path, id) {
+    if (this.#staged) return this.finishing(path, this.#src.part(path, id));
     return super.has(path) ? this.#src.part(path, id) : this.finishing(path, this.#src.part(path, id));
   }
   /** The files adapter `id` extracted facts from. */
@@ -77,7 +96,7 @@ export class FileFacts extends Map {
   /** Files read so far. */
   loaded() { return super.keys(); }
   /** The files in `paths` (sorted), read and written through this map; `part` reads only that adapter's facts. */
-  subset(paths, part) { return new FactsView(this, paths, part && ((path) => this.part(path, part))); }
+  subset(paths, part, read) { return new FactsView(this, paths, read ?? (part && ((path) => this.part(path, part)))); }
   /** Every file, for a step that reads them all: what it decodes is counted as `all`. */
   every() { return new FactsView(this, this.#paths, (path) => this.#src.asAll(() => this.get(path)), true); }
 }
@@ -93,6 +112,7 @@ class FactsView extends Map {
     this.#whole = whole;
   }
   get size() { return this.#paths.length; }
+  get staged() { return this.#all.staged; }
   has(path) { return this.#in.has(path); }
   get(path) { return this.#in.has(path) ? this.#get(path) : undefined; }
   set(path, facts) { this.#all.set(path, facts); return this; }

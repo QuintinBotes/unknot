@@ -6,6 +6,7 @@
 // map reports `partial` rather than pretending to be complete.
 
 import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
+import { projectCold } from './cold-projection.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
@@ -40,12 +41,13 @@ import { MIN_NODE_ATTR_BYTES } from '../state/node-fact-attributes.mjs';
 import { observationId } from '../state/fact-observations.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
+import { mapStaging } from '../state/map-staging.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
 import { language, templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
-import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived } from './derived.mjs';
+import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, derivedGraph, updateDerived, writeDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
 import { readChunked, writeChunked } from './chunked-map.mjs';
@@ -59,6 +61,8 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const PARALLEL_THRESHOLD = 400;
 const MAX_FACTS_PER_FILE = 5000;
 const COMMIT_CHUNK = 5000;
+const EXTRACTION_BATCH = 64;
+const STAGED_BATCH_BYTES = 8 * 1024 * 1024;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
 const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
@@ -148,10 +152,10 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null, staged = null }) {
   const t0 = Date.now();
   onPhase?.('census');
-  const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : fn();
+  const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : staged ? ctx.store.tx(fn) : fn();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
   const execute = adapterExec(ctx, { run, config });
@@ -184,6 +188,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
   // code (test projects included); an adapter's own path rule only adds to it, so every command sees one classification.
   const byFile = lazyExtractions(ctx.store.db, {
+    staged,
     prepare(path, facts) {
       if (filesByPath.get(path)?.kind === 'test') for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs) f.attrs.is_test = true;
     },
@@ -217,6 +222,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // notice, which depends on the branch now, is worked out again.
   const tempo = tempoSnapshot(ctx.store, tempoImport);
   const dependencies = dependencySnapshot(ctx.store, dependencyImport);
+  const imports = loadImports(ctx.store);
+  const statsImports = loadStatsImports(ctx.store);
+  const deliveryImports = loadDeliveryImports(ctx.store);
+  const importsReadGraph = imports.length || statsImports.length || deliveryImports.length;
   if (dependencyImport) {
     for (const path of dependencyImport.modules) {
       if (!eligibleDependencyFile(filesByPath.get(path)) || resolveInside(ctx.root, path).rel !== path) throw new UnknotError('UK_SCHEMA_INVALID', 'dependency module is absent or excluded by the file census: ' + path);
@@ -231,7 +240,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
     ...(tempo.entry && { tempo: tempo.entry.digest }),
-    imports: [loadImports(ctx.store), loadStatsImports(ctx.store), loadDeliveryImports(ctx.store)],
+    imports: [imports, statsImports, deliveryImports],
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
@@ -287,7 +296,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
     const keyOf = (f) => od + '|' + kindOf(f);
     const emptyCache = empty.forAdapter(adapter.id, od);
-    const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot) => refs.keep(path, sigs.get(filesByPath.get(path)), adapter.id, [page, slot]));
+    const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot, row) => {
+      if (page !== null) refs.keep(path, sigs.get(filesByPath.get(path)), adapter.id, [page, slot]);
+      if (!staged || row.original !== undefined) return;
+      byFile.add(path, adapter.id, page === null ? { json: row.json } : { row: {
+        blob: row.blob, adapter_version: row.version, config_digest: row.config, extraction_page: page, facts: String(slot),
+      } });
+    });
     const emptyHits = [];
     const migrateEmpty = () => {
       if (emptyHits.length) ctx.store.tx(() => {
@@ -365,7 +380,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         misses.push(f);
         // What the file held before this change, for a linker that re-links incrementally (#88): read
         // now, as writing the new result can release a paged row's page.
-        if (hit) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
+        if (hit && !staged) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
       }
     }
     migrateEmpty();
@@ -380,32 +395,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     // Extract and commit in chunks, so an interrupted cold map resumes from the per-file
     // cache instead of redoing a whole adapter pass (spec §28: resumable at 100k files).
     let extracted = 0;
-    for (let at = 0; at < misses.length; at += COMMIT_CHUNK) {
-      const chunk = misses.slice(at, at + COMMIT_CHUNK);
-      let results = [];
-      // A batch that raised a notice ran degraded (e.g. a lexical fallback): its facts serve
-      // this map but are not cached, so the next map retries and recovers or says so again.
-      // Cached degraded facts hid the problem from every later map.
-      let degraded = false;
-      if (adapter.extractBatch) {
-        const items = chunk.map((file) => ({ file, text: readEntry(ctx.root, file) }));
-        const before = notes.length;
-        const out = await adapter.extractBatch(items, { commit, options, exec, notes });
-        degraded = notes.length > before;
-        degradedAny ||= degraded;
-        results = chunk.map((f) => (out.has(f.path) ? { path: f.path, blob: f.blob, facts: out.get(f.path) } : { path: f.path, error: 'no output from batch extractor' }));
-      } else if (chunk.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
-        results = await extractParallel({ moduleURL: adapter.moduleURL, root: ctx.root, files: chunk, commit, options, workers });
-      } else {
-        for (const f of chunk) {
-          try {
-            const text = readEntry(ctx.root, f);
-            results.push({ path: f.path, blob: f.blob, facts: adapter.extract(f, text, { commit, options }) });
-          } catch (err) {
-            results.push({ path: f.path, error: String(err?.message ?? err) });
-          }
-        }
-      }
+    const writeResults = (results, degraded = false) => {
       ctx.store.tx(() => {
         for (const r of results) {
           if (r.error) {
@@ -429,7 +419,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
             }
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
-          byFile.add(r.path, adapter.id, { facts: JSON.parse(text) });
+          if (!staged) byFile.add(r.path, adapter.id, { facts: JSON.parse(text) });
+          else if (degraded) byFile.add(r.path, adapter.id, { json: text });
+          else if (!facts.length) byFile.add(r.path, adapter.id);
           extractedPaths.add(r.path);
           stats.extracted++;
           extracted++;
@@ -437,10 +429,60 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         positives.flush();
       });
       onProgress?.(files.length - misses.length + extracted, files.length, `map ${adapter.id} files`);
+    };
+    if (staged && !adapter.extractBatch && misses.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
+      await extractParallel({
+        moduleURL: adapter.moduleURL, root: ctx.root, files: misses, commit, options,
+        workers: Math.min(workers, Math.ceil(COMMIT_CHUNK / EXTRACTION_BATCH)),
+        batch: EXTRACTION_BATCH, consume: writeResults,
+      });
+    } else {
+      const chunkSize = staged && !adapter.extractBatch ? EXTRACTION_BATCH : COMMIT_CHUNK;
+      for (let at = 0; at < misses.length;) {
+        let end = Math.min(misses.length, at + chunkSize);
+        if (staged && adapter.extractBatch) {
+          let bytes = 0;
+          let next = at;
+          while (next < end) {
+            bytes += misses[next].size;
+            if (next > at && bytes > STAGED_BATCH_BYTES) break;
+            next++;
+          }
+          end = next;
+        }
+        const chunk = misses.slice(at, end);
+        at = end;
+        let results = [];
+        // A batch that raised a notice ran degraded (e.g. a lexical fallback): its facts serve
+        // this map but are not cached, so the next map retries and recovers or says so again.
+        // Cached degraded facts hid the problem from every later map.
+        let degraded = false;
+        if (adapter.extractBatch) {
+          const items = chunk.map((file) => ({ file, text: readEntry(ctx.root, file) }));
+          const before = notes.length;
+          const out = await adapter.extractBatch(items, { commit, options, exec, notes });
+          degraded = notes.length > before;
+          degradedAny ||= degraded;
+          results = chunk.map((f) => (out.has(f.path) ? { path: f.path, blob: f.blob, facts: out.get(f.path) } : { path: f.path, error: 'no output from batch extractor' }));
+        } else if (chunk.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
+          results = await extractParallel({ moduleURL: adapter.moduleURL, root: ctx.root, files: chunk, commit, options, workers });
+        } else {
+          for (const f of chunk) {
+            try {
+              const text = readEntry(ctx.root, f);
+              results.push({ path: f.path, blob: f.blob, facts: adapter.extract(f, text, { commit, options }) });
+            } catch (err) {
+              results.push({ path: f.path, error: String(err?.message ?? err) });
+            }
+          }
+        }
+        writeResults(results, degraded);
+      }
     }
     stats.adapters[adapter.id] = { files: files.length, extracted, cached: files.length - misses.length };
   }
 
+  if (staged) globalThis.gc?.();
   lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
@@ -451,10 +493,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const global = [];
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
-  const forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
+  let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
   // What each linker reads of each file, kept between maps (#145 M4).
-  const inputState = forAdapter('inputs');
-  const factsFor = linkInputs(inputState, perFile, loaded);
+  let inputState = forAdapter('inputs');
+  let factsFor = linkInputs(inputState, perFile, loaded, staged);
   // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
   const segments = [];
   const inPage = new Set();
@@ -465,7 +507,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
     const start = global.length;
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental });
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph });
       pushAll(global, (linked ?? []).map(assertFact));
       incremental.commit();
       if (linked?.pages) {
@@ -476,14 +518,19 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
+    perFile.release();
+    if (staged && adapter.linkInput?.single) globalThis.gc?.();
     if (quality) onPhase?.('link');
   }
   inputState.commit();
+  if (staged) staged.records('inputs').clear();
+  forAdapter = inputState = null;
   const linkedEnd = global.length;
   const pageAt = new Uint8Array(linkedEnd);
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
   // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
   const mutated = perFile.mutated();
+  if (staged) globalThis.gc?.();
   lap('link_ms', 'discovery');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
@@ -538,6 +585,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       failures.push({ path: '<discover>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
   }
+  factsFor = null;
   if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
@@ -564,8 +612,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   }
   // A file's facts as projected; every file's only for the steps below that read them all.
   const pageFacts = (path) => (owners.length ? perFile.get(path).map(rewrite) : perFile.get(path));
-  let flat = null;
-  const fileFacts = () => (flat ??= [...perFile.keys()].flatMap(pageFacts).concat(segments.flatMap((g) => [...g.pages.values()].filter((v) => typeof v === 'function').flatMap((v) => v().map(rewrite)))));
+  function* eachFileFact() {
+    for (const path of perFile.keys()) yield* pageFacts(path);
+    for (const g of segments) for (const v of g.pages.values()) if (typeof v === 'function') yield* v().map(rewrite);
+  }
+  let flat;
+  const fileFacts = () => staged ? eachFileFact() : (flat ??= [...eachFileFact()]);
   if (dependencies.entries.length) {
     const native = new Set();
     for (const batch of [fileFacts(), global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
@@ -575,7 +627,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     for (const r of external.reports) notes.push(`Dependency evidence from ${r.producer}: ${r.status}, ${r.observations} observations mapped from ${r.declared_observations} supplied. Missing edges are unknown.`);
   }
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
-  const imports = loadImports(ctx.store);
   if (imports.length) {
     try {
       const mapped = Graph.fromFacts([...fileFacts(), ...global]);
@@ -585,7 +636,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   }
   // Imported database statistics (`unknot import database-stats`) attach to the table nodes mapped now.
-  const statsImports = loadStatsImports(ctx.store);
   if (statsImports.length) {
     try {
       const mapped = Graph.fromFacts([...fileFacts(), ...global]);
@@ -595,7 +645,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   }
   // Imported delivery history (`unknot import deliveries`) attaches to the deployable units mapped now.
-  const deliveryImports = loadDeliveryImports(ctx.store);
   if (deliveryImports.length) {
     try {
       const mapped = Graph.fromFacts([...fileFacts(), ...global]);
@@ -605,6 +654,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   }
   lap('discovery_ms', 'history');
+  flat = null;
+  perFile.release();
   let historyStats = null;
   if (history && cen.repo) {
     try {
@@ -705,9 +756,17 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
     // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
     const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
-    const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+    const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, staged, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+    perFile.release();
+    byFile.release();
+    global.length = segments.length = 0;
+    inPage.clear();
     repack(ctx.store, byFile.repack);
     refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
+    if (staged) {
+      ctx.store.db.exec('PRAGMA shrink_memory');
+      globalThis.gc?.();
+    }
     lap('projection_ms', 'derived');
     ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
     // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
@@ -721,7 +780,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const layers = configuredLayers(config);
     if (projection.changed || !derivedDone(ctx, projection.generation, layers)) {
       derived = projection.delta && projection.from !== null && updateDerived(ctx, projection.delta, projection.from, projection.generation, layers) ? 'updated' : 'recomputed';
-      if (derived === 'recomputed') writeDerived(ctx, Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
+      if (derived === 'recomputed') writeDerived(ctx, staged ? derivedGraph(ctx.store) : Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
     }
     lap('derived_ms', 'publish');
     const summary = {
@@ -764,6 +823,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       derived,
       duration_ms: Date.now() - t0,
       phases,
+      ...(staged && { staging_bytes: staged.bytes() }),
       config_digest: configDigest,
     };
     if (fastKey && !degradedAny && !failures.length && !stats.scip_blocked) {
@@ -1035,6 +1095,21 @@ const labelOf = (sources) => {
  */
 export function project(ctx, input, options) {
   const { store } = ctx;
+  if (options.staged && store.meta('generation') === null
+      && !store.get('SELECT 1 FROM fact_rows UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1')) {
+    const generation = 1;
+    options.commitEvidence?.();
+    const projected = projectCold(store, input, {
+      generation, labelOf, placeholderType: PLACEHOLDER_TYPE,
+      writeFact: (writer, keys) => factWriter(store.db, generation, options.observedAt, options.commit, writer, keys),
+    });
+    const counts = { generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n };
+    store.meta('generation', generation);
+    store.meta(COUNTS, JSON.stringify(counts));
+    store.meta('mapped_commit', options.commit ?? '');
+    store.meta('mapped_at', options.observedAt);
+    return { ...projected, ...counts, from: null, changed: true };
+  }
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, input, options);
   // Run IDs, duplicate counts and digests must all describe one generation.
@@ -1150,11 +1225,6 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
   }
   const db = store.db;
-  const insertFact = db.prepare(
-    `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
-      attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_attr(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
-  );
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const shareKeptFact = db.prepare(`UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id_key=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND ${unpackCacheFacts('attrs')}=?`);
@@ -1164,8 +1234,6 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const delta = { nodes: new Map(), edges: [] }; // rows written or deleted (node id → [before, after]), for derived facts
   return { gen0, stamp, publish() {
     commitEvidence?.();
-    const observation = fresh.length ? observationId(db, observedAt, commit) : null;
-    const profile = fresh.length ? factProfileWriter(db) : null;
     const removed = [];
     const delFact = db.prepare('DELETE FROM fact_rows WHERE id_key = ? RETURNING subject_key,object_key');
     for (const id of staleIds) {
@@ -1214,27 +1282,15 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
         if (!have) de++;
       }
     }
+    const insertFact = fresh.length ? factWriter(db, generation, observedAt, commit, writer, attributeKeys) : null;
     for (const { f, key } of fresh) {
       const id = key.slice(0, ID_LEN);
       const sig = key.slice(ID_LEN);
-      const p = f.provenance;
       const attrs = canonicalJSON(f.attrs ?? {});
       const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
       const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
         && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
-      // An edge with a missing endpoint can still have evidence. Keep its target
-      // inline when the graph has no dictionary entry for that name.
-      const object = f.kind === 'edge' ? f.to : null;
-      const objectKey = object == null ? null : writer.findName(object) ?? null;
-      const subject = f.kind === 'node' ? f.id : f.from;
-      const attrKey = shared ? null : attributeKeys.get(attrs) ?? null;
-      const ref = p.source_ref ?? null;
-      const tail = sourceTail(subject, ref);
-      insertFact.run(factIdKey(id), generation, f.kind === 'node' ? 0 : 1, writer.internName(subject),
-        f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey,
-        shared || attrKey !== null ? null : attrs, shared ? 1 : 0, attrKey,
-        tail === null ? ref : null, tail, observation, ...profile(p),
-        canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), f.attrs?.expires_at ?? null, sig);
+      insertFact(f, id, sig, attrs, shared);
     }
     if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
     writer.prune();
@@ -1248,11 +1304,47 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   } };
 }
 
+function factWriter(db, generation, observedAt, commit, writer, attributeKeys) {
+  const observation = observationId(db, observedAt, commit);
+  const profile = factProfileWriter(db);
+  const insert = db.prepare(
+    `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
+      attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
+      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_attr(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
+  );
+  return (f, id, sig, attrs, shared) => {
+    // An edge with a missing endpoint can still have evidence.
+    const object = f.kind === 'edge' ? f.to : null;
+    const objectKey = object == null ? null : writer.findName(object) ?? null;
+    const subject = f.kind === 'node' ? f.id : f.from;
+    const attrKey = shared ? null : attributeKeys.get(attrs) ?? null;
+    const p = f.provenance;
+    const ref = p.source_ref ?? null;
+    const tail = sourceTail(subject, ref);
+    insert.run(factIdKey(id), generation, f.kind === 'node' ? 0 : 1, writer.internName(subject),
+      f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey,
+      shared || attrKey !== null ? null : attrs, shared ? 1 : 0, attrKey,
+      tail === null ? ref : null, tail, observation, ...profile(p),
+      canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), f.attrs?.expires_at ?? null, sig);
+  };
+}
+
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */
 export async function mapRepository(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
   return withSpan('map', {}, async () => {
-    const result = await mapRepositoryInner(ctx, opts);
+    const staged = opts.config.map?.staged && (!ctx.store.meta('generation') || opts.full) ? mapStaging(ctx.store) : null;
+    let result, cleanupMs;
+    try {
+      result = await mapRepositoryInner(ctx, { ...opts, staged });
+    } finally {
+      if (staged) {
+        const start = performance.now();
+        staged.close();
+        cleanupMs = Math.round(performance.now() - start);
+      }
+    }
+    if (staged) result.staging_cleanup_ms = cleanupMs;
     if (result.unchanged) opts.onPhase?.('cleanup');
     ctx.store.compact();
     return result;

@@ -5,6 +5,16 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "map": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "staged": {
+          "type": "boolean",
+          "description": "Use disk-backed fact reads for cold and full maps."
+        }
+      }
+    },
     "version": {
       "const": 1
     },

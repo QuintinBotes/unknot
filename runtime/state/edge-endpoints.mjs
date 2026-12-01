@@ -69,7 +69,7 @@ export function packEdgeEndpoints(store) {
 
 // One projection transaction may visit the same endpoint thousands of times. Resolve
 // each name once and prune the endpoints of removed rows after the surviving edges are in place.
-export function edgeWriter(db, attributeKeys, unusedName = unused) {
+export function edgeWriter(db, attributeKeys, unusedName = unused, cacheEntries = Infinity) {
   const known = new Map();
   const removed = new Set();
   const lookup = db.prepare('SELECT n FROM edge_names WHERE name=?');
@@ -79,7 +79,10 @@ export function edgeWriter(db, attributeKeys, unusedName = unused) {
   const drop = db.prepare('DELETE FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
   const prune = db.prepare(`DELETE FROM edge_names WHERE n=? AND ${unusedName}`);
   const key = (name, create) => {
-    if (!known.has(name)) known.set(name, lookup.get(name)?.n);
+    if (!known.has(name)) {
+      if (known.size === cacheEntries) known.delete(known.keys().next().value);
+      known.set(name, lookup.get(name)?.n);
+    }
     let n = known.get(name);
     if (n == null && create) {
       n = insert.run(name).lastInsertRowid;

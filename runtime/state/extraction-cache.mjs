@@ -78,7 +78,7 @@ export function extractionRows(db) {
  * replaced is read again if its key is unchanged, else reported to `lost`. Members of sparse
  * pages are listed in `repack`.
  */
-export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}) {
+export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, staged = null } = {}) {
   const member = pageReader(db, () => reads.pages++);
   const retry = db.prepare(`SELECT i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
     (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id AND adapter<>'quality:link') AS live FROM file_index i
@@ -101,7 +101,7 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
       row = now;
       hit = member(row.extraction_page, row.facts, { payload, live });
     }
-    if (hit.sparse) repack.push({ adapter, path, version: row.adapter_version, config: row.config_digest, blob: row.blob, json: hit.json, original: row.facts, page: row.extraction_page });
+    if (hit.sparse && !staged) repack.push({ adapter, path, version: row.adapter_version, config: row.config_digest, blob: row.blob, json: hit.json, original: row.facts, page: row.extraction_page });
     return hit.json;
   }
   const decode = (path, p) => {
@@ -109,11 +109,18 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
     p.json = p.row = undefined;
     p.decoded = true;
     reads.facts += p.facts.length;
+    return p.facts;
   };
   const self = {
     add(path, adapter, part) {
       if (!parts.has(path)) parts.set(path, []);
-      if (part) parts.get(path).push({ adapter, ...part });
+      if (!part) return;
+      if (staged && part.json !== undefined) {
+        if (part.json === '[]') return;
+        staged.put(path, adapter, part.json);
+        part = { staged: true };
+      }
+      parts.get(path).push({ adapter, ...part });
     },
     has: (path) => parts.has(path),
     of(path) {
@@ -122,19 +129,25 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
       facts = [];
       const ps = parts.get(path) ?? [];
       for (const p of ps) {
-        if (!p.facts) decode(path, p);
-        if (!owners.has(path) && p.facts.some((f) => f.kind === 'node' && f.type === 'module')) owners.set(path, p.adapter);
-        for (const f of p.facts) facts.push(f);
+        const batch = staged ? readPart(path, p) : p.facts ?? decode(path, p);
+        if (!owners.has(path) && batch.some((f) => f.kind === 'node' && f.type === 'module')) owners.set(path, p.adapter);
+        for (const f of batch) facts.push(f);
       }
-      if (ps.some((p) => p.decoded)) reads.files++;
+      if (staged ? ps.length : ps.some((p) => p.decoded)) reads.files++;
       prepare(path, facts);
-      loaded.set(path, facts);
+      if (!staged) loaded.set(path, facts);
       return facts;
     },
     /** Adapter `adapter`'s facts of `path` alone, decoded without the other adapters' (#145 M4). */
     part(path, adapter) {
       const p = parts.get(path)?.find((x) => x.adapter === adapter);
       if (!p) return [];
+      if (staged) {
+        const facts = readPart(path, p);
+        reads.files++;
+        prepare(path, facts);
+        return facts;
+      }
       if (!p.facts) {
         decode(path, p);
         reads.files++;
@@ -164,12 +177,22 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}
       reads = lazy;
     },
     /** Every file's facts, decoded when read (file-facts.mjs). */
-    facts: () => new FileFacts(self, [...parts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))),
+    facts: () => new FileFacts(self, [...parts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), staged),
     allFileFacts: () => new Map(self.facts()),
     // Facts and pages decoded by lazy reads, and by reading every file (`all`).
     get counts() { return { ...reads, all: { ...all } }; },
+    release() {
+      if (!staged) return;
+      parts.clear();
+      owners.clear();
+    },
     repack,
   };
+  function readPart(path, p) {
+    const facts = JSON.parse(p.staged ? staged.get(path, p.adapter) : text(path, p.adapter, p.row));
+    reads.facts += facts.length;
+    return facts;
+  }
   return self;
 }
 
@@ -195,7 +218,7 @@ export function extractionBatch(store, adapter, placed = () => {}) {
         let n = 0;
         if (r.original === undefined) n = (put.run(r.path, adapter, r.version, r.config, r.blob, value, page), 1);
         else if ((grouped || value !== r.original) && unchanged.get(r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null)) n = (promote.run(value, page, r.path, adapter), 1);
-        if (n && grouped) placed(r.path, Number(page), slot);
+        if (n) placed(r.path, grouped ? Number(page) : null, slot, r);
         written += n;
       }
       if (grouped && !written) discard.run(page);

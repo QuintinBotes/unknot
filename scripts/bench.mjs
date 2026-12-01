@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--staged] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system
@@ -12,11 +12,13 @@
 // 1m (a million files) runs only when named in --sizes.
 
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAP_PHASES } from '../runtime/graph/map-memory.mjs';
+import { canonicalJSON } from '../runtime/core/canonical.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SHAPE = JSON.parse(readFileSync(join(here, '..', 'tests', 'fixtures', 'bench', 'shape.json'), 'utf8'));
@@ -253,11 +255,39 @@ function measureVacuum(store) {
   return { wall_ms: Math.round(performance.now() - start), before, after: snapshot() };
 }
 
+/** Hash the logical output, including fact order independently of its storage encoding. */
+async function graphDigests(ctx, config) {
+  const { diagnose } = await import('../runtime/diagnose/engine.mjs');
+  const { findings, errors } = await diagnose(ctx, { config });
+  if (errors.length) throw new Error(`benchmark diagnose failed: ${JSON.stringify(errors)}`);
+  const hash = (rows) => {
+    const h = createHash('sha256');
+    for (const row of rows) h.update(canonicalJSON(row)).update('\n');
+    return h.digest('hex');
+  };
+  const read = (sql) => hash(ctx.store.iterate(sql));
+  return {
+    facts: read(`SELECT id,kind,subject,predicate,object,attrs,source_type,source_ref,extractor,
+      confidence,scope,contradicts,path,expires_at,digest FROM facts ORDER BY id`),
+    fact_order: read('SELECT id FROM fact_rows ORDER BY rowid'),
+    nodes: read('SELECT * FROM nodes ORDER BY id'),
+    edges: read('SELECT * FROM edges ORDER BY id'),
+    derived: read('SELECT kind,key,body FROM derived ORDER BY rowid'),
+    findings: hash(findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint))),
+  };
+}
+
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum, budget) {
+async function runOne(label, count, work, vacuum, budget, staged, verify) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   delete process.env.CLAUDECODE;
+  if (verify) {
+    // Both mapper modes use the same commits on a benchmark day.
+    const date = `${new Date().toISOString().slice(0, 10)}T00:00:00Z`;
+    process.env.GIT_AUTHOR_DATE ??= date;
+    process.env.GIT_COMMITTER_DATE ??= date;
+  }
   const dir = mkdtempSync(join(work, 'uk-bench-repo-'));
   try {
     const t0 = Date.now();
@@ -281,12 +311,15 @@ async function runOne(label, count, work, vacuum, budget) {
 
     const stage = async (name) => {
       const s0 = Date.now();
-      const r = await superviseMap(ctx, { config: cfg.config, configDigest: cfg.digest });
+      const config = staged ? { ...cfg.config, map: { staged: true } } : cfg.config;
+      const r = await superviseMap(ctx, { config, configDigest: cfg.digest });
       const wall = Date.now() - s0;
       log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
-      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, status: r.status, failures: r.failure_count };
+      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, status: r.status, failures: r.failure_count,
+        ...(r.staging_bytes !== undefined && { staging_bytes: r.staging_bytes, staging_cleanup_ms: r.staging_cleanup_ms }) };
     };
     const cold = await stage('cold map');
+    if (verify) cold.graph_digests = await graphDigests(ctx, cfg.config);
     const unchanged = await stage('re-map, no change');
 
     // A small commit: append a function to files spread across the repository.
@@ -302,6 +335,7 @@ async function runOne(label, count, work, vacuum, budget) {
     const storeBytes = dirSize(join(dir, '.unknot'));
     return {
       label,
+      ...(staged && { staged: true }),
       files: count,
       setup_ms: setupMs,
       store_mb: Math.round(storeBytes / 2 ** 20),
@@ -364,7 +398,8 @@ export function toMarkdown(machine, results) {
       '',
       `| Run | Interval (ms) | ${MAP_PHASES.join(' | ')} | Sampled peak | OS peak | OS − sampled |`,
       `| --- |${' ---: |'.repeat(MAP_PHASES.length + 4)}`,
-      ...memoryRows,
+    ...memoryRows,
+    ...results.filter((r) => r.cold.staging_bytes !== undefined).map((r) => `\n${r.label} SQLite temporary allocation was ${(r.cold.staging_bytes / 2 ** 20).toFixed(1)} MiB at publication. Cleanup took ${sec(r.cold.staging_cleanup_ms)}.`),
       '',
     ] : []),
     ...(vacuumRows.length ? ['| Fixture | Compaction | Free pages before | Free pages after | DB bytes before | DB bytes after |',
@@ -382,7 +417,7 @@ async function main() {
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, flag('--staged'), flag('--verify')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -392,21 +427,24 @@ async function main() {
   mkdirSync(out, { recursive: true });
   mkdirSync(work, { recursive: true });
   const results = [];
+  const machine = machineDescription();
+  let md;
   for (const label of labels) {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     // Large graphs are held in memory while linking: raise the heap limit above Node's default.
     const heap = `--max-old-space-size=${Number(opt('--heap-mb') ?? 16384)}`;
-    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...(flag('--keep') ? ['--keep'] : []), ...(flag('--vacuum') ? ['--vacuum'] : []), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--verify'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
-    results.push(JSON.parse(child.stdout.trim().split('\n').at(-1)));
+    const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
+    result.gate = gate(result);
+    if (flag('--release-gate')) result.release_gate = gate(result, RELEASE_GATES);
+    results.push(result);
+    // Keep completed tiers available even if a later tier exceeds its budget.
+    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: SHAPE, gates: GATES, results }, null, 2)}\n`);
+    md = toMarkdown(machine, results);
+    writeFileSync(join(out, 'results.md'), md);
   }
-  const machine = machineDescription();
-  for (const r of results) r.gate = gate(r);
-  if (flag('--release-gate')) for (const r of results) r.release_gate = gate(r, RELEASE_GATES);
-  writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: SHAPE, gates: GATES, results }, null, 2)}\n`);
-  const md = toMarkdown(machine, results);
-  writeFileSync(join(out, 'results.md'), md);
   process.stdout.write(`${md}\nresults written to ${out}\n`);
   // --gate: fail when a ratio is over its bound (#88, FR-004).
   const over = results.filter((r) => r.gate.over.length);

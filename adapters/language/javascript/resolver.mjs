@@ -2,6 +2,7 @@
 // nothing here touches the filesystem, so resolution is deterministic and cacheable.
 
 import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
+import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 
 const js = language(LANGUAGE_IDS.JAVASCRIPT);
 const ts = language(LANGUAGE_IDS.TYPESCRIPT);
@@ -81,7 +82,7 @@ function exportTargets(exp, key) {
 /**
  * @param {{ has: (p: string) => boolean, tsconfigs: Map<string, object>, packages: Array<{ dir: string, name: string|null, attrs: object }> }} env
  */
-export function createResolver({ has: exists, tsconfigs, packages, aliases = [] }) {
+export function createResolver({ has: exists, tsconfigs, packages, aliases = [], cacheEntries = Infinity }) {
   // The directories each resolution probed: a file added or removed there can change its answer.
   let probed = null;
   const has = (p) => {
@@ -213,7 +214,7 @@ export function createResolver({ has: exists, tsconfigs, packages, aliases = [] 
     }
   }
 
-  const cache = new Map();
+  const cache = new BoundedMap(cacheEntries);
 
   /**
    * @returns {{ t: 'module', path: string, via: string } | { t: 'dep', name: string, builtin?: boolean, workspace?: boolean }

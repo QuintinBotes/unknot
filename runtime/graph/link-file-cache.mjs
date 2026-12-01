@@ -67,7 +67,7 @@ export function linkFileCache(store, id, key) {
 
     // The caller publishes the linker's state and these pages in the same transaction.
     write(updates, signatures) {
-      const changed = new Map(updates);
+      const changed = pages ? new Map(updates) : updates;
       const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
       if (!pages) {
         // The linker elected to recompute everything, including on a format or options change.
@@ -106,8 +106,9 @@ export function linkFileCache(store, id, key) {
         bytes = 2;
       };
       for (const path of [...changed.keys()].sort()) {
-        if (changed.get(path) == null) continue; // an update to nothing removes the file's entry
-        const json = JSON.stringify([path, changed.get(path)]);
+        const value = changed.get(path);
+        if (value == null) continue; // an update to nothing removes the file's entry
+        const json = JSON.stringify([path, value]);
         const size = Buffer.byteLength(json) + 1;
         if (rows.length && (rows.length >= MAX_FILES || bytes + size > MAX_BYTES)) flush();
         if (!rows.length) first = path;

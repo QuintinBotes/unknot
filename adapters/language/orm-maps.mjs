@@ -650,7 +650,11 @@ export function ormAccess(factsByFile, extractorPrefix, pv, opts = {}) {
     }
   }
   const idx = ormIndex(records, typeBases);
-  for (const { path, facts } of inheritedFacts(idx, pv, opts)) factsByFile.get(path).push(...facts);
+  for (const { path, facts } of inheritedFacts(idx, pv, opts)) {
+    const page = factsByFile.get(path);
+    if (factsByFile.staged) factsByFile.set(path, [...page, ...facts]);
+    else page.push(...facts);
+  }
   return users.flatMap(({ path, access }) => resolveAccess(idx, path, access, pv));
 }
 

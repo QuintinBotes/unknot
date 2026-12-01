@@ -211,7 +211,7 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
  * Predicates must not read attributes a linker drops. `state` is a linkStates entry; the result gives
  * each adapter's `factsByFile`, worked out when asked, after the linkers before it ran.
  */
-export function linkInputs(state, perFile, adapters) {
+export function linkInputs(state, perFile, adapters, staged) {
   const specs = adapters.filter((a) => a.link && a.linkInput).map((a) => [a.id, a.linkInput]);
   if (!specs.length) return () => perFile.every();
   const entryOf = (facts) => {
@@ -219,27 +219,33 @@ export function linkInputs(state, perFile, adapters) {
     for (const [id, spec] of specs) {
       if (spec.gate && facts.some(spec.gate)) (e ??= {})[`${id}!`] = 1;
       if (!spec.reads) continue;
-      const picked = facts.filter(spec.reads);
-      if (picked.length) (e ??= {})[id] = spec.copy ? structuredClone(picked) : 1;
+      if (spec.copy) {
+        const picked = facts.filter(spec.reads);
+        if (picked.length) (e ??= {})[id] = staged ? picked : structuredClone(picked);
+      } else if (facts.some(spec.reads)) (e ??= {})[id] = 1;
     }
     return e;
   };
   // The predicates' source is part of the key: a changed predicate works out every file's entry again.
   const v = sha256(JSON.stringify([INPUTS_VERSION, specs.map(([id, s]) => [id, String(s.reads ?? ''), String(s.gate ?? ''), Boolean(s.copy)])])).slice(0, 16);
-  const changed = state.previous?.v === v ? state.changed : null;
+  const changed = !staged && state.previous?.v === v ? state.changed : null;
   const entries = new Map();
+  const tagged = new Map();
+  const tag = (path, e) => {
+    for (const k of Object.keys(e)) (tagged.get(k) ?? tagged.set(k, []).get(k)).push(path);
+  };
   if (changed) for (const [path, e] of state.files()) if (!changed.has(path) && e) entries.set(path, e);
-  const now = new Map();
+  const now = staged?.records('inputs') ?? new Map();
   for (const path of changed ?? perFile.keys()) {
     if (!perFile.has(path)) continue;
     const e = entryOf(perFile.get(path));
-    now.set(path, e);
-    if (e) entries.set(path, e);
+    if (!staged || e) now.set(path, e);
+    if (e && staged) tag(path, e);
+    else if (e) entries.set(path, e);
   }
   state.saveFiles(now);
   state.save({ v });
-  const tagged = new Map();
-  for (const [path, e] of entries) for (const k of Object.keys(e)) (tagged.get(k) ?? tagged.set(k, []).get(k)).push(path);
+  for (const [path, e] of entries) tag(path, e);
   return function factsFor(adapter, incremental) {
     const spec = adapter.linkInput;
     if (!spec) return perFile.every();
@@ -257,6 +263,7 @@ export function linkInputs(state, perFile, adapters) {
     }
     const sorted = [...paths].sort(cmp);
     if (!spec.copy) return perFile.subset(sorted, spec.part && id);
+    if (perFile.staged) return perFile.subset(sorted, null, (path) => perFile.get(path).filter(spec.reads));
     // A kept copy is the facts as extracted: the drops of the linkers that ran already apply to it too.
     return new Map(sorted.map((p) => [p, mutated.has(p) || now.has(p) || perFile.pageSignature(p) ? perFile.get(p).filter(spec.reads) : perFile.finishing(p, entries.get(p)[id])]));
   };
