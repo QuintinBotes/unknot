@@ -76,9 +76,38 @@ test('map --full on an unchanged tree rebuilds from scratch instead of reusing (
   const full = await map(p, { full: true });
   assert.equal(full.unchanged, undefined);
   assert.equal(full.full, true);
+  assert.equal(full.mode, 'full');
+  assert.equal(full.staged, false);
   assert.equal(full.generation, first.generation, 'identical facts keep the generation number: cold equals incremental');
   assert.ok(Object.values(full.adapters).some((a) => a.extracted > 0), 'extracted again');
   assert.deepEqual([full.nodes, full.edges], [first.nodes, first.edges]);
+});
+
+test('map reports the current mode and staging after a full rebuild (#397)', () => {
+  const p = K.makeProject({ files, config: 'version: 1\nmode: plan\nmap:\n  staged: true\n' });
+  const cli = (...args) => {
+    const result = spawnSync(process.execPath, [join(K.REPO_ROOT, 'bin', 'unknot'), 'map', '--cwd', p.dir, '--no-history', ...args], { encoding: 'utf8', env: { ...process.env, UNKNOT_HOME: p.home } });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return result.stdout;
+  };
+  const cold = JSON.parse(cli('--json'));
+  assert.equal(cold.mode, 'full');
+  assert.equal(cold.staged, true);
+  assert.match(cli('--full'), /^Mode: full \(staged\)\.$/m);
+
+  const text = cli();
+  assert.match(text, /^Mode: reused \(not staged\)\.$/m);
+  assert.doesNotMatch(text, /Full rebuild/);
+  assert.match(text, /^Cache: [1-9]\d* reused, 0 extracted\.$/m);
+  const reused = JSON.parse(cli('--json'));
+  assert.equal(reused.mode, 'reused');
+  assert.equal(reused.staged, false);
+  assert.equal(reused.unchanged, true);
+  assert.equal(reused.full, undefined);
+  assert.equal(reused.staging_bytes, undefined);
+
+  writeFileSync(join(p.dir, 'src/a.js'), 'export const a = 2;\n');
+  assert.match(cli(), /^Mode: incremental \(not staged\)\.$/m);
 });
 
 test('a one-file edit rescans one file for constant uses, and the result equals a cold map', async () => {

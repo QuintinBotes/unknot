@@ -11,7 +11,7 @@
       "properties": {
         "staged": {
           "type": "boolean",
-          "description": "Use disk-backed fact reads for cold and full maps. By default, stage maps whose census has at least 1,000 files."
+          "description": "Stage cold and full maps from 1,000 census files and incremental maps from 100,000. True also stages smaller cold or full maps. False disables staging."
         }
       }
     },
