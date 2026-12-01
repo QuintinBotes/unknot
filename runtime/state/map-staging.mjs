@@ -1,15 +1,17 @@
 const STAGING_FILE_THRESHOLD = 1000;
+const INCREMENTAL_STAGING_FILE_THRESHOLD = 100_000;
 const MAX_RECORD_BATCH_BYTES = 1024 * 1024;
 
 export function usesMapStaging(store, { config, full }, files = Infinity) {
   const enabled = config.map?.staged;
-  return enabled !== false && (enabled === true || files >= STAGING_FILE_THRESHOLD)
-    && (full || !store.meta('generation'));
+  if (enabled === false) return false;
+  if (!full && store.meta('generation')) return files >= INCREMENTAL_STAGING_FILE_THRESHOLD;
+  return enabled === true || files >= STAGING_FILE_THRESHOLD;
 }
 
 // The connection owns these tables, so an interrupted mapper leaves no staging
 // rows to reclaim. Paged extraction results live in the regular extraction cache.
-export function mapStaging(store) {
+export function mapStaging(store, { incremental = false } = {}) {
   const { db } = store;
   const tempStore = db.prepare('PRAGMA temp_store').get().temp_store;
   const cacheSize = db.prepare('PRAGMA main.cache_size').get().cache_size;
@@ -25,6 +27,7 @@ export function mapStaging(store) {
   const get = db.prepare('SELECT facts FROM temp.map_input WHERE path=? AND adapter=?');
   const putRecord = db.prepare('INSERT INTO temp.map_records VALUES(?,?,?) ON CONFLICT(group_id,path) DO UPDATE SET value=excluded.value');
   const getRecord = db.prepare('SELECT value FROM temp.map_records WHERE group_id=? AND path=?');
+  const hasRecord = db.prepare('SELECT 1 FROM temp.map_records WHERE group_id=? AND path=?');
   const dropRecords = db.prepare('DELETE FROM temp.map_records WHERE group_id=?');
   const putOutput = db.prepare('INSERT INTO temp.map_output VALUES(?,?)');
   const readOutput = db.prepare('SELECT seq,facts FROM temp.map_output WHERE seq<? ORDER BY seq DESC LIMIT 1');
@@ -34,6 +37,7 @@ export function mapStaging(store) {
   return {
     db,
     store,
+    incremental,
     put(path, adapter, json) { put.run(path, adapter, json); },
     get(path, adapter) { return get.get(path, adapter)?.facts; },
     seen(group) {
@@ -103,6 +107,10 @@ export function mapStaging(store) {
           flush();
           const row = getRecord.get(group, path);
           return row && JSON.parse(row.value);
+        },
+        has(path) {
+          flush();
+          return Boolean(hasRecord.get(group, path));
         },
         get size() {
           flush();

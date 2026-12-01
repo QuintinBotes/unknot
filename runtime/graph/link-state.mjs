@@ -15,6 +15,21 @@ const MAX_REUSE_BYTES = 8 * 1024 * 1024;
 const INPUTS_LABEL = 'link.inputs.v3';
 const compress = { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } };
 
+function keptReader(cache, key, stamp, publication) {
+  return (path) => publication.committed && !publication.stamp
+    ? undefined : cache.get(path, key, publication.committed ? publication.stamp : stamp);
+}
+
+// Projection pages retain the keyed reader and decoder. Once a linker returns,
+// its index and the other files it read can be collected.
+export function keptPage(get, id, path, decode) {
+  return () => {
+    const row = get(path);
+    if (row === undefined) throw new Error(`the kept ${id} link of ${path} changed during the map: map again`);
+    return decode(row, path);
+  };
+}
+
 // changed includes additions, removals, reclassifications and files freshly extracted
 // in this run. A null set requests a full link. previous and files() belong to the
 // same publication. A linker can stage data with save()/saveFiles(), and the mapper
@@ -58,7 +73,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       stamp = store.meta(metaKey);
       try {
         stored = JSON.parse(stamp ?? 'null');
-        if (staged || stored?.key !== key) return;
+        if ((staged && !staged.incremental) || stored?.key !== key) return;
         const bytes = casGet(ctx, stored.ref);
         const json = cacheJSONBytes(bytes);
         const state = JSON.parse(json.toString('utf8'));
@@ -69,20 +84,26 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       } catch { /* missing or unreadable cache: link in full */ }
     }
     let next, nextFiles, nextCounts, nextRefs, nextSummaries, replaceSummaries;
-    let selective = false, published = null, committed = false;
+    let refReaders;
+    let selective = false;
+    const publication = { stamp: null, committed: false };
     const singleUsable = () => stored?.single === true || fileCache.single.usable();
     return {
       // Summary chunks and link results belong to the same publication.
-      summaries() {
+      summaries(destination) {
         load();
-        return changed ? summaries().read(metaKey, stamp) : new Map();
+        if (!changed) return new Map();
+        if (!destination) return summaries().read(metaKey, stamp);
+        for (const [path, data] of summaries().entries(metaKey, stamp)) destination.set(path, data);
+        return destination;
       },
       saveSummaries(entries, replace) { nextSummaries = entries; replaceSummaries = replace; },
-      files() {
+      files({ stream = false } = {}) {
         load();
         // Rows of another layout than `single` asks for are rewritten whole.
         selective = Boolean(changed) && (!single || singleUsable());
-        return selective ? fileCache.read(metaKey, stamp) : new Map();
+        if (!selective) return new Map();
+        return stream ? fileCache.entries(metaKey, stamp) : fileCache.read(metaKey, stamp);
       },
       saveFiles(entries, counts) { nextFiles = entries; nextCounts = counts; },
       // A full replacement also drops old adapter-owned rows that are not source paths.
@@ -96,7 +117,10 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         // Read after commit too (projection): the rows of files not linked again stay, under the stamp published.
         // `index` reads every row's count: built only when asked for.
         let index;
-        return { get index() { return (index ??= fileCache.single.index(metaKey, stamp)); }, get: (path) => (committed && !published ? undefined : fileCache.single.get(path, metaKey, committed ? published : stamp)) };
+        return {
+          get index() { return (index ??= fileCache.single.index(metaKey, stamp)); },
+          get: keptReader(fileCache.single, metaKey, stamp, publication),
+        };
       },
       // link_refs (#145): the paths, and `dir/` probes, each kept file's link read. The files whose
       // link read any of `keys` in the previous publication, or null to link everything (no rows,
@@ -105,10 +129,10 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         load();
         try {
           if (!store.get(`SELECT 1 AS x FROM link_refs WHERE from_p=${PATH_ID} AND adapter=${KEY_ID} LIMIT 1`, '', id)) return null;
-          const q = store.db.prepare(`SELECT f.path AS from_p FROM link_refs r JOIN store_paths f ON f.id=r.from_p
+          refReaders ??= store.db.prepare(`SELECT f.path AS from_p FROM link_refs r JOIN store_paths f ON f.id=r.from_p
             WHERE r.to_p=${PATH_ID} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
           const from = new Set();
-          for (const k of keys) for (const r of q.all(k, id, metaKey, stamp)) from.add(r.from_p);
+          for (const k of keys) for (const r of refReaders.iterate(k, id, metaKey, stamp)) from.add(r.from_p);
           return store.meta(metaKey) === stamp ? from : null;
         } catch {
           return null;
@@ -119,7 +143,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       // The files linked again (null: all of them), and the publication their kept results came from
       // and the one this link made (null when another map published meanwhile): what projection reuses (#145 M4).
       get relinked() { return selective ? new Set(nextFiles?.keys() ?? []) : null; },
-      get stamps() { return { was: stamp ?? null, now: published }; },
+      get stamps() { return { was: stamp ?? null, now: publication.stamp }; },
       get previous() { load(); return previous; },
       previousFacts(path) {
         load();
@@ -129,9 +153,9 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
       save(data) { next = data; },
       commit() {
-        committed = true;
+        publication.committed = true;
         if (next === undefined) {
-          published = loaded ? stamp ?? null : null;
+          publication.stamp = loaded ? stamp ?? null : null;
           return;
         }
         load();
@@ -151,15 +175,15 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
           const ref = putCacheJSON(ctx, data, label);
-          const publication = JSON.stringify({
+          const nextStamp = JSON.stringify({
             key, ref, inputs: inputRef,
             ...(single && nextFiles && { single: true }),
             ...(summaryRevision && { summaryRevision }),
           });
-          store.meta(metaKey, publication);
-          return { ref, inputRef, publication };
+          store.meta(metaKey, nextStamp);
+          return { ref, inputRef, nextStamp };
         });
-        published = done?.publication ?? null;
+        publication.stamp = done?.nextStamp ?? null;
         if (!done || !stored) return;
         // Retire old refs after commit, under a writer lock. casDrop preserves blobs
         // another linker's current metadata still references.
@@ -250,24 +274,29 @@ export function linkInputs(state, perFile, adapters, staged) {
   };
   // The predicates' source is part of the key: a changed predicate works out every file's entry again.
   const v = sha256(JSON.stringify([INPUTS_VERSION, specs.map(([id, s]) => [id, String(s.reads ?? ''), String(s.gate ?? ''), Boolean(s.copy)])])).slice(0, 16);
-  const changed = !staged && state.previous?.v === v ? state.changed : null;
-  const entries = new Map();
+  const warmStaging = staged?.incremental;
+  const changed = state.previous?.v === v ? state.changed : null;
+  const entries = warmStaging ? staged.records('inputs:kept') : new Map();
   const tagged = new Map();
   const tag = (path, e) => {
     for (const k of Object.keys(e)) (tagged.get(k) ?? tagged.set(k, []).get(k)).push(path);
   };
-  if (changed) for (const [path, e] of state.files()) if (!changed.has(path) && e) entries.set(path, e);
+  if (changed) for (const [path, e] of state.files({ stream: warmStaging })) {
+    if (changed.has(path) || !e) continue;
+    entries.set(path, e);
+    if (warmStaging) tag(path, e);
+  }
   const now = staged?.records('inputs') ?? new Map();
   for (const path of changed ?? perFile.keys()) {
     if (!perFile.has(path)) continue;
     const e = entryOf(perFile.get(path));
-    if (!staged || e) now.set(path, e);
+    if (!staged || e || warmStaging) now.set(path, e);
     if (e && staged) tag(path, e);
     else if (e) entries.set(path, e);
   }
   state.saveFiles(now);
   state.save({ v });
-  for (const [path, e] of entries) tag(path, e);
+  if (!warmStaging) for (const [path, e] of entries) tag(path, e);
   return function factsFor(adapter, incremental) {
     const spec = adapter.linkInput;
     if (!spec) return perFile.every();
@@ -285,6 +314,10 @@ export function linkInputs(state, perFile, adapters, staged) {
     }
     const sorted = [...paths].sort(cmp);
     if (!spec.copy) return perFile.subset(sorted, spec.part && id);
+    if (warmStaging) return perFile.subset(sorted, null, (path) => {
+      if (mutated.has(path) || perFile.pageSignature(path)) return perFile.get(path).filter(spec.reads);
+      return perFile.finishing(path, (changed?.has(path) || !changed ? now : entries).get(path)?.[id] ?? []);
+    });
     if (perFile.staged) return perFile.subset(sorted, null, (path) => perFile.get(path).filter(spec.reads));
     // A kept copy is the facts as extracted: the drops of the linkers that ran already apply to it too.
     return new Map(sorted.map((p) => [p, mutated.has(p) || now.has(p) || perFile.pageSignature(p) ? perFile.get(p).filter(spec.reads) : perFile.finishing(p, entries.get(p)[id])]));

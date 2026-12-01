@@ -110,6 +110,9 @@ test('default staging applies to large cold or full maps and preserves the expli
   assert.equal(usesMapStaging(store, { config: { map: { staged: true } } }, 1), true);
   store.meta('generation', 1);
   assert.equal(usesMapStaging(store, { config: {} }, 1000), false);
+  assert.equal(usesMapStaging(store, { config: {} }, 99_999), false);
+  assert.equal(usesMapStaging(store, { config: {} }, 100_000), true);
+  assert.equal(usesMapStaging(store, { config: { map: { staged: false } } }, 100_000), false);
   assert.equal(usesMapStaging(store, { config: {}, full: true }, 1000), true);
 });
 

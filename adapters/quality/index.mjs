@@ -499,7 +499,7 @@ function linkAll(ctx, inc, prior) {
  * result gives, or null (or a thrown Stale) when the kept rows cannot tell: another map published
  * meanwhile, or a boilerplate hash became rare.
  */
-function linkChanged(ctx, inc, prior, kept) {
+function linkChanged(ctx, inc, prior, kept, stagedClones) {
   const changed = inc.changed;
   const mods = new Map();
   const mod = (path) => {
@@ -548,8 +548,8 @@ function linkChanged(ctx, inc, prior, kept) {
   }
   const peers = (hash) => (common.has(hash) ? [] : bucket(hash)[hash]?.[1] ?? []);
   for (const path of changed) for (const [hash] of mod(path)?.fps ?? []) for (const p of peers(hash)) affected.add(p);
-  const before = prior.clones;
-  for (const [path, fact] of Object.entries(before)) if (!changed.has(path) && fact.attrs.clones.some((c) => changed.has(c.other))) affected.add(path);
+  const before = stagedClones ?? Object.entries(prior.clones);
+  for (const [path, fact] of before) if (!changed.has(path) && fact.attrs.clones.some((c) => changed.has(c.other))) affected.add(path);
 
   // Every pair with an affected module, from the posting rows of its hashes.
   const clones = new Map();
@@ -576,12 +576,31 @@ function linkChanged(ctx, inc, prior, kept) {
   // Rows read after another map published are not this publication's: link everything.
   if (kept.get(POSTINGS) === undefined) return null;
 
-  const result = new Map();
-  for (const [path, fact] of Object.entries(before)) if (!affected.has(path) && !changed.has(path)) result.set(path, fact);
-  for (const [path, entries] of clones) result.set(path, cloneFact(path, entries));
-  const order = [...result.keys()].sort(cmp);
   const rows = new Map([...dirty].map((k) => [k, buckets.get(k)]));
   for (const path of changed) if (mod(path)) rows.set(path, mod(path).fps.map(([hash]) => hash));
+  if (stagedClones) {
+    const updates = new Map();
+    const order = [];
+    for (const path of stagedClones.keys()) {
+      if (affected.has(path) || changed.has(path)) updates.set(path, null);
+      else order.push(path);
+    }
+    for (const [path, entries] of clones) {
+      updates.set(path, cloneFact(path, entries));
+      order.push(path);
+    }
+    order.sort(cmp);
+    const out = {
+      *[Symbol.iterator]() {
+        for (const path of order) yield updates.get(path) ?? stagedClones.get(path);
+      },
+    };
+    return { out, updates, summaryCount: order.length, common, rows, relinked: affected.size, modules: null };
+  }
+  const result = new Map();
+  for (const [path, fact] of before) if (!affected.has(path) && !changed.has(path)) result.set(path, fact);
+  for (const [path, entries] of clones) result.set(path, cloneFact(path, entries));
+  const order = [...result.keys()].sort(cmp);
   return { out: order.map((p) => result.get(p)), kept: Object.fromEntries(order.map((p) => [p, result.get(p)])), common, rows, relinked: affected.size, modules: null };
 }
 
@@ -618,14 +637,17 @@ export default {
     const inc = ctx.incremental;
     let prior = inc?.changed ? inc.previous : null;
     const hadStagedSummaries = prior?.v === STAGED_STATE_V;
+    let stagedClones;
     if (hadStagedSummaries) {
-      const clones = inc.summaries();
-      prior = clones.size === prior.summaryCount ? { ...prior, v: STATE_V, clones: Object.fromEntries(clones) } : null;
+      const clones = inc.summaries(ctx.staging?.records('quality:kept-clones'));
+      if (clones.size !== prior.summaryCount) prior = null;
+      else if (ctx.staging) stagedClones = clones;
+      else prior = { ...prior, v: STATE_V, clones: Object.fromEntries(clones) };
     }
-    const kept = prior?.v === STATE_V ? inc.kept?.() : null;
+    const kept = (stagedClones || prior?.v === STATE_V) ? inc.kept?.() : null;
     let r = null;
     try {
-      r = kept && linkChanged(ctx, inc, prior, kept);
+      r = kept && linkChanged(ctx, inc, prior, kept, stagedClones);
     } catch (err) {
       if (!(err instanceof Stale)) throw err;
     }
@@ -634,8 +656,11 @@ export default {
     // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
     if (ctx.factsByFile?.finish) ctx.factsByFile.finish(dropFingerprints);
     else for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);
-    const state = staged ? { v: STAGED_STATE_V, summaryCount: r.kept.size } : { v: STATE_V, clones: r.kept };
-    if (staged || hadStagedSummaries) inc?.saveSummaries(staged ? r.kept : new Map(), true);
+    const state = staged || r.updates
+      ? { v: STAGED_STATE_V, summaryCount: r.summaryCount ?? r.kept.size }
+      : { v: STATE_V, clones: r.kept };
+    if (r.updates) inc.saveSummaries(r.updates, false);
+    else if (staged || hadStagedSummaries) inc?.saveSummaries(staged ? r.kept : new Map(), true);
     inc?.save({ ...state, boilerplate: [...r.common.keys()], counts: [...r.common.values()] });
     inc?.saveFiles?.(r.rows);
     if (inc) {

@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -178,8 +178,12 @@ pages by path. Generic language summaries and per-file Python link output stay i
 SQLite, and the clone linker reads indexed pairs of matching fingerprints one module
 at a time. Cold projection sorts observations in SQLite and merges each node and edge
 in observation order. Full maps over an existing generation use the ordinary
-projection reconciliation. Incremental maps use the ordinary mapper and reuse the
-linker state and derived membership written by the staged mapper.
+projection reconciliation. Incremental maps stage at 100,000 files and retain
+the same changed-file linking and delta projection. SQLite holds their copied
+link inputs, generic language summaries and clone summaries. This lets discovery
+walk the inputs and look up its saved scans a file at a time. Kept link pages
+use keyed reads, so projection does not retain the linkers' indexes. An unchanged
+map reuses the saved result before opening any scratch tables.
 
 The mapper publishes graph rows and derived records in one transaction. Extraction caches can
 survive an interrupted map so that a retry can resume from them. SQLite removes the connection's
@@ -197,6 +201,9 @@ If the worker exhausts its heap under an RSS budget, the error is
 Use `--verify` to hash fact content, fact insertion order, nodes, edges, derived
 records, and normalized findings independently of the timed map. This mode gives
 both benchmark runs the same fixture commits when run on the same UTC day.
+`--verify-incremental` maps the edited tree in a fresh store after the three
+timed maps and compares the facts, nodes, edges and current derived records by
+logical key. It reports a mismatch as a benchmark failure.
 
 #### Earlier measurements with default staging
 
@@ -238,6 +245,56 @@ contained 39,293 nodes and 115,979 edges. The 50k graph contained 195,493 nodes
 and 597,813 edges. The final staged 50k run also matched the ordinary digests.
 Its cold OS peak was 1,013.8 MiB, 62.1% below the ordinary run's 2,675.0 MiB.
 The benchmark runs overlapped other local work.
+
+#### Incremental staging (#377)
+
+The ordinary incremental mapper kept decoded extraction pages and copied link
+inputs in memory across adapters. The generic linker expanded all kept
+summaries, and discovery loaded a whole cache key before scanning any files.
+The large incremental mapper keeps these records in SQLite and reads cached
+link pages by path.
+
+On an Apple M5 Max with Node v26.13.1 (darwin arm64),
+`node scripts/bench.mjs --sizes 250k --heap-mb 1024 --verify-incremental`
+completed all three timed maps with zero failures. This uses the V8 heap ceiling
+of a 2,048 MiB RSS budget. The sandbox denied process listing with `EPERM`
+during extraction on the `--max-map-rss-mb 2048` run, so the measurements
+below cover the mapper and its threads.
+
+| Map | Wall time | OS peak RSS |
+| --- | ---: | ---: |
+| Cold | 962.8 s | 1,826.1 MiB |
+| Unchanged | 14.2 s | 495.9 MiB |
+| Ten-file edit | 118.9 s | 1,619.3 MiB |
+
+| Ten-file edit phase | Peak RSS (MiB) |
+| --- | ---: |
+| Startup | 85.9 |
+| Census | 338.0 |
+| Extraction | 709.3 |
+| All facts | 846.2 |
+| Link | 1,320.0 |
+| Quality | 1,304.0 |
+| Discovery | 1,345.6 |
+| History | 1,588.5 |
+| Coverage | 1,520.1 |
+| Projection | 1,619.3 |
+| Derived | 1,510.7 |
+| Publish | 1,510.8 |
+| Cleanup | 1,510.8 |
+
+The edit stage used 196.4 MiB of SQLite scratch space at publication.
+Projection reused its saved runs and read 30 pages, of which 10 changed.
+The facts, nodes, edges and current derived rows matched the fresh map of
+the edited tree.
+
+On an Apple M5 Max with Node v26.13.1, the unbudgeted 10k and 50k checks gave
+the following results. The benchmark runs shared the machine with other work.
+
+| Tier | Baseline ten-file edit | Ten-file edit | Baseline edit / unchanged | Edit / unchanged |
+| --- | ---: | ---: | ---: | ---: |
+| 10k | 0.964 s | 0.842 s | 2.620 | 2.599 |
+| 50k | 2.847 s | 2.145 s | 2.824 | 2.216 |
 
 | Tier | Mapper | Cold | No change | 10 files changed |
 | --- | --- | ---: | ---: | ---: |

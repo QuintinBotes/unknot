@@ -155,6 +155,7 @@ All notable changes are documented here. The format follows
 ### Fixed
 
 - Standalone maps use a fresh run budget on each invocation. The CLI ends runs whose owner process is confirmed dead as `abandoned` and records the recovery in the audit ledger. Explicitly opened runs still share their budgets across commands (#378).
+- Incremental maps of at least 100,000 files keep decoded link inputs, generic language summaries and clone summaries in SQLite scratch space (#377). Linkers reuse their existing per-file results, and discovery reads cached scans one file at a time.
 
 - ASP.NET endpoints inherit the nearest base controller's `[Route]` prefix, including across files and generic base classes (#368). Route tokens use the derived controller and action names. The generic extractor is now 0.1.29 so existing maps refresh their C# route facts.
 

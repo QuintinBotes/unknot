@@ -3,8 +3,10 @@ import { after, test } from 'node:test';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
-import { linkStates } from '../../../runtime/graph/link-state.mjs';
+import { linkInputs, linkStates } from '../../../runtime/graph/link-state.mjs';
 import { casGet, casPut } from '../../../runtime/state/cas.mjs';
+import { lazyExtractions } from '../../../runtime/state/extraction-cache.mjs';
+import { mapStaging } from '../../../runtime/state/map-staging.mjs';
 
 after(() => K.cleanup());
 
@@ -96,6 +98,40 @@ test('a summary-only publication invalidates concurrent readers of the old chunk
   stale.saveSummaries(new Map([['a', 3]]));
   publish(stale, {});
   assert.equal(read().summaries().get('a'), 2);
+});
+
+test('staged incremental inputs keep copies without decoding unchanged files', () => {
+  const { ctx } = setup();
+  const adapter = { id: 'test', link() {}, linkInput: { copy: true, reads: (f) => f.kind === 'wanted' } };
+  function run(rows, staged) {
+    const filesByPath = new Map(rows.map(([path, blob]) => [path, { blob, kind: 'source' }]));
+    const source = lazyExtractions(ctx.store.db, { staged });
+    for (const [path, , facts] of rows) source.add(path, adapter.id, { json: JSON.stringify(facts) });
+    const perFile = source.facts();
+    const state = linkStates(ctx, 'test-key', { perFile, filesByPath, extractedPaths: [], staleRows: new Map(), staged })('inputs');
+    const factsFor = linkInputs(state, perFile, [adapter], staged);
+    state.commit();
+    return { facts: [...factsFor(adapter)], reads: source.counts.files };
+  }
+  const kept = { kind: 'wanted', value: 'kept' };
+  const added = { kind: 'wanted', value: 'added' };
+  const before = [
+    ['keep', 'a', [kept]],
+    ['edit', 'a', [added]],
+    ['delete', 'a', [added]],
+  ];
+  assert.equal(run(before).reads, 3);
+  const after = [
+    ['keep', 'a', [kept]],
+    ['edit', 'b', [{ kind: 'ignored' }]],
+    ['add', 'a', [added]],
+  ];
+  const expected = [['add', [added]], ['keep', [kept]]];
+  const staged = mapStaging(ctx.store, { incremental: true });
+  try {
+    assert.deepEqual(run(after, staged), { facts: expected, reads: 2 });
+  } finally { staged.close(); }
+  assert.deepEqual(run(after), { facts: expected, reads: 0 });
 });
 
 test('a large raw JSON linker publication is reused and replaced by a compressed artifact', () => {
