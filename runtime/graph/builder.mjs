@@ -480,6 +480,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     let extracted = 0;
     const writeResults = (results, degraded = false) => {
       ctx.store.tx(() => {
+        refs.outdate();
         for (const r of results) {
           if (r.error) {
             failures.push({ path: r.path, adapter: adapter.id, error: r.error });
@@ -1086,6 +1087,8 @@ function cacheRefs(store, key, adapters, files, censusEntries) {
       const row = coverageRead.get(file.path, coverageKey(file), file.blob);
       try { return row && JSON.parse(row.facts); } catch { return null; }
     },
+    // Rewritten cache rows outdate the published profiles until this map publishes its own: an interrupted one never does.
+    outdate() { store.run("DELETE FROM file_index WHERE path='' AND adapter='cache:refs.chunked'"); },
     cover(path, coverage, unchanged) { Object.assign(recordFor(path), { coverage, unchanged }); },
     save(drop) {
       store.tx(() => {
