@@ -1,5 +1,5 @@
 // Dockerfiles and Compose files (spec §15.2). A Dockerfile becomes an `image:<path>` node
-// with per-stage facts; a Compose service becomes a deployable `service:compose/<name>`.
+// with per-stage facts; Compose services become `service:compose/<name>` nodes.
 //
 // SECRECY: ENV/ARG/environment entries are recorded by NAME only. A literal value is never
 // stored; we only note that a credential-named variable has one baked in.
@@ -229,8 +229,9 @@ export function extractCompose(path, text) {
     if (!isObj(svc)) continue;
     const id = `service:compose/${name}`;
     const build = typeof svc.build === 'string' ? { context: svc.build } : isObj(svc.build) ? svc.build : null;
-    const ctxDir = build ? resolveRel(dir, asString(build.context) ?? '.') : null;
-    const dockerfile = build && ctxDir !== null ? posix.join(ctxDir, asString(build.dockerfile) ?? 'Dockerfile') : null;
+    const context = build?.context ?? '.';
+    const ctxDir = build && typeof context === 'string' && !/[$`{}]/.test(context) ? resolveRel(dir, context) : null;
+    const dockerfile = ctxDir !== null ? resolveRel(ctxDir, asString(build.dockerfile) ?? 'Dockerfile') : null;
     const ports = asArray(svc.ports).map(parsePort);
     const depends = Array.isArray(svc.depends_on) ? svc.depends_on.map(String) : isObj(svc.depends_on) ? Object.keys(svc.depends_on) : [];
     const vols = asArray(svc.volumes).map((v) => (isObj(v) ? { type: v.type, source: asString(v.source) } : { source: String(v).split(':')[0], type: null }));
@@ -242,7 +243,8 @@ export function extractCompose(path, text) {
       name,
       path,
       attrs: {
-        deployable: true, runtime: 'compose', file: path, image: asString(svc.image),
+        // A build inside the repository, or one whose context is a variable we cannot resolve, is built here; one outside it is not.
+        deployable: ctxDir !== null || (build !== null && typeof context === 'string' && /[$`{}]/.test(context)), runtime: 'compose', file: path, image: asString(svc.image),
         build_context: ctxDir, dockerfile, built_image: dockerfile ? `image:${dockerfile}` : null,
         ports_published: ports.filter((p) => p.published != null),
         ports_exposed: uniqSorted(asArray(svc.expose).map(String)),

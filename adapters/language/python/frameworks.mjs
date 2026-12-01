@@ -4,9 +4,11 @@
 // module, Django include()) is deliberately not attempted here.
 
 import { edgeFact, nodeFact } from '../../../runtime/graph/facts.mjs';
+import { isStaticToolingPath } from '../../../runtime/core/paths.mjs';
 import { LANGUAGE_IDS, extensionsFor } from '../../../runtime/graph/languages.mjs';
 import { accessCandidates, mapEntities, ormAttrs, tableFacts } from '../orm-maps.mjs';
 import { SYNTAX, clientFacts, clientPath, createGroups, operations, readMarker, routeGroupAttrs, typeBase, urlPath } from '../http-ops.mjs';
+import { beatSchedules } from './lexical.mjs';
 
 const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'options']);
 
@@ -323,14 +325,21 @@ export function frameworkFacts({ path, raw, text = '', moduleId, symbols, pv, pv
   Object.assign(moduleAttrs, ormAttrs(entities, [], accessCandidates(ormText, LANGUAGE_IDS.PYTHON, ormLine), ormClasses));
 
   // --- Celery ------------------------------------------------------------------------
-  for (const [qual, sym] of symbols) {
-    if (sym.type === 'class') continue;
-    const d = (sym.rec.decorators ?? []).find((x) => lastSeg(x.name) === 'task' || lastSeg(x.name) === 'shared_task');
-    if (!d) continue;
-    if (lastSeg(d.name) === 'task' && !recvOf(d.name)) continue;
-    const name = lit(d.kwargs.name) ?? `${dottedModule}.${qual}`;
-    facts.push(nodeFact('job', name, { name, path, attrs: { framework: 'celery', function: sym.id, queue: lit(d.kwargs.queue) } }, pv(d.line)));
-    facts.push(edgeFact('CONTAINS', moduleId, `job:${name}`, {}, pv(d.line)));
+  if (!isStaticToolingPath(path)) {
+    for (const [qual, sym] of symbols) {
+      if (sym.type === 'class') continue;
+      const d = (sym.rec.decorators ?? []).find((x) => lastSeg(x.name) === 'task' || lastSeg(x.name) === 'shared_task');
+      if (!d) continue;
+      if (lastSeg(d.name) === 'task' && !recvOf(d.name)) continue;
+      const name = lit(d.kwargs.name) ?? `${dottedModule}.${qual}`;
+      facts.push(nodeFact('job', name, { name, path, attrs: { framework: 'celery', function: sym.id, queue: lit(d.kwargs.queue) } }, pv(d.line)));
+      facts.push(edgeFact('CONTAINS', moduleId, `job:${name}`, {}, pv(d.line)));
+    }
+    for (const { name, task, line } of beatSchedules(text)) {
+      const key = `${path}#beat:${name}`;
+      facts.push(nodeFact('job', key, { name, path, attrs: { framework: 'celery', scheduled: true, task } }, pv(line)));
+      facts.push(edgeFact('CONTAINS', moduleId, `job:${key}`, {}, pv(line)));
+    }
   }
 
   // --- Messaging: Kafka and RabbitMQ (pika) -----------------------------------------

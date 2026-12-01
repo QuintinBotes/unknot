@@ -6,7 +6,7 @@ import { prov } from '../../../runtime/graph/facts.mjs';
 import { parseYAML, YAMLError } from '../../../runtime/core/yaml.mjs';
 
 export const ID = 'k8s';
-export const VERSION = '0.1.2';
+export const VERSION = '0.1.3';
 export const EXTRACTOR = `${ID}@${VERSION}`;
 
 /** Per-file fact cap (adapters/README.md rules). */
@@ -34,9 +34,9 @@ export const baseOf = (path) => posix.basename(path);
 
 /** Resolve `rel` against `dir`; null when it escapes the repository or is remote. */
 export function resolveRel(dir, rel) {
-  if (typeof rel !== 'string' || /^[a-z][a-z0-9+.-]*:\/\//i.test(rel) || rel.startsWith('git@')) return null;
+  if (typeof rel !== 'string' || /^(?:[a-z][a-z0-9+.-]*:|git@|[\\/]|~[\\/])/i.test(rel)) return null;
   const out = posix.normalize(posix.join(dir, rel));
-  if (out.startsWith('..') || posix.isAbsolute(out)) return null;
+  if (out === '..' || out.startsWith('../') || posix.isAbsolute(out)) return null;
   return out === '' ? '.' : out.replace(/\/$/, '');
 }
 

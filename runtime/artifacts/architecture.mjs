@@ -6,7 +6,7 @@
 import { shortestCycle, stronglyConnected } from '../graph/algorithms.mjs';
 import { IdMap, mermaidFence, plain } from './mermaid.mjs';
 import {
-  appModules, dataAccess, dedupe, dirOf, edgesOf, publicEntries, riskyRole, scopedGraph, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
+  appModules, dataAccess, dedupe, dirOf, edgesOf, publicEntries, riskyRole, scopedGraph, systemDeployables, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
 } from './model.mjs';
 import { classifyStyles } from './styles.mjs';
 
@@ -196,7 +196,7 @@ function landscape(graph, maxNodes) {
   const notes = [];
   const { shown, hidden, map } = capUnits(sys, maxNodes);
   const sname = systemName(graph);
-  for (const u of shown) { f.node(u.id, u.name, { group: sname, cls: sys.publicUnits.has(u.id) ? 'public' : null }); used.push(...u.nodeIds.map((id) => graph.node(id))); }
+  for (const u of shown) { f.node(u.id, u.name, { group: u.external ? 'External dependencies' : sname, cls: sys.publicUnits.has(u.id) ? 'public' : null }); used.push(...u.nodeIds.map((id) => graph.node(id))); }
   if (hidden.length) f.node(MORE, `+${hidden.length} more`, { group: sname, cls: 'more' });
   const storeCap = cap(sys.stores, Math.max(4, Math.floor(maxNodes / 3)), () => 1);
   for (const s of storeCap.shown) { f.node(s.id, s.name, { shape: s.kind === 'db' ? 'db' : 'flag', group: s.kind === 'db' ? 'Data stores' : 'Messaging' }); used.push(s.node); }
@@ -210,7 +210,7 @@ function landscape(graph, maxNodes) {
     const u = map(l.unit);
     if (u) { f.edge(u, l.store, l.rel, l.rel === 'reads' || l.rel === 'consumes' ? 'dotted' : 'arrow'); used.push(l.edge); }
   }
-  notes.push(`${sys.kind === 'deployables' ? pl(sys.units.length, 'deployable unit') : sys.kind === 'packages' ? pl(sys.units.length, 'package') : pl(sys.units.length, 'top-level directory', 'top-level directories')}, ${pl(sys.stores.length, 'data store/channel node')}.`);
+  notes.push(`${sys.kind === 'deployables' ? pl(systemDeployables(sys.set).length, 'deployable unit') : sys.kind === 'packages' ? pl(sys.units.length, 'package') : pl(sys.units.length, 'top-level directory', 'top-level directories')}, ${pl(sys.stores.length, 'data store/channel node')}.`);
   if (sys.kind !== 'deployables') notes.push('No deployable units were observed, so containers are approximated from source structure (inferred).');
   if (!sys.units.length) notes.push('No source modules or deployable units were found in scope.');
   return view(f.toString(), notes, used);
@@ -250,9 +250,10 @@ function containers(graph, maxNodes) {
   if (hasUsers) lines.push(`  Person(${c.get('users')}, "Users and external clients")`);
   lines.push(`  System_Boundary(${c.get('boundary')}, "${systemName(graph)}") {`);
   for (const u of shown) {
-    const tech = plain(unitTech(graph, sys.set, u), 30);
-    lines.push(`    Container(${c.get(u.id)}, "${plain(u.name, 40)}", "${tech}", "${pl(u.moduleCount, 'module')}")`);
-    dsl.push({ id: c.get(u.id), name: u.name, tech, desc: pl(u.moduleCount, 'module') });
+    const tech = plain((u.external && u.node?.attrs?.image) || unitTech(graph, sys.set, u), 30);
+    const desc = u.external ? 'External dependency' : pl(u.moduleCount, 'module');
+    lines.push(`    Container(${c.get(u.id)}, "${plain(u.name, 40)}", "${tech}", "${desc}")`);
+    dsl.push({ id: c.get(u.id), name: u.name, tech, desc });
     used.push(...u.nodeIds.map((id) => graph.node(id)));
   }
   if (hidden.length) lines.push(`    Container(${c.get(MORE)}, "+${hidden.length} more", "aggregate", "${pl(hidden.reduce((s, u) => s + u.moduleCount, 0), 'module')}")`);

@@ -12,7 +12,8 @@ import { stronglyConnected } from '../graph/algorithms.mjs';
 import { layersFor } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { LANGUAGE_IDS } from '../graph/languages.mjs';
-import { appModules, dedupe, moduleOf, unitEdges, unitModel, unitOf, WRITE_EDGES } from './model.mjs';
+import { isStaticToolingPath, underRoot } from '../core/paths.mjs';
+import { appModules, dedupe, dirOf, moduleOf, systemDeployables, unitEdges, unitModel, unitOf, WRITE_EDGES } from './model.mjs';
 
 const HEX = {
   domain: /^(domain|core|entities)$/,
@@ -32,6 +33,7 @@ const entry = (style, label, summary, evidence, imports = []) => {
   return { style, label: LOWER[label], summary: `${summary} ${Math.round((inferred / imports.length) * 100)}% of the ${imports.length} imports it rests on were matched by name (inferred), so the label is one step lower.`, evidence };
 };
 const ev = (summary, list = []) => ({ summary, refs: refs(list) });
+const applicationJobs = (graph) => graph.nodes('job').filter((j) => !j.attrs?.workflow && !isStaticToolingPath(j.path));
 
 /** Group app modules by the last directory segment matching one of the named patterns. */
 function bucketModules(mods, table) {
@@ -108,15 +110,23 @@ function hexagonal(graph, mods) {
 }
 
 function mvc(graph, mods) {
+  const mvvmPackages = graph.nodes('package').filter((p) => p.attrs?.mvvm_framework ||
+    (p.attrs?.deps ?? []).some((d) => /^(?:CommunityToolkit\.Mvvm|MvvmCross|ReactiveUI|Caliburn\.Micro|Avalonia|Prism\.(?:Wpf|Maui|Avalonia))(?:\.|$)/i.test(d)));
+  const mvvmRoots = mvvmPackages.map((p) => p.attrs.dir ?? dirOf(p.path));
+  const mvvmModules = mvvmRoots.length ? mods.filter((m) => mvvmRoots.some((root) => underRoot(m.path ?? '', root))) : [];
+  return presentationStyle(graph, mvvmModules, 'MVVM', 'viewmodels', mvvmPackages)
+    ?? presentationStyle(graph, mods, 'MVC', 'controllers');
+}
+
+function presentationStyle(graph, mods, kind, mid, frameworks = []) {
   const { out, of } = bucketModules(mods, [
     ['controllers', /^controllers?$/], ['views', /^(views?|templates?)$/], ['models', /^models?$/], ['viewmodels', /^view-?models?$/],
   ]);
   const has = (k) => out.get(k).length > 0;
-  const kind = has('viewmodels') && has('views') ? 'MVVM' : has('controllers') && has('views') && has('models') ? 'MVC' : null;
-  if (!kind) return null;
-  const mid = kind === 'MVVM' ? 'viewmodels' : 'controllers';
+  if (!has(mid) || !has('views') || (kind === 'MVC' && !has('models'))) return null;
   const names = [mid, 'views', 'models'].filter(has);
   const evidence = [ev(`directories present: ${names.map((c) => `${c} (${out.get(c).length})`).join(', ')}`, names.flatMap((c) => out.get(c)))];
+  if (frameworks.length) evidence.push(ev('Declared MVVM framework support', frameworks));
   const pairs = importPairs(graph, of);
   const midToModel = pairs.filter((p) => p.a === mid && p.b === 'models');
   const viewToModel = pairs.filter((p) => p.a === 'views' && p.b === 'models');
@@ -197,7 +207,7 @@ function webQueueWorker(graph, primary) {
     return pubs.length && subs.length;
   });
   if (!wired.length) return null;
-  const jobs = graph.nodes('job');
+  const jobs = applicationJobs(graph);
   const evidence = [ev(`${endpoints.length} HTTP endpoint(s)`, endpoints), ev(`${wired.length} queue(s) with producers and consumers`, wired)];
   if (jobs.length) {
     evidence.push(ev(`${jobs.length} job node(s)`, jobs));
@@ -217,7 +227,7 @@ function serverless(graph) {
 
 function pipelines(graph) {
   // A CI workflow's jobs build and test the code; they are no batch pipeline (#81).
-  const jobs = graph.nodes('job').filter((j) => !j.attrs?.workflow);
+  const jobs = applicationJobs(graph);
   if (!jobs.length) return null;
   const isJob = new Set(jobs.map((j) => j.id));
   const next = new Map(jobs.map((j) => [j.id, new Set()]));
@@ -245,13 +255,11 @@ function pipelines(graph) {
   return entry('pipes-and-filters/batch', 'inferred', 'Batch jobs exist but do not form a multi-stage chain.', evidence);
 }
 
-function deployUnitSignals(graph, model) {
-  const deploy = model.deploy;
-  const units = deploy.units;
+function deployUnitSignals(graph, deploy, units, ids, calls) {
   const signals = [];
   // Co-deployment: one pipeline/build target ships several units.
   for (const n of [...graph.nodes('pipeline'), ...graph.nodes('build_target'), ...graph.nodes('builder')]) {
-    const targets = dedupe(graph.out(n.id, ['BUILDS', 'DEPLOYS', 'DEPLOYS_TO']).map((e) => unitOf(graph, deploy, e.to)).filter(Boolean));
+    const targets = dedupe(graph.out(n.id, ['BUILDS', 'DEPLOYS', 'DEPLOYS_TO']).map((e) => unitOf(graph, deploy, e.to)).filter((id) => ids.has(id)));
     if (targets.length >= 2) signals.push({ kind: 'co-deployment', text: `${n.name} builds or deploys ${targets.length} units together`, refs: [n.id] });
   }
   // Shared persistence: one table written by several units.
@@ -261,7 +269,7 @@ function deployUnitSignals(graph, model) {
     const t = graph.node(e.to);
     if (!t || !['table', 'collection'].includes(t.type)) continue;
     const u = unitOf(graph, deploy, e.from);
-    if (!u) continue;
+    if (!ids.has(u)) continue;
     if (!writers.has(t.id)) writers.set(t.id, new Set());
     writers.get(t.id).add(u);
   }
@@ -270,24 +278,24 @@ function deployUnitSignals(graph, model) {
   // Synchronous call cycles between units.
   const g = new Graph();
   for (const u of units) g.addNode(u.id, 'service');
-  for (const w of unitEdges(graph, deploy, ['RUNTIME_CALLS']).values()) g.addEdge('IMPORTS', w.from, w.to);
+  for (const w of calls) if (w.types.has('RUNTIME_CALLS')) g.addEdge('IMPORTS', w.from, w.to);
   const cycles = stronglyConnected(g);
   if (cycles.length) signals.push({ kind: 'call-cycle', text: `${cycles.length} call cycle(s) between units`, refs: cycles[0] });
   // Change coupling across unit boundaries.
   const strong = graph.edges('CO_CHANGES').filter((e) => {
     const a = unitOf(graph, deploy, e.from);
     const b = unitOf(graph, deploy, e.to);
-    return a && b && a !== b && (e.attrs.degree ?? 0) >= 0.5 && (e.attrs.shared ?? 0) >= 5;
+    return ids.has(a) && ids.has(b) && a !== b && (e.attrs.degree ?? 0) >= 0.5 && (e.attrs.shared ?? 0) >= 5;
   });
   if (strong.length >= 3) signals.push({ kind: 'co-change', text: `${strong.length} module pair(s) in different units change together`, refs: strong.slice(0, 5).map((e) => e.from) });
   return signals;
 }
 
 // A CLI tool (Exe without a web or worker SDK), an Aspire app host, a simulator or a sample is no service (#348).
-const notService = (u) => u.node?.attrs?.runnable === 'exe' || u.node?.attrs?.app_host || /simulator|sample/i.test(`${u.name} ${u.manifest ?? ''}`);
+const notService = (u) => u.node?.attrs?.runnable === 'exe' || /simulator|sample/i.test(u.name);
 
 function services(graph, model) {
-  const units = model.deploy.units.filter((u) => !notService(u));
+  const units = systemDeployables(model.deploy).filter((u) => !notService(u));
   const out = [];
   if (units.length < 2) return out;
   const ids = new Set(units.map((u) => u.id));
@@ -300,7 +308,7 @@ function services(graph, model) {
   });
   const linked = calls.length + channels.length;
   const manifests = new Set(units.flatMap((u) => u.nodeIds.map((id) => graph.node(id)?.path).filter(Boolean)));
-  const signals = deployUnitSignals(graph, model);
+  const signals = deployUnitSignals(graph, model.deploy, units, ids, calls);
   if (units.length >= 3) {
     const evidence = [ev(`${units.length} deployable units: ${units.slice(0, 6).map((u) => u.name).join(', ')}`, units.flatMap((u) => u.nodeIds))];
     if (calls.length) evidence.push(ev(`${calls.length} service-to-service RUNTIME_CALLS edge(s)`, calls.flatMap((c) => c.edges)));
@@ -326,8 +334,7 @@ function services(graph, model) {
   return out;
 }
 
-function modularMonolith(graph, mods, model) {
-  const deployUnits = model.deploy.units;
+function modularMonolith(graph, model, deployUnits) {
   if (deployUnits.length > 1) return null;
   const set = model.pkg.units.length >= 3 ? model.pkg : model.dirs;
   const populated = set.units.filter((u) => u.moduleCount > 0);
@@ -348,6 +355,33 @@ function modularMonolith(graph, mods, model) {
   return entry('modular monolith', label, summary, evidence, imports);
 }
 
+function monolith(graph, mods, model) {
+  const units = systemDeployables(model.deploy);
+  const modular = modularMonolith(graph, model, units);
+  if (modular) return modular;
+  const sourceCount = mods.length - model.deploy.units.filter((u) => u.auxiliary).reduce((n, u) => n + u.moduleCount, 0);
+  const main = units.map((u) => ({ u, shipped: shippedModules(graph, model, u) })).find(({ shipped }) => shipped * 2 > sourceCount);
+  if (!main) return null;
+  return entry('monolith', 'observed', 'One deployable contains most of the application source modules.',
+    [ev(`${main.u.name} contains ${main.shipped} of ${sourceCount} application modules${main.shipped > main.u.moduleCount ? ' with the projects it references' : ''}`, main.u.nodeIds)]);
+}
+
+/** Modules a deployable ships: its own and those of every project it references, transitively (a .NET host holds most code in libraries). */
+function shippedModules(graph, model, unit) {
+  const start = unit.project?.attrs?.manifest;
+  if (!start) return unit.moduleCount;
+  const seen = new Set([start]);
+  const queue = [start];
+  while (queue.length) {
+    for (const dep of graph.node(`package:${queue.pop()}`)?.attrs?.local_deps ?? []) {
+      if (!seen.has(dep)) { seen.add(dep); queue.push(dep); }
+    }
+  }
+  const ids = new Set([...seen].map((m) => model.pkg.unitOf.get(`package:${m}`)).filter(Boolean));
+  const fromPackages = model.pkg.units.filter((u) => ids.has(u.id)).reduce((n, u) => n + u.moduleCount, 0);
+  return Math.max(unit.moduleCount, fromPackages);
+}
+
 /**
  * @param {import('../graph/graph.mjs').Graph} graph
  * @param {{key: string, body: object}[]} [layers] the layers fact; by default worked out from directory names
@@ -361,14 +395,16 @@ export function classifyStyles(graph, layers = layersFor(graph)) {
     hexagonal(graph, mods),
     mvc(graph, mods),
     microkernel(graph, mods),
-    modularMonolith(graph, mods, model),
+    monolith(graph, mods, model),
     ...services(graph, model),
     eventDriven(graph, model.deploy.units.length ? model.deploy : model.primary),
     webQueueWorker(graph, model.deploy.units.length ? model.deploy : model.primary),
     serverless(graph),
     pipelines(graph),
   ].filter(Boolean);
-  const claimed = found.filter((s) => s.label !== 'contradicted' && s.label !== 'unknown');
+  // One deployable shipping most of the code is not a set of independent services (#402).
+  if (found.some((s) => s.style === 'monolith')) found.splice(0, found.length, ...found.filter((s) => s.style !== 'microservices'));
+  const claimed = found.filter((s) => s.style !== 'monolith' && s.label !== 'contradicted' && s.label !== 'unknown');
   if (claimed.length >= 2) {
     found.push(entry('hybrid', 'inferred', `Evidence supports several styles at once: ${claimed.map((s) => s.style).join(', ')}.`, [ev('combination of the styles above', [])]));
   }

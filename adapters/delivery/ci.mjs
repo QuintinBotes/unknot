@@ -323,6 +323,10 @@ export function parseGithubActions(path, text) {
       }
     }
     const env = typeof j.environment === 'string' ? j.environment : j.environment?.name;
+    const publishedImages = steps
+      .filter((s) => /^docker\/build-push-action@/.test(s.uses ?? '') && String(s.with.push) === 'true' && typeof s.with.tags === 'string')
+      .flatMap((s) => s.with.tags.split(/[\s,]+/).filter(literal)
+        .map((image) => ({ image, context: s.with.context ?? '.' })));
     const dangerous = triggers.includes('pull_request_target')
       && steps.some((s) => /^actions\/checkout(@|$)/.test(String(s.uses ?? '')) && PR_HEAD_RE.test(String(s.with.ref ?? '')) )
       ? ['pull_request_target_checkout_pr_head'] : [];
@@ -342,6 +346,7 @@ export function parseGithubActions(path, text) {
       dangerous,
       secrets: secretNames(jobText),
       envNames: isObj(j.env) ? Object.keys(j.env) : [],
+      attrs: publishedImages.length ? { published_images: publishedImages } : undefined,
       line: lineOf(text, id),
     });
   }

@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJSON } from '../core/canonical.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { isDotDirectoryPath } from '../core/paths.mjs';
 import { assertArtifact } from '../core/schema.mjs';
 import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
 import { globalSignals } from '../diagnose/signals.mjs';
@@ -154,9 +155,8 @@ const LOWER = { high: 'medium', medium: 'low', low: 'low' };
 // CI configuration and its helper scripts build and ship the system; they are no part of it to split (#161).
 // They stay in the affinity graph, so the partition of everything else does not move; they only join no candidate.
 // Dot-directories hold CI, agent skills and editor setup; shell scripts glue builds together. Neither is a boundary to split.
-const TOOLING = /^module:\.[^/]+\//;
 const SCRIPT = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd)$/i;
-const partOfSystem = (m) => !TOOLING.test(m) && !SCRIPT.test(m);
+const partOfSystem = (m) => !isDotDirectoryPath(m.slice('module:'.length)) && !SCRIPT.test(m);
 
 /** Client routes are a routable seam seen from the client side: served elsewhere until a workspace map names the repository. */
 function seamGaps(cand, signals) {
