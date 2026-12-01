@@ -1,3 +1,4 @@
+import { textBind } from '../state/dictionary-keys.mjs';
 import { canonicalJSON } from '../core/canonical.mjs';
 import { fields, label, list, requireField } from '../core/observation-format.mjs';
 import { currentGeneration, loadRecords, supersededBy } from './records.mjs';
@@ -62,7 +63,7 @@ export function workflowReport(ctx, manifest) {
   requireField(generation > 0, 'run unknot map and decompose first');
   const groups = list(manifest.groups, 'groups');
   const members = memberships(ctx, groups, generation);
-  const lookup = ctx.store.db.prepare('SELECT path FROM nodes WHERE id = ?');
+  const lookup = ctx.store.db.prepare(`SELECT path FROM nodes WHERE ${textBind('id')}`);
   const cache = new Map();
   function groupFor(node) {
     if (!cache.has(node)) {

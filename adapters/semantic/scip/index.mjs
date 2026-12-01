@@ -644,6 +644,7 @@ export default {
   kind: 'language',
   capabilities: { files: [], executes: [], network: false },
   // One kept row per index document (#145): its counts, writes and result.
+  linkFactSource: { extractor: EXTRACTOR, layout: 'f' },
   linkInput: { single: true },
   /** What a map reads outside the census (the index files and the cache an indexer wrote): stamped, so a skipped map notices a new index. */
   inputs(ctx, options = {}) {

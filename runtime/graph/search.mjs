@@ -4,6 +4,7 @@
 // definition (a constant or config key holding it) from a use, follows a constant one hop to
 // where its name is used, and attributes each hit to its module, kind and owners.
 
+import { edgeNameId } from '../state/dictionary-keys.mjs';
 import { readFileSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -89,8 +90,13 @@ function fromGraph(root, { text, graph, store, scope, limit }) {
   const typesMatched = definitions.length;
   const uses = [];
   const via_constants = [];
+  // MCP can read an existing schema-22 store before any writer upgrades it.
+  const source = Number(store.meta('schema_version')) >= 23
+    ? `facts_by_key WHERE object_key=${edgeNameId}` : 'facts WHERE object=?';
+  const sql = `SELECT subject, predicate, source_ref, attrs FROM ${source}
+    AND kind='edge' AND predicate IN ('DEFINES', 'REFERENCES') ORDER BY source_ref, id`;
   const constants = shown.map((n) => {
-    const rows = store.all("SELECT subject, predicate, source_ref, attrs FROM facts WHERE kind = 'edge' AND object = ? AND predicate IN ('DEFINES', 'REFERENCES') ORDER BY source_ref", n.id);
+    const rows = store.all(sql, n.id);
     const sites = rows.map((r) => {
       const a = JSON.parse(r.attrs);
       const path = r.subject.replace(/^module:/, '');

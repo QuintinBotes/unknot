@@ -1,3 +1,5 @@
+import { FACT_REBIND } from './fact-pages.mjs';
+
 const STAGING_FILE_THRESHOLD = 1000;
 const INCREMENTAL_STAGING_FILE_THRESHOLD = 100_000;
 const MAX_RECORD_BATCH_BYTES = 1024 * 1024;
@@ -5,7 +7,10 @@ const MAX_RECORD_BATCH_BYTES = 1024 * 1024;
 export function usesMapStaging(store, { config, full }, files = Infinity) {
   const enabled = config.map?.staged;
   if (enabled === false) return false;
-  if (!full && store.meta('generation')) return files >= INCREMENTAL_STAGING_FILE_THRESHOLD;
+  if (!full && store.meta('generation')) {
+    const threshold = store.meta(FACT_REBIND) ? STAGING_FILE_THRESHOLD : INCREMENTAL_STAGING_FILE_THRESHOLD;
+    return files >= threshold;
+  }
   return enabled === true || files >= STAGING_FILE_THRESHOLD;
 }
 

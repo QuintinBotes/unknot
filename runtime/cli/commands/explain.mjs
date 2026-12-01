@@ -1,6 +1,7 @@
 // /unknot:explain <finding> — the ten questions of spec §1.1 for one finding, with the
 // provenance of every piece of evidence and the full pattern-fit reasoning.
 
+import { textBind } from '../../state/dictionary-keys.mjs';
 import { yearlyInterest } from '../../learn/estimate.mjs';
 import { scopeCoverage } from '../../../adapters/quality/coverage.mjs';
 import { head } from '../../apply/git.mjs';
@@ -104,10 +105,10 @@ export async function run({ positional, flags }) {
   const sourceByRef = new Map();
   const evidence = f.evidence.map((e) => {
     if (!sourceByRef.has(e.ref)) {
-      const node = ctx.store.get('SELECT label, fact_ids FROM nodes WHERE id = ?', e.ref);
+      const node = ctx.store.get(`SELECT id, type, label, fact_ids FROM nodes WHERE ${textBind('id')}`, e.ref);
       const edge = g.edgeMap.get(e.ref);
       const facts = node?.fact_ids ?? (edge && JSON.stringify(edge.fact_ids));
-      const provenance = facts ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts WHERE id IN (SELECT value FROM json_each(?)) LIMIT 5', facts) : [];
+      const provenance = facts ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) ORDER BY object IS NOT NULL, id LIMIT 5', facts) : [];
       sourceByRef.set(e.ref, { node_label: node?.label ?? edge?.label ?? 'unknown', provenance });
     }
     return { ...e, ...sourceByRef.get(e.ref) };

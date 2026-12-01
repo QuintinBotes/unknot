@@ -1,3 +1,4 @@
+import { edgeNameId } from '../../../runtime/state/dictionary-keys.mjs';
 // Projection keeps each run of facts' keys (#145): a re-map hashes only the runs a change reached and,
 // while the kept keys describe the facts table, finds new and stale facts from those runs alone. Every
 // step here is compared, row by row, with the same facts projected into an empty store, including the
@@ -86,7 +87,7 @@ test('each surviving fact retains the observation from its last change and unuse
   const retained = { subject: 'module:m1.x', generation: 1, observed_at: first.observedAt, commit_sha: null };
   const added = { subject: 'module:m3.x', generation: 2, observed_at: next.observedAt, commit_sha: 'abc' };
   assert.deepEqual(observations(), [retained, added]);
-  ctx.store.db.exec("CREATE TRIGGER stop_publish BEFORE INSERT ON fact_rows BEGIN SELECT RAISE(ABORT,'interrupted projection'); END;");
+  ctx.store.db.exec("CREATE TRIGGER stop_publish BEFORE INSERT ON fact_lookup BEGIN SELECT RAISE(ABORT,'interrupted projection'); END;");
   assert.throws(() => project(ctx, [mod(4)], { observedAt: 'aborted', commit: 'other' }), /interrupted projection/);
   assert.deepEqual(observations(), [retained, added]);
   assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_observations').n, 2);
@@ -156,7 +157,7 @@ test('a colliding run prefix triggers full ID matching before deleting facts', (
     project(ctx, [mod(1), mod(2)], opts);
     const [{ id: first }, { id: second }] = ctx.store.all('SELECT id FROM facts ORDER BY id');
     // Stand in for a second 96-bit ID in the same 48-bit lookup range.
-    ctx.store.run('UPDATE fact_rows SET id_key=? WHERE id=?', factIdKey(first.slice(0, 14) + second.slice(14)), second);
+    ctx.store.run('UPDATE fact_lookup SET id_key=? WHERE id=?', factIdKey(first.slice(0, 14) + second.slice(14)), second);
     const result = project(ctx, [mod(3)], opts);
     assert.equal(result.matched, 'store');
     assert.deepEqual(ctx.store.all('SELECT subject FROM facts').map((r) => r.subject), ['module:m3.x']);
@@ -221,13 +222,13 @@ test('single-source attributes stay with their original fact when other evidence
     project(ctx, [first], opts);
     const [original] = facts();
     assert.equal(original.attrs, JSON.stringify(attrs));
-    assert.deepEqual({ ...ctx.store.get('SELECT attrs,node_attrs FROM fact_rows') }, { attrs: null, node_attrs: 1 });
+    assert.equal(ctx.store.get('SELECT attrs FROM nodes').attrs, original.attrs);
     project(ctx, [first, second], { ...opts, observedAt: '2026-11-02' });
     assert.deepEqual(facts().find((f) => f.id === original.id), original);
     assert.deepEqual(JSON.parse(ctx.store.get('SELECT attrs FROM nodes').attrs), { ...attrs, extra: true });
     project(ctx, [first], opts);
     assert.deepEqual(facts(), [original]);
-    assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1, 'the surviving source shares its attributes again');
+    assert.equal(ctx.store.get('SELECT attrs FROM nodes').attrs, original.attrs, 'the merged node has only the surviving source');
     // A raw SQLite writer can replace a node without running its delete trigger.
     ctx.store.db.exec('PRAGMA recursive_triggers=OFF');
     for (const sql of [
@@ -238,7 +239,7 @@ test('single-source attributes stay with their original fact when other evidence
     ]) {
       project(ctx, [], opts);
       project(ctx, [first], opts);
-      assert.equal(ctx.store.get('SELECT node_attrs FROM fact_rows').node_attrs, 1);
+      assert.deepEqual(facts(), [original]);
       ctx.store.run(sql);
       assert.deepEqual(facts(), [original]);
     }
@@ -247,7 +248,7 @@ test('single-source attributes stay with their original fact when other evidence
   }
 });
 
-test('projection preserves custom extractors and explicit evidence after the source dictionary fills', () => {
+test('projection preserves more than 256 custom extractors and explicit evidence', () => {
   const ctx = openProject(mkTmp(join(tmpdir(), 'uk-source-profiles-')), { create: true });
   const opts = { commit: 'c', observedAt: '2026-11-01' };
   const source = (i) => prov({ source_type: 'ast', source_ref: 'sample:1', confidence: 'high',
@@ -266,35 +267,33 @@ test('projection preserves custom extractors and explicit evidence after the sou
   try {
     project(ctx, facts, opts);
     check();
-    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_source_profiles').n, 256);
-    assert.equal(ctx.store.get('SELECT count(*) AS n FROM fact_rows WHERE source_profile IS NULL').n, 49);
+    assert.equal(ctx.store.get('SELECT count(DISTINCT extractor) AS n FROM facts').n, 305);
     facts.shift();
     project(ctx, facts, opts);
     check();
   } finally { ctx.store.close(); }
 });
 
-test('schema 19 retains edge evidence and its indexed lookup when a projected edge is deleted', () => {
+test('schema 23 retains edge evidence and its indexed lookup when a projected edge is deleted', () => {
   const ctx = openProject(mkTmp(join(tmpdir(), 'uk-fact-object-')), { create: true });
   const { store } = ctx;
   const target = 'module:名|🪢';
   const opts = { commit: 'c', observedAt: 'then' };
   const facts = [edgeFact('IMPORTS', 'module:source', target, {}, at('source')),
     edgeFact('IMPORTS', 'module:source', 'absent', {}, at('source'))];
-  const query = 'SELECT * FROM facts WHERE object=?';
+  const query = `SELECT id, subject, object, source_ref, attrs FROM facts_by_key WHERE object_key=${edgeNameId}`;
   try {
     project(ctx, facts, opts);
     const evidence = store.all(query, target);
     assert.equal(evidence.length, 1);
-    assert.equal(store.get("SELECT object FROM fact_rows WHERE object_key IS NULL").object, 'absent');
+    assert.equal(store.get("SELECT object FROM facts WHERE object='absent'").object, 'absent');
     const plan = store.all('EXPLAIN QUERY PLAN ' + query, target).map((r) => r.detail).join('\n');
-    assert.match(plan, /USING INDEX facts_object \(object=/);
-    assert.match(plan, /USING INDEX facts_object_key \(object_key=/);
-    const key = store.get('SELECT object_key FROM fact_rows WHERE id=?', evidence[0].id).object_key;
+    assert.match(plan, /USING INDEX fact_lookup_object \(object_key=/);
+    const key = store.get('SELECT object_key FROM fact_lookup WHERE id=?', evidence[0].id).object_key;
     store.run('DELETE FROM edges WHERE dst=?', target);
     store.run('DELETE FROM nodes WHERE id=?', target);
     assert.deepEqual(store.all(query, target), evidence);
-    assert.equal(store.get('SELECT object_key FROM fact_rows WHERE id=?', evidence[0].id).object_key, key);
+    assert.equal(store.get('SELECT object_key FROM fact_lookup WHERE id=?', evidence[0].id).object_key, key);
     project(ctx, [], opts);
     assert.equal(store.get('SELECT n FROM edge_names WHERE name=?', target), null);
   } finally { store.close(); }

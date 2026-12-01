@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { Schema18Store } from '../../helpers/schema-18-store.mjs';
 import * as K from '../../helpers/kernel.mjs';
@@ -8,6 +7,7 @@ import { packGraphAttributes } from '../../../runtime/state/graph-attributes.mjs
 import { packFactObjects } from '../../../runtime/state/fact-objects.mjs';
 import { packSourceRefs } from '../../../runtime/state/fact-source-refs.mjs';
 import { packEdgeEvidence } from '../../../runtime/state/edge-evidence.mjs';
+import { Store } from '../../../runtime/state/store.mjs';
 import { packEdgeEndpoints } from '../../../runtime/state/edge-endpoints.mjs';
 
 after(() => K.cleanup());
@@ -50,7 +50,7 @@ test('a writer can replace endpoints while a graph reader holds its snapshot', (
   packEdgeEndpoints(store);
   const insert = "INSERT INTO edges(type,src,dst,attrs,label,fact_ids) VALUES('CALLS',?,?,'{}','observed','[]')";
   store.run(insert, 'old source', 'old destination');
-  const writer = new DatabaseSync(store.file);
+  const writer = new Store(store.file);
   let replaced = false;
   const reader = {
     tx: store.tx.bind(store),
@@ -58,9 +58,10 @@ test('a writer can replace endpoints while a graph reader holds its snapshot', (
     *iterate(sql, ...params) {
       yield* store.iterate(sql, ...params);
       if (sql.includes('FROM edge_names')) {
-        writer.exec('BEGIN IMMEDIATE; DELETE FROM edges');
-        writer.prepare(insert).run('new source', 'new destination');
-        writer.exec('COMMIT');
+        writer.tx(() => {
+          writer.run('DELETE FROM edges');
+          writer.run(insert, 'new source', 'new destination');
+        });
         replaced = true;
       }
     },

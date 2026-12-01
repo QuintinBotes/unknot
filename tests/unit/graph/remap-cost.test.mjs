@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { mkTmp } from '../../helpers/tmp.mjs';
 import * as K from '../../helpers/kernel.mjs';
 import { encodeExtraction, readExtraction } from '../../../runtime/state/extraction-cache.mjs';
+import { pageReader } from '../../../runtime/state/extraction-pages.mjs';
 import { readHistoryCache, saveHistoryCache } from '../../../runtime/graph/history-cache.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
@@ -206,8 +207,12 @@ test('clone fingerprints serve the link and are not stored; a re-map after edits
   const count = (sql) => p.ctx.store.get(`SELECT COUNT(*) AS n FROM ${sql} LIKE '%"fingerprints"%'`).n;
   const clones = (ctx) => ctx.store.all("SELECT id FROM nodes WHERE attrs LIKE '%\"clones\"%' ORDER BY id").map((r) => r.id);
   assert.deepEqual(clones(p.ctx), ['module:src/invoices.js', 'module:src/orders.js']);
-  const cached = p.ctx.store.all("SELECT facts FROM file_index WHERE adapter='quality'");
-  assert.ok(cached.some((r) => readExtraction(r.facts).some((f) => f.attrs?.fingerprints?.length)), 'the per-file cache keeps them for the next link');
+  const readPage = pageReader(p.ctx.store.db);
+  const cached = p.ctx.store.all("SELECT facts, extraction_page FROM file_index WHERE adapter='quality'");
+  assert.ok(cached.some((r) => {
+    const facts = readExtraction(r.extraction_page === null ? r.facts : readPage(r.extraction_page, r.facts).json);
+    return facts.some((f) => f.attrs?.fingerprints?.length);
+  }), 'the per-file cache keeps them for the next link');
   assert.equal(count('facts WHERE attrs') + count('nodes WHERE attrs'), 0, 'the graph does not');
 
   const final = { ...start, 'src/invoices.js': `${start['src/invoices.js']}\nexport function extra() { return 1; }\n`, 'src/c.js': "import { a } from './a.js';\nexport const c = a + 1;\n" };
@@ -384,12 +389,12 @@ test('a changed map reuses and packs legacy extraction JSON while verification c
   const { graphPair } = await import('../../../runtime/verify/checks.mjs');
   const p = K.makeProject({ files: { ...files, 'src/long.js': Array.from({ length: 25 }, (_, i) => `export function café${i}() { return '測試'; }`).join('\n') } });
   await map(p);
-  const query = "SELECT facts FROM file_index WHERE adapter='javascript' AND path='src/long.js'";
-  const packed = p.ctx.store.get(query).facts;
-  assert.ok(packed instanceof Uint8Array);
-  const expected = readExtraction(packed);
+  const query = "SELECT facts, extraction_page FROM file_index WHERE adapter='javascript' AND path='src/long.js'";
+  const cached = p.ctx.store.get(query);
+  assert.ok(cached.extraction_page !== null);
+  const expected = JSON.parse(pageReader(p.ctx.store.db)(cached.extraction_page, cached.facts).json);
   const json = JSON.stringify(expected);
-  p.ctx.store.run("UPDATE file_index SET facts=? WHERE adapter='javascript' AND path='src/long.js'", json);
+  p.ctx.store.run("UPDATE file_index SET facts=?,extraction_page=NULL WHERE adapter='javascript' AND path='src/long.js'", json);
   const pair = () => graphPair(p.ctx, { config, worktree: p.dir, base: K.git(p.dir, 'rev-parse', 'HEAD'), changes: [] });
   const symbols = (graph) => graph.before.nodes('function').map((n) => n.id).sort();
   const before = symbols(await pair());
