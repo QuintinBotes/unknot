@@ -9,6 +9,7 @@ import { MAP_PHASES, SAMPLE_INTERVAL_MS } from './map-memory.mjs';
 
 const MIB = 2 ** 20;
 const exec = promisify(execFile);
+const hasHeapLimit = (execArgv, nodeOptions) => /--max[-_]old[-_]space[-_]size\b/.test(`${execArgv.join(' ')} ${nodeOptions}`);
 
 async function processTree(pid) {
   const ps = process.platform === 'darwin' ? '/bin/ps' : '/usr/bin/ps';
@@ -44,12 +45,10 @@ export function superviseMap(ctx, options) {
 /**
  * Node flags for the map worker. A forked child gets V8's default old-space limit (~4 GB), which a
  * large repository's map exceeds while still fitting in RAM (#249): size it to half the machine's
- * memory (at least V8's default), unless the caller already chose a limit. A budget is enforced by
- * the RSS sampler, not the heap limit, so a breach is reported with its phase instead of a V8 abort.
+ * memory (at least V8's default), unless the caller already chose a limit.
  */
 export function workerExecArgv(execArgv = process.execArgv, nodeOptions = process.env.NODE_OPTIONS ?? '', mem = totalmem()) {
-  const chosen = /--max-old-space-size/.test(`${execArgv.join(' ')} ${nodeOptions}`);
-  if (chosen) return execArgv;
+  if (hasHeapLimit(execArgv, nodeOptions)) return execArgv;
   const mb = Math.max(4096, Math.floor(mem / 1048576 / 2));
   return [...execArgv, `--max-old-space-size=${mb}`];
 }
@@ -57,13 +56,16 @@ export function workerExecArgv(execArgv = process.execArgv, nodeOptions = proces
 function runWorker({ root, paths, projectId, store }, { onProgress, ...options }) {
   const budget = options.config.limits?.max_map_rss_mb;
   const budgeted = Number.isFinite(budget);
-  const staged = usesMapStaging(store, options);
-  const execArgv = staged && !process.execArgv.includes('--expose-gc')
-    ? [...process.execArgv, '--expose-gc'] : workerExecArgv();
+  const execArgv = budgeted ? [...process.execArgv] : [...workerExecArgv()];
+  const heapMb = budgeted && !hasHeapLimit(execArgv, process.env.NODE_OPTIONS ?? '')
+    ? Math.max(512, Math.floor(budget - 1024)) : null; // ~1 GiB of the budget stays for SQLite, buffers and native memory
+  if (heapMb !== null) execArgv.push(`--max-old-space-size=${heapMb}`);
+  // The actual staging decision needs the census, which runs in the worker.
+  if (usesMapStaging(store, options) && !execArgv.includes('--expose-gc')) execArgv.push('--expose-gc');
   const child = fork(new URL('./map-worker.mjs', import.meta.url), {
     detached: true,
     execArgv,
-    stdio: ['ignore', 'inherit', 'inherit', 'ipc', 'pipe'],
+    stdio: ['ignore', 'inherit', budgeted ? 'pipe' : 'inherit', 'ipc', 'pipe'],
     serialization: 'advanced',
   });
 
@@ -81,6 +83,14 @@ function runWorker({ root, paths, projectId, store }, { onProgress, ...options }
     let approved = false;
     let treeError;
     let external = false;
+    let heapAborted = false;
+    let stderrTail = '';
+    child.stderr?.on('data', (chunk) => {
+      process.stderr.write(chunk);
+      const message = stderrTail + chunk.toString();
+      heapAborted ||= /heap out of memory/i.test(message);
+      stderrTail = message.slice(-128);
+    });
 
     const stop = async (error) => {
       if (failure || closed) return;
@@ -180,7 +190,12 @@ function runWorker({ root, paths, projectId, store }, { onProgress, ...options }
       process.off('SIGINT', interrupt);
       process.off('SIGTERM', interrupt);
       if (failure || code !== 0 || !result) {
-        reject(failure ?? new UnknotError('UK_TOOL_FAILED', `map worker exited during ${phase} (${signal ?? code})`));
+        reject(failure ?? (budgeted && heapAborted && signal === 'SIGABRT'
+          ? new UnknotError('UK_BUDGET_EXCEEDED', `map exceeded limits.max_map_rss_mb (${budget} MiB) during ${phase}: the worker ran out of heap`, {
+            run_id: options.run?.id,
+            details: { phase, limit_mb: budget, ...(heapMb !== null && { heap_mb: heapMb }) },
+          })
+          : new UnknotError('UK_TOOL_FAILED', `map worker exited during ${phase} (${signal ?? code})`)));
         return;
       }
       const peak = Math.max(...Object.values(phases).map(({ peak_rss_mb }) => peak_rss_mb ?? 0));

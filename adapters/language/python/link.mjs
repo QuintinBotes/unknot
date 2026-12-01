@@ -565,10 +565,23 @@ export function link(ctx) {
     // keeps them while the module is not linked again (#145 M4).
     out.pages = new Map();
     const stagedPages = ctx.staging && !ctx.importsReadGraph;
+    const kinds = ['imports', 'calls', 'tests'];
+    const batches = stagedPages ? kinds.map((kind) => ctx.staging.records(`python:page:${kind}`)) : null;
+    const pageCounts = new Map();
+    let page = [];
+    const savePage = (batch, path) => {
+      if (!page.length) return;
+      batches[batch].set(path, page);
+      pageCounts.set(path, (pageCounts.get(path) ?? 0) + page.length);
+      page = [];
+    };
     const emitAt = (f, path) => {
       if (!firstObservation(f)) return;
-      if (!stagedPages) out.push(f);
-      (out.pages.get(path) ?? out.pages.set(path, []).get(path)).push(f);
+      if (stagedPages) page.push(f);
+      else {
+        out.push(f);
+        (out.pages.get(path) ?? out.pages.set(path, []).get(path)).push(f);
+      }
     };
     const deps = {};
     for (const path of orderedModules) {
@@ -580,19 +593,20 @@ export function link(ctx) {
         emit(nodeFact('dependency', name, { name, attrs: { ecosystem: f.attrs.stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, f.attrs.line)));
         emitAt(f, path);
       });
+      if (stagedPages) savePage(0, path);
     }
-    for (const path of orderedModules) for (const f of records.get(path).calls ?? []) emitAt(f, path);
-    for (const path of orderedModules) for (const f of records.get(path).tests ?? []) emitAt(f, path);
-    if (inc) {
-      inc.save({ env, dirs: listing, parts, deps, semantic });
-      inc.saveFiles(linkedNow, new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
+    for (let i = 1; i < kinds.length; i++) {
+      for (const path of orderedModules) {
+        for (const f of records.get(path)[kinds[i]] ?? []) emitAt(f, path);
+        if (stagedPages) savePage(i, path);
+      }
     }
     if (stagedPages) {
-      const saved = ctx.staging.records('python:pages');
-      for (const [path, facts] of out.pages) {
-        saved.set(path, facts);
-        out.pages.set(path, saved.reader(path));
-      }
+      for (const path of pageCounts.keys()) out.pages.set(path, () => batches.flatMap((batch) => batch.get(path) ?? []));
+    }
+    if (inc) {
+      inc.save({ env, dirs: listing, parts, deps, semantic });
+      inc.saveFiles(linkedNow, stagedPages ? pageCounts : new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
     }
   }
   if (inc) {

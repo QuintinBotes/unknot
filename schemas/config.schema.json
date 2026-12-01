@@ -11,7 +11,7 @@
       "properties": {
         "staged": {
           "type": "boolean",
-          "description": "Use disk-backed fact reads for cold and full maps."
+          "description": "Use disk-backed fact reads for cold and full maps. By default, stage maps whose census has at least 1,000 files."
         }
       }
     },
@@ -154,7 +154,7 @@
         "max_map_rss_mb": {
           "type": ["number", "null"],
           "minimum": 0,
-          "description": "Optional sampled RSS limit in MiB for unknot map and its extraction subprocesses."
+          "description": "Optional sampled RSS limit in MiB for unknot map and its extraction subprocesses. Also sets a default heap ceiling for the mapper."
         },
         "max_bytes_read": {
           "type": [

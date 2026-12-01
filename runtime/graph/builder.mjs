@@ -158,14 +158,20 @@ function evidenceReader(ctx, config) {
   };
 }
 
+function* checkedLinkFacts(facts, skip) {
+  for (const f of facts ?? []) {
+    const fact = assertFact(f);
+    if (!skip?.has(fact)) yield fact;
+  }
+}
+
 /**
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null, staged = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null }, stage) {
   const t0 = Date.now();
   onPhase?.('census');
-  const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : staged ? ctx.store.tx(fn) : fn();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
   const execute = adapterExec(ctx, { run, config });
@@ -184,6 +190,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   };
   const observedAt = nowISO();
   const cen = census(ctx.root, { config, scope, cache: censusCache(ctx) });
+  const staged = stage(cen.files.length);
+  const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : staged ? ctx.store.tx(fn) : fn();
   lap('census_ms', 'extraction');
   const commit = cen.commit;
   // `adapters` replaces the registry; tests use it to stand in a failing extractor.
@@ -278,8 +286,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           // Counts of this run: nothing was extracted, linked or scanned (#182).
           adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
           link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
+          facts_read: byFile.counts,
           projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
           discover_files: undefined,
+          staging_bytes: undefined,
           unchanged: true,
           duration_ms: Date.now() - t0,
           phases,
@@ -492,7 +502,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     stats.adapters[adapter.id] = { files: files.length, extracted, cached: files.length - misses.length };
   }
 
-  if (staged) globalThis.gc?.();
+  if (staged) {
+    sigs.clear();
+    keptRefs.clear();
+    globalThis.gc?.();
+  }
   lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
@@ -509,7 +523,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   const linkStart = performance.now();
-  let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
+  let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows, staged });
   // What each linker reads of each file, kept between maps (#145 M4).
   let inputState = forAdapter('inputs');
   let factsFor = linkInputs(inputState, perFile, loaded, staged);
@@ -526,12 +540,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const start = outputSize();
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph, checkout: { repo: cen.repo, commit } });
-      const facts = (linked ?? []).map(assertFact);
       if (output && linked?.pages) {
         const pageFacts = new Set();
         for (const page of linked.pages.values()) if (Array.isArray(page)) for (const f of page) pageFacts.add(f);
-        append(facts.filter((f) => !pageFacts.has(f)));
-      } else append(facts);
+        append(checkedLinkFacts(linked, pageFacts));
+      } else if (output) append(checkedLinkFacts(linked));
+      else append(Array.from(linked ?? [], assertFact));
       incremental.commit();
       if (linked?.pages) {
         // A page given as a function is read when projection asks for it; its facts are not in `linked` (#145 M4).
@@ -542,7 +556,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
     perFile.release();
-    if (staged && adapter.linkInput?.single) globalThis.gc?.();
+    if (staged) globalThis.gc?.();
     linkTimes[adapter.id] = +(performance.now() - started).toFixed(1);
     if (quality) onPhase?.('link');
   }
@@ -557,7 +571,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
   // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
   const mutated = perFile.mutated();
-  if (staged) globalThis.gc?.();
+  if (staged) {
+    ctx.store.db.exec('PRAGMA shrink_memory');
+    globalThis.gc?.();
+  }
   lap('link_ms', 'discovery');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
@@ -737,12 +754,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   } else if (history) historyStats = { commits: 0, co_change_pairs: null, ignored_large_commits: 0, unmeasured: 'there is no history: the directory is not a git repository' };
 
+  if (staged) globalThis.gc?.();
   lap('history_ms', 'coverage');
   notes.push(...scopes.notes);
   const ps = parseScope(givenScope);
   if (ps.namespaces.length || ps.seeds.length) notes.push(NS_SEED_NOTE);
   const coverage = languageCoverage(cen.files, covered, semantic);
   const analysis = analysisCoverage(cen.files, covered);
+  if (staged) covered.clear();
   const totalSource = cen.files.filter((f) => f.kind === 'source' && !f.context).length;
   coverage.forEach((c, i) => {
     if (c.qualities?.semantic && c.qualities.lexical) notes.push(`language coverage: ${c.language} ${c.qualities.semantic} of ${c.files} source files are resolved by the SCIP index (semantic), ${c.qualities.lexical} are read lexically`);
@@ -765,11 +784,19 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const sig = fileSig(filesByPath.get(path));
       return sig ? `${sig}${semantic.has(path) ? 1 : 0}` : null;
     };
-    const files = new Map();
-    for (const path of perFile.keys()) {
+    const filePage = (path) => {
       const sig = sigOf(path);
-      files.set(path, { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) });
-    }
+      return { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) };
+    };
+    // The staged writer consumes one page at a time.
+    const files = staged ? {
+      size: perFile.size,
+      keys: () => perFile.keys(),
+      has: (path) => perFile.has(path),
+      get: filePage,
+      *[Symbol.iterator]() { for (const path of perFile.keys()) yield [path, filePage(path)]; },
+    } : new Map();
+    if (!staged) for (const path of perFile.keys()) files.set(path, filePage(path));
     const sections = [{ id: '', pages: files, rest: [] }];
     const restRange = (start, end) => output ? {
       *[Symbol.iterator]() { for (const f of output.range(start, end)) yield rewrite(f); },
@@ -791,7 +818,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     return sections;
   }
   lap('coverage_ms', 'projection');
-  staged?.preparePublication();
   const result = await publish(() => {
     // What was mapped, and whether it is behind what the team works on.
     const checkout = checkoutState(ctx.root);
@@ -1383,10 +1409,12 @@ function factWriter(db, generation, observedAt, commit, writer, attributeKeys) {
 export async function mapRepository(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
   return withSpan('map', {}, async () => {
-    const staged = usesMapStaging(ctx.store, opts) ? mapStaging(ctx.store) : null;
-    let result, cleanupMs;
+    let staged, result, cleanupMs;
     try {
-      result = await mapRepositoryInner(ctx, { ...opts, staged });
+      result = await mapRepositoryInner(ctx, opts, (files) => {
+        staged = usesMapStaging(ctx.store, opts, files) ? mapStaging(ctx.store) : null;
+        return staged;
+      });
     } finally {
       if (staged) {
         const start = performance.now();

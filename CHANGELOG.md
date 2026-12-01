@@ -12,9 +12,9 @@ All notable changes are documented here. The format follows
 
 ### Added
 
-- Set `map.staged: true` to stream extraction results into SQLite and read facts by file during linking. The staged mapper uses indexed clone postings and merges cold graph observations on disk before publishing the generation (#249).
+- Cold and full maps with at least 1,000 census files now stage extraction and link data in SQLite. Set `map.staged: true` to stage smaller cold or full maps, or `map.staged: false` to use the ordinary mapper. Incremental maps retain lazy cache reads (#249).
 
-- `unknot map` reports per-phase memory in its JSON summary. Accept `limits.max_map_rss_mb` to stop a map that exceeds the sampled RSS limit and keep the previous graph readable (#249).
+- `unknot map` reports per-phase memory in its JSON summary. Set `limits.max_map_rss_mb` to bound the mapper's heap and sampled RSS. A memory breach reports the phase and keeps the previous graph readable (#249).
 
 - A whole-repository `decompose` also partitions the files of a build unit over `decomposition.drill_down_files` (default 1000), as a scoped run on its directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
 

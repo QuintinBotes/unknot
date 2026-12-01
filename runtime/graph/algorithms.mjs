@@ -144,24 +144,26 @@ const RESTORE_BUDGET = 2_000_000;
 export function cycleBreakdown(graph, members, { edgeTypes = DEFAULT_EDGES, maxCycles = 50, maxLength = 12 } = {}) {
   const ids = [...members].sort();
   const inSet = new Set(ids);
-  const info = new Map();
-  const adj = new Map(ids.map((id) => [id, []]));
+  const adj = new Map();
+  let edgesCount = 0;
   for (const from of ids) {
     const byTo = new Map();
     for (const e of graph.out(from, edgeTypes)) if (inSet.has(e.to)) (byTo.get(e.to) ?? byTo.set(e.to, []).get(e.to)).push(e);
+    const adjacent = new Map();
+    adj.set(from, adjacent);
     for (const to of [...byTo.keys()].sort()) {
       const es = byTo.get(to);
       const declared = es.every((e) => e.attrs?.declared_only);
       const first = es.find((e) => e.attrs?.line) ?? es[0];
-      info.set(`${from}\0${to}`, {
+      adjacent.set(to, {
         from, to, declared_only: declared,
         ...(declared && { unused_member: [...new Set(es.map((e) => e.attrs?.unused_member).filter(Boolean))].join(', ') || undefined }),
         ...(first.attrs?.line && { line: first.attrs.line }),
       });
-      adj.get(from).push(to);
+      edgesCount++;
     }
   }
-  const edgeOf = (a, b) => info.get(`${a}\0${b}`);
+  const edgeOf = (a, b) => adj.get(a).get(b);
   const publicEdge = (e, extra = {}) => ({ from: e.from, to: e.to, declared_only: e.declared_only, ...(e.unused_member && { unused_member: e.unused_member }), ...(e.line && { line: e.line }), ...extra });
 
   // Elementary cycles by increasing length; each starts at its smallest member.
@@ -176,7 +178,7 @@ export function cycleBreakdown(graph, members, { edgeTypes = DEFAULT_EDGES, maxC
       if (--budget < 0) { truncated = true; return; }
       path.push(v);
       onPath.add(v);
-      for (const w of adj.get(v)) {
+      for (const w of adj.get(v).keys()) {
         if (path.length === len) {
           if (w === start) {
             if (cycles.length >= maxCycles) { truncated = true; break; }
@@ -192,23 +194,28 @@ export function cycleBreakdown(graph, members, { edgeTypes = DEFAULT_EDGES, maxC
   }
   if (!truncated && ids.length > maxLength) truncated = true;
   const cyclePairs = (c) => c.map((v, i) => edgeOf(v, c[(i + 1) % c.length]));
+  const details = cycles.map((c) => ({ length: c.length, nodes: c, edges: cyclePairs(c).map((e) => publicEdge(e)) }));
   const listed = (cut, extra = {}) => ({
     members: ids,
-    cycles: cycles.map((c) => ({ length: c.length, nodes: c, edges: cyclePairs(c).map((e) => publicEdge(e)) })),
+    cycles: details,
     truncated,
     cut: cut.map((c) => publicEdge(c.e, { closes: c.closes })),
     ...extra,
   });
-  if (ids.length > EXACT_NODES || info.size > EXACT_EDGES) {
+  if (ids.length > EXACT_NODES || edgesCount > EXACT_EDGES) {
     const closing = new Map();
     for (const c of cycles.slice(0, CUT_CYCLES)) for (const e of cyclePairs(c)) closing.set(e, (closing.get(e) ?? 0) + 1);
-    const { cut, minimal } = orderingCut(ids, [...info.values()]);
+    const edges = [];
+    for (const adjacent of adj.values()) for (const edge of adjacent.values()) edges.push(edge);
+    adj.clear();
+    inSet.clear();
+    const { cut, minimal } = orderingCut(ids, edges);
     return listed(cut.map((e) => ({ e, closes: closing.get(e) ?? 0 })), { cut_heuristic: true, ...(!minimal && { cut_minimal: false }) });
   }
 
   // Greedy feedback arc set over the edges that remain after each cut.
   const removed = new Set();
-  const live = (a) => adj.get(a).filter((b) => !removed.has(`${a}\0${b}`));
+  const live = (a) => [...adj.get(a).keys()].filter((b) => !removed.has(`${a}\0${b}`));
   const cyclic = (nodes) => {
     const deg = new Map(nodes.map((v) => [v, 0]));
     const set = new Set(nodes);
@@ -223,12 +230,12 @@ export function cycleBreakdown(graph, members, { edgeTypes = DEFAULT_EDGES, maxC
     return seen < nodes.length;
   };
   const inDegree = new Map();
-  for (const a of ids) for (const b of adj.get(a)) inDegree.set(b, (inDegree.get(b) ?? 0) + 1);
+  for (const a of ids) for (const b of adj.get(a).keys()) inDegree.set(b, (inDegree.get(b) ?? 0) + 1);
   const cut = [];
   // The cut is ranked on the shortest cycles; past a few thousand the ranking stops changing
   // while the work keeps growing (a dense component has tens of thousands of cycles).
   const ranked = cycles.slice(0, CUT_CYCLES);
-  for (let guard = 0; guard < info.size && cyclic(ids); guard++) {
+  for (let guard = 0; guard < edgesCount && cyclic(ids); guard++) {
     const closing = new Map();
     for (const c of ranked) {
       const es = cyclePairs(c);

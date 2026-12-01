@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -38,8 +38,8 @@ adapters, history length) will move them.
   `process_tree_samples` is zero and RSS covers the mapper process. The optional
   `--max-map-rss-mb` sets the fixture's `limits.max_map_rss_mb` for all three maps.
 - **OS high-water mark** is `process.resourceUsage().maxRSS` for that map process. The size
-  column uses the highest high-water mark across the three maps. Each mapper gets the configured
-  heap ceiling (16 GB by default, `--heap-mb`). The report also gives OS peak minus the highest
+  column uses the highest high-water mark across the three maps. Use `--heap-mb` to override
+  the mapper's heap ceiling. The report also gives OS peak minus the highest
   sampled RSS for each map. A short-lived peak can appear only in the OS figure. A subprocess can
   bring the sampled total above the mapper's OS figure.
 - Wall time excludes fixture generation and `git` setup. `--large` adds the 100,000-file fixture
@@ -164,18 +164,22 @@ re-run with these changes.
 
 ### SQLite staging for cold maps (#249)
 
-Set `map.staged: true` in `.unknot/config.yaml` to opt in.
+Cold and full maps stage by default when the census has at least 1,000 files. Set
+`map.staged: true` to stage smaller cold or full maps. Use the ordinary mapper at
+any size with this setting in `.unknot/config.yaml`.
 
 ```yaml
 map:
-  staged: true
+  staged: false
 ```
 
-Cold maps and `map --full` stream extraction into SQLite in input order. Linkers read extraction
-pages by path, and the clone linker reads indexed pairs of matching fingerprints. Cold projection
-sorts observations in SQLite and merges each node and edge in observation order. Full maps over
-an existing generation use the ordinary projection reconciliation. Incremental maps use the
-ordinary mapper and reuse the linker state written by the staged mapper.
+Staged maps stream extraction into SQLite in input order. Linkers read extraction
+pages by path. Generic language summaries and per-file Python link output stay in
+SQLite, and the clone linker reads indexed pairs of matching fingerprints one module
+at a time. Cold projection sorts observations in SQLite and merges each node and edge
+in observation order. Full maps over an existing generation use the ordinary
+projection reconciliation. Incremental maps use the ordinary mapper and reuse the
+linker state and derived membership written by the staged mapper.
 
 The mapper publishes graph rows and derived records in one transaction. Extraction caches can
 survive an interrupted map so that a retry can resume from them. SQLite removes the connection's
@@ -183,9 +187,70 @@ temporary tables on exit. The benchmark reports the size of the SQLite temporary
 publication in `staging_bytes` and the time to tear down that database in
 `staging_cleanup_ms`. SQLite's external sorting can allocate additional scratch space.
 
-Use `--staged` to select this path in the benchmark. Use `--verify` to hash fact content, fact
-insertion order, nodes, edges, derived records, and normalized findings independently of the
-timed map. This mode gives both benchmark runs the same fixture commits when run on the same UTC day.
+Use `--staged` or `--ordinary` to override the benchmark's map selection.
+`--max-map-rss-mb` sets the RSS limit for every map. The worker's default V8
+old-space ceiling is that limit minus 1,024 MiB (left for SQLite, buffers and native memory), with a 512 MiB floor. With no RSS limit,
+the worker uses the machine-sized heap. `--heap-mb` overrides either default.
+If the worker exhausts its heap under an RSS budget, the error is
+`UK_BUDGET_EXCEEDED` and names the phase.
+
+Use `--verify` to hash fact content, fact insertion order, nodes, edges, derived
+records, and normalized findings independently of the timed map. This mode gives
+both benchmark runs the same fixture commits when run on the same UTC day.
+
+#### Earlier measurements with default staging
+
+The original default-staging implementation ran on an Apple M5 Max with 18
+cores, 64 GiB RAM and Node v26.13.1 (darwin arm64). Its 250k cold map peaked at
+1,932 MiB with a 2,048 MiB RSS limit. The subsequent 10-file re-map exceeded the
+budget in linking. Without an RSS limit, all three maps completed without
+failures, and the cold graph contained 975,043 nodes and 3,018,088 edges.
+
+The sampler ran every 100 ms. Process listing was blocked, so the sampled
+peaks cover the mapper and its threads. The 100k and first 250k runs predated
+the final clone-posting batches, membership index and smaller SQLite caches.
+
+| Cold phase | 50k staged | 100k staged | 250k staged, first run | 250k staged, final |
+| --- | ---: | ---: | ---: | ---: |
+| Startup | 35.3 | 86.6 | 86.4 | 86.3 |
+| Census | 112.7 | 231.1 | 317.7 | 317.8 |
+| Extraction | 718.1 | 938.1 | 1,476.7 | 1,349.8 |
+| All facts | 500.3 | 843.8 | 1,408.1 | 1,348.8 |
+| Link | 972.0 | 1,787.7 | 2,227.2 | 1,841.8 |
+| Quality | 968.9 | 1,991.1 | 2,300.6 | 1,680.3 |
+| Discovery | 571.8 | 1,865.3 | 2,378.4 | 1,647.1 |
+| History | 617.9 | 1,909.5 | 2,515.7 | 1,796.8 |
+| Coverage | 595.8 | 1,871.1 | 2,498.9 | 1,760.7 |
+| Projection | 626.7 | 1,871.1 | 2,624.6 | 1,874.8 |
+| Derived | 369.9 | 1,500.4 | 2,276.3 | 1,500.0 |
+| Publish | 357.3 | 1,459.8 | 1,997.5 | 1,373.7 |
+| Cleanup | 357.3 | 1,459.8 | 1,997.5 | 1,176.5 |
+| **OS high-water mark** | **1,013.8** | **2,036.7** | **2,629.4** | **1,874.8** |
+
+Peaks are in MiB. The 50k, 100k and final 250k cold maps took 264.4 s, 445.1 s
+and 953.5 s respectively. Their SQLite temporary allocations reached 770.9 MiB,
+1,564.6 MiB and 3,912.5 MiB at publication. Cleanup took 17 ms, 28 ms and
+45 ms respectively. The final unbudgeted 250k unchanged and edited re-maps
+took 2.9 s and 12.6 s. The edited map peaked at 2,224.4 MiB.
+
+The matched 10k and 50k `--verify` runs agreed on all six digests. The 10k graph
+contained 39,293 nodes and 115,979 edges. The 50k graph contained 195,493 nodes
+and 597,813 edges. The final staged 50k run also matched the ordinary digests.
+Its cold OS peak was 1,013.8 MiB, 62.1% below the ordinary run's 2,675.0 MiB.
+The benchmark runs overlapped other local work.
+
+| Tier | Mapper | Cold | No change | 10 files changed |
+| --- | --- | ---: | ---: | ---: |
+| 10k | Ordinary | 30.097 s | 0.386 s | 0.920 s |
+| 10k | Staged by default | 28.613 s | 0.347 s | 0.902 s |
+| 50k | Ordinary | 198.617 s | 0.633 s | 1.884 s |
+| 50k | Staged by default | 206.193 s | 0.737 s | 2.421 s |
+
+The 50k unchanged and edited re-maps took 16.4% and 28.5% longer with staged
+cold publication, exceeding the 10% timing target by 41 ms and 349 ms
+respectively.
+
+#### Earlier measurements with opt-in staging
 
 On an 18-core Apple M5 Max with 64 GiB RAM and Node v26.13.1 (darwin arm64),
 the 50k cold map took 138.2 s with the ordinary mapper and 120.2 s with staging,

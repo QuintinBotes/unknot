@@ -179,7 +179,11 @@ A breach is recorded in the ledger and blocks the operation and the run. There i
 **Map memory.** `unknot map` runs in a supervised process. The supervisor samples the
 mapper and its subprocesses every 100 ms and counts extraction threads in the mapper's
 RSS. The mapper also reports its RSS at phase boundaries. With
-`limits.max_map_rss_mb` set, an over-budget sample names the phase and the limit.
+`limits.max_map_rss_mb` set, an over-budget sample or a V8 heap exhaustion reports
+`UK_BUDGET_EXCEEDED` with the phase and the limit. The setting also defaults the
+mapper's V8 old-space ceiling to half the RSS limit, with a 512 MiB floor so the
+worker can start and report small RSS limits. Without an RSS limit, the worker
+uses the machine-sized heap. An explicit Node heap setting takes precedence.
 The map stops, the preceding graph and its derived records stay readable, and completed
 cache work can be reused. The supervisor checks RSS again before the generation
 commits. Checkpointing and compaction run after that commit. Sampling can miss peaks

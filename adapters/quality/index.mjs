@@ -14,6 +14,7 @@ const WINDOW = 4; // winnowing window (guarantee: any shared run of K+WINDOW-1 t
 const MAX_FINGERPRINTS = 2000;
 const MAX_CLONES = 50;
 const MAX_POSTINGS = 20; // a hash seen in more files than this is boilerplate, not a clone signal
+const POSTING_BATCH_FILES = 128;
 const MIN_SHARED = 8;
 const MIN_SHARED_RATIO = 0.3;
 const MIN_RANGE_LINES = 6;
@@ -245,6 +246,7 @@ function dropFingerprints(path, facts) {
 // rows by hash. A boilerplate hash keeps only its count, in the state; one that stops being
 // boilerplate links every file again. Bump STATE_V when any of these change.
 const STATE_V = 2;
+const STAGED_STATE_V = 3;
 const POSTING_BUCKETS = 1024;
 const POSTINGS = '//postings'; // a repository path never starts with `/`
 const bucketOf = (hash) => `${POSTINGS}/${hash % POSTING_BUCKETS}`;
@@ -272,8 +274,9 @@ function clonePair(a, b, matches) {
   return [{ other: b.path, similarity, lines: covA, ranges }, { other: a.path, similarity, lines: covB, ranges: ranges.map((r) => [r[2], r[3], r[0], r[1]]) }];
 }
 
+const compareClones = (x, y) => y.lines - x.lines || cmp(x.other, y.other);
 function cloneFact(path, entries) {
-  const list = entries.sort((x, y) => y.lines - x.lines || (x.other < y.other ? -1 : 1)).slice(0, MAX_CLONES);
+  const list = entries.sort(compareClones).slice(0, MAX_CLONES);
   return nodeFact('module', path, { name: path, path, attrs: { clones: list } }, prov({
     source_type: 'inference', source_ref: `${path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
   }));
@@ -295,40 +298,46 @@ function linkStaged(ctx) {
     const drop = db.prepare('DELETE FROM temp.map_quality_postings WHERE hash=?');
     const counts = new Map();
     const mods = [];
-    store.tx(() => {
-      for (const [path, facts] of ctx.factsByFile) {
-        const m = moduleOf(ctx, path, facts);
-        if (!m) continue;
-        const { fps, ...meta } = m;
-        const mi = mods.push(meta) - 1;
-        const hashes = [];
-        for (const [fi, [hash, start, end]] of fps.entries()) {
-          hashes.push(hash);
-          let n = counts.get(hash);
-          if (n === undefined) {
-            n = getCount.get(hash)?.n ?? 0;
-            if (counts.size === 4096) {
-              const [old, count] = counts.entries().next().value;
-              setCount.run(old, count);
-              counts.delete(old);
-            }
+    const processFile = (path, facts) => {
+      const m = moduleOf(ctx, path, facts);
+      if (!m) return;
+      const { fps, ...meta } = m;
+      const mi = mods.push(meta) - 1;
+      const hashes = [];
+      for (const [fi, [hash, start, end]] of fps.entries()) {
+        hashes.push(hash);
+        let n = counts.get(hash);
+        if (n === undefined) {
+          n = getCount.get(hash)?.n ?? 0;
+          if (counts.size === 4096) {
+            const [old, count] = counts.entries().next().value;
+            setCount.run(old, count);
+            counts.delete(old);
           }
-          counts.set(hash, ++n);
-          if (n <= MAX_POSTINGS) put.run(hash, mi, fi, start, end);
-          else if (n === MAX_POSTINGS + 1) drop.run(hash);
         }
-        rows.set(path, hashes);
+        counts.set(hash, ++n);
+        if (n <= MAX_POSTINGS) put.run(hash, mi, fi, start, end);
+        else if (n === MAX_POSTINGS + 1) drop.run(hash);
       }
+      rows.set(path, hashes);
+    };
+    const files = ctx.factsByFile[Symbol.iterator]();
+    try {
+      let next = files.next();
+      while (!next.done) store.tx(() => {
+        for (let i = 0; i < POSTING_BATCH_FILES && !next.done; i++, next = files.next()) processFile(...next.value);
+      });
+    } finally { files.return?.(); }
+    store.tx(() => {
       for (const [hash, count] of counts) setCount.run(hash, count);
     });
     const common = new Map();
     for (const { hash, n } of store.iterate('SELECT hash,n FROM temp.map_quality_counts WHERE n>?', MAX_POSTINGS)) common.set(hash, n);
     db.exec('CREATE INDEX temp.map_quality_module ON map_quality_postings(mi,hash)');
-    const out = [];
-    const kept = Object.create(null);
-    const peers = `SELECT b.mi AS peer,a.start AS sa,a.end AS ea,b.start AS sb,b.end AS eb
+    const kept = ctx.staging.records('quality:clones');
+    const peers = db.prepare(`SELECT b.mi AS peer,a.start AS sa,a.end AS ea,b.start AS sb,b.end AS eb
       FROM temp.map_quality_postings a JOIN temp.map_quality_postings b ON b.hash=a.hash AND b.mi<>a.mi
-      WHERE a.mi=? ORDER BY b.mi`;
+      WHERE a.mi=? ORDER BY b.mi`);
     for (const [mi, a] of mods.entries()) {
       let peer = -1;
       let matches = [];
@@ -337,10 +346,16 @@ function linkStaged(ctx) {
         if (!matches.length) return;
         const b = mods[peer];
         const found = mi < peer ? clonePair(a, b, matches) : clonePair(b, a, matches);
-        if (found) clones.push(found[mi < peer ? 0 : 1]);
+        if (found) {
+          clones.push(found[mi < peer ? 0 : 1]);
+          if (clones.length > MAX_CLONES) {
+            clones.sort(compareClones);
+            clones.pop();
+          }
+        }
         matches = [];
       };
-      for (const r of store.iterate(peers, mi)) {
+      for (const r of peers.iterate(mi)) {
         if (a.test && mods[r.peer].test) continue;
         if (r.peer !== peer) {
           finish();
@@ -349,7 +364,7 @@ function linkStaged(ctx) {
         matches.push(mi < peer ? [r.sa, r.ea, r.sb, r.eb] : [r.sb, r.eb, r.sa, r.ea]);
       }
       finish();
-      if (clones.length) out.push((kept[a.path] = cloneFact(a.path, clones)));
+      if (clones.length) kept.set(a.path, cloneFact(a.path, clones));
     }
 
     // Write one bucket at a time even when every hash is rare.
@@ -371,14 +386,14 @@ function linkStaged(ctx) {
       }
     } finally { postings.return(); }
     rows.set(POSTINGS, 1);
-    return { out, kept, common, rows, relinked: mods.length, modules: mods.length };
+    return { out: { [Symbol.iterator]: () => kept.values() }, kept, common, rows, relinked: mods.length, modules: mods.length };
   } finally {
     db.exec('DROP TABLE temp.map_quality_postings; DROP TABLE temp.map_quality_counts');
   }
 }
 
 /** Every file's fingerprints read: the clone search over all modules, re-pairing only what a change reaches when `inc` has a usable previous result. */
-function linkAll(ctx, inc) {
+function linkAll(ctx, inc, prior) {
   const mods = [];
   for (const [path, facts] of [...(ctx.factsByFile ?? new Map())].sort((a, b) => cmp(a[0], b[0]))) {
     const m = moduleOf(ctx, path, facts);
@@ -402,7 +417,6 @@ function linkAll(ctx, inc) {
 
   // A retry can see newer extraction bytes than the last successful link.
   // Take the old cutoff and old clone partners from that same publication.
-  const prior = inc?.changed ? inc.previous : null;
   const before = prior?.clones;
   let affected = null;
   if (before) {
@@ -602,7 +616,12 @@ export default {
 
   link(ctx) {
     const inc = ctx.incremental;
-    const prior = inc?.changed ? inc.previous : null;
+    let prior = inc?.changed ? inc.previous : null;
+    const hadStagedSummaries = prior?.v === STAGED_STATE_V;
+    if (hadStagedSummaries) {
+      const clones = inc.summaries();
+      prior = clones.size === prior.summaryCount ? { ...prior, v: STATE_V, clones: Object.fromEntries(clones) } : null;
+    }
     const kept = prior?.v === STATE_V ? inc.kept?.() : null;
     let r = null;
     try {
@@ -610,11 +629,14 @@ export default {
     } catch (err) {
       if (!(err instanceof Stale)) throw err;
     }
-    r ??= ctx.staging ? linkStaged(ctx) : linkAll(ctx, inc);
+    const staged = !r && ctx.staging;
+    r ??= staged ? linkStaged(ctx) : linkAll(ctx, inc, prior);
     // Only this link reads fingerprints: the graph keeps the clones they found, not the hashes (#88).
     if (ctx.factsByFile?.finish) ctx.factsByFile.finish(dropFingerprints);
     else for (const [path, facts] of ctx.factsByFile ?? []) dropFingerprints(path, facts);
-    inc?.save({ v: STATE_V, clones: r.kept, boilerplate: [...r.common.keys()], counts: [...r.common.values()] });
+    const state = staged ? { v: STAGED_STATE_V, summaryCount: r.kept.size } : { v: STATE_V, clones: r.kept };
+    if (staged || hadStagedSummaries) inc?.saveSummaries(staged ? r.kept : new Map(), true);
+    inc?.save({ ...state, boilerplate: [...r.common.keys()], counts: [...r.common.values()] });
     inc?.saveFiles?.(r.rows);
     if (inc) {
       const modules = r.modules ?? [...(ctx.factsByFile?.keys() ?? [])].filter((p) => !['generated', 'vendored'].includes(ctx.files?.get?.(p)?.kind)).length;
