@@ -64,7 +64,7 @@ const FAST_VERSION = 5; // Grouped co-change reads the mapped changesets.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
-const LINK_STATE_VERSION = 5; // Generic results bind the declarations used for reuse.
+const LINK_STATE_VERSION = 6; // Stores linked before #441 can hold stale reverse references.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
 function extractionOptions(adapter, config) {
