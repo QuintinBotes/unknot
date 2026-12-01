@@ -4,7 +4,7 @@
 // (or def/end matching for Ruby). It is honest about being approximate: no scoping, no
 // type resolution, no indentation-sensitive syntax (Scala 3 braceless, Python-likes).
 
-import { language } from '../../../runtime/graph/languages.mjs';
+import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
 
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
 
@@ -149,6 +149,23 @@ function nameList(s, sep = ',') {
     if (nm && !out.includes(nm)) out.push(nm);
   }
   return out;
+}
+
+// Keep the first C# base's qualifier and generic arity for controller route lookup.
+function csharpBase(hdr) {
+  const flat = stripGroups(hdr).replace(/^\s*<[^>]*>/, '').replace(/\bwhere\b[\s\S]*$/, '');
+  const list = /(?<!:):(?!:)([\s\S]*)$/.exec(flat)?.[1];
+  if (!list) return null;
+  const first = splitTop(list, ',')[0].trim();
+  const ref = /^([\w.\s:]+?)(?:\s*<([\s\S]*)>)?$/.exec(first);
+  return ref ? [ref[1].replace(/\s/g, ''), ref[2] ? splitTop(ref[2], ',').length : 0] : null;
+}
+
+function csharpNamespaces(code, bm) {
+  return [...code.matchAll(/\bnamespace\s+([\w.]+)\s*([;{])/g)].map((m) => {
+    const start = m.index + m[0].length - 1;
+    return { name: m[1], start, end: m[2] === '{' && bm[start] >= 0 ? bm[start] : code.length };
+  });
 }
 
 /** Expand `a::{b, c::{d, e}}` / `a.b.{C, D => E}` / `A\{B, C}` into flat paths. */
@@ -601,6 +618,7 @@ export function analyze(lx, lang) {
   const declaration = language(lang)?.declarations ?? { typePatterns: [], functionPatterns: [] };
   const bm = syntax.endDelimited ? null : matchPairs(code, 123, 125);
   const { pkg, namespaces } = findPackage(code, lang);
+  const namespaceScopes = lang === LANGUAGE_IDS.CSHARP ? csharpNamespaces(code, bm) : null;
   const types = [];
   const extraScopes = [];
   const impls = [];
@@ -626,6 +644,12 @@ export function analyze(lx, lang) {
       ...(syntax.partialTypes && /\bpartial\b/.test(prefix) && { partial: true }),
       ...parseBases(lang, typeKind.split(' ')[0], hdr),
     };
+    if (namespaceScopes) {
+      t.csNamespace = namespaceScopes.filter((s) => s.start < kwOff && kwOff < s.end).map((s) => s.name).join('.');
+      const params = /^\s*<([^>]+)>/.exec(stripGroups(hdr))?.[1];
+      t.csArity = params ? splitTop(params, ',').length : 0;
+      t.csBase = csharpBase(hdr);
+    }
     if (syntax.structuralInterfaces && body >= 0) Object.assign(t, isIface ? interfaceMethods(code.slice(body + 1, end), lang) : { embeds: embeddedFields(code.slice(body + 1, end)) });
     types.push(t);
   };

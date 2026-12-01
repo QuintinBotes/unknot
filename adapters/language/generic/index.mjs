@@ -27,7 +27,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.28';
+const VERSION = '0.1.29';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -181,6 +181,13 @@ function extract(file, text, ctx) {
     const id = `${t.kind}:${k}`;
     ids.set(t, id);
     typeNodes.push({ t, id });
+    if (lang === LANGUAGE_IDS.CSHARP) {
+      const prefix = fw.controllerPrefixes.get(t);
+      (attrs.controller_routes ??= []).push({
+        id, name: t.name, ns: t.csNamespace, arity: t.csArity, isClass: t.typeKind === 'class',
+        ...(t.csBase && { base: t.csBase }), ...(prefix !== undefined && { prefix }),
+      });
+    }
     body.push(nodeFact(t.kind, k, {
       name: t.name,
       path,
@@ -242,10 +249,15 @@ function extract(file, text, ctx) {
 
   const seenEndpoint = new Set();
   for (const e of fw.endpoints) {
-    const eid = `${e.method} ${e.path}`;
+    const name = `${e.method} ${e.path}`;
+    const controller = e.controller && ids.get(e.controller);
+    // The final endpoint ID is shared by every handler of the same route. Until the
+    // base is linked, keep this handler's endpoint distinct from other routes.
+    const eid = controller ? `${controller}:${e.line}:${name}` : name;
     if (!seenEndpoint.has(eid)) {
       seenEndpoint.add(eid);
-      body.push(nodeFact('endpoint', eid, { name: eid, attrs: { method: e.method, path: e.path, framework: e.framework, ...routeGroupAttrs(e.group) } }, prov_(path, e.line, 'medium', 'inference')));
+      const route = controller ? { route_controller: { id: controller, action: e.action } } : routeGroupAttrs(e.group);
+      body.push(nodeFact('endpoint', eid, { name, attrs: { method: e.method, path: e.path, framework: e.framework, ...route } }, prov_(path, e.line, 'medium', 'inference')));
     }
     body.push(edgeFact('EXPOSES', (e.handler && ids.get(e.handler)) || modId, `endpoint:${eid}`, { framework: e.framework }, prov_(path, e.line, 'medium', 'inference')));
   }
@@ -361,7 +373,7 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 3;
+const STATE = 4;
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
 // The namespaces C# files declare, with their prefixes: a `using` of one links nothing outside the repository (csharp.mjs).
 const namespacesOf = (sums) => new Set(Object.values(sums).flatMap((s) => (s.m && genericSyntax(s.m.l).memberLinker === 'namespace' ? (s.m.n ?? []).flatMap(prefixes) : [])));
@@ -375,7 +387,7 @@ const stemOf = (p) => basename(p).replace(/\.[^.]+$/, '');
  * member reach reads (`acc` and `w` narrowed by `filterSum`); `t` its types; `me` the methods
  * structural interfaces and partial types read; `x` manifest facts, whole; `di` property
  * injections; `o` ORM records (entities, mapped members, classes), which any file's ORM access may read;
- * `http` the inputs to route groups and HTTP clients. Null when the link reads nothing of it.
+ * `http` the inputs to route groups, controller routes and HTTP clients. Null when the link reads nothing of it.
  */
 function summarize(path, facts) {
   let s = null;
@@ -465,7 +477,12 @@ function keysOf(path, s) {
   const put = (k, v = 1) => (keys.get(k) ?? keys.set(k, []).get(k)).push(v);
   httpKeys(s?.http, put);
   for (const [impl, properties, line] of s?.di ?? []) put(`di.wired:${impl}`, [properties, line]);
-  for (const t of s?.t ?? []) put(`types:${t.n}`, t);
+  for (const t of s?.t ?? []) {
+    // C# file linking reads type names and visibility. Source locations are used by
+    // the repository-wide pass below, which runs on every map.
+    const value = s.m?.l === LANGUAGE_IDS.CSHARP ? [t.k, t.x, t.ni] : t;
+    put(`types:${t.n}`, value);
+  }
   const m = s?.m;
   if (m) {
     const syn = genericSyntax(m.l);
@@ -501,7 +518,7 @@ function finish(path, facts) {
   for (const f of facts) {
     if (f.kind !== 'node' || f.type !== 'module' || !String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
     if (f.provenance.extractor === EXTRACTOR) dropMemberAttrs(f.attrs);
-    for (const k of ['route_calls', 'route_mounts', ...ORM_KEYS]) delete f.attrs[k];
+    for (const k of ['route_calls', 'route_mounts', 'controller_routes', ...ORM_KEYS]) delete f.attrs[k];
   }
 }
 
@@ -963,7 +980,7 @@ function link(ctx) {
   // ORM: a file's access resolves through tables of every file's ORM records, noting the keys it looks up;
   // a type that is an entity through its bases gets its table in its own file's share (`ormChanges`).
   const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
-  const linkHttp = httpLinker([...fbf.keys()], sums, source);
+  const linkHttp = httpLinker([...fbf.keys()], sums, source, build.visible);
   const httpRows = again ? { ...inc.previous.http } : {};
   for (const path of again ?? []) delete httpRows[path];
   orm ??= ormOf(sums);
@@ -1106,7 +1123,7 @@ function link(ctx) {
     if (http) {
       // Include the rewrite in the extraction page's signature. The linker and
       // projection publish separately and may see different previous maps on retry.
-      httpRows[path] = { ...http, sig: digest([http.routes, http.dropped]) };
+      httpRows[path] = { ...http, sig: digest([http.routes, http.controllers, http.dropped]) };
     }
   }
 

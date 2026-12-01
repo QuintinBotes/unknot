@@ -1,4 +1,5 @@
 import { routeGroups, serverInterfaces } from '../http-ops.mjs';
+import { controllerKeys, controllerRoutes } from './controller-routes.mjs';
 import { normPath } from './frameworks.mjs';
 
 const PREFIX = 'generic@';
@@ -8,6 +9,7 @@ const bare = (n) => String(n).replace(/<.*$/, '').split(/[.:]/).pop();
 const dir = (p) => p.slice(0, Math.max(0, p.lastIndexOf('/')));
 const add = (map, key, value) => (map.get(key) ?? map.set(key, []).get(key)).push(value);
 const grouped = (f) => f.kind === 'node' && f.type === 'endpoint' && f.attrs?.route_group && own(f);
+const controllerEndpoint = (f) => f.kind === 'node' && f.type === 'endpoint' && f.attrs?.route_controller && own(f);
 const ordered = (pages) => new Map([...pages].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
 // A plain router argument contributes an empty prefix. It is distinct from an expression
 // the extractor could not read as a router argument (null).
@@ -25,13 +27,17 @@ export function httpSummary(facts) {
   const clients = [];
   const classes = new Set();
   const types = [];
-  let calls, mounts;
+  let calls, mounts, controllers, usings;
   for (const f of facts) {
     if (f.kind !== 'node' || !own(f)) continue;
     const a = f.attrs;
     if (f.type === 'module') {
       calls = a.route_calls?.map((c) => [c.fn, packRef(c.r), c.a.map(packRef)]);
       mounts = a.route_mounts;
+      if (a.controller_routes) {
+        controllers = a.controller_routes;
+        usings = a.imports?.filter((i) => i.kind === 'using' || i.kind === 'alias').map(({ spec, kind, alias }) => ({ spec, kind, ...(alias && { alias }) }));
+      }
     } else if (f.type === 'function' || f.type === 'method') defs.add(String(f.name).split('.').pop());
     else if (f.type === 'endpoint' && a.route_group) opens.push(a.route_group);
     else if (f.type === 'contract' && a.kind === 'http_client') clients.push(f);
@@ -49,11 +55,12 @@ export function httpSummary(facts) {
     if (f.type === 'EXPOSES') exposes.add(f.from);
   }
   for (const t of types) if (children.has(t[0])) t.push(children.get(t[0]).map((id) => [id, exposes.has(id)]));
-  if (!calls?.length && !mounts?.length && !defs.size && !opens.length && !clients.length && !types.length) return null;
+  if (!calls?.length && !mounts?.length && !defs.size && !opens.length && !clients.length && !types.length && !controllers) return null;
   return {
     ...(calls?.length && { calls }), ...(mounts?.length && { mounts }),
     ...(defs.size && { defs: [...defs] }), ...(opens.length && { opens }),
     ...(types.length && { types }), ...(clients.length && { clients }),
+    ...(controllers && { controllers, usings }),
   };
 }
 
@@ -65,6 +72,7 @@ const clientKey = (name) => `http.client:${name}`;
 
 /** The same keys are used for old/new summary diffs and by the HTTP lookups. */
 export function httpKeys(http, put) {
+  controllerKeys(http, put);
   for (const fn of http?.defs ?? []) put(paramKey(fn), 1);
   for (const c of http?.calls ?? []) put(paramKey(c[0]), c);
   for (const m of http?.mounts ?? []) put(exportKey(m.name), m);
@@ -77,8 +85,8 @@ export function httpKeys(http, put) {
 }
 
 /** Index providers by the keys the shared HTTP passes can read. */
-export function httpLinker(paths, sums, source) {
-  let routeIndex, clientIndex;
+export function httpLinker(paths, sums, source, visible) {
+  let routeIndex, clientIndex, linkControllers;
   function indexRoutes() {
     const calls = new Map(), defs = new Map(), mounts = new Map(), exports = new Map();
     for (const path of paths) {
@@ -201,20 +209,25 @@ export function httpLinker(paths, sums, source) {
     const h = sums[path]?.http;
     for (const t of h?.types ?? []) for (const base of t[3]) rec(clientKey(base));
     const routes = h?.opens && resolveRoutes(path, facts, rec);
+    const endpoints = h?.controllers && facts.filter(controllerEndpoint);
+    const controllers = endpoints?.length ? (linkControllers ??= controllerRoutes(paths, sums, visible))(endpoints, rec) : undefined;
     // The clients pass needs only the exposed handler IDs from the local routes.
     // Group rewrites preserve those IDs, so it can also read the raw facts.
     const clients = h?.clients && resolveClients(path, facts, h.clients, rec);
-    return routes || clients?.dropped ? { routes, ...clients } : null;
+    return routes || controllers || clients?.dropped ? { routes, controllers, ...clients } : null;
   };
 }
 
 /** Reapply the kept HTTP result to an extraction page when another linker or projection reads it. */
-export function rewriteHttp(path, facts, { routes, dropped }) {
-  if (routes) {
-    const targets = new Map(routes.targets);
+export function rewriteHttp(path, facts, { routes, controllers, dropped }) {
+  if (routes || controllers) {
+    const nodes = new Map(controllers);
+    const targets = new Map(routes?.targets);
+    for (const [from, node] of nodes) targets.set(from, [node.id]);
     let endpoint = 0;
     facts = facts.flatMap((f) => {
       if (grouped(f)) return routes.nodes[endpoint++];
+      if (controllerEndpoint(f)) return [nodes.get(f.id)];
       if (f.kind === 'edge' && own(f) && targets.has(f.to)) return targets.get(f.to).map((to) => ({ ...f, to }));
       return [f];
     });
