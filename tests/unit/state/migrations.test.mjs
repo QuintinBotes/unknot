@@ -981,8 +981,9 @@ test('schema 23 preserves fact queries and reuses the extraction page on the nex
   const adapter = { id: 'fixture', version: '1', capabilities, extract: () => extracted };
   await mapRepository(fixture.ctx, { ...options, adapters: [adapter] });
   for (const row of fixture.ctx.store.iterate("SELECT path,adapter,adapter_version,config_digest,blob,facts FROM file_index WHERE adapter LIKE 'projection:%'")) {
+    // Node 22 reads an empty blob as a Uint8Array without data, which binds as NULL: copy it.
     old.run('INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES (?,?,?,?,?,?)',
-      row.path, row.adapter, row.adapter_version, row.config_digest, row.blob, row.facts);
+      row.path, row.adapter, row.adapter_version, row.config_digest, row.blob, row.facts instanceof Uint8Array ? Uint8Array.from(row.facts) : row.facts);
   }
   for (const key of ['projection:keys', 'map:last']) old.meta(key, fixture.ctx.store.meta(key));
   old.meta('generation', '1');
