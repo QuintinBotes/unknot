@@ -74,6 +74,17 @@ function touched(commit, pathFilter) {
   return [...set].sort();
 }
 
+/** Whether a commit crosses the changeset limit, stopping as soon as it does. */
+export function largeChangeset(files, limit) {
+  if (files.length <= limit) return false;
+  const paths = new Set();
+  for (const { path } of files) {
+    paths.add(path);
+    if (paths.size > limit) return true;
+  }
+  return paths.size > limit;
+}
+
 /**
  * Change coupling. Commits touching more than `maxChangeset` files (before path filtering:
  * a mass reformat is a mass reformat whatever you look at) are ignored and counted. For a
@@ -88,7 +99,7 @@ export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, mi
   let ignoredCommits = 0;
   let consideredCommits = 0;
   for (const c of commits) {
-    if (new Set(c.files.map((f) => f.path)).size > maxChangeset) { ignoredCommits++; continue; }
+    if (largeChangeset(c.files, maxChangeset)) { ignoredCommits++; continue; }
     const paths = touched(c, pathFilter);
     if (!paths.length) continue;
     if (keepChanges) changes.push(paths);
@@ -285,7 +296,7 @@ export function aggregate(coChangeResult, groupFn, { commits } = {}) {
   if (commits) {
     const { maxChangeset } = coChangeResult.options;
     for (const c of commits) {
-      if (new Set(c.files.map((f) => f.path)).size > maxChangeset) continue;
+      if (largeChangeset(c.files, maxChangeset)) continue;
       const groups = [...new Set(c.files.map((f) => groupFn(f.path)).filter((g) => g != null))].sort();
       for (const g of groups) groupRevisions.set(g, (groupRevisions.get(g) ?? 0) + 1);
       for (let i = 0; i < groups.length; i++) {

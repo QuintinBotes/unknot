@@ -118,8 +118,11 @@ export function efRelationships(lx, an) {
   return { properties, fluent, registrations: [...registrations], ignores, imports, tables };
 }
 
-export function* linkEfRelationships(mods, types, build, pv) {
-  const records = [...mods].filter(([, m]) => m.attrs.ef_relationships);
+export function* linkEfRelationships(mods, types, build, pv, paths = mods.keys()) {
+  const records = [...paths].flatMap((path) => {
+    const mod = mods.get(path);
+    return mod.attrs.ef_relationships ? [[path, mod]] : [];
+  });
   if (!records.some(([, m]) => m.attrs.ef_relationships.mappings.length || m.attrs.ef_relationships.registrations.length)) return;
   const globals = [...mods.values()].flatMap((m) => (m.attrs.imports ?? []).filter((i) => i.global && i.kind !== 'static').map(({ spec, alias }) => [spec, alias]));
   const resolve = (path, name, namespace) => {

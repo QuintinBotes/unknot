@@ -59,31 +59,37 @@ export function analysisCoverage(files, covered) {
   for (const file of files) {
     if (!coveredSource(file)) continue;
     const language = file.language ?? 'unknown';
+    let group = byLanguage.get(language);
+    if (!group) {
+      group = { expected: expectedFor(language), files: 0, unread: 0, ran: new Set(), missing: new Set(), gaps: [], gapCount: 0 };
+      byLanguage.set(language, group);
+    }
     const { ran, candidates } = covered.get(file.path);
-    const entry = { path: file.path, mod: ran !== null, expected: expectedFor(language), ran: new Set(ran), candidates: new Set(candidates) };
-    if (!byLanguage.has(language)) byLanguage.set(language, []);
-    byLanguage.get(language).push(entry);
+    group.files++;
+    if (ran === null) group.unread++;
+    const missing = [];
+    for (const name of group.expected) {
+      if (ran?.includes(name)) group.ran.add(name);
+      else if (ran === null || name === 'size' || candidates.includes(name)) {
+        group.missing.add(name);
+        missing.push(name);
+      }
+    }
+    if (!missing.length) continue;
+    group.gapCount++;
+    if (group.gaps.length < MAX_FILE_GAPS) group.gaps.push({ path: file.path, missing, ...(ran === null && { no_module_fact: true }) });
   }
-  return [...byLanguage].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([language, entries]) => {
-    const expected = entries[0]?.expected ?? LOCAL_ANALYSES;
-    const unread = entries.filter((entry) => !entry.mod);
-    const ran = expected.filter((name) => entries.some((entry) => entry.ran.has(name)));
-    const file_gaps = entries.flatMap((entry) => {
-      const missing = expected.filter((name) => !entry.ran.has(name) &&
-        (!entry.mod || name === 'size' || entry.candidates.has(name)));
-      return missing.length ? [{ path: entry.path, missing, ...(!entry.mod && { no_module_fact: true }) }] : [];
-    });
-    const missing = expected.filter((name) => !ran.includes(name) && file_gaps.some((gap) => gap.missing.includes(name)));
-    const reason = !file_gaps.length ? null
-      : unread.length === entries.length ? `${unread.length} of ${entries.length} source file${entries.length === 1 ? '' : 's'} had no module fact from an adapter`
+  return [...byLanguage].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([language, group]) => {
+    const { expected, files, unread, ran, missing, gaps, gapCount } = group;
+    const reason = !gapCount ? null
+      : unread === files ? `${unread} of ${files} source file${files === 1 ? '' : 's'} had no module fact from an adapter`
         : 'the adapter did not emit the metric for every applicable source file';
     return {
       language,
-      files: entries.length,
-      ran,
-      missing,
-      // shortcut: the stored list is capped so a large repository's map metadata stays small; raise MAX_FILE_GAPS if --json needs every path.
-      ...(file_gaps.length && { file_gaps: file_gaps.slice(0, MAX_FILE_GAPS), ...(file_gaps.length > MAX_FILE_GAPS && { file_gaps_total: file_gaps.length }) }),
+      files,
+      ran: expected.filter((name) => ran.has(name)),
+      missing: expected.filter((name) => !ran.has(name) && missing.has(name)),
+      ...(gapCount && { file_gaps: gaps, ...(gapCount > MAX_FILE_GAPS && { file_gaps_total: gapCount }) }),
       ...(reason && { reason }),
     };
   });

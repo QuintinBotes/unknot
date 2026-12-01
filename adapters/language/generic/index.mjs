@@ -704,11 +704,7 @@ function changedSums(ctx, semd) {
     const ns = Boolean(old?.m?.n) !== Boolean(now?.m?.n);
     for (const n of [...yo, ...yn]) if (ns || yo.has(n) !== yn.has(n)) delta.add(n);
   }
-  const sums = ctx.staging ? revisedSummaries(known, updates) : new Map(known);
-  if (!ctx.staging) for (const [path, value] of updates) {
-    if (value) sums.set(path, value);
-    else sums.delete(path);
-  }
+  const sums = revisedSummaries(known, updates);
   // A namespace's files read only whether it is declared at all: a file declaring it now or before is no change otherwise.
   const spaces = [...dirty].filter((k) => k.startsWith('cs.ns:')).map((k) => k.slice(6));
   if (spaces.length) {
@@ -723,9 +719,12 @@ function changedSums(ctx, semd) {
   // A file whose SCIP verdict changed links again: the verdict reaches no other file's link (#145).
   const verdicts = new Set([...Object.keys(semd), ...Object.keys(prev.semd)].filter((p) => semd[p] !== prev.semd[p]));
   // So does a file whose inherited ORM tables changed; a file whose ORM access looked up a changed key is reached (link_refs).
-  const orm = ormChanges(inc.changed, known, sums);
-  for (const k of orm.dirty) dirty.add(k);
-  return { sums, names, updates, dirty, verdicts: new Set([...verdicts, ...orm.forced]), orm: ctx.staging ? null : orm.is };
+  const orm = prev.hasOrm !== false || [...updates.values()].some((s) => s?.o) ? ormChanges(inc.changed, known, sums) : null;
+  if (orm) {
+    for (const k of orm.dirty) dirty.add(k);
+    for (const path of orm.forced) verdicts.add(path);
+  }
+  return { sums, names, updates, dirty, verdicts, orm: ctx.staging ? null : orm?.is };
 }
 
 // Overlay the changed files without reading the whole summary table into the heap.
@@ -794,19 +793,40 @@ function link(ctx) {
   const wiring = new Map(); // implementation → registrations that inject its properties (di-ops propertyWiring)
   const summaryPaths = [...(stagedSums ?? sums).keys()].sort();
   const httpSums = Object.create(null);
-  const stagedOrmRows = stagedSums ? [] : null;
+  const ormRows = [];
+  const inheritance = new Map();
+  const partialsByName = new Map();
+  const typeOrder = new Map();
+  const implPaths = [];
+  const relationshipPaths = [];
+  const csharpPaths = [];
+  const memberLanguages = new Map();
+  let structuralInterface = false;
   for (const path of summaryPaths) {
     const s = (stagedSums ?? sums).get(path);
     if (s.http || s.m?.g) httpSums[path] = { http: s.http, m: { g: s.m?.g } };
-    if (stagedSums && s.o) stagedOrmRows.push([path, { lang: s.m.l, ...s.o }]);
+    if (s.o) ormRows.push([path, { lang: s.m.l, ...s.o }]);
     for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
     for (const f of s.x ?? []) {
       if (f.type === 'build_target') targets.set(f.name, f);
       else pkgs.push(f);
     }
     const m = s.m;
-    if (m) mods.set(path, { id: `module:${path}`, attrs: modAttrs(m) });
-    for (const t of s.t ?? []) (types.get(t.n) ?? types.set(t.n, []).get(t.n)).push(typeOf(path, t, m?.l));
+    if (m) {
+      mods.set(path, { id: `module:${path}`, attrs: modAttrs(m) });
+      if (m.im?.length) implPaths.push(path);
+      if (m.er) relationshipPaths.push(path);
+      if (genericSyntax(m.l).memberLinker === 'namespace') csharpPaths.push(path);
+      else if (MEMBER_SYNTAX[m.l] && !memberLanguages.has(FAMILY[m.l])) memberLanguages.set(FAMILY[m.l], m.l);
+    }
+    for (const t of s.t ?? []) {
+      const row = typeOf(path, t, m?.l);
+      if (!types.has(t.n)) typeOrder.set(t.n, types.size);
+      (types.get(t.n) ?? types.set(t.n, []).get(t.n)).push(row);
+      if (t.ex || t.im || t.b) (inheritance.get(t.n) ?? inheritance.set(t.n, []).get(t.n)).push(row);
+      if (t.pa) (partialsByName.get(t.n) ?? partialsByName.set(t.n, []).get(t.n)).push(row);
+      if (t.k === 'interface' && genericSyntax(m?.l).structuralInterfaces) structuralInterface = true;
+    }
     for (const [owner, name, params] of s.me ?? []) {
       if (genericSyntax(m?.l).structuralInterfaces) {
         const k = `${dirname(path)}|${owner}`;
@@ -1062,6 +1082,7 @@ function link(ctx) {
   const reachers = new Map();
   const reachFor = (lang) => {
     const fam = FAMILY[lang];
+    lang = memberLanguages.get(fam) ?? lang;
     if (!reachers.has(fam)) {
       const files = sortedMods.filter((p) => FAMILY[mods.get(p).attrs.language] === fam && MEMBER_SYNTAX[mods.get(p).attrs.language]).map((p) => ({ path: p, attrs: mods.get(p).attrs }));
       reachers.set(fam, notedReach(rec, memberReach(files, new Set(files.flatMap((f) => f.attrs.types ?? [])), (a) => MEMBER_SYNTAX[a.language]?.bare ?? false, genericSyntax(lang).sameDirectoryMembers ? (x, y) => dirname(x) === dirname(y) : undefined, (m) => Boolean(MEMBER_SYNTAX[lang]?.scopePrivate?.test(m)))));
@@ -1101,21 +1122,18 @@ function link(ctx) {
 
   // --- imports, tests -----------------------------------------------------------------
   // The first language in path order supplies the member syntax for each non-C# family.
-  for (const p of sortedMods) {
-    const lang = mods.get(p).attrs.language;
-    if (MEMBER_SYNTAX[lang] && genericSyntax(lang).memberLinker !== 'namespace') reachFor(lang);
-  }
+
   let resolvedHere;
   // path → qualifier → files of the package it names there: the alias, else the package clause; '' for a dot import.
   const qualified = new Map();
-  const csLink = csharpLinker(mods, sortedMods, ctx.semantic, build.allowed, rec, wiring);
+  const csLink = csharpLinker(mods, csharpPaths, ctx.semantic, build.allowed, rec, wiring);
   // ORM: a file's access resolves through tables of every file's ORM records, noting the keys it looks up;
   // a type that is an entity through its bases gets its table in its own file's share (`ormChanges`).
   const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
   const linkHttp = httpLinker([...fbf.keys()], httpSums, source, build.visible);
   const httpRows = again ? { ...inc.previous.http } : {};
   for (const path of again ?? []) delete httpRows[path];
-  orm ??= ormOf(sums, stagedOrmRows, stagedSums ? types : null);
+  orm ??= ormOf(sums, ormRows, types);
   const inheritedIn = new Map(inheritedFacts(orm, source).map(({ path, facts }) => [path, facts]));
   for (const [k, tag] of [['entities', 'orm.e'], ['members', 'orm.m'], ['navs', 'orm.n'], ['holders', 'orm.h'], ['setMapped', 'orm.sm'], ['typeBases', 'orm.tb']]) noting(orm[k], tag);
   // A kept result, read only for the files a pass over every file needs it of.
@@ -1266,23 +1284,22 @@ function link(ctx) {
   }
 
   // --- passes over every file, from the summaries ------------------------------------
-  for (const f of linkEfRelationships(mods, types, build, (path, line, confidence = 'medium') => prov_(path, line, confidence, 'inference'))) push(f);
+  if (relationshipPaths.length) for (const f of linkEfRelationships(mods, types, build, (path, line, confidence = 'medium') => prov_(path, line, confidence, 'inference'), relationshipPaths)) push(f);
 
   // --- inheritance across files ------------------------------------------------------
-  for (const list of types.values()) {
-    for (const t of list) {
-      for (const [names, kind] of [[t.attrs.extends, 'extends'], [t.attrs.implements, 'implements'], [t.attrs.bases, 'bases']]) {
-        for (const name of names ?? []) {
-          // Only an unambiguous name ever linked, so only then is a refusal a rejected edge.
-          const all = types.get(name) ?? [];
-          const cands = all.filter((c) => (all.length === 1 ? build.allowed : build.visible)(t.path, c.path, name));
-          if (cands.some((c) => c.path === t.path) || cands.length !== 1 || cands[0].id === t.id) continue;
-          push(edgeFact(inheritEdge(t.type, kind, cands[0].type), t.id, cands[0].id, { by: 'name' }, prov_(t.path, t.attrs.start_line ?? 1, 'low')));
-        }
+  const inTypeOrder = (rows) => [...rows.keys()].sort((a, b) => typeOrder.get(a) - typeOrder.get(b)).flatMap((name) => rows.get(name));
+  for (const t of inTypeOrder(inheritance)) {
+    for (const [names, kind] of [[t.attrs.extends, 'extends'], [t.attrs.implements, 'implements'], [t.attrs.bases, 'bases']]) {
+      for (const name of names ?? []) {
+        // Only an unambiguous name ever linked, so only then is a refusal a rejected edge.
+        const all = types.get(name) ?? [];
+        const cands = all.filter((c) => (all.length === 1 ? build.allowed : build.visible)(t.path, c.path, name));
+        if (cands.some((c) => c.path === t.path) || cands.length !== 1 || cands[0].id === t.id) continue;
+        push(edgeFact(inheritEdge(t.type, kind, cands[0].type), t.id, cands[0].id, { by: 'name' }, prov_(t.path, t.attrs.start_line ?? 1, 'low')));
       }
     }
   }
-  for (const path of sortedMods) {
+  for (const path of implPaths) {
     const m = mods.get(path);
     // A qualified name (an assertion's `pkg.T`) is a type of the package that qualifier names in this file.
     const under = (q, c) => !q || qualifiedOf(path)?.get(q)?.has(c.path);
@@ -1296,19 +1313,15 @@ function link(ctx) {
       if (srcs.length === 1 && tr.length === 1) push(edgeFact('IMPLEMENTS', srcs[0].id, tr[0].id, { by: 'impl' }, prov_(path, im.line, 'low')));
     }
   }
-  for (const f of structuralImplements(types, receivers, qualifiedOf)) push(f);
+  if (structuralInterface) for (const f of structuralImplements(types, receivers, qualifiedOf)) push(f);
 
   // A partial type declared in several files of one project and namespace is one logical type (#75):
   // a node naming its files and the members of every part. It contains nothing, so each part keeps its
   // module as its only container. Projects are told apart by manifest: two can share a name.
   const partials = new Map();
   const typesIn = new Map();
-  const partialTypes = [];
-  for (const list of types.values()) for (const t of list) {
-    if (!t.attrs.partial) continue;
-    partialTypes.push(t);
-    if (!typesIn.has(t.path)) typesIn.set(t.path, []);
-  }
+  const partialTypes = inTypeOrder(partialsByName);
+  for (const t of partialTypes) typesIn.set(t.path, []);
   if (partialTypes.length) for (const list of types.values()) for (const t of list) typesIn.get(t.path)?.push(t);
   for (const t of partialTypes) {
     const unit = build.ownerOf(t.path);
@@ -1414,7 +1427,7 @@ function link(ctx) {
   else for (const [path, facts] of fbf) finish(path, facts);
   if (inc) {
     inc.saveSummaries(again ? updates : stagedSums ?? sums, !again);
-    inc.save({ v: STATE, summaryCount: summaryPaths.length, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
+    inc.save({ v: STATE, hasOrm: ormRows.length > 0, summaryCount: summaryPaths.length, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length, ...(full && { full }) };
