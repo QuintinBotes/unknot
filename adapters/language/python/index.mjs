@@ -110,7 +110,7 @@ async function runPart(items, ctx, timeoutMs) {
 
 export default {
   id: LANGUAGE_IDS.PYTHON,
-  version: '0.1.17',
+  version: '0.1.18',
   kind: 'language',
   capabilities: {
     statement_flow: true,
@@ -148,7 +148,7 @@ export default {
   link,
   // Link reads only the files this adapter extracted: modules, classes and manifests (#145 M4).
   linkFactSource: { extractor: EXTRACTOR },
-  linkInput: { own: true, single: true },
+  linkInput: { own: true, single: true, indexed: true },
 };
 
 export { EXTRACTOR };

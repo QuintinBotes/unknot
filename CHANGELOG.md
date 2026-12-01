@@ -91,7 +91,7 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
-- A re-map keeps extraction references for partial batches and checks link inputs only for changed files. Literal linking uses reverse references to recompute the affected strings, and projection opens only the metadata chunks reached by changed pages when its previous publication matches. Map JSON reports those reads alongside the extraction and projection counters (#145).
+- A re-map reuses extraction and analysis coverage from the census, relinks JavaScript and Python files reached by an edit, and projects affected pages when the previous publication matches. Git history reuses churn and co-change totals when new commits extend the saved history window. Map JSON reports extraction, linking, history and projection work (#145).
 
 - JavaScript and TypeScript barrel imports count toward the modules supplying the exports in hub rankings and decomposition coupling. Graph queries retain the original imports, and decomposition keeps barrels in candidate and slice scope. Decomposition excludes private tooling-only JavaScript workspace packages without production consumers and reports their paths (#386).
 
@@ -180,6 +180,9 @@ All notable changes are documented here. The format follows
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).
+- Graph hubs, diagnose hub findings and decomposition attribute imports through pure Python re-export barrels to the modules supplying the imported names. The original import edges remain available through `graph edges` (#431).
+- A commit sets aside only the SCIP-covered files it changed, not the whole index, and reverting it makes them semantic again. `doctor` reports how many covered files changed since the index (#438).
+- SCIP references and calls from unchanged files survive edits to their targets while matching declarations remain. The map notice counts the retained occurrences (#432).
 - A map whose worker published successfully is no longer reported as `UK_TOOL_FAILED: map worker exited during cleanup`: the worker waits for its final message to be flushed before disconnecting (#422).
 - Initialization errors point to `unknot init` in the terminal and `/unknot:init` in Claude Code. They explain that read-only assessment needs no approval after init (#387).
 - `decompose` lists its driver IDs in help and rejects unknown `--driver` values before analysis, with a suggestion when the underscore form is valid (#382).

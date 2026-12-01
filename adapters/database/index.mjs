@@ -844,6 +844,8 @@ export default {
       ? (f.type === 'table' && typeof f.attrs?.model === 'string') || (f.type === 'module' && f.attrs?.sql?.length > 0) || (f.type === 'migration' && f.provenance?.extractor === EXTRACTOR)
       : f.type === 'CONTAINS' && f.provenance?.extractor === EXTRACTOR && f.to.startsWith('column:')),
   },
+  // Discovery reads only the configured database evidence.
+  discoverFiles: () => [],
   discover,
   // Language adapters name ORM tables without a schema; the engine decides the one id every table gets.
   canonicalId: { table: (id, options) => normalizeTableId(id, options.engine ?? 'postgresql') },

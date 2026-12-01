@@ -154,13 +154,24 @@ function passOne(order, statics) {
   return { def, rels, relsOf, typeRel, supers, mine, named };
 }
 
+// Stale documents can supply link targets confirmed in current source. They contribute no
+// occurrences, relationships, or semantic coverage. A fresh definition always wins.
+function staleDefinitions(order, statics, pathOf, matches) {
+  const defs = new Map();
+  for (const i of order) {
+    const match = matches(pathOf(i));
+    for (const x of statics(i).defs) if (!defs.has(x.s) && match(x.s)) defs.set(x.s, { ...x, f: i });
+  }
+  return defs;
+}
+
 /**
  * Pass 2 of document `d` (index `i`). `def(symbol)` is pass 1's first definer; `hold(symbol)`, when
  * given, the kind of a symbol some document of the index defines (its counts are kept): then `cnt`
  * holds this document's contribution to those counts. `w` (its writes by a lone `=`) is read from the
  * text when not given; `local` false skips what only this document's own result reads.
  */
-function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites = null, local = true }) {
+function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = null, sites = null, local = true }) {
   const occ = d.occurrences;
   // A method calling itself is not a use of it from outside: its own enclosing range is skipped.
   const own = new Map();
@@ -217,6 +228,7 @@ function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites
   }
   const cnt = hold ? new Map() : null;
   const pairs = new Map(); // target document → { refs, calls, line, callLine, importLike, inMember, inParam }
+  let retained = 0;
   const atSites = new Map(); // line → [{ f, name }]: the types named on lines a caller asked about (DI registrations)
   for (let n = 0; n < occ.length; n++) {
     const o = occ[n];
@@ -234,8 +246,9 @@ function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites
     }
     if (isLocal(o.symbol)) continue;
     const x = def(o.symbol);
+    const target = x ?? staleDefs?.get(o.symbol);
     const k = hold ? hold(o.symbol) : 0;
-    if (x === undefined && !k) continue;
+    if (!target && !k) continue;
     const line0 = o.range[0] ?? 0;
     if (local && x?.k === KIND.type && sites?.has(line0 + 1)) (atSites.get(line0 + 1) ?? atSites.set(line0 + 1, []).get(line0 + 1)).push({ f: x.f, name: x.name });
     const enclosing = own.get(o.symbol);
@@ -251,16 +264,17 @@ function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites
       }
       cnt.set(o.symbol, c);
     }
-    if (x === undefined || !local) continue;
-    const tf = x.f;
+    if (!target || !local) continue;
+    const tf = target.f;
     if (tf === i) continue;
+    if (!x) retained++;
     let p = pairs.get(tf);
     if (!p) pairs.set(tf, (p = { tgt: tf, refs: 0, calls: 0, line: 0, callLine: 0, importLike: 0, inMember: new Map(), inParam: new Map() }));
     {
       const pl = line0;
       const pc = o.range[1] ?? 0;
       if (o.roles & ROLE.Import) p.importLike++;
-      else if (x.k === KIND.type) {
+      else if (x?.k === KIND.type) {
         const m = innermost(mdefs, pl, pc);
         const q = m ? null : innermost(pdefs.values(), pl, pc);
         if (m) {
@@ -273,7 +287,7 @@ function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites
       }
     }
     const line = line0 + 1;
-    if (x.k === KIND.method) {
+    if (target.k === KIND.method) {
       p.calls++;
       if (!p.callLine || line < p.callLine) p.callLine = line;
     } else {
@@ -296,7 +310,7 @@ function passTwo(d, i, { root, path, language, def, hold = null, w = null, sites
       storedTypes.set(s, set);
     }
   }
-  out.local = { pairs, memberTypes, storedTypes, paramState, annotated, memberLine, atSites };
+  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, memberLine, atSites };
   return out;
 }
 
@@ -381,6 +395,7 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
     members: members.map((s) => ({ ...classify(s), kind: def.get(s).k === KIND.method ? 'method' : 'member', refs: counts(s)[0], reads: counts(s)[1] })),
     deps,
     links,
+    retained: local.retained,
     inherits,
     typeList: types,
     sites,
@@ -400,7 +415,7 @@ const packCounts = (own, counts) => {
  * `sites(path)` the lines a caller asks about; `templateNames` language → names templates mention.
  * Returns the identity tables, the mapped documents' results, the stats and, per document path, its counts and writes.
  */
-export function fullAnalysis(indexPaths, { root, place, sites = () => null, templateNames = new Map(), templateLanguages = new Set() }) {
+export function fullAnalysis(indexPaths, { root, place, stale, matches, sites = () => null, templateNames = new Map(), templateLanguages = new Set() }) {
   const t0 = Date.now();
   const docs = [];
   const tools = new Set();
@@ -411,6 +426,7 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
   const relsAll = new Map(); // symbol → bases, every document
   const typeRelAll = new Map(); // symbol → type symbols, every document
   const included = [];
+  const staleTargets = new Set();
   const languages = indexPaths.map(() => new Set());
   const taken = new Map(); // canonical path → first document
   const repeated = new Set();
@@ -458,6 +474,7 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
       stats.symbols += st.symbols;
       included.push(i);
     }
+    if (!at && canonical && first === undefined && stale(canonical)) staleTargets.add(i);
     if (canonical && first === undefined) taken.set(canonical, i);
     if (first !== undefined && (!at || at === canonical)) {
       // Only the first copy can be mapped to this path. An inactive copy with the same
@@ -481,6 +498,8 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
 
   const isIn = new Set(included);
   const one = passOne(included, (i) => statics[i]);
+  const pathOf = (i) => docs[i][3];
+  const staleDefs = staleDefinitions(staleTargets, (i) => statics[i], pathOf, matches);
   const holder = (s) => {
     const v = definers.get(s);
     return v === undefined ? undefined : typeof v === 'number' ? v : v[0];
@@ -553,7 +572,7 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
     if (st.own.some((s) => typeof definers.get(s) !== 'number')) shared.push(i);
     if (!isIn.has(i)) return;
     const path = docs[i][3];
-    const r = passTwo(d, i, { root, path, language: st.language, def: (s) => one.def.get(s), hold, sites: sites(path) });
+    const r = passTwo(d, i, { root, path, language: st.language, def: (s) => one.def.get(s), staleDefs, hold, sites: sites(path) });
     for (const [s, c] of r.cnt) {
       const t = sum.get(s);
       if (t) for (let k = 0; k < 3; k++) t[k] += c[k];
@@ -564,7 +583,6 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
   });
 
   const counts = (s) => sum.get(s) ?? ZERO;
-  const pathOf = (i) => docs[i][3];
   const results = new Map();
   for (const i of included) results.set(i, finishOne(i, locals.get(i), { one, counts, pathOf, language: statics[i].language, templateNames }));
   const rows = new Map();
@@ -593,7 +611,7 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
   for (const i of repeated) dependencies[i].repeated = true;
   for (const [symbol, readers] of via) (dependencies[holder(symbol)].via ??= Object.create(null))[symbol] = readers;
   const identity = { docs, tools: [...tools].sort(), ...(always && { always }) };
-  return { identity, dependencies, templateDocuments, included, results, rows, languages: languages.map((l) => [...l].sort()), stats: { ...stats, symbols_defined: [...one.mine.values()].reduce((n, m) => n + m.definitions, 0), ms: Date.now() - t0 } };
+  return { identity, dependencies, templateDocuments, included, staleTargets, results, rows, languages: languages.map((l) => [...l].sort()), stats: { ...stats, symbols_defined: [...one.mine.values()].reduce((n, m) => n + m.definitions, 0), ms: Date.now() - t0 } };
 }
 
 /**
@@ -602,11 +620,17 @@ export function fullAnalysis(indexPaths, { root, place, sites = () => null, temp
  * Returns the results of the documents worked out again and the rows to write, or `{ full: reason }`
  * when only fullAnalysis gives the answer.
  */
-export function incrementalAnalysis(indexPaths, { root, docs, dependencies, included, was, changed, templateChanged, row, sites = () => null, templateNames = new Map() }) {
+export function incrementalAnalysis(indexPaths, { root, docs, dependencies, included, was, staleTargets, wereStale, matches, changed, templateChanged, row, sites = () => null, templateNames = new Map() }) {
   const t0 = Date.now();
   const pathOf = (i) => docs[i][3];
   const flipped = new Set();
   for (const i of new Set([...included, ...was, ...changed])) if (included.has(i) !== was.has(i) || (changed.has(i) && (included.has(i) || was.has(i)))) flipped.add(i);
+  const again = new Set(templateChanged);
+  // A second edit to a stale document can change which indexed definitions still exist.
+  for (const x of new Set([...staleTargets, ...wereStale])) {
+    if (!changed.has(x) && staleTargets.has(x) === wereStale.has(x)) continue;
+    for (const e of dependencies(x).reverse ?? []) if (included.has(e)) again.add(e);
+  }
   const rows = new Map(); // path → row to write
   const kept = new Map();
   const rowOf = (i) => {
@@ -616,7 +640,7 @@ export function incrementalAnalysis(indexPaths, { root, docs, dependencies, incl
   };
   // A document whose file changed loses its row unless written again.
   for (const i of changed) if (!flipped.has(i) && pathOf(i)) rows.set(pathOf(i), rowOf(i) ?? {});
-  if (!flipped.size && !templateChanged.size) return { results: new Map(), rows, flipped, again: new Set(), dn: new Map(), stats: { parsed: 0, ms: Date.now() - t0 } };
+  if (!flipped.size && !again.size) return { results: new Map(), rows, flipped, again, dn: new Map(), stats: { parsed: 0, ms: Date.now() - t0 } };
   for (const i of flipped) if (dependencies(i).shared) return { full: `${pathOf(i)} defines a member another document defines too` };
 
   const fds = new Map();
@@ -706,7 +730,6 @@ export function incrementalAnalysis(indexPaths, { root, docs, dependencies, incl
     }
 
     // What to work out again: see the top of this file.
-    const again = new Set(templateChanged);
     for (const x of flipped) {
       if (included.has(x)) again.add(x);
       for (const e of dependencies(x).reverse ?? []) if (included.has(e)) again.add(e);
@@ -721,16 +744,21 @@ export function incrementalAnalysis(indexPaths, { root, docs, dependencies, incl
     if (again.size > Math.max(1000, docs.length / 3)) return { full: `${again.size} of ${docs.length} documents reached` };
     const order = [...again].sort(byNum);
     const support = new Set(order);
-    for (const e of order) for (const j of dependencies(e).need ?? []) if (included.has(j)) support.add(j);
+    const staleSupport = new Set();
+    for (const e of order) for (const j of dependencies(e).need ?? []) {
+      if (included.has(j)) support.add(j);
+      if (staleTargets.has(j)) staleSupport.add(j);
+    }
     for (const e of order) known(e);
     const one = passOne([...support].sort(byNum), (i) => docOf(i).st);
+    const staleDefs = staleDefinitions([...staleSupport].sort(byNum), (i) => docOf(i).st, pathOf, matches);
     const results = new Map();
     for (const e of order) {
       const { d, st } = docOf(e);
       const noRoles = !d.occurrences.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
       const w = newWrites.get(e) ?? rowOf(e)?.w;
       if (noRoles && !w) return { full: `no kept SCIP writes for ${pathOf(e)}` };
-      const r = passTwo(d, e, { root, path: pathOf(e), language: st.language, def: (s) => one.def.get(s), w: w && new Set(w), sites: sites(pathOf(e)) });
+      const r = passTwo(d, e, { root, path: pathOf(e), language: st.language, def: (s) => one.def.get(s), staleDefs, w: w && new Set(w), sites: sites(pathOf(e)) });
       results.set(e, finishOne(e, r.local, { one, counts, pathOf, language: st.language, templateNames }));
       if (!rows.has(pathOf(e))) rows.set(pathOf(e), { ...(rowOf(e) ?? {}) });
     }
