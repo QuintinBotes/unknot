@@ -76,8 +76,8 @@ export function extractionRows(db) {
 /**
  * The facts of each mapped file, decoded only when asked for (#145). `add` records, in adapter
  * order, a part of a file's facts: `{ facts }` in memory, `{ json }`, or `{ row }`, a valid paged
- * cache row whose page is read on demand. `reuse` records a file from the published reference
- * snapshot, with `restore` supplying its row metadata on the first read.
+ * cache row whose page is read on demand. `reuse` records which adapters have facts for a file.
+ * `restore` looks up those adapters' rows when the facts are read.
  * `prepare(path, facts)` runs once on a file's facts.
  * `reads` counts what lazy reads decoded; `all` what reading every file (decodeAll) did. A row another writer
  * replaced is read again if its key is unchanged, else reported to `lost`. Members of sparse
@@ -94,6 +94,11 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, resto
   const repack = [];
   let reads = { files: 0, facts: 0, pages: 0 }, all = { files: 0, facts: 0, pages: 0 };
   function text(path, adapter, row) {
+    if (!row) {
+      lost(path, adapter);
+      return '[]';
+    }
+    if (row.extraction_page == null) return extractionJSON(row.facts);
     let hit = member(row.extraction_page, row.facts);
     if (!hit) {
       // A writer may replace a member after the lookup and reclaim its page.
@@ -120,8 +125,7 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, resto
     const stored = parts.get(path);
     if (!stored || Array.isArray(stored)) return stored ?? [];
     const { file, refs } = stored;
-    const restored = Object.keys(refs).filter((adapter) => refs[adapter] !== 0)
-      .map((adapter) => ({ adapter, row: restore(file, adapter, refs[adapter]) }));
+    const restored = refs.map((adapter) => ({ adapter, row: restore(file, adapter) }));
     parts.set(path, restored);
     return restored;
   }
@@ -175,12 +179,12 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, resto
     adaptersOf(path) {
       const stored = parts.get(path);
       if (!stored || Array.isArray(stored)) return (stored ?? []).filter(hasFacts).map((p) => p.adapter);
-      return Object.keys(stored.refs).filter((adapter) => stored.refs[adapter] !== 0);
+      return stored.refs;
     },
     hasPart(path, adapter) {
       const stored = parts.get(path);
       if (!stored || Array.isArray(stored)) return stored?.some((p) => p.adapter === adapter && hasFacts(p)) ?? false;
-      return Object.hasOwn(stored.refs, adapter) && stored.refs[adapter] !== 0;
+      return stored.refs.includes(adapter);
     },
     /** `fn()`'s decodes, counted as `all`. */
     asAll(fn) {

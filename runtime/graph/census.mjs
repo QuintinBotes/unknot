@@ -249,8 +249,10 @@ export function census(root, { config, scope = [], cache = null } = {}) {
     const blob = plan.blobOf(c.path);
     const hit = blob && known.get(c.path);
     if (hit && hit.blob === blob) {
-      const { context: _, ...rest } = hit;
-      files.push({ ...rest, ...(c.context && { context: true }) });
+      const entry = { ...hit };
+      if (c.context) entry.context = true;
+      else if (Object.hasOwn(entry, 'context')) delete entry.context;
+      files.push(entry);
       if (!c.context) byKind[hit.kind] = (byKind[hit.kind] ?? 0) + 1;
       cached++;
       continue;

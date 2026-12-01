@@ -279,6 +279,37 @@ test('a new commit reads only that commit from git, and the history equals one r
   assert.equal(full.generation, next.generation);
 });
 
+test('a fast-forward walks only the new commits and matches a cold map of the same HEAD', async () => {
+  const p = K.makeProject({ files });
+  const config = K.cfg({ decomposition: { min_shared_commits: 1 } });
+  const map = (ctx) => mapRepository(ctx, { config, configDigest: 'history-extension' });
+  const edit = (n) => {
+    for (const path of ['src/a.js', 'src/b.js']) writeFileSync(join(p.dir, path), `${files[path]}// ${n}\n`);
+    commit(p, `edit ${n}`);
+  };
+  edit(1);
+  edit(2);
+  await map(p.ctx);
+  edit(3);
+  edit(4);
+  const incremental = await map(p.ctx);
+  assert.equal(incremental.history.commits_read, 2);
+  assert.equal(incremental.history.commits_walked, 2);
+  const dir = mkTmp(join(tmpdir(), 'uk-cold-history-'));
+  const store = K.store.openStore(join(dir, 'cold.sqlite'));
+  const cold = { ...p.ctx, store, paths: { ...p.ctx.paths, cas: join(dir, 'cas') } };
+  try {
+    const result = await map(cold);
+    assert.equal(result.commit, incremental.commit);
+    assert.equal(result.history.commits_walked, 5);
+    assert.deepEqual(historyOf(p.ctx), historyOf(cold));
+    assert.deepEqual(dump(p.ctx), dump(cold));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a failed or superseded history publication preserves the last complete cache pair', () => {
   const { ctx } = K.makeProject({ files });
   const snapshot = () => ({ priorFacts: ctx.store.meta('history:cache'), priorCommits: ctx.store.meta('history:commits') });
@@ -486,4 +517,31 @@ test('an edited file\'s paged cache row is read before it is replaced, so the ge
   commit(p, 'a method');
   const edit = await map(p);
   assert.ok(edit.link.generic.relinked < 5, JSON.stringify(edit.link));
+});
+
+test('an interrupted map does not leave reused files without their facts (#145)', async () => {
+  for (const other of [config, K.cfg({ mode: 'plan', adapters: { javascript: { note: 1 } } })]) {
+    const p = K.makeProject({ files });
+    await map(p);
+    // The second map publishes the profiles the fourth one reuses.
+    writeFileSync(join(p.dir, 'src/use.js'), `${files['src/use.js']}export const u = 1;\n`);
+    commit(p, 'edit');
+    await map(p);
+    // The interrupted map rewrites cache rows: an edited file's, or every file's under another configuration.
+    writeFileSync(join(p.dir, 'src/a.js'), 'export const a = 9;\n');
+    const interrupt = (phase) => { if (phase === 'all_facts') throw new Error('stop'); };
+    await assert.rejects(map(p, { config: other, onPhase: interrupt }), /stop/);
+    K.git(p.dir, 'checkout', '--', 'src/a.js');
+    // Files that read src/a.js are linked again, from the facts of files this map does not extract.
+    const b = "import { a } from './a.js';\nexport const b = a + 2;\n";
+    writeFileSync(join(p.dir, 'src/b.js'), b);
+    const after = await map(p);
+    assert.deepEqual(after.failures, []);
+    const cold = K.makeProject({ files: { ...files, 'src/use.js': `${files['src/use.js']}export const u = 1;\n`, 'src/b.js': b } });
+    await map(cold);
+    for (const t of ['nodes', 'edges']) {
+      const rows = (q) => q.ctx.store.all(`SELECT * FROM ${t} ORDER BY id`).map((r) => ({ ...r }));
+      assert.deepEqual(rows(p), rows(cold), t);
+    }
+  }
 });

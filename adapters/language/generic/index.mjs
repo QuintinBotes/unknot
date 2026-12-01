@@ -8,7 +8,7 @@
 
 import { ORM_KEYS } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
-import { keptPage, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { linkedPages, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { canonicalJSON, digest } from '../../../runtime/core/canonical.mjs';
 import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
@@ -1163,11 +1163,7 @@ function link(ctx) {
   const readNow = ctx.staging?.records('generic:refs') ?? new Map();
   // Each file's share: what projection keeps while the file is not linked again (#145 M4).
   out.pages = new Map();
-  for (const path of sortedMods) {
-    if (again && !again.has(path)) {
-      if (kept.index.get(path) > 0) out.pages.set(path, keptPage(kept.get, 'generic', path, unpackPage));
-      continue;
-    }
+  for (const path of again ? [...again].filter(has).sort() : sortedMods) {
     reads = inc ? new Set() : null;
     depCalls = [];
     const from = out.length;
@@ -1355,6 +1351,7 @@ function link(ctx) {
   if (again) {
     // The names a file linked now names, or a file not kept any more named: their first file is found again.
     const gone = new Set([...again, ...[...kept.index.keys()].filter((p) => !mods.has(p))]);
+    out.pages = linkedPages(out.pages, kept, gone, 'generic', unpackPage);
     const changedNames = new Set();
     for (const p of gone) {
       if (kept.index.has(p)) for (const [n] of keptRow(p).deps) changedNames.add(n);
@@ -1456,5 +1453,5 @@ export default {
   // Link reads the files this adapter extracted, and registrations that inject a type's properties,
   // and keeps one result per file (#145 M4).
   linkFactSource: { extractor: EXTRACTOR, layout: 'facts' },
-  linkInput: { own: true, single: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
+  linkInput: { own: true, single: true, indexed: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
 };

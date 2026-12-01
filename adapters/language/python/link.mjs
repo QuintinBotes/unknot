@@ -8,7 +8,7 @@ import { enclosingRoots } from '../../../runtime/core/paths.mjs';
 import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
-import { directories, keptPage, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
+import { directories, linkedPages, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { EXTRACTOR, isDjangoConventionPath } from './build.mjs';
 import { normalizeRoute } from './frameworks.mjs';
 import { MANIFEST_RE, manifestKind } from './manifests.mjs';
@@ -46,7 +46,8 @@ function rootSet(manifests, options) {
   for (const r of options?.roots ?? []) roots.add(cleanRoot(r));
   return roots;
 }
-const rootsOf = (parts, options) => digest([...rootSet(Object.keys(parts).sort().flatMap((p) => parts[p].pkg ?? []), options)].sort());
+const rootsOf = (manifests, options) => digest([...rootSet(manifests, options)].sort());
+const manifestsOf = (parts) => Object.keys(parts).filter((p) => parts[p].pkg).sort().flatMap((p) => parts[p].pkg);
 
 const own = (f) => String(f.provenance?.extractor ?? '').startsWith('python@');
 // What needs every module read: route groups, ORM, clients, and view exposure (deduplicated across modules).
@@ -140,9 +141,13 @@ export function link(ctx) {
       const c = factsByFile.has(path) ? contribution(path, factsByFile.get(path)) : null;
       if (c) parts[path] = c;
     }
-    if (rootsOf(parts, ctx.options) === prev.env && !Object.values(parts).some((c) => c.member || c.fw)) kept = inc.kept?.();
+    if (rootsOf(manifestsOf(parts), ctx.options) === prev.env && !Object.values(parts).some((c) => c.member || c.fw)) kept = inc.kept?.();
   }
-  if (kept) orderedModules = [...new Set([...[...kept.index.keys()].filter((p) => !inc.changed.has(p)), ...[...inc.changed].filter((p) => parts[p]?.mod)])].sort();
+  if (kept) {
+    orderedModules = [...kept.index.keys()].filter((p) => !inc.changed.has(p));
+    for (const p of inc.changed) if (parts[p]?.mod) orderedModules.push(p);
+    orderedModules.sort();
+  }
   else {
     parts = {};
     for (const [path, facts] of factsByFile) {
@@ -163,28 +168,47 @@ export function link(ctx) {
     }
     reach = memberReach(accesses, classNames, () => false);
   }
-  const contributors = Object.keys(parts).sort();
-  const manifests = contributors.flatMap((p) => parts[p].pkg ?? []);
+  const manifests = manifestsOf(parts);
   const pyPaths = new Set(orderedModules);
-  for (const p of ctx.files?.keys?.() ?? []) if (languageForPath(p)?.id === LANGUAGE_IDS.PYTHON) pyPaths.add(p);
+  for (const [p, entry] of ctx.files ?? []) if ((entry?.language ?? languageForPath(p)?.id) === LANGUAGE_IDS.PYTHON) pyPaths.add(p);
 
   // --- source roots and the dotted-name index ------------------------------------------
+  const layout = inc && digest([...pyPaths]);
   const roots = rootSet(manifests, ctx.options);
   const sourceRoots = enclosingRoots(roots);
   const index = new Map(); // dotted -> first path, with an index by root only for ambiguous names
-  const tops = new Set();
-  for (const path of [...pyPaths].sort()) {
-    for (const root of sourceRoots(path)) {
-      const dotted = dottedName(root ? path.slice(root.length + 1) : path);
+  const lazyIndex = kept && prev.layout === layout && prev.tops;
+  const tops = new Set(lazyIndex || []);
+  function addDotted(dotted, path, root) {
+    const first = index.get(dotted);
+    if (!first) index.set(dotted, { path, root });
+    else if (first.root !== root) {
+      first.byRoot ??= new Map([[first.root, first.path]]);
+      if (!first.byRoot.has(root)) first.byRoot.set(root, path);
+    }
+  }
+  const nameFrom = (path, root) => dottedName(root ? path.slice(root.length + 1) : path);
+  if (!lazyIndex) {
+    for (const path of [...pyPaths].sort()) for (const root of sourceRoots(path)) {
+      const dotted = nameFrom(path, root);
       if (!dotted) continue;
-      const first = index.get(dotted);
-      if (!first) index.set(dotted, { path, root });
-      else if (first.root !== root) {
-        first.byRoot ??= new Map([[first.root, first.path]]);
-        if (!first.byRoot.has(root)) first.byRoot.set(root, path);
-      }
+      addDotted(dotted, path, root);
       tops.add(dotted.split('.')[0]);
     }
+  }
+  function dottedEntry(dotted) {
+    if (lazyIndex && !index.has(dotted)) {
+      const base = dotted.replaceAll('.', '/');
+      const hits = [];
+      for (const root of roots) for (const stem of [base, `${base}/__init__`]) for (const extension of PYTHON_EXTENSIONS) {
+        const path = join(root, stem + extension);
+        if (pyPaths.has(path) && nameFrom(path, root) === dotted) hits.push([path, root]);
+      }
+      hits.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const [path, root] of hits) addDotted(dotted, path, root);
+      if (!hits.length) index.set(dotted, null);
+    }
+    return index.get(dotted);
   }
   // What a file's resolution reads of the module layout (#145): `mod:` a dotted name, `top:` a
   // top-level package, `stem:` a relative or sibling candidate (a path without its extension or
@@ -204,7 +228,7 @@ export function link(ctx) {
   };
   const resolveDotted = (dotted, importer) => {
     reads?.add(`mod:${dotted}`);
-    const first = index.get(dotted);
+    const first = dottedEntry(dotted);
     if (!first?.byRoot) return first?.path ?? null;
     const roots = sourceRoots(importer);
     for (let i = roots.length - 1; i >= 0; i--) {
@@ -499,12 +523,12 @@ export function link(ctx) {
   // evidence read every module's member accesses and are always linked again. A change to the
   // source roots or a semantic index links every module.
   let again = null;
-  const env = rootsOf(parts, ctx.options);
-  const listing = inc ? directories(pyPaths) : null;
+  const env = rootsOf(manifests, ctx.options);
+  const listing = inc ? (prev?.layout === layout ? prev.dirs : directories(pyPaths)) : null;
   if (inc) {
     const changed = prev?.env === env && prev.semantic === false && !semantic ? inc.changed : null;
     if (changed) {
-      const moved = new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
+      const moved = prev.dirs === listing ? new Set() : new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
       const probed = inc.refsTo([...changed].filter((p) => pythonExtension(p) && moved.has(dirOf(p))).flatMap(layoutKeys));
       const reached = probed && inc.refsTo([...changed, ...probed]);
       if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => moduleOf(p).attrs.decl_only))]);
@@ -515,13 +539,13 @@ export function link(ctx) {
   const records = ctx.staging?.records('python:records') ?? new Map();
   const linkedNow = ctx.staging?.records('python:packed') ?? new Map();
   const readNow = ctx.staging?.records('python:refs') ?? new Map();
-  for (const path of orderedModules) {
+  const linkPaths = kept && again ? [...again].filter((p) => parts[p]?.mod).sort() : orderedModules;
+  for (const path of linkPaths) {
     const prior = keptRecs && !again.has(path) ? keptRecs.get(path) : undefined;
     if (prior) {
       records.set(path, mapRecord(prior, (e) => unpackFact(e, path, EXTRACTOR)));
       continue;
     }
-    if (kept && again && !again.has(path)) continue;
     refs = inc ? new Set() : null;
     const rec = linkOne(path);
     records.set(path, rec);
@@ -548,13 +572,10 @@ export function link(ctx) {
       counts.set(path, page.length);
       if (page.length) out.pages.set(path, ctx.staging ? records.reader(path, pageOf) : () => page);
     }
-    const moduleSet = new Set(orderedModules);
-    for (const [path, n] of kept.index) {
-      if (n > 0 && !again.has(path) && moduleSet.has(path)) out.pages.set(path, keptPage(kept.get, 'Python', path, unpackPage));
-    }
+    out.pages = linkedPages(out.pages, kept, again, 'Python', unpackPage);
     // Each dependency node from the first module that imports it.
     const deps = { ...prev.deps };
-    const gone = new Set([...again, ...[...kept.index.keys()].filter((p) => !moduleSet.has(p))]);
+    const gone = again;
     const names = new Set();
     const externalsOf = (path) => (records.get(path) ?? keptRec(path)).external ?? [];
     for (const p of gone) {
@@ -574,7 +595,7 @@ export function link(ctx) {
       const name = id.slice('dependency:'.length);
       emit(nodeFact('dependency', name, { name, attrs: { ecosystem: stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, line)));
     }
-    inc.save({ env, dirs: listing, parts, deps, semantic });
+    inc.save({ env, dirs: listing, layout, tops: [...tops], parts, deps, semantic });
     inc.saveFiles(linkedNow, counts);
   } else {
     // Merge in the order one pass over every module emits. A module's own facts are its page: projection
@@ -621,7 +642,7 @@ export function link(ctx) {
       for (const path of pageCounts.keys()) out.pages.set(path, () => batches.flatMap((batch) => batch.get(path) ?? []));
     }
     if (inc) {
-      inc.save({ env, dirs: listing, parts, deps, semantic });
+      inc.save({ env, dirs: listing, layout, tops: [...tops], parts, deps, semantic });
       inc.saveFiles(linkedNow, stagedPages ? pageCounts : new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
     }
   }
@@ -650,7 +671,7 @@ export function link(ctx) {
     if (!cur || rank[m.kind] < rank[cur.kind]) byDir.set(m.dir, m);
   }
   const packageRoots = enclosingRoots(byDir);
-  for (const path of orderedModules) {
+  for (const path of byDir.size ? orderedModules : []) {
     const dir = packageRoots(path).at(-1);
     if (dir === undefined) continue;
     emit(edgeFact('CONTAINS', byDir.get(dir).packageId, `module:${path}`, {}, pvFor(path, 1)));
@@ -661,7 +682,7 @@ export function link(ctx) {
     for (const ref of parts[path]?.dotted ?? []) {
       const parts = ref.split('.');
       for (let n = parts.length; n >= 2; n--) {
-        const target = index.get(parts.slice(0, n).join('.'))?.path;
+        const target = dottedEntry(parts.slice(0, n).join('.'))?.path;
         if (target && target !== path) {
           emit(edgeFact('REFERENCES', `module:${path}`, `module:${target}`, { via: 'dotted string' }, prov({ source_type: 'ast', source_ref: `${path}:1`, extractor: EXTRACTOR, confidence: 'medium' })));
           break;

@@ -75,76 +75,46 @@ temp directory).
 
 ### Ten-file re-map (#145)
 
-The 10k comparison used `node scripts/bench.mjs --sizes 10k --gate` on an Apple M5 Max
-with Node v26.13.1. The baseline was `origin/main` at `94fc54f`, and background load
-varied between runs.
-
-| Measurement | 10k baseline | 10k with changes |
-| --- | ---: | ---: |
-| Cold wall time (s) | 81.896 | 43.027 |
-| No-change wall time (s) | 0.531 | 0.394 |
-| Ten-file wall time (s) | 1.331 | 0.934 |
-| Changed / unchanged (bound 2×) | 2.507× | 2.371× |
-| Store / tree (bound 3×) | 13.194× | 13.111× |
-
-These are the phases of each ten-file re-map.
-
-| Phase (ms) | 10k baseline | 10k with changes |
-| --- | ---: | ---: |
-| Census | 203 | 171 |
-| Extraction | 347 | 247 |
-| All facts | 27 | 22 |
-| Link | 232 | 161 |
-| ↳ Inputs | 35.7 | 15.5 |
-| ↳ SCIP | 20.0 | 16.1 |
-| ↳ JavaScript | 42.5 | 29.9 |
-| ↳ Python | 39.8 | 29.5 |
-| ↳ Generic | 76.7 | 54.5 |
-| ↳ Literals | 1.9 | 2.7 |
-| ↳ Quality | 12.6 | 10.9 |
-| Discovery | 19 | 14 |
-| History | 86 | 57 |
-| Coverage | 11 | 4 |
-| Projection | 267 | 143 |
-| Derived | 7 | 3 |
-
-The edited 10k run checked ten link inputs and loaded zero retained copies. It read 37
-extraction pages and opened 30 projection metadata chunks. Projection read 42 fact
-pages and changed ten. `tests/unit/graph/remap-cost.test.mjs` asserts work bounds and
-compares counts and coverage with a cold map of the edited tree.
-
-The 50k run used `node scripts/bench.mjs --sizes 50k --gate` on the same host as the 10k
-run. The baseline and previous implementation values below are from #145. The runs
-had different background loads.
+The 50k fixture commits ten edits between the unchanged and changed re-maps.
+The baseline and round 2 are the measurements supplied in #145. The current
+run used `node scripts/bench.mjs --sizes 50k --gate` on an Apple M5 Max with
+Node v26.13.1. Host load varied between runs, and the final cold map ran
+alongside the test suite.
 
 | 50k run | Cold (s) | No change (s) | Ten files changed (s) | Changed / unchanged |
 | --- | ---: | ---: | ---: | ---: |
-| Schema 23 baseline, reported in #145 | 136 | 0.764 | 2.102 | 2.751× |
-| Previous implementation, reported in #145 | 146 | 0.593 | 1.650 | 2.782× |
-| With these changes | 222.538 | 0.716 | 3.178 | 4.439× |
+| Main baseline | 337.7 | 0.940 | 3.320 | 3.52× |
+| Round 2 | — | 0.581 | 1.476 | 2.540× |
+| Current | 534.446 | 0.632 | 1.128 | 1.785× |
 
-| Ten-file phase (ms) | Previous 50k run | 50k with these changes |
-| --- | ---: | ---: |
-| Census | 350 | 394 |
-| Extraction | 230 | 229 |
-| All facts | 61 | 67 |
-| Link | 430 | 677 |
-| ↳ Inputs | 85 | 151.0 |
-| ↳ SCIP | 21 | 26.9 |
-| ↳ JavaScript | 68 | 69.3 |
-| ↳ Python | 77 | 72.8 |
-| ↳ Generic | 158 | 245.9 |
-| ↳ Quality | 15 | 99.2 |
-| Discovery | 47 | 92 |
-| History | 117 | 164 |
-| Coverage | 17 | 14 |
-| Projection | 302 | 1,397 |
-| Derived | 3 | 25 |
+| Ten-file phase (ms) | Main baseline | Round 2 | Current |
+| --- | ---: | ---: | ---: |
+| Census | 434 | 387 | 353 |
+| Extraction | 943 | 224 | 153 |
+| All facts | 83 | 68 | 1 |
+| Link | 598 | 356 | 302 |
+| ↳ Inputs | 122 | 54 | 38.9 |
+| ↳ SCIP | 23 | 19 | 23.5 |
+| ↳ JavaScript | 98 | 61 | 65.3 |
+| ↳ Python | 98 | 68 | 23.5 |
+| ↳ Generic | 230 | 136 | 124.8 |
+| ↳ Quality | 18 | 13 | 19.7 |
+| Discovery | 61 | 46 | 18 |
+| History | 159 | 106 | 57 |
+| Coverage | 47 | 13 | 10 |
+| Projection | 791 | 179 | 149 |
+| Derived | 24 | 4 | 3 |
 
-The 50k run checked ten link inputs, read 27 extraction pages, and opened 33 projection
-metadata chunks. Projection read 45 fact pages and changed ten. Both fixture sizes
-exceeded the 2× re-map bound and the separate 3× store-to-tree bound. At 50k the store
-was 13.313× the tree.
+The current run walked and read one commit, checked ten linker inputs and loaded
+zero copied inputs. JavaScript relinked 22 files and Python relinked four. The map
+decoded 27 extraction pages and opened 33 projection metadata chunks. Projection
+read 55 pages and changed 20. The extraction and projection counters have
+deterministic bounds in `tests/unit/graph/remap-cost.test.mjs`, which also compares
+a fast-forward map with a cold map of the same HEAD.
+
+The unchanged census took 388 ms in the current run and
+351 ms in round 2. The changed re-map met its 2× bound. The full gate command
+still exits nonzero because `store_vs_tree` is 13.863× against its 3× bound.
 
 ### Opt-in SCIP indexer benchmark
 
