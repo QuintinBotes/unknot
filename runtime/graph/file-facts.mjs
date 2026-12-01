@@ -24,17 +24,21 @@ export class FileFacts extends Map {
       if (rewrite) facts = rewrite.has(path) ? fn(path, facts) : facts;
       else fn(path, facts);
     }
-    super.set(path, facts);
     if (!this.#staged) this.#handed.set(path, [facts, facts.length]);
-    else if (super.size > 64) super.delete(super.keys().next().value);
+    this.#remember(path, facts);
     return facts;
+  }
+  #remember(path, facts) {
+    super.set(path, facts);
+    if (this.#staged && super.size > 64) super.delete(super.keys().next().value);
+    return this;
   }
   set(path, facts) {
     if (this.#staged) {
       this.#staged.put(path, '', JSON.stringify(facts));
       this.#edits.set(path, this.#finishers.length);
     }
-    return super.set(path, facts);
+    return this.#remember(path, facts);
   }
   release() { if (this.#staged) super.clear(); }
   get staged() { return Boolean(this.#staged); }

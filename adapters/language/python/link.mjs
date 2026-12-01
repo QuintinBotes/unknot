@@ -94,8 +94,10 @@ export function link(ctx) {
   const factsByFile = ctx.factsByFile ?? new Map();
   const out = [];
   const emitted = new Set();
+  const mark = ctx.staging?.seen('python:observations');
   const firstObservation = (fact) => {
     const key = fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`;
+    if (mark) return mark(key);
     if (emitted.has(key)) return false;
     emitted.add(key);
     return true;

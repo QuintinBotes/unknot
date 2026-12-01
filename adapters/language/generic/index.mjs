@@ -716,10 +716,11 @@ function link(ctx) {
   }
   const out = [];
   const seen = new Set();
+  const firstObservation = ctx.staging?.seen('generic');
   const push = (fact) => {
     const k = fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`;
-    if (seen.has(k)) return;
-    seen.add(k);
+    if (firstObservation ? !firstObservation(k) : seen.has(k)) return;
+    if (!firstObservation) seen.add(k);
     out.push(fact);
   };
   let depCalls = null; // the dependency() calls of the file being linked, in order
@@ -975,7 +976,7 @@ function link(ctx) {
   // --- imports, tests -----------------------------------------------------------------
   // Every family's member reach is built from the summaries, before any file is linked.
   for (const p of sortedMods) if (MEMBER_SYNTAX[mods.get(p).attrs.language]) reachFor(mods.get(p).attrs.language);
-  const importsOf = new Map();
+  let resolvedHere;
   // path → qualifier → files of the package it names there: the alias, else the package clause; '' for a dot import.
   const qualified = new Map();
   const csLink = csharpLinker(mods, sortedMods, ctx.semantic, build.allowed, rec, wiring);
@@ -1010,7 +1011,6 @@ function link(ctx) {
   const stagedPages = ctx.staging && !ctx.importsReadGraph;
   const counts = new Map();
   const readNow = ctx.staging?.records('generic:refs') ?? new Map();
-  const rejectedBy = new Map(); // path → what its link refused, before the passes over every file
   // Each file's share: what projection keeps while the file is not linked again (#145 M4).
   out.pages = new Map();
   for (const path of sortedMods) {
@@ -1025,11 +1025,10 @@ function link(ctx) {
     const page = stagedPages ? out.splice(from) : out.slice(from);
     if (!stagedPages || page.length) out.pages.set(path, stagedPages ? linkedNow.reader(path, unpackPage) : page);
     const rejected = build.rejected.has(path) ? [...build.rejected.get(path)] : null;
-    rejectedBy.set(path, rejected ?? []);
     linkedNow.set(path, {
       facts: page.map((f) => packFact(f, path, EXTRACTOR)),
       deps: depCalls,
-      resolved: [...importsOf.get(path)],
+      resolved: [...resolvedHere],
       qualified: qualified.has(path) ? [...qualified.get(path)].map(([q, ps]) => [q, [...ps]]) : null,
       rejected,
     });
@@ -1108,7 +1107,7 @@ function link(ctx) {
       }
       for (const e of mapped.slice(k)) emit(e);
     }
-    importsOf.set(path, resolved);
+    resolvedHere = resolved;
     if (a.is_test) {
       for (const p of [...resolved].sort()) {
         if (!mods.get(p).attrs.is_test) push(edgeFact('TESTS', mod.id, mods.get(p).id, {}, prov_(path, 1)));
@@ -1177,8 +1176,11 @@ function link(ctx) {
   // module as its only container. Projects are told apart by manifest: two can share a name.
   const partials = new Map();
   const typesIn = new Map();
-  for (const t of [...types.values()].flat()) typesIn.set(t.path, [...(typesIn.get(t.path) ?? []), t]);
-  for (const t of [...types.values()].flat()) {
+  for (const list of types.values()) for (const t of list) {
+    if (t.attrs.partial && !typesIn.has(t.path)) typesIn.set(t.path, []);
+  }
+  for (const list of types.values()) for (const t of list) typesIn.get(t.path)?.push(t);
+  for (const list of types.values()) for (const t of list) {
     if (!t.attrs.partial) continue;
     const unit = build.ownerOf(t.path);
     // A nested partial type is merged under its containing type: `Order.Builder`, not every `Builder`.
@@ -1264,7 +1266,7 @@ function link(ctx) {
   const rj = again ? { ...inc.previous.rj } : {};
   for (const p of again ?? []) delete rj[p];
   for (const [p, r] of linkedNow) {
-    const n = r.rejected?.filter((to) => !importsOf.get(p).has(to)).length;
+    const n = r.rejected?.filter((to) => !r.resolved.includes(to)).length;
     if (n) rj[p] = n;
   }
   for (const p of Object.keys(rj)) if (!mods.has(p)) delete rj[p];

@@ -51,6 +51,7 @@ export const homeOf = (id) => {
   return id.slice(c + 1, h < 0 ? id.length : h);
 };
 const anchorOf = (f) => (f.kind === 'node' ? f.id : f.from);
+const endsRun = (n, anchor, prev) => n > 0 && (n >= RUN_CAP || (anchor !== prev && (fnv(anchor) & 15) === 0));
 
 // One fact row holds just one digest. Negative counts mark repeated IDs with
 // differing digests, which must be compared using all current observations.
@@ -143,8 +144,8 @@ function factRuns(store, facts, keyOf) {
   let prev = null;
   for (let i = 0; i < facts.length; i++) {
     const f = facts[i];
-    const anchor = f.kind === 'node' ? f.id : f.from;
-    if (i > start && (i - start >= RUN_CAP || (anchor !== prev && (fnv(anchor) & 15) === 0))) {
+    const anchor = anchorOf(f);
+    if (endsRun(i - start, anchor, prev)) {
       close(start, i);
       start = i;
     }
@@ -371,6 +372,100 @@ function delta(store, runs, { removedPages, added, pageIds }) {
 const chunkOf = (k) => fnv(k.slice(k.indexOf(':') + 1)) % PAGE_CHUNKS; // a file's pages of every section share one
 const packPages = (value) => brotliCompressSync(Buffer.from(JSON.stringify(value)), { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } });
 
+function pageStatements(store) {
+  return {
+    putPage: store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)"),
+    dropPage: store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?'),
+    putAt: store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)'),
+  };
+}
+
+function writePage(path, k, facts, keyOf, { putPage, dropPage, putAt }) {
+  if (!facts.length) { dropPage.run(...pageRow(k)); return; }
+  const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
+  facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
+  putPage.run(...pageRow(k), RUN_FORMAT, String(facts.length), buf);
+  for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
+}
+
+/** Write the same incremental cache format as ordinary projection, one cold page at a time. */
+export function writeColdRuns(store, { sections, epoch }, generation, add, duplicates) {
+  const cache = pageStatements(store);
+  store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
+  store.run('DELETE FROM fact_pages');
+  store.db.exec('CREATE TEMP TABLE map_projection_pages(chunk INTEGER,key TEXT,value TEXT,PRIMARY KEY(chunk,key)) WITHOUT ROWID');
+  const stage = store.db.prepare('INSERT INTO temp.map_projection_pages VALUES (?,?,?)');
+  const keyOf = (f) => factId(f) + sigOf(f, f.provenance);
+  const hashes = [];
+  const copies = new Map();
+  const rest = [];
+  const prefixes = Buffer.alloc(RUN_CAP * PREFIX_BYTES);
+  let prev;
+  let restCount = 0;
+  function closeRun() {
+    if (!rest.length) return;
+    const h = createHash('sha256').update(JSON.stringify(rest)).digest('base64');
+    hashes.push(h);
+    const count = (copies.get(h) ?? 0) + 1;
+    copies.set(h, count);
+    cache.putPage.run(h, KEYS_STAMP, RUN_FORMAT, String(count), prefixes.subarray(0, rest.length * PREFIX_BYTES));
+    rest.length = 0;
+  }
+  store.run('DELETE FROM file_index WHERE adapter IN (?,?)', KEYS_STAMP, DUPLICATES);
+  let count = 0;
+  let pages = 0;
+  for (const s of sections) {
+    if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) {
+      const { facts: read, sig } = s.pages.get(path);
+      const facts = read();
+      const keys = new Map();
+      for (const f of facts) {
+        const key = keyOf(f);
+        add(f, key);
+        keys.set(f, key);
+      }
+      const k = `${s.id}:${path}`;
+      writePage(path, k, facts, (f) => keys.get(f), cache);
+      const hash = createHash('sha256').update(JSON.stringify(facts)).digest('base64').slice(0, 12);
+      stage.run(chunkOf(k), k, JSON.stringify([sig, facts.length, hash]));
+      pages++;
+      count += facts.length;
+    }
+    for (const f of s.rest) {
+      const anchor = anchorOf(f);
+      if (endsRun(rest.length, anchor, prev)) closeRun();
+      const key = keyOf(f);
+      prefixes.write(key.slice(2, 2 + PREFIX_BYTES * 2), rest.length * PREFIX_BYTES, 'hex');
+      rest.push(f);
+      add(f, key);
+      prev = anchor;
+      restCount++;
+    }
+  }
+  closeRun();
+  count += restCount;
+  const order = orderDigest(hashes);
+  const positions = new Map([...copies.keys()].sort().map((h, i) => [h, i]));
+  const bytes = Buffer.allocUnsafe(hashes.length * 4);
+  for (const [i, h] of hashes.entries()) bytes.writeUInt32LE(positions.get(h), i * 4);
+  cache.putPage.run('', ORDER, RUN_FORMAT, order, bytes);
+  for (const [id, n] of duplicates()) cache.putPage.run(id, DUPLICATES, RUN_FORMAT, String(n), '');
+  if (pages) {
+    const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
+    store.run('DELETE FROM file_index WHERE adapter=? AND config_digest<>?', PAGES, PAGES_FORMAT);
+    const put = (path, value) => cache.putPage.run(path, PAGES, PAGES_FORMAT, String(generation), packPages(value));
+    put('', { g: String(generation), epoch, stamps });
+    const read = store.db.prepare('SELECT key,value FROM temp.map_projection_pages WHERE chunk=?');
+    for (let c = 0; c < PAGE_CHUNKS; c++) {
+      const chunk = {};
+      for (const { key, value } of read.iterate(c)) chunk[key] = JSON.parse(value);
+      put(String(c), chunk);
+    }
+  }
+  store.meta(KEYS_STAMP, stampOf(generation, copies.size, restCount, order));
+  return { count, hashed: count, matched: 'store', pages: { dirty: pages, read: pages } };
+}
+
 /** The last projection's head (`g`, `epoch`, `stamps`) and its pages (key → [sig, facts, hash]), or null. */
 function readPages(store) {
   try {
@@ -405,7 +500,7 @@ function readPages(store) {
  * is not the `stamp.now` the last projection saw; any other page is read only when a node or edge
  * it holds evidence for is merged again (`each`).
  */
-export function projectionChanges(store, input, generation, stamp, cold = null) {
+export function projectionChanges(store, input, generation, stamp) {
   const sections = Array.isArray(input) ? [{ id: '', pages: null, rest: input }] : input.sections;
   const epoch = Array.isArray(input) ? '' : input.epoch;
   let hashed = 0;
@@ -432,8 +527,6 @@ export function projectionChanges(store, input, generation, stamp, cold = null) 
     && (snap ? snap.g === generation : !hasPages);
   const pageKey = (s, path) => `${s.id}:${path}`;
   const memo = new Map();
-  const pageSizes = new Map();
-  let statements;
   const factsOf = (s, path) => {
     const k = pageKey(s, path);
     if (!memo.has(k)) memo.set(k, s.pages.get(path).facts());
@@ -501,54 +594,26 @@ export function projectionChanges(store, input, generation, stamp, cold = null) 
   }
   const full = !changes;
   if (full) {
-    const all = cold ? null : [];
-    const add = cold?.add ?? ((f, key) => all.push({ f, key }));
-    if (cold) {
-      store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
-      store.run('DELETE FROM fact_pages');
-    }
+    const all = [];
     sections.forEach((s, si) => {
       if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) {
-        const k = pageKey(s, path);
-        const facts = factsOf(s, path);
-        for (const f of facts) add(f, keyOf(f));
-        if (cold) {
-          hashOf(s, path);
-          pageSizes.set(k, facts.length);
-          writePage(path, k, facts);
-          memo.delete(k);
-        }
+        for (const f of factsOf(s, path)) all.push({ f, key: keyOf(f) });
       }
-      for (let i = bounds[si][0]; i < bounds[si][1]; i++) add(rest[i], runs.key(i));
+      for (let i = bounds[si][0]; i < bounds[si][1]; i++) all.push({ f: rest[i], key: runs.key(i) });
     });
-    changes = cold ? { duplicates: cold.duplicates() } : matchStore(store, all, generation !== null);
+    changes = matchStore(store, all, generation !== null);
   }
   const { fresh, staleIds, recount, duplicates, lone } = changes;
   const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
   let count = rest.length;
-  for (const { k } of listed) count += pageSizes.get(k) ?? memo.get(k)?.length ?? seen.get(k)[1];
-  function writePage(path, k, facts, statements = pageStatements()) {
-    const { putPage, dropPage, putAt } = statements;
-    if (!facts.length) { dropPage.run(...pageRow(k)); return; }
-    const buf = Buffer.allocUnsafe(facts.length * PREFIX_BYTES);
-    facts.forEach((f, i) => buf.write(keyOf(f).slice(2, 2 + PREFIX_BYTES * 2), i * PREFIX_BYTES, 'hex'));
-    putPage.run(...pageRow(k), RUN_FORMAT, String(facts.length), buf);
-    for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
-  }
-  function pageStatements() {
-    return statements ??= {
-      putPage: store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)"),
-      dropPage: store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?'),
-      putAt: store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)'),
-    };
-  }
+  for (const { k } of listed) count += memo.get(k)?.length ?? seen.get(k)[1];
   return {
     fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
     /** Whether fact `id` is one copy on a page `each` reads anyway (see delta). */
     lone: (id) => Boolean(lone?.has(id)),
     get hashed() { return hashed; },
-    get pages() { return { dirty: dirty.length + gone.length, read: pageSizes.size + memo.size }; },
+    get pages() { return { dirty: dirty.length + gone.length, read: memo.size }; },
     /**
      * Calls `fn(fact, key)` for every fact that can bear on the nodes and edges anchored at
      * `anchors` (a node id, or an edge's source), in merge order: the pages that hold such a fact
@@ -580,12 +645,13 @@ export function projectionChanges(store, input, generation, stamp, cold = null) 
     },
     save(nextGeneration) {
       runs.rows(duplicates, full);
-      const { putPage, dropPage } = pageStatements();
+      const cache = pageStatements(store);
+      const { putPage, dropPage } = cache;
       const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
-      if (full && !cold) {
+      if (full) {
         store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
         store.run('DELETE FROM fact_pages');
-      } else if (!cold) {
+      } else {
         for (const k of gone) { dropPage.run(...pageRow(k)); dropAt.run(k); }
       }
       // Each page's entry; a chunk is written again only when an entry in it changed (all of them after a full match).
@@ -598,14 +664,14 @@ export function projectionChanges(store, input, generation, stamp, cold = null) 
       if (whole) for (let c = 0; c < PAGE_CHUNKS; c++) chunks.set(c, {});
       for (const { s, path, p, k } of listed) {
         const was = seen.get(k);
-        const e = [p.sig, pageSizes.get(k) ?? memo.get(k)?.length ?? was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
+        const e = [p.sig, memo.get(k)?.length ?? was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
         if (whole || !was || was[0] !== e[0] || was[1] !== e[1] || was[2] !== e[2]) chunk(k)[k] = e;
       }
       if (!whole) for (const k of gone) delete chunk(k)[k];
-      for (const { s, path, k } of cold ? [] : full ? listed : dirty) {
+      for (const { s, path, k } of full ? listed : dirty) {
         const facts = factsOf(s, path);
         if (!full) dropAt.run(k);
-        writePage(path, k, facts);
+        writePage(path, k, facts, keyOf, cache);
       }
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
       if (listed.length || snap) {

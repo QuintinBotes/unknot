@@ -41,13 +41,13 @@ import { MIN_NODE_ATTR_BYTES } from '../state/node-fact-attributes.mjs';
 import { observationId } from '../state/fact-observations.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
-import { mapStaging } from '../state/map-staging.mjs';
+import { mapStaging, usesMapStaging } from '../state/map-staging.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
 import { language, templateLanguageIds } from './languages.mjs';
 import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
-import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, derivedGraph, updateDerived, writeDerived } from './derived.mjs';
+import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived, writeStagedDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
 import { readChunked, writeChunked } from './chunked-map.mjs';
@@ -491,6 +491,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const perFile = byFile.facts();
   lap('all_facts_ms', 'link');
   const global = [];
+  // Cold projection consumes repository-wide observations in the order each
+  // adapter emitted them. A full reconciliation can still use the same stream.
+  const output = importsReadGraph ? null : staged?.output();
+  const append = (facts) => output ? output.append(facts) : pushAll(global, facts);
+  const outputSize = () => output?.length ?? global.length;
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
   let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows });
@@ -505,15 +510,20 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const quality = adapter.id === 'quality';
     if (quality) onPhase?.('quality');
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
-    const start = global.length;
+    const start = outputSize();
     try {
       const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph });
-      pushAll(global, (linked ?? []).map(assertFact));
+      const facts = (linked ?? []).map(assertFact);
+      if (output && linked?.pages) {
+        const pageFacts = new Set();
+        for (const page of linked.pages.values()) if (Array.isArray(page)) for (const f of page) pageFacts.add(f);
+        append(facts.filter((f) => !pageFacts.has(f)));
+      } else append(facts);
       incremental.commit();
       if (linked?.pages) {
         // A page given as a function is read when projection asks for it; its facts are not in `linked` (#145 M4).
-        for (const facts of linked.pages.values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
-        segments.push({ id: adapter.id, start, end: global.length, pages: linked.pages, relinked: incremental.relinked, stamp: incremental.stamps });
+        if (!output) for (const facts of linked.pages.values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
+        segments.push({ id: adapter.id, start, end: outputSize(), pages: linked.pages, relinked: incremental.relinked, stamp: incremental.stamps });
       }
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
@@ -547,7 +557,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const { key, ref } = previous;
       if (key === cacheKey) {
         try {
-          pushAll(global, JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')));
+          append(JSON.parse((await import('../state/cas.mjs')).casGet(ctx, ref).toString('utf8')));
           stats.discover_cached = (stats.discover_cached ?? 0) + 1;
           continue;
         } catch {
@@ -571,7 +581,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       files.flush();
       if (files.scanned + files.cached) (stats.discover_files ??= {})[adapter.id] = { scanned: files.scanned, cached: files.cached };
       const discovered = (out ?? []).map((f) => redactDeep(assertFact(f)));
-      pushAll(global, discovered);
+      append(discovered);
       const discFailures = out?.failures ?? [];
       for (const f of discFailures) failures.push({ path: f.path ?? f.file ?? '<evidence>', adapter: adapter.id, error: String(f.error ?? f.reason ?? f.message ?? 'failed') });
       if (!discFailures.length) {
@@ -586,7 +596,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   }
   factsFor = null;
-  if (tempo.entry) pushAll(global, tempo.entry.facts.map(assertFact));
+  if (tempo.entry) append(tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
   const owners = loaded.filter((a) => a.canonicalId).map((a) => [a.canonicalId, config.adapters?.[a.id] ?? {}]);
@@ -614,23 +624,29 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const pageFacts = (path) => (owners.length ? perFile.get(path).map(rewrite) : perFile.get(path));
   function* eachFileFact() {
     for (const path of perFile.keys()) yield* pageFacts(path);
-    for (const g of segments) for (const v of g.pages.values()) if (typeof v === 'function') yield* v().map(rewrite);
+    for (const g of segments) for (const v of g.pages.values()) {
+      if (typeof v === 'function') yield* v().map(rewrite);
+      else if (output) yield* v.map(rewrite);
+    }
+  }
+  function* eachGlobalFact() {
+    for (const f of output ?? global) yield output ? rewrite(f) : f;
   }
   let flat;
   const fileFacts = () => staged ? eachFileFact() : (flat ??= [...eachFileFact()]);
   if (dependencies.entries.length) {
     const native = new Set();
-    for (const batch of [fileFacts(), global]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
+    for (const batch of [fileFacts(), eachGlobalFact()]) for (const f of batch) if (f.kind === 'node' && f.type === 'module') native.add(f.id);
     const external = projectDependencies(dependencies.entries, { files: filesByPath, native, commit, dirty: dirtyDependencies });
-    pushAll(global, external.facts);
+    append(external.facts);
     stats.dependencies = external.reports;
     for (const r of external.reports) notes.push(`Dependency evidence from ${r.producer}: ${r.status}, ${r.observations} observations mapped from ${r.declared_observations} supplied. Missing edges are unknown.`);
   }
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
   if (imports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
-      pushAll(global, importFacts(imports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
+      const mapped = Graph.fromFacts([...fileFacts(), ...eachGlobalFact()]);
+      append(importFacts(imports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<runtime-import>', adapter: 'runtime', error: String(err?.message ?? err) });
     }
@@ -638,8 +654,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Imported database statistics (`unknot import database-stats`) attach to the table nodes mapped now.
   if (statsImports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
-      pushAll(global, statsImportFacts(statsImports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
+      const mapped = Graph.fromFacts([...fileFacts(), ...eachGlobalFact()]);
+      append(statsImportFacts(statsImports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<database-stats-import>', adapter: 'database', error: String(err?.message ?? err) });
     }
@@ -647,15 +663,16 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Imported delivery history (`unknot import deliveries`) attaches to the deployable units mapped now.
   if (deliveryImports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts(), ...global]);
-      pushAll(global, deliveryImportFacts(deliveryImports, mapped, { options: config.adapters?.delivery ?? {} }).map(assertFact));
+      const mapped = Graph.fromFacts([...fileFacts(), ...eachGlobalFact()]);
+      append(deliveryImportFacts(deliveryImports, mapped, { options: config.adapters?.delivery ?? {} }).map(assertFact));
     } catch (err) {
       failures.push({ path: '<delivery-import>', adapter: 'delivery', error: String(err?.message ?? err) });
     }
   }
-  lap('discovery_ms', 'history');
   flat = null;
   perFile.release();
+  if (staged) globalThis.gc?.();
+  lap('discovery_ms', 'history');
   let historyStats = null;
   if (history && cen.repo) {
     try {
@@ -688,7 +705,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         h = historyFacts(ctx.root, config, sources, shallow, known);
         saveHistoryCache(ctx, { key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc });
       }
-      pushAll(global, h.facts);
+      append(h.facts);
       historyStats = h.stats;
     } catch (err) {
       failures.push({ path: '<history>', adapter: 'history', error: String(err?.message ?? err) });
@@ -729,23 +746,27 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       files.set(path, { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) });
     }
     const sections = [{ id: '', pages: files, rest: [] }];
+    const restRange = (start, end) => output ? {
+      *[Symbol.iterator]() { for (const f of output.range(start, end)) yield rewrite(f); },
+    } : global.slice(start, end);
     let at = 0;
     for (const g of segments) {
-      if (g.start > at) sections.push({ id: null, pages: null, rest: global.slice(at, g.start) });
+      if (g.start > at) sections.push({ id: null, pages: null, rest: restRange(at, g.start) });
       const pages = new Map();
       for (const path of [...g.pages.keys()].sort(cmp)) {
         const facts = g.pages.get(path);
         if (typeof facts === 'function' || facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite) });
       }
-      const rest = [];
-      for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
+      const rest = output ? restRange(g.start, g.end) : [];
+      if (!output) for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
       sections.push({ id: g.id, pages, rest, stamp: g.stamp });
       at = g.end;
     }
-    sections.push({ id: null, pages: null, rest: global.slice(at) });
+    sections.push({ id: null, pages: null, rest: restRange(at, outputSize()) });
     return sections;
   }
   lap('coverage_ms', 'projection');
+  staged?.preparePublication();
   const result = await publish(() => {
     // What was mapped, and whether it is behind what the team works on.
     const checkout = checkoutState(ctx.root);
@@ -780,8 +801,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const layers = configuredLayers(config);
     if (projection.changed || !derivedDone(ctx, projection.generation, layers)) {
       derived = projection.delta && projection.from !== null && updateDerived(ctx, projection.delta, projection.from, projection.generation, layers) ? 'updated' : 'recomputed';
-      if (derived === 'recomputed') writeDerived(ctx, staged ? derivedGraph(ctx.store) : Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
+      if (derived === 'recomputed') {
+        if (staged) writeStagedDerived(ctx.store, projection.generation, layers);
+        else writeDerived(ctx, Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
+      }
     }
+    if (staged) globalThis.gc?.();
     lap('derived_ms', 'publish');
     const summary = {
       ...(full && { full: true }),
@@ -1333,7 +1358,7 @@ function factWriter(db, generation, observedAt, commit, writer, attributeKeys) {
 export async function mapRepository(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
   return withSpan('map', {}, async () => {
-    const staged = opts.config.map?.staged && (!ctx.store.meta('generation') || opts.full) ? mapStaging(ctx.store) : null;
+    const staged = usesMapStaging(ctx.store, opts) ? mapStaging(ctx.store) : null;
     let result, cleanupMs;
     try {
       result = await mapRepositoryInner(ctx, { ...opts, staged });

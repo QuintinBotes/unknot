@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--staged] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--staged|--ordinary] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system
@@ -300,6 +300,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify) {
     const { openProject } = await import('../runtime/context.mjs');
     const { loadConfig } = await import('../runtime/policy/config.mjs');
     const { superviseMap } = await import('../runtime/graph/map-supervisor.mjs');
+    mkdirSync(join(dir, '.unknot'));
     const ctx = openProject(dir, { create: true });
     writeFileSync(join(dir, '.unknot', 'config.yaml'), 'version: 1\nmode: assist\n' +
       (budget === null ? '' : `limits:\n  max_map_rss_mb: ${budget}\n`));
@@ -311,7 +312,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify) {
 
     const stage = async (name) => {
       const s0 = Date.now();
-      const config = staged ? { ...cfg.config, map: { staged: true } } : cfg.config;
+      const config = staged === undefined ? cfg.config : { ...cfg.config, map: { staged } };
       const r = await superviseMap(ctx, { config, configDigest: cfg.digest });
       const wall = Date.now() - s0;
       log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
@@ -414,10 +415,12 @@ async function main() {
   const work = opt('--work') ?? os.tmpdir();
   const budget = flag('--max-map-rss-mb') ? Number(opt('--max-map-rss-mb')) : null;
   if (budget !== null && (!Number.isFinite(budget) || budget < 0)) throw new Error('--max-map-rss-mb needs a nonnegative number');
+  if (flag('--staged') && flag('--ordinary')) throw new Error('choose either --staged or --ordinary');
+  const staged = flag('--staged') ? true : flag('--ordinary') ? false : undefined;
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, flag('--staged'), flag('--verify')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -432,9 +435,8 @@ async function main() {
   for (const label of labels) {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
-    // Large graphs are held in memory while linking: raise the heap limit above Node's default.
-    const heap = `--max-old-space-size=${Number(opt('--heap-mb') ?? 16384)}`;
-    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--verify'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const heap = opt('--heap-mb') ?? (staged ? null : 16384);
+    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
     result.gate = gate(result);

@@ -3,7 +3,7 @@ import { graphAttributeKeys } from '../state/graph-attributes.mjs';
 import { edgeWriter } from '../state/edge-endpoints.mjs';
 import { MIN_NODE_ATTR_BYTES } from '../state/node-fact-attributes.mjs';
 import { edgeId } from './facts.mjs';
-import { ID_LEN, projectionChanges } from './projection-runs.mjs';
+import { ID_LEN, writeColdRuns } from './projection-runs.mjs';
 
 /**
  * An empty graph needs no reconciliation with a previous generation. Sort its
@@ -24,11 +24,10 @@ export function projectCold(store, input, { generation, labelOf, placeholderType
       put.run(node ? 0 : 1, node ? f.id : edgeId(f.type, f.from, f.to), key.slice(0, ID_LEN), key.slice(ID_LEN), JSON.stringify(f));
       count++;
     },
-    duplicates() {
+    *duplicates() {
       db.exec('CREATE INDEX temp.map_projection_id ON map_projection(id,seq)');
       superseded = new Uint8Array(Math.ceil(count / 8));
       const copies = db.prepare('SELECT seq,sig FROM temp.map_projection WHERE id=? ORDER BY seq DESC');
-      const dup = new Map();
       // The index scan finds duplicate IDs without reading the full payload
       // in random order. Only those IDs need a second lookup.
       for (const { id, n } of store.iterate('SELECT id,count(*) AS n FROM temp.map_projection GROUP BY id HAVING count(*)>1')) {
@@ -41,12 +40,11 @@ export function projectCold(store, input, { generation, labelOf, placeholderType
             mixed ||= sig !== row.sig;
           }
         }
-        dup.set(id, mixed ? -n : n);
+        yield [id, mixed ? -n : n];
       }
-      return dup;
     },
   };
-  const runs = projectionChanges(store, input, null, null, cold);
+  const runs = writeColdRuns(store, input, generation, cold.add, cold.duplicates);
   const putNode = db.prepare('INSERT INTO nodes(id,type,name,path,attrs,label,fact_ids) VALUES (?,?,?,?,?,?,?)');
   const getNode = db.prepare('SELECT attrs,fact_ids FROM nodes WHERE id=?');
   const hasNode = db.prepare('SELECT 1 FROM nodes WHERE id=?');
@@ -106,6 +104,5 @@ export function projectCold(store, input, { generation, labelOf, placeholderType
       insert(f, r.id, r.sig, attrs, node?.attrs === attrs && node.fact_ids === JSON.stringify([r.id]));
     }
   }
-  runs.save(generation);
   return { facts: runs.count, hashed: runs.hashed, matched: runs.matched, pages: runs.pages };
 }

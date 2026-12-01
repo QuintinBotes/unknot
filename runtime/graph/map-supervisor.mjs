@@ -3,6 +3,7 @@ import { totalmem } from 'node:os';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { UnknotError } from '../core/errors.mjs';
+import { usesMapStaging } from '../state/map-staging.mjs';
 import { withSpan } from '../telemetry/otel.mjs';
 import { MAP_PHASES, SAMPLE_INTERVAL_MS } from './map-memory.mjs';
 
@@ -56,13 +57,14 @@ export function workerExecArgv(execArgv = process.execArgv, nodeOptions = proces
 function runWorker({ root, paths, projectId, store }, { onProgress, ...options }) {
   const budget = options.config.limits?.max_map_rss_mb;
   const budgeted = Number.isFinite(budget);
-  const staged = options.config.map?.staged && (!store.meta('generation') || options.full);
+  const staged = usesMapStaging(store, options);
+  const execArgv = staged && !process.execArgv.includes('--expose-gc')
+    ? [...process.execArgv, '--expose-gc'] : workerExecArgv();
   const child = fork(new URL('./map-worker.mjs', import.meta.url), {
     detached: true,
-    execArgv: workerExecArgv(),
+    execArgv,
     stdio: ['ignore', 'inherit', 'inherit', 'ipc', 'pipe'],
     serialization: 'advanced',
-    ...(staged && { execArgv: [...process.execArgv, '--expose-gc'] }),
   });
 
   return new Promise((resolve, reject) => {
