@@ -15,6 +15,14 @@ export function extractionReadiness(metrics, files, robust) {
   return +(terms.reduce((sum, term) => sum + (term ?? 0.5), 0) / terms.length).toFixed(3);
 }
 
-// Top-level candidates first: a drill-down fragment of a few files always looks "ready" and would bury the boundaries (#390).
+const retain = (r) => Number(r.treatment === 'T0');
 const level = (r) => (r.drill_down_of ? 1 : 0);
-export const compareReadiness = (a, b) => level(a) - level(b) || b.readiness - a.readiness || a.id.localeCompare(b.id);
+const size = (r) => r.candidate?.modules?.length ?? 0;
+const coupling = (r) => r.candidate?.metrics?.['boundary.coupling'] ?? 1;
+
+export const compareReadiness = (a, b) => retain(a) - retain(b)
+  || level(a) - level(b)
+  || b.readiness - a.readiness
+  || size(b) - size(a)
+  || coupling(a) - coupling(b)
+  || a.id.localeCompare(b.id);

@@ -169,6 +169,7 @@ const LOWER = { high: 'medium', medium: 'low', low: 'low' };
 // Dot-directories hold CI, agent skills and editor setup; shell scripts glue builds together. Neither is a boundary to split.
 const SCRIPT = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd)$/i;
 const partOfSystem = (m) => !isDotDirectoryPath(m.slice('module:'.length)) && !SCRIPT.test(m);
+const MIGRATION_DIR = /(?:^|\/)(?:migrations|alembic\/versions|db\/(?:migrate|migration|changelogs?|flyway|liquibase))\//i;
 
 /** Client routes are a routable seam seen from the client side: served elsewhere until a workspace map names the repository. */
 function seamGaps(cand, signals) {
@@ -235,9 +236,11 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   // A scope that selects nothing (or names a seed that is not there) records nothing.
   if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [], ...toolingSummary, ...sharedKernelNotices };
   const graph = collapseBarrels(raw);
-  const isSource = (n) => n?.type === 'module' && !n.attrs.placeholder && !tests.has(n.id) && !tooling.modules.has(n.id);
+  const migrationPaths = new Set(raw.nodes('migration').map((n) => n.path));
+  const excludedSource = (n) => tooling.modules.has(n.id) || migrationPaths.has(n.path) || MIGRATION_DIR.test(n.path ?? '');
+  const isSource = (n) => n?.type === 'module' && !n.attrs.placeholder && !tests.has(n.id) && !excludedSource(n);
   const canCluster = graph !== raw ? barrelPackageBoundary(raw, (n) => isSource(n) && partOfSystem(n.id)) : null;
-  const eligible = (n) => !tooling.modules.has(n.id) && !excluded.has(n.id) && inScope(n);
+  const eligible = (n) => !excludedSource(n) && !excluded.has(n.id) && inScope(n);
   const scopedSource = graph.nodes('module').filter((n) => isSource(n) && inScope(n));
   const source = scopedSource.filter((n) => !excluded.has(n.id));
   const sharedIds = scopedSource.filter((n) => excluded.has(n.id) && partOfSystem(n.id)).map((n) => n.id).sort();
