@@ -41,7 +41,7 @@ test('architecture writes view pages, styles.md and workspace.dsl in mode plan',
   const { dir } = makeProject([...microservices(), ...layeredMonolith()]);
   const out = await capture(() => architecture.run({ positional: [], flags: { cwd: dir } }));
   const base = join(dir, '.unknot', 'docs', 'architecture');
-  for (const f of ['unknot-landscape.md', 'unknot-context.md', 'unknot-containers.md', 'unknot-components.md', 'unknot-deployment.md', 'unknot-sequences.md', 'unknot-data-ownership.md', 'unknot-trust-boundaries.md', 'unknot-cycles.md', 'unknot-build-deploy-coupling.md', 'styles.md', 'workspace.dsl']) {
+  for (const f of ['unknot-landscape.md', 'unknot-context.md', 'unknot-containers.md', 'unknot-components.md', 'unknot-deployment.md', 'unknot-sequences.md', 'unknot-data-ownership.md', 'unknot-trust-boundaries.md', 'unknot-cycles.md', 'unknot-build-deploy-coupling.md', 'unknot-events.md', 'styles.md', 'workspace.dsl']) {
     assert.ok(existsSync(join(base, f)), f);
   }
   const page = readFileSync(join(base, 'unknot-containers.md'), 'utf8');
@@ -50,7 +50,7 @@ test('architecture writes view pages, styles.md and workspace.dsl in mode plan',
   assert.match(page, /\| observed \| \d+ \|/);
   assert.match(readFileSync(join(base, 'styles.md'), 'utf8'), /## microservices \(/);
   assert.match(readFileSync(join(base, 'workspace.dsl'), 'utf8'), /^workspace /);
-  assert.match(out, /Wrote 12 file/);
+  assert.match(out, /Wrote 13 file/);
 });
 
 test('architecture --json shape and custom --out', async () => {

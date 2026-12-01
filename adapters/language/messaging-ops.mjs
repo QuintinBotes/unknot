@@ -1,7 +1,7 @@
 // One messaging rule: a call/marker names a channel and a direction. Library spellings
 // are data; there is no per-library extractor. Unknown names remain local evidence.
 import { edgeFact, nodeFact } from '../../runtime/graph/facts.mjs';
-import { argumentsOf, callsIn, MAX_OPERATIONS, stringValue, view } from './contract-scan.mjs';
+import { argumentsOf, callsIn, closing, MAX_OPERATIONS, MAX_TEXT, stringValue, view } from './contract-scan.mjs';
 
 export const MESSAGING_SYNTAX = [
   { family: 'producer', names: ['send'], receiver: /producer|kafka|template/i, direction: 'PUBLISHES', channel: 'topic', argument: 0, object: 'topic' },
@@ -34,6 +34,116 @@ const NOT_A_CHANNEL = /=>|^\(?[\w\s,]*\)?\s*->|^(?:function|func|lambda|async|fn
 
 // Most files call none of the names: a text test spares them the lexer.
 const TRIGGER = new RegExp(`\\b(?:${[...new Set(MESSAGING_SYNTAX.flatMap((r) => r.names))].join('|')})\\s*\\(`);
+
+const EVENT_HANDLERS = ['INotificationHandler', 'IRequestHandler', 'IConsumer', 'IHandle', 'IHandleMessages', 'IEventHandler', 'IDomainEventHandler'];
+const EVENT_PUBLISHERS = ['IMediator.Publish', 'IMediator.Send', 'ISender.Send', 'IPublisher.Publish', 'IPublishEndpoint.Publish',
+  'IEventBus.Publish', 'IEventBus.PublishAsync', 'IDomainEventBus.Publish', 'IDomainEventBus.PublishAsync'];
+const CS_NAME = String.raw`(?:global::)?(?:[A-Za-z_]\w*\s*\.\s*)*[A-Za-z_]\w*`;
+const CS_TYPE_NAME = new RegExp(`^${CS_NAME}$`);
+const simpleType = (name) => name?.replace(/\s/g, '').split(/::|\./).at(-1);
+const CONSTRUCTED = new RegExp(`^new\\s+(${CS_NAME})\\s*(?=[({])`);
+const DECLARED = new RegExp(`\\b(${CS_NAME})(?:\\s*<\\s*(${CS_NAME})\\s*>)?\\??\\s+@?([A-Za-z_]\\w*)\\s*(?=[=,;){}])`, 'g');
+const OUTBOX_FIELD = /\b(?:EventType|Type|MessageType|EventName)\s*=\s*/i;
+const OUTBOX_TYPE = /^(?:(?:nameof|typeof)\s*\(\s*([\w:.]+)\s*\)|"([\w.]+)")/;
+const ADD = /^Add(?:Range)?(?:Async)?$/;
+const OUTBOX = /outbox/i;
+const OUTBOX_PUBLISH = /^Publish(?:Async)?$/;
+// Value, task and collection types are payload shapes, never event names.
+const NOT_AN_EVENT = /^(?:int|uint|long|ulong|short|ushort|byte|sbyte|bool|string|object|decimal|double|float|char|dynamic|var|void|Guid|DateTime|DateTimeOffset|TimeSpan|Task|ValueTask|Array|I?(?:ReadOnly)?(?:List|Collection|Enumerable|Dictionary|Set|HashSet))$/;
+// A converter call such as `x.ToReservationCreatedEvent()` names the event it builds.
+const BUILT = new RegExp(`(?:\\bnew\\s+(${CS_NAME})\\s*[({]|\\bTo([A-Z]\\w*(?:Event|Message))\\s*\\()`);
+/** `_reservationsOutbox` → `ReservationsOutbox`: the outbox stands for its events when none is named. */
+const outboxName = (receiver, binding) => (OUTBOX.test(binding?.type ?? '') ? binding.type
+  : receiver.replace(/^_+/, '').replace(/^./, (c) => c.toUpperCase()))
+  // An outbox's interface and implementation (`IReservationsOutboxInternalComponent`) name one outbox.
+  .replace(/^I(?=[A-Z])/, '').replace(/(?:Internal)?Component$/, '');
+
+function outboxEvent(lx, start, end) {
+  const field = OUTBOX_FIELD.exec(lx.code.slice(start, end));
+  if (!field) return undefined;
+  const type = OUTBOX_TYPE.exec(lx.plain.slice(start + field.index + field[0].length, end));
+  return simpleType(type?.[1] ?? type?.[2]);
+}
+
+/** C# type uses and dispatches, using the same node/edge vocabulary as channel messaging. */
+export function csharpEventFacts(path, lx, types, config, pv) {
+  const handlers = new Set([...EVENT_HANDLERS, ...(config?.handler_interfaces ?? [])].map(simpleType));
+  const publishers = new Set([...EVENT_PUBLISHERS, ...(config?.publisher_methods ?? [])]);
+  const facts = [];
+  let operations = 0;
+  const emit = (type, line, direction, via, detail) => {
+    if (!type || NOT_AN_EVENT.test(type) || operations >= MAX_OPERATIONS) return;
+    operations++;
+    const evidence = pv(line);
+    facts.push(nodeFact('event', type, {}, evidence));
+    facts.push(edgeFact(direction, `module:${path}`, `event:${type}`, { via, ...detail }, evidence));
+  };
+  for (const t of types) {
+    for (const [base, args] of t.csBases ?? []) {
+      const name = simpleType(base);
+      if (name === 'INotification' && !args.length) emit(t.name, t.startLine, 'CONTAINS', 'notification');
+      if (t.kind === 'interface' || !handlers.has(name) || !args.length || !CS_TYPE_NAME.test(args[0]) || t.csTypeParams.includes(args[0])) continue;
+      emit(simpleType(args[0]), t.startLine, 'CONSUMES', 'handler', { interface: name, handler: t.name });
+    }
+  }
+
+  const matcher = new Set([...publishers].map(simpleType));
+  const methodNames = [...matcher, 'Add', 'AddAsync', 'AddRange', 'AddRangeAsync'].join('|');
+  const code = lx.code.slice(0, MAX_TEXT);
+  const calls = new RegExp(String.raw`\b([A-Za-z_]\w*)(?:\s*\.\s*Set\s*<\s*(${CS_NAME})\s*>\s*\(\s*\))?\s*\??\.\s*(${methodNames})(?:\s*<\s*(${CS_NAME})\s*>)?\s*\(`, 'g');
+  const candidates = code.matchAll(calls);
+  let next = candidates.next();
+  if (next.done) return facts;
+  const declarations = new Map();
+  for (const m of code.matchAll(DECLARED)) {
+    const [, rawType, generic, name] = m;
+    const start = m.index + m[0].length;
+    const tail = code.slice(start, start + 250);
+    const type = rawType === 'var' ? CONSTRUCTED.exec(tail.replace(/^=\s*/, ''))?.[1] : rawType;
+    if (!type || !/^[A-Z_]/.test(simpleType(type))) continue;
+    const binding = { type: simpleType(type), generic: simpleType(generic) };
+    if (OUTBOX.test(binding.type) && tail.startsWith('=')) {
+      const initializer = /^[^;]{0,4000}/.exec(code.slice(start, start + 4000))[0];
+      binding.event = outboxEvent(lx, start, start + initializer.length);
+    }
+    if (!declarations.has(name)) declarations.set(name, binding);
+    else {
+      const previous = declarations.get(name);
+      if (previous?.type !== binding.type || previous.generic !== binding.generic || previous.event !== binding.event) declarations.set(name, null);
+    }
+  }
+  for (; !next.done && operations < MAX_OPERATIONS; next = candidates.next()) {
+    const m = next.value;
+    const [, receiver, setType, method, generic] = m;
+    const binding = declarations.get(receiver);
+    const outboxReceiver = OUTBOX.test(receiver) || OUTBOX.test(setType ?? '') || OUTBOX.test(binding?.type ?? '') || OUTBOX.test(binding?.generic ?? '');
+    const outbox = outboxReceiver && (ADD.test(method) || OUTBOX_PUBLISH.test(method));
+    const publisher = publishers.has(method) || publishers.has(`${binding?.type}.${method}`);
+    if (!outbox && !publisher && !ADD.test(method)) continue;
+    const open = m.index + m[0].length - 1;
+    const end = closing(code, open);
+    if (end < 0) continue;
+    const { positional, named } = argumentsOf(code.slice(open + 1, end));
+    const expression = named.notification ?? named.request ?? named.message ?? named.entity ?? named.eventdata ?? named.events ?? named.event
+      ?? (outbox && OUTBOX_PUBLISH.test(method) ? positional.at(-1) : positional[0]) ?? '';
+    const argument = declarations.get(/^(?:this\s*\.\s*)?@?([A-Za-z_]\w*)$/.exec(expression)?.[1]);
+    const type = simpleType(CONSTRUCTED.exec(expression)?.[1]) ?? argument?.type;
+    const line = lx.lineOf(m.index);
+    if (outbox || (ADD.test(method) && type && OUTBOX.test(type))) {
+      const event = outboxEvent(lx, open + 1, end) ?? argument?.event;
+      const built = BUILT.exec(expression) ?? BUILT.exec(code.slice(open + 1, end));
+      // With several positional arguments the first is often context (a client, a key): only an event built in the call names it.
+      const single = Object.keys(named).length > 0 || positional.length <= 1;
+      const named_ = event ?? (single ? type : undefined) ?? simpleType(built?.[1] ?? built?.[2]);
+      const fallback = OUTBOX_PUBLISH.test(method) || !single ? outboxName(receiver, binding) : simpleType(setType) ?? binding?.generic;
+      emit(named_ && !NOT_AN_EVENT.test(named_) ? named_ : fallback, line, 'PUBLISHES', 'outbox', { method });
+    } else if (publisher) {
+      // MediatR Send<T> names the response in common overloads.
+      emit(type ?? (method !== 'Send' ? simpleType(generic) : undefined), line, 'PUBLISHES', 'dispatch', { method });
+    }
+  }
+  return facts;
+}
 
 export function messagingCandidates(path, text, lang) {
   if (!TRIGGER.test(text)) return [];
