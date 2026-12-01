@@ -1,4 +1,5 @@
 import { execFile, fork } from 'node:child_process';
+import { totalmem } from 'node:os';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { UnknotError } from '../core/errors.mjs';
@@ -39,11 +40,25 @@ export function superviseMap(ctx, options) {
   return withSpan('map', {}, () => runWorker(ctx, options));
 }
 
+/**
+ * Node flags for the map worker. A forked child gets V8's default old-space limit (~4 GB), which a
+ * large repository's map exceeds while still fitting in RAM (#249): size it to half the machine's
+ * memory (at least V8's default), unless the caller already chose a limit. A budget is enforced by
+ * the RSS sampler, not the heap limit, so a breach is reported with its phase instead of a V8 abort.
+ */
+export function workerExecArgv(execArgv = process.execArgv, nodeOptions = process.env.NODE_OPTIONS ?? '', mem = totalmem()) {
+  const chosen = /--max-old-space-size/.test(`${execArgv.join(' ')} ${nodeOptions}`);
+  if (chosen) return execArgv;
+  const mb = Math.max(4096, Math.floor(mem / 1048576 / 2));
+  return [...execArgv, `--max-old-space-size=${mb}`];
+}
+
 function runWorker({ root, paths, projectId, store }, { onProgress, ...options }) {
   const budget = options.config.limits?.max_map_rss_mb;
   const budgeted = Number.isFinite(budget);
   const child = fork(new URL('./map-worker.mjs', import.meta.url), {
     detached: true,
+    execArgv: workerExecArgv(),
     stdio: ['ignore', 'inherit', 'inherit', 'ipc', 'pipe'],
     serialization: 'advanced',
   });
