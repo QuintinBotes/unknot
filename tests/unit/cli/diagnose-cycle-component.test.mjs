@@ -100,3 +100,42 @@ test('--objective decompose lists the cycle before every non-cycle finding', () 
   assert.equal(kinds[0], 'module.dependency-cycle');
   assert.ok(kinds.slice(0, last + 1).every((k) => k.endsWith('-cycle')));
 });
+
+for (const [language, ext, wording] of [
+  ['csharp', 'cs', /navigation propert/],
+  ['java', 'java', /package or build module/],
+  ['kotlin', 'kt', /package or build module/],
+]) {
+  test(`explain describes ${language} type dependencies with a cross-area cycle and shared provenance`, () => {
+    const proj = mkTmp(join(tmpdir(), 'uk-cyc-proj-'));
+    const a = `core/A.${ext}`, b = `core/B.${ext}`, c = `feature/C.${ext}`;
+    const nodes = [a, b, c].map((path) => nodeFact('module', path, {
+      path, attrs: { language, namespace: path.split('/')[0] },
+    }, p));
+    const facts = [...nodes, imp(a, b), imp(b, a), imp(a, c, { line: 11 }), imp(c, b, { line: 22 })];
+    const ctx = openProject(proj, { create: true });
+    project(ctx, facts, { commit: 'abc123', observedAt: '2026-01-01T00:00:00Z' });
+    ctx.store.close();
+    const [finding] = cycles(diagnose(proj));
+    assert.ok(finding);
+    const cli = (...args) => {
+      const r = spawnSync(process.execPath, [BIN, ...args, '--cwd', proj], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const rank = cli('diagnose');
+    assert.match(rank, /Ranked by priority × √\(1 \+ impact\), with objective and calibration weights/);
+    const raw = JSON.parse(cli('explain', finding.id, '--json'));
+    const evidence = raw['2_evidence'].filter((e) => e.summary.startsWith('depends on '));
+    assert.deepEqual(evidence.map((e) => e.source_ref), [`${a}:11`, `${c}:22`, `${b}:1`]);
+    assert.deepEqual(evidence.map((e) => e.summary), [c, b, a].map((path) => `depends on ${path}`));
+    assert.ok(evidence.every((e) => e.provenance.some((p) => p.extractor === 'test')));
+    const rendered = cli('explain', finding.id);
+    assert.match(rendered, wording);
+    assert.match(rendered, /interface owned by the caller/);
+    assert.doesNotMatch(rendered, /import-time|re-exports|import order/i);
+    assert.equal(rendered.match(/ast, test, high/g)?.length, 1);
+    assert.match(rendered, /Evidence provenance\n  \[1\] ast, test, high/);
+    assert.ok(rendered.includes(`${c}:22 — observed: depends on ${b} [1]`));
+  });
+}

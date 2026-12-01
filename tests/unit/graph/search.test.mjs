@@ -252,3 +252,35 @@ test('the MCP server awaits the async search_text call and replies on stdio', ()
   assert.equal(reply.result.structuredContent.searched, true);
   assert.equal(reply.result.structuredContent.counts.hits, 1);
 });
+
+test('exact type declarations outrank indexed strings and scanned definitions, and Markdown is a use', async () => {
+  const { p, config, graph } = await mapAndSearch({
+    'README.md': '- Order: operations guide\n- Name = "Order"\n- View the class Order\n',
+    'src/A.cs': 'public class Tests {\n    public const string Name = "Order";\n    public const string First = "Order_Create";\n    public const string Second = "Order_Update";\n}\n',
+    'src/Z.cs': 'public record class Order(string Name);\npublic interface Contract {}\npublic class Handler {}\n',
+  });
+  const bin = fileURLToPath(new URL('../../../bin/unknot', import.meta.url));
+  const result = spawnSync(process.execPath, [bin, 'search', 'Order', '--limit', '1', '--cwd', p.dir], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /src\/Z\.cs:1[\s\S]*constant Order_Create:/);
+  const opts = { config, graph, store: p.ctx.store };
+  for (const run of [searchText, searchTextConcurrent]) {
+    const indexed = await run(p.dir, { ...opts, text: 'Order', limit: 1 });
+    assert.equal(indexed.answered_by, 'graph');
+    assert.equal(indexed.constants_matched, 2);
+    assert.deepEqual(indexed.definitions.map((h) => [h.path, h.line, h.definition.kind]), [['src/Z.cs', 1, 'type']]);
+    for (const [name, line] of [['Contract', 2], ['Handler', 3]]) {
+      // No constant names it, so the scan answers: the declaration first, and its uses are still listed.
+      const result = await run(p.dir, { ...opts, text: name });
+      assert.notEqual(result.answered_by, 'graph');
+      assert.deepEqual(result.definitions.slice(0, 1).map((h) => [h.path, h.line, h.definition.kind]), [['src/Z.cs', line, 'type']]);
+    }
+    const scan = await run(p.dir, { ...opts, text: 'Order', scan: true });
+    assert.deepEqual(scan.definitions.map((h) => [h.path, h.definition.kind]), [['src/Z.cs', 'type'], ['src/A.cs', 'constant']]);
+    assert.deepEqual(scan.uses.filter((h) => h.path === 'README.md').map((h) => h.line), [1, 2, 3]);
+    const scoped = await run(p.dir, { ...opts, text: 'Order', scope: ['src/A.cs'], limit: 1 });
+    assert.equal(scoped.definitions[0].definition.kind, 'constant');
+    const glob = await run(p.dir, { ...opts, text: 'Order', scope: ['src/Z*.cs'], limit: 1 });
+    assert.equal(glob.definitions[0].definition.kind, 'type');
+  }
+});

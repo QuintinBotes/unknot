@@ -4,6 +4,7 @@ import * as K from '../../helpers/kernel.mjs';
 import { analysisGapLines } from '../../../runtime/diagnose/analysis-coverage.mjs';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
 import quality from '../../../adapters/quality/index.mjs';
+import { nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
 
 after(() => K.cleanup());
@@ -176,4 +177,37 @@ test('diagnose names the languages that were not analysed (#92)', async () => {
   const res = await diagnose(p.ctx, { config: K.cfg({ mode: 'plan' }), only: ['local'] });
   const lines = analysisGapLines(res.analysis.unavailable).join('\n');
   for (const language of ['fsharp', 'powershell', 'shell', 'razor']) assert.match(lines, new RegExp(`  ${language}: `), language);
+});
+
+test('diagnose identifies one unread C# source file while reporting analyses that ran', async () => {
+  const graphAdapter = {
+    id: 'coverage-fixture',
+    version: '1',
+    capabilities: { files: ['src/Read.cs'] },
+    extract: (file) => [nodeFact('module', file.path, {
+      path: file.path, attrs: { language: 'csharp', analyses: ['size', 'complexity', 'nesting', 'member_count'] },
+    }, prov({ source_type: 'ast', source_ref: `${file.path}:1`, extractor: 'coverage-fixture' }))],
+  };
+  const p = K.makeProject({ files: { 'src/Read.cs': cs(1), 'src/Unread.cs': cs(2) } });
+  const config = K.cfg({ mode: 'plan' });
+  await mapRepository(p.ctx, { config, configDigest: 'd', history: false, adapters: [graphAdapter] });
+  const res = await diagnose(p.ctx, { config, only: ['local'] });
+  const csharp = res.analysis.unavailable.find((entry) => entry.language === 'csharp');
+  const metrics = ['size', 'complexity', 'nesting', 'member_count'];
+  assert.deepEqual(csharp.ran, metrics);
+  assert.deepEqual(csharp.missing, []);
+  assert.deepEqual(csharp.file_gaps, [{ path: 'src/Unread.cs', missing: metrics, no_module_fact: true }]);
+  assert.deepEqual(analysisGapLines([csharp]), [
+    '  csharp: 1 of 2 source file(s) have analysis gaps.',
+    '    src/Unread.cs: no module fact from an adapter',
+  ]);
+});
+
+test('an analysis that ran for no file is still named, and a long gap list is capped (#398)', () => {
+  const file_gaps = Array.from({ length: 250 }, (_, i) => ({ path: `src/F${i}.cs`, missing: ['nesting'] }));
+  const entry = { language: 'csharp', files: 300, ran: ['size'], missing: ['nesting'], file_gaps: file_gaps.slice(0, 200), file_gaps_total: 250 };
+  const lines = analysisGapLines([entry]);
+  assert.equal(lines[0], '  csharp: nesting analysis ran for no file.');
+  assert.equal(lines[1], '  csharp: 250 of 300 source file(s) have analysis gaps.');
+  assert.equal(lines.at(-1), '    245 more file(s). Use --json to list the first 200.');
 });

@@ -320,7 +320,7 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
 }
 
 /** The stored graph read one node and one adjacency list at a time, in the order `Graph.fromStore` gives them. */
-function storeGraph(store) {
+export function storeGraph(store) {
   const nodes = new BoundedMap(4096);
   const getNode = store.db.prepare('SELECT * FROM nodes WHERE id = ?');
   const edge = (r) => ({ id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
@@ -329,6 +329,7 @@ function storeGraph(store) {
   const outType = store.db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? ORDER BY id');
   const inType = store.db.prepare('SELECT * FROM edges WHERE dst = ? AND type = ? ORDER BY id');
   const pick = (rows, type) => (type ? rows.filter((r) => (Array.isArray(type) ? type.includes(r.type) : r.type === type)) : rows).map(edge);
+  const singleType = (type) => Array.isArray(type) && type.length === 1 ? type[0] : type;
   const g = {
     node(id) {
       if (!nodes.has(id)) {
@@ -337,10 +338,15 @@ function storeGraph(store) {
       }
       return nodes.get(id);
     },
-    // Only package names (packageName) list nodes by type; there are few.
     nodes: (type) => store.all('SELECT id FROM nodes WHERE type = ? ORDER BY id', type).map((r) => g.node(r.id)),
-    out: (id, type) => typeof type === 'string' ? outType.all(id, type).map(edge) : pick(out.all(id), type),
-    in: (id, type) => typeof type === 'string' ? inType.all(id, type).map(edge) : pick(inn.all(id), type),
+    out(id, types) {
+      const type = singleType(types);
+      return typeof type === 'string' ? outType.all(id, type).map(edge) : pick(out.all(id), type);
+    },
+    in(id, types) {
+      const type = singleType(types);
+      return typeof type === 'string' ? inType.all(id, type).map(edge) : pick(inn.all(id), type);
+    },
   };
   return g;
 }
@@ -570,6 +576,14 @@ export function updateDerived(ctx, delta, from, generation, spec = []) {
     store.run("INSERT INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: at, layers: spec }));
   });
   return true;
+}
+
+/** Read just the stored components for commands that do not need the rest of the graph. */
+export function storedSccs(ctx) {
+  const at = rowsGeneration(ctx, Number(ctx.store.meta('generation') ?? 0));
+  if (at == null) return null;
+  return ctx.store.all("SELECT body FROM derived WHERE generation = ? AND kind = 'scc'", at)
+    .map((r) => loadDerived('scc', r.body));
 }
 
 /**

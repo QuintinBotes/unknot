@@ -233,7 +233,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const g = graph ?? Graph.fromStore(ctx.store);
   if (g.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
   const languages = readAnalysisCoverage(ctx.store.meta('mapped_analysis_coverage'));
-  const analysis = { languages, unavailable: languages.filter((entry) => entry.missing.length) };
+  const analysis = { languages, unavailable: languages.filter((entry) => entry.missing.length || entry.file_gaps?.length) };
   readDerived(ctx, 'scc', { graph: g }); // the stored facts detectors read through derivedFor
   const { detectors, errors } = await loadDetectors(config, only);
   const global = globalSignals(g, config);

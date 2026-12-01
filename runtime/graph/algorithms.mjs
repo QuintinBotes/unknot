@@ -7,6 +7,9 @@ import { Graph } from './graph.mjs';
 
 const DEFAULT_EDGES = ['IMPORTS'];
 
+export const compareComponentSize = (a, b) => b.members.length - a.members.length ||
+  (a.members[0] < b.members[0] ? -1 : a.members[0] > b.members[0] ? 1 : 0);
+
 /** Sorted ids of the nodes an algorithm should see, optionally limited by node type. */
 function universe(graph, nodeTypes, nodeFilter) {
   const types = nodeTypes ? new Set(nodeTypes) : null;
@@ -91,8 +94,9 @@ export function stronglyConnectedIds(graph, ids, edgeTypes = DEFAULT_EDGES) {
  * One shortest cycle inside a component, as a node-id list in traversal order (the closing
  * edge from the last back to the first is implied). BFS from every member; the search is
  * cut off at the best length so far. Ties go to the lexicographically first start.
+ * An optional predicate restricts the first edge, e.g. to illustrate a boundary crossing.
  */
-export function shortestCycle(graph, component, edgeTypes = DEFAULT_EDGES) {
+export function shortestCycle(graph, component, edgeTypes = DEFAULT_EDGES, firstEdge) {
   const members = new Set(component);
   const starts = [...component].sort();
   let best = null;
@@ -109,6 +113,7 @@ export function shortestCycle(graph, component, edgeTypes = DEFAULT_EDGES) {
         // A module importing itself (a recursive component) is no cycle to show when others take part.
         const targets = graph.out(v, edgeTypes).map((e) => e.to).filter((t) => members.has(t) && (t !== v || members.size === 1)).sort();
         for (const t of targets) {
+          if (v === start && firstEdge && !firstEdge(start, t)) continue;
           if (t === start) { found = v; break; }
           if (!parent.has(t)) { parent.set(t, v); next.push(t); }
         }
@@ -597,6 +602,26 @@ export function topoOrder(nodes, edges) {
 }
 
 
+/** Groups of files declaring a partial type, including types that share a file. */
+export function partialModuleGroups(graph, ids) {
+  // The files of one partial type are one hub (#75): their fan-in and fan-out are counted once, outside them.
+  // Types sharing a file (a nested partial type, one designer file for several) are one group, named after the outermost.
+  const groupOf = new Map();
+  const partials = [...graph.nodes('class'), ...graph.nodes('interface')].filter((t) => t.attrs?.partial && t.attrs.files?.length > 1)
+    .sort((a, b) => a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
+  for (const t of partials) {
+    const files = t.attrs.files.map((p) => `module:${p}`).filter((id) => ids.has(id));
+    if (files.length < 2) continue;
+    const met = [...new Set(files.map((id) => groupOf.get(id)).filter(Boolean))];
+    const g = met[0] ?? { name: t.name, others: [], files: [] };
+    for (const o of met.slice(1)) { g.others.push(o.name, ...o.others); g.files.push(...o.files); }
+    if (met.length && !g.others.includes(t.name) && g.name !== t.name) g.others.push(t.name);
+    g.files = [...new Set([...g.files, ...files])].sort();
+    for (const id of g.files) groupOf.set(id, g);
+  }
+  return groupOf;
+}
+
 /**
  * The top nodes by fan-in and by fan-out over one or several edge types (distinct neighbours
  * across the union, self loops ignored), for the cartographer's report. `hubs` above is the
@@ -604,29 +629,35 @@ export function topoOrder(nodes, edges) {
  * neighbours may be anywhere unless `within` is set, which counts only accepted neighbours.
  * @returns {{edge_type: string, edge_types: string[], fan_in: {id, n}[], fan_out: {id, n}[]}}
  */
-export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'module', limit = 15, nodeFilter, within = false } = {}) {
-  const types = edgeTypes?.length ? edgeTypes : [edgeType];
-  const wanted = new Set(types);
-  const accept = (id) => !nodeFilter || nodeFilter(graph.node(id));
+export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'module', limit = 15, nodeFilter, within = false, noTests = false } = {}) {
+  const types = edgeTypes?.length ? [...new Set(edgeTypes)] : [edgeType];
+  const nodes = graph.nodes(nodeType);
+  const ids = new Set(nodes.filter((n) => !noTests || n.attrs?.is_test !== true).map((n) => n.id));
+  const groups = nodeType === 'module' ? partialModuleGroups(graph, ids) : new Map();
+  const groupId = (id) => groups.get(id)?.files[0] ?? id;
+  const accepted = nodeFilter && new Set(nodes.filter(nodeFilter).map((n) => n.id));
+  const acceptedGroups = accepted && !within ? new Set([...accepted].map(groupId)) : accepted;
   const inn = new Map();
   const out = new Map();
-  for (const e of graph.edges()) {
-    if (!wanted.has(e.type) || e.from === e.to) continue;
-    if (nodeType && (graph.node(e.from)?.type !== nodeType || graph.node(e.to)?.type !== nodeType)) continue;
-    const fromIn = accept(e.from);
-    const toIn = accept(e.to);
+  const add = (degrees, id, neighbour) => {
+    if (!degrees.has(id)) degrees.set(id, new Set());
+    degrees.get(id).add(neighbour);
+  };
+  for (const type of types) for (const e of graph.edges(type)) {
+    if (!ids.has(e.from) || !ids.has(e.to)) continue;
+    const from = groupId(e.from);
+    const to = groupId(e.to);
+    if (from === to) continue;
+    const fromIn = !acceptedGroups || acceptedGroups.has(within ? e.from : from);
+    const toIn = !acceptedGroups || acceptedGroups.has(within ? e.to : to);
     if (within && !(fromIn && toIn)) continue;
-    // A package-level import targets every file of the package, so it is not fan-in of any one file.
-    if (toIn && !(e.attrs?.package_level && nodeType === 'module')) {
-      if (!inn.has(e.to)) inn.set(e.to, new Set());
-      inn.get(e.to).add(e.from);
-    }
-    if (fromIn) {
-      if (!out.has(e.from)) out.set(e.from, new Set());
-      out.get(e.from).add(e.to);
-    }
+    if (toIn && !(e.attrs?.package_level && nodeType === 'module')) add(inn, to, e.from);
+    if (fromIn) add(out, from, e.to);
   }
-  const rank = (m) => [...m].map(([id, s]) => ({ id, n: s.size })).sort((a, b) => b.n - a.n || (a.id < b.id ? -1 : 1)).slice(0, limit);
+  const rank = (degrees) => [...degrees].map(([id, neighbours]) => {
+    const group = groups.get(id);
+    return { id, n: neighbours.size, ...(group && { name: group.name, members: group.files }) };
+  }).sort((a, b) => b.n - a.n || (a.id < b.id ? -1 : 1)).slice(0, limit);
   return { edge_type: types.join(','), edge_types: types, fan_in: rank(inn), fan_out: rank(out) };
 }
 

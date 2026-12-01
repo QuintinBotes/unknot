@@ -1,17 +1,18 @@
 import { UnknotError } from '../../core/errors.mjs';
 import { matchAny } from '../../core/glob.mjs';
 import { emptyScopeWarning, resolveScope, scopePredicate } from '../../core/scope.mjs';
-import { cycleBreakdown, neighbourhood, rankHubs, resolveRef, explainRef, stronglyConnected } from '../../graph/algorithms.mjs';
-import { MAX_CYCLES, cycleView, impossibleByBuild, impossibleWarning, readDerived } from '../../graph/derived.mjs';
+import { compareComponentSize, cycleBreakdown, neighbourhood, explainRef, stronglyConnected, stronglyConnectedIds } from '../../graph/algorithms.mjs';
+import { MAX_CYCLES, cycleView, impossibleByBuild, impossibleWarning, readDerived, storedSccs, storeGraph, DERIVED_EDGE_TYPES } from '../../graph/derived.mjs';
 
 const ALL_CYCLES = 5000;
 import { EDGE_TYPES } from '../../graph/facts.mjs';
+import { storedHubs } from '../../graph/hubs.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { graphFromDocument, loadWorkspaceGraph } from '../../enterprise/workspace.mjs';
 import { output, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [scope...]|hubs [EDGE] [--type T,..] [--within] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)';
+export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)';
 
 const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 
@@ -175,35 +176,57 @@ export async function run({ positional, flags }) {
     }
     return output(flags.json ? rows : `${table(rows, ['type', 'src', 'dst', 'label'])}${capped ? `\n${capped}` : ''}`, { json: flags.json });
   }
-  if (sub === 'cycles') {
-    const g = Graph.fromStore(ctx.store);
+  if (sub === 'cycles') return ctx.store.tx(() => {
     const edgeArg = positional[1] && EDGE_TYPES.has(positional[1]) ? positional[1] : null;
     const types = edgeTypesOf(edgeArg, flags);
     const edgeTypes = types.length ? types : ['IMPORTS'];
-    const pred = scopePredicate(g, positional.slice(edgeArg ? 2 : 1), { edgeTypes });
-    const warn = emptyScopeWarning(pred.scope);
-    if (warn) process.stderr.write(`unknot: ${warn}\n`);
-    // The default view (module imports, whole repository) is the stored derived fact every command
-    // reads; another edge type or a scope is an ad-hoc view computed here.
-    const stored = edgeTypes.length === 1 && edgeTypes[0] === 'IMPORTS' && pred.scope.all ? readDerived(ctx, 'scc', { graph: g }).map((r) => r.body) : null;
+    const scope = positional.slice(edgeArg ? 2 : 1);
+    const imports = edgeTypes.length === 1 && edgeTypes[0] === 'IMPORTS';
+    const useStored = imports && !scope.length;
+    let stored = useStored ? storedSccs(ctx) : null;
+    const g = stored ? storeGraph(ctx.store) : Graph.fromStore(ctx.store, {
+      edgeTypes: useStored ? DERIVED_EDGE_TYPES : imports ? ['IMPORTS', 'CONTAINS', 'DEPENDS_ON'] : edgeTypes,
+    });
+    if (useStored && !stored) stored = readDerived(ctx, 'scc', { graph: g }).map((r) => r.body);
     const cg = cycleView(g);
-    const all = stored ? stored.map((b) => b.members) : stronglyConnected(cg, { edgeTypes, nodeFilter: pred.scope.all ? undefined : pred });
+    let components = stored;
+    if (stored && flags.no_tests) {
+      const testIds = new Set(ctx.store.all("SELECT id FROM nodes WHERE type = 'module' AND json_extract(attrs, '$.is_test') = 1").map((r) => r.id));
+      components = stored.flatMap((component) => {
+        const source = component.members.filter((id) => !testIds.has(id));
+        if (source.length === component.members.length) return [component];
+        return stronglyConnectedIds(cg, source, edgeTypes).map((members) => ({ members }));
+      });
+    }
+    if (!components) {
+      const pred = scopePredicate(g, scope, { edgeTypes });
+      const warn = emptyScopeWarning(pred.scope);
+      if (warn) process.stderr.write(`unknot: ${warn}\n`);
+      const accept = (n) => pred(n) && (!flags.no_tests ||
+        !(n.attrs?.is_test === true || (n.path && g.node(`module:${n.path}`)?.attrs?.is_test === true)));
+      components = stronglyConnected(cg, { edgeTypes, nodeFilter: accept }).map((members) => ({ members }));
+    }
+    const all = components.sort(compareComponentSize);
     // --limit caps the components listed; --max-cycles the elementary cycles per component
     // (0 or "all": as many as the work budget allows).
     const rawMax = flags.max_cycles ?? flags['max-cycles'];
     // "all" is bounded too: at most ALL_CYCLES listed, and the enumeration's own work budget.
     const maxCycles = rawMax === undefined ? MAX_CYCLES : rawMax === 'all' || Number(rawMax) === 0 ? ALL_CYCLES : intFlag({ max_cycles: rawMax }, 'max_cycles', MAX_CYCLES, ALL_CYCLES);
-    const comps = all.slice(0, limit).map((c, i) => {
+    const comps = all.slice(0, limit).map((component) => {
+      const c = component.members;
       // More cycles than were stored for a component: list that one deeper.
-      const b = stored && (maxCycles <= MAX_CYCLES || !stored[i].truncated) ? { ...stored[i], cycles: stored[i].cycles.slice(0, maxCycles), truncated: stored[i].truncated || stored[i].cycles.length > maxCycles } : cycleBreakdown(cg, c, { edgeTypes, maxCycles });
+      const cached = component.cycles !== undefined;
+      const b = cached && (maxCycles <= MAX_CYCLES || !component.truncated)
+        ? { ...component, cycles: component.cycles.slice(0, maxCycles), truncated: component.truncated || component.cycles.length > maxCycles }
+        : cycleBreakdown(cg, c, { edgeTypes, maxCycles });
       // Every listed cycle names the edges that would break it, the ones shared by most cycles first.
       const key = (e) => `${e.from}->${e.to}`;
       const share = new Map();
       for (const y of b.cycles) for (const e of y.edges) share.set(key(e), (share.get(key(e)) ?? 0) + 1);
       const cycles = b.cycles.map((y) => ({ ...y, cut_candidates: [...y.edges].sort((a, z) => share.get(key(z)) - share.get(key(a)) || key(a).localeCompare(key(z))).slice(0, 3).map((e) => ({ ...e, in_cycles: share.get(key(e)) })) }));
       // The check reads import edges: a component over other edge types is not judged by it.
-      const build = stored ? (stored[i].impossible_by_build ? { units: stored[i].build_units, closing: stored[i].closing_edges } : null) : edgeTypes.length === 1 && edgeTypes[0] === 'IMPORTS' ? impossibleByBuild(g, c, cg) : null;
-      return { size: c.length, members: c, ...(build && { impossible_by_build: true, build_units: build.units, closing_edges: build.closing }), cycles, cycles_truncated: b.truncated, cut: b.cut, ...(b.cut_heuristic && { cut_heuristic: true }), ...(stored && { finding: stored[i].finding, ...(stored[i].reason && { reason: stored[i].reason }) }) };
+      const build = cached ? (component.impossible_by_build ? { units: component.build_units, closing: component.closing_edges } : null) : imports ? impossibleByBuild(g, c, cg) : null;
+      return { size: c.length, members: c, ...(build && { impossible_by_build: true, build_units: build.units, closing_edges: build.closing }), cycles, cycles_truncated: b.truncated, cut: b.cut, ...(b.cut_heuristic && { cut_heuristic: true }), ...(cached && { finding: component.finding, ...(component.reason && { reason: component.reason }) }) };
     });
     for (const c of comps) if (c.impossible_by_build) process.stderr.write(`unknot: warning: ${impossibleWarning(c)}\n`);
     if (flags.json) return output(comps, { json: true });
@@ -225,20 +248,20 @@ export async function run({ positional, flags }) {
     ]);
     const note = all.length > comps.length ? `\n(${comps.length} of ${all.length} cycles; raise --limit)` : '';
     return output(lines.join('\n') + note);
-  }
+  }, { deferred: true });
   if (sub === 'hubs') {
-    const g = Graph.fromStore(ctx.store);
     const edgeArg = positional[1] && EDGE_TYPES.has(positional[1]) ? positional[1] : null;
     const types = edgeTypesOf(edgeArg, flags);
     const scope = scopeOf(positional.slice(edgeArg ? 2 : 1), flags);
     const within = flags.within !== undefined;
-    const pred = scopePredicate(g, scope, { edgeTypes: types.length ? types : ['IMPORTS'] });
-    const warn = emptyScopeWarning(pred.scope);
-    if (warn) process.stderr.write(`unknot: ${warn}\n`);
-    const h = rankHubs(g, { edgeTypes: types.length ? types : ['IMPORTS'], limit: Math.min(limit, 200), nodeFilter: pred.scope.all ? undefined : pred, within });
+    const { hubs: h, warning } = storedHubs(ctx.store, {
+      edgeTypes: types.length ? types : ['IMPORTS'], scope, limit: Math.min(limit, 200),
+      within, noTests: Boolean(flags.no_tests),
+    });
+    if (warning) process.stderr.write(`unknot: ${warning}\n`);
     if (flags.json) return output(h, { json: true });
     // Full ids: the tail of a path is what tells two modules apart.
-    const lines = (list) => (list.length ? list.map((x) => `${String(x.n).padStart(6)}  ${x.id}`) : ['     (none)']);
+    const lines = (list) => (list.length ? list.map((x) => `${String(x.n).padStart(6)}  ${x.id}${x.name ? ` (${x.name}, ${x.members.length} files)` : ''}`) : ['     (none)']);
     return output([`fan-in (${h.edge_type}, distinct sources${within ? ', in scope' : ''}):`, ...lines(h.fan_in), '', `fan-out (${h.edge_type}, distinct targets${within ? ', in scope' : ''}):`, ...lines(h.fan_out)].join('\n'));
   }
   if (sub === 'neighbourhood') {
@@ -265,6 +288,6 @@ export async function run({ positional, flags }) {
     const gap = !types.length && lexical.length && !rows.some((r) => r.type === 'CALLS') ? `\nNo CALLS edges: ${lexical.join(', ')} is read lexically here, so calls between files are not extracted (only imports and type references). The semantic tier adds them (docs/roadmap.md, item 1).` : '';
     return output(`${head}${counts ? ` (${counts})` : ''}${gap}\n${table(rows.slice(0, limit), ['type', 'from', 'to'])}${rows.length > limit ? `\n(${limit} of ${rows.length} edges; raise --limit or narrow with --type)` : ''}`);
   }
-  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [scope...]|hubs [EDGE] [--type T,..] [--within] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)');
+  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)');
   return 2;
 }

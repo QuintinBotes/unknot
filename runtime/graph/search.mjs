@@ -7,6 +7,8 @@
 import { readFileSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { matchAny } from '../core/glob.mjs';
+import { pathGlobs } from '../core/scope.mjs';
 import { census, censusPlan, readEntry } from './census.mjs';
 
 const KINDS = new Set(['source', 'test', 'config', 'doc', 'other']);
@@ -14,13 +16,11 @@ const MAX_FILE_HITS = 50;
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const COMMENT = /^\s*(?:\/\/|\/\*|\*|#|--|<!--|;)/;
-const TYPE_DECL = /\b(?:class|struct|interface|record|enum|trait|type)\s+([A-Za-z_]\w*)/g;
+const TYPE_DECL = /^\s*(?:namespace\s+[\w.]+\s*[{;]\s*)?(?:(?:\[[^\]]+\]|@[\w.]+(?:\([^)]*\))?)\s*)*(?:(?:export|default|declare|public|protected|private|internal|file|abstract|sealed|non-sealed|static|final|partial|readonly|ref|unsafe|new|open|data|value|inner|expect|actual|annotation|fun)\s+)*(?:record(?:\s+(?:class|struct))?|class|struct|interface|enum|trait|type)\s+([A-Za-z_]\w*)/;
 
 /** A line that declares a type named `text` (`public partial class Foo`), or null. */
 function typeOn(line, text) {
-  if (COMMENT.test(line)) return null;
-  for (const m of line.matchAll(TYPE_DECL)) if (m[1] === text) return { kind: 'type', name: text };
-  return null;
+  return TYPE_DECL.exec(line)?.[1] === text ? { kind: 'type', name: text } : null;
 }
 
 /**
@@ -40,15 +40,15 @@ export function definitionOn(line, text) {
 const MAX_CONSTANTS = 20;
 
 /**
- * The constant nodes whose string is `text` (first) or starts with it, with each definition and use site
+ * Exact type declarations followed by constant nodes whose string equals or starts with `text`, with each definition and use site
  * (the facts behind the edges, one per line), or null when none is indexed. An exact match does not
- * hide the constants that extend it. Exact and prefix matches only: an answer from the graph never looks at files, so it cannot say a string is absent.
+ * hide the constants that extend it. The graph supplies sites and files supply their display lines.
  */
 function fromGraph(root, { text, graph, store, scope, limit }) {
   const exact = graph.node(`constant:${text}`);
   const longer = graph.nodes('constant').filter((n) => n.name !== text && n.name.startsWith(text)).sort((a, b) => (a.name < b.name ? -1 : 1));
   const matches = exact ? [exact, ...longer] : longer;
-  if (!matches.length) return null;
+
   const shown = matches.slice(0, MAX_CONSTANTS);
   const lines = new Map();
   const lineAt = (path, line) => {
@@ -61,14 +61,32 @@ function fromGraph(root, { text, graph, store, scope, limit }) {
     }
     return (lines.get(path)[line - 1] ?? '').trim().slice(0, 240);
   };
-  const inScope = (path) => !scope.length || scope.some((s) => path === s || path.startsWith(s.endsWith('/') ? s : `${s}/`));
+  const globs = pathGlobs(scope);
+  const inScope = (path) => !globs || matchAny(path, globs);
   const context = (path) => {
     const id = `module:${path}`;
     const owners = graph.out(id, 'OWNED_BY').map((e) => graph.node(e.to)?.name ?? e.to);
     const n = graph.node(id);
     return { module: n ? id : null, ...(owners.length && { owners }), ...(n?.attrs?.language && { language: n.attrs.language }) };
   };
+  const declarations = ['class', 'interface', 'type'].flatMap((kind) => graph.nodes(kind))
+    .filter((n) => n.name === text && n.path && Number.isInteger(n.attrs?.start_line) && inScope(n.path))
+    .map((n) => ({
+      path: n.path, line: n.attrs.start_line,
+      kind: graph.node(`module:${n.path}`)?.attrs?.is_test ? 'test' : 'source',
+    }))
+    .sort((a, b) => Number(a.kind === 'test') - Number(b.kind === 'test') || a.path.localeCompare(b.path) || a.line - b.line);
+  const sitesSeen = new Set();
   const definitions = [];
+  for (const site of declarations) {
+    const key = `${site.path}:${site.line}`;
+    if (sitesSeen.has(key)) continue;
+    sitesSeen.add(key);
+    definitions.push({ ...site, text: lineAt(site.path, site.line), definition: { kind: 'type', name: text }, ...context(site.path) });
+  }
+  // A type with no indexed constant falls through to the scan, which ranks its declaration first and still lists its uses (#400).
+  if (!matches.length) return null;
+  const typesMatched = definitions.length;
   const uses = [];
   const via_constants = [];
   const constants = shown.map((n) => {
@@ -92,7 +110,8 @@ function fromGraph(root, { text, graph, store, scope, limit }) {
     text,
     regex: false,
     answered_by: 'graph',
-    answered_by_note: `answered from ${exact ? `the constant node${longer.length ? ` and ${longer.length} constant(s) that start with the text` : ''}` : `${matches.length} constant node(s) starting with the text`}; docs and strings that are not constants are not in the index (use scan: true to scan the files)`,
+    answered_by_note: `answered from ${typesMatched ? `${typesMatched} indexed type declaration(s)${matches.length ? ' and ' : ''}` : ''}${matches.length ? `${matches.length} matching constant node(s)` : ''}. Use scan: true to search text in the files`,
+    ...(typesMatched && { types_matched: typesMatched }),
     constants,
     constants_matched: matches.length,
     constants_left_out: matches.length - shown.length,
@@ -115,12 +134,19 @@ const PROGRESS_EVERY_MS = 1000;
 function hitsIn(f, body, m) {
   if (!m.body(body)) return [];
   const out = [];
+  const types = [];
+  const lookForType = m.typeName && (f.kind === 'source' || f.kind === 'test');
   const lines = body.split('\n');
-  for (let i = 0; i < lines.length && out.length < MAX_FILE_HITS; i++) {
+  for (let i = 0; i < lines.length; i++) {
+    if (out.length === MAX_FILE_HITS && !lookForType) break;
     if (!m.line(lines[i])) continue;
-    out.push({ path: f.path, line: i + 1, kind: f.kind, text: lines[i].trim().slice(0, 240), definition: m.regex ? null : definitionOn(lines[i], m.text) ?? typeOn(lines[i], m.text) });
+    const type = lookForType ? typeOn(lines[i], m.text) : null;
+    if (!type && out.length === MAX_FILE_HITS) continue;
+    const definition = type ?? (!m.regex && f.kind !== 'doc' ? definitionOn(lines[i], m.text) : null);
+    (type ? types : out).push({ path: f.path, line: i + 1, kind: f.kind, text: lines[i].trim().slice(0, 240), definition });
+    if (types.length === MAX_FILE_HITS) break;
   }
-  return out;
+  return [...types, ...out].slice(0, MAX_FILE_HITS);
 }
 
 /** Lines of a file that use a constant's name without containing the text (one hop). */
@@ -138,7 +164,7 @@ function viaIn(f, body, word, m) {
 
 const matcherFor = (text, regex) => {
   const pattern = regex ? new RegExp(text) : null;
-  return { text, regex, body: (b) => (pattern ? pattern.test(b) : b.includes(text)), line: (l) => (pattern ? pattern.test(l) : l.includes(text)) };
+  return { text, regex, typeName: !regex && /^[A-Za-z_]\w*$/.test(text), body: (b) => (pattern ? pattern.test(b) : b.includes(text)), line: (l) => (pattern ? pattern.test(l) : l.includes(text)) };
 };
 
 const constantNames = (hits) => [...new Set(hits.filter((h) => h.definition?.kind === 'constant').map((h) => h.definition.name))].filter((n) => n.length >= 3);
@@ -158,6 +184,9 @@ function scanResult({ text, regex, scan, graph, files, hits, via, limit, budget,
     return { module: n ? id : null, ...(owners.length && { owners }), ...(n?.attrs?.language && { language: n.attrs.language }) };
   };
   const withContext = (h) => ({ ...h, ...context(h.path) });
+  const definitions = hits.filter((h) => h.definition);
+  const definitionRank = (h) => h.definition.kind === 'type' ? Number(h.kind === 'test') : 2;
+  definitions.sort((a, b) => definitionRank(a) - definitionRank(b));
   const byKind = (list) => list.reduce((m, h) => ((m[h.kind] = (m[h.kind] ?? 0) + 1), m), {});
   const partial = budget.unscanned > 0 || budget.via_unscanned > 0;
   // Nothing scanned (the budget went on listing files, or ran out first): the hit list says nothing about the text.
@@ -171,12 +200,12 @@ function scanResult({ text, regex, scan, graph, files, hits, via, limit, budget,
     text,
     regex,
     answered_by: 'scan',
-    answered_by_note: scan ? 'scanned the files as asked' : regex ? 'a regex is always scanned for' : graph ? 'not an indexed constant (no constant node equals or starts with the text), so the files were scanned' : 'no map yet, so the files were scanned',
+    answered_by_note: scan ? 'scanned the files as asked' : regex ? 'a regex is always scanned for' : graph ? 'no indexed constant matches, so the files were scanned (type declarations rank first)' : 'no map yet, so the files were scanned',
     files_searched: files,
-    definitions: hits.filter((h) => h.definition).slice(0, limit).map(withContext),
+    definitions: definitions.slice(0, limit).map(withContext),
     uses: hits.filter((h) => !h.definition).slice(0, limit).map(withContext),
     via_constants: via.slice(0, limit).map(withContext),
-    counts: { hits: hits.length, definitions: hits.filter((h) => h.definition).length, uses: hits.filter((h) => !h.definition).length, via_constants: via.length, by_kind: byKind(hits) },
+    counts: { hits: hits.length, definitions: definitions.length, uses: hits.filter((h) => !h.definition).length, via_constants: via.length, by_kind: byKind(hits) },
     truncated: hits.length > limit || via.length > limit,
     searched,
     ...(scanned !== null && { files_scanned: scanned }),
@@ -188,7 +217,7 @@ function scanResult({ text, regex, scan, graph, files, hits, via, limit, budget,
 const scanKinds = (f) => KINDS.has(f.kind) && !f.too_large && !f.context;
 
 /**
- * An exact or prefix match on an indexed constant is answered from the graph; anything else
+ * An exact type name or an exact or prefix match on an indexed constant is answered from the graph; anything else
  * (a regex, a string that is not a constant, docs) is scanned for in the files. This form reads
  * the files one after another, so it is for callers that cannot wait on a promise (the MCP
  * server); `searchTextConcurrent` is the same search for the CLI, reading files in parallel.

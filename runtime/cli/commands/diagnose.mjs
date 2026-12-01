@@ -99,10 +99,13 @@ export async function run({ positional, flags }) {
       lines.push('', `Hotspots above ${hotspots.cutoff} commits (showing ${hotspots.files.length} of ${hotspots.total}):`);
       for (const f of hotspots.files) lines.push(`${f.commits} commits  ${f.path}  ${f.findings.join(', ') || '(no open findings)'}`);
     }
-  } else lines.push('', table(rows, ['id', 'priority', 'impact', 'severity', 'risk', 'kind', 'title']));
+  } else {
+    lines.push('', table(rows, ['id', 'priority', 'impact', 'severity', 'risk', 'kind', 'title']));
+    if (rows.length) lines.push(`Ranked by priority × √(1 + impact), with objective and calibration weights. Each kind has a limit in the first group of results, followed by its remaining findings.${res.objective ? ' The named objective groups findings by relevance first.' : ''}`);
+  }
   if (res.hidden) lines.push('', `${res.hidden} code-style finding${res.hidden === 1 ? '' : 's'} hidden (--all to show)`);
   const gaps = analysisGapLines(res.analysis?.unavailable ?? []);
-  if (gaps.length) lines.push('', 'Analysis not run:', ...gaps);
+  if (gaps.length) lines.push('', 'Analysis coverage gaps:', ...gaps);
   if (res.analysis?.contributor_gap && !res.analysis.history_gap) lines.push('', `Contributor counts unmeasured: ${res.analysis.contributor_gap}.`);
   if (res.analysis?.history_gap) lines.push('', `Change frequency and contributor counts unmeasured: ${res.analysis.history_gap}.`);
   if (res.analysis?.held_open) lines.push('', `${res.analysis.held_open.findings.length} history-dependent finding(s) left open (${res.analysis.held_open.reason}).`);
