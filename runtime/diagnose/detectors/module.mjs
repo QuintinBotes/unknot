@@ -7,6 +7,7 @@ import { concentrationDefaults, hasKnowledgeRisk } from '../../graph/history.mjs
 import { packageName } from '../../core/paths.mjs';
 import { pathInScope, scopePredicate } from '../../core/scope.mjs';
 import { condense, cycleBreakdown, instability, partialModuleGroups, shortestCycle, stronglyConnected } from '../../graph/algorithms.mjs';
+import { collapseBarrels } from '../../graph/barrels.mjs';
 import { MAX_CYCLES, derivedFor, impossibleByBuild, layerSpec, layersFor, strictView } from '../../graph/derived.mjs';
 import { LANGUAGE_IDS } from '../../graph/languages.mjs';
 import { clamp, isTestModule, opt } from './local.mjs';
@@ -354,7 +355,8 @@ const unstableDependency = define({
   defaults: { stable_max: 0.3, unstable_min: 0.7, min_dependents: 3 },
   run(graph, o) {
     const out = [];
-    const mods = sourceModules(graph);
+    graph = collapseBarrels(graph);
+    const mods = sourceModules(graph).filter((m) => !m.attrs.barrel);
     const ids = mods.map((m) => m.id);
     const edges = moduleImports(graph, mods);
     const emit = ({ key, fromLabel, toLabel, fromI, toI, fromCa, count, ref, source_ref, scope, level, tests }) => {
@@ -439,7 +441,8 @@ const hubModule = define({
   defaults: { fan_in: 15, fan_out: 15 },
   run(graph, o) {
     const out = [];
-    const mods = sourceModules(graph);
+    graph = collapseBarrels(graph);
+    const mods = sourceModules(graph).filter((m) => !m.attrs.barrel);
     const ids = new Set(mods.map((m) => m.id));
     const groupOf = partialModuleGroups(graph, ids);
     const done = new Set();

@@ -3,8 +3,11 @@
 // over source modules. Each component is normalised to [0, 1] before weighting, so the
 // weights mean what they say. The default weights are heuristics and are reported as such.
 
+import { enclosingRoots } from '../core/paths.mjs';
+import { importWeight } from '../graph/barrels.mjs';
 import { affinityTerms, language } from '../graph/languages.mjs';
 import { runtimeOwnersOf } from './runtime-evidence.mjs';
+import { javascriptPackages } from './tooling.mjs';
 
 const STOP = new Set(['src', 'lib', 'app', 'apps', 'packages', 'internal', 'pkg', 'cmd', 'main', 'index', 'utils', 'util', 'common', 'shared', 'core', 'helpers', 'helper', 'base', 'impl', 'types', 'type', 'model', 'models', 'service', 'services', 'controller', 'controllers', 'handler', 'handlers', 'module', 'modules', 'test', 'tests', 'spec', ...affinityTerms(), 'default', 'get', 'set', 'new', 'init']);
 
@@ -58,6 +61,29 @@ export function efRelationshipFilter(graph, tableUsers, cache) {
     return hubs.get(id);
   };
   return (e) => e.from !== e.to && isEfRelationship(e) && !isHub(e.from) && !isHub(e.to);
+}
+
+/** An imported package barrel exposes a boundary that redirecting its imports must preserve. */
+export function barrelPackageBoundary(graph, isSource) {
+  const barrels = graph.nodes('module').filter((n) => n.attrs.barrel && n.path);
+  if (!barrels.length) return null;
+  const dirs = new Set(javascriptPackages(graph).map((n) => n.attrs.dir));
+  if (!dirs.size) return null;
+  const roots = enclosingRoots(dirs);
+  const packageOf = (id) => roots(graph.node(id)?.path ?? id.slice(7)).at(-1);
+  const exposed = new Set();
+  for (const barrel of barrels) {
+    const pkg = packageOf(barrel.id);
+    if (pkg === undefined || exposed.has(pkg)) continue;
+    if (graph.in(barrel.id, 'IMPORTS').some((e) => isSource(graph.node(e.from))
+      && packageOf(e.from) !== pkg)) exposed.add(pkg);
+  }
+  if (!exposed.size) return null;
+  const partitionOf = (id) => {
+    const pkg = packageOf(id);
+    return exposed.has(pkg) ? pkg : undefined;
+  };
+  return (a, b) => partitionOf(a) === partitionOf(b);
 }
 
 /** EXPOSES edges of a node and everything it contains: a Spring or ASP.NET handler is a method inside a class inside the module. */
@@ -120,10 +146,10 @@ export function unitAffinity(affinity, unitOf, evolution, evolutionaryWeight) {
 
 /**
  * @param {import('../graph/graph.mjs').Graph} graph
- * @param {{modules: string[], weights: object}} opts
+ * @param {{modules: string[], weights: object, importGraph?: import('../graph/graph.mjs').Graph}} opts
  * @returns {{nodes: string[], edges: {a, b, w, parts}[], components: object, weights: object}}
  */
-export function buildAffinity(graph, { modules, weights }) {
+export function buildAffinity(graph, { modules, weights, importGraph = graph }) {
   const set = new Set(modules);
   const cache = new Map();
   const comp = { S: new Map(), D: new Map(), E: new Map(), M: new Map() };
@@ -133,7 +159,14 @@ export function buildAffinity(graph, { modules, weights }) {
     m.set(k, (m.get(k) ?? 0) + w);
   };
   // S: imports between modules, and calls rolled up to their modules.
-  for (const e of graph.edges('IMPORTS')) add(comp.S, e.from, e.to, Math.max(1, e.attrs.names?.length ?? 1));
+  for (const e of graph.edges('IMPORTS')) add(comp.S, e.from, e.to, importWeight(e));
+  // Forwarding links keep the barrels connected to the modules they expose.
+  if (importGraph !== graph) {
+    for (const id of modules) {
+      if (!importGraph.node(id)?.attrs.barrel) continue;
+      for (const e of importGraph.out(id, 'IMPORTS')) add(comp.S, e.from, e.to, importWeight(e));
+    }
+  }
   for (const e of graph.edges('CALLS')) add(comp.S, moduleOf(graph, e.from, cache), moduleOf(graph, e.to, cache), 1);
   // D: EF relationships and shared tables, with writes weighted above reads.
   const touch = new Map();

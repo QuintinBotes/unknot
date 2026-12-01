@@ -12,7 +12,7 @@ const dirOf = (id) => id.slice(7).split('/').slice(0, -1).join('/');
  * @returns {{folds: Map<number, {module: string, via: string, importers: string[], cluster?: number}[]>, absorbed: Map<number, number>}}
  *   folds per cluster index; absorbed maps a cluster that joined another to the one it joined
  */
-export function foldSiblings(graph, clusters, eligible) {
+export function foldSiblings(graph, clusters, eligible, canCluster = null) {
   const owner = new Map();
   clusters.forEach((ms, i) => ms.forEach((m) => owner.set(m, i)));
   const pool = [...eligible].sort();
@@ -33,6 +33,7 @@ export function foldSiblings(graph, clusters, eligible) {
     // repository root or a top-level directory: that would reach half the code base.
     const roots = [...count].filter(([d, n]) => n >= 2 && d.split('/').length >= 2).map(([d]) => d);
     const anchor = (id) => {
+      if (canCluster && !canCluster(members[0], id)) return null;
       const d = dirOf(id);
       if (via.has(d)) return via.get(d);
       const r = roots.find((x) => d.startsWith(`${x}/`));

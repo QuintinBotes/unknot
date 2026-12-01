@@ -1,11 +1,13 @@
 import { fields, requireField } from '../core/observation-format.mjs';
 import { scopePredicate } from '../core/scope.mjs';
+import { collapseBarrels } from '../graph/barrels.mjs';
 import { testSet } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { buildAffinity } from './affinity.mjs';
 import { ownersOfTables } from './candidates.mjs';
 import { isFrontendModule } from './frontend.mjs';
 import { currentGeneration, loadRecords } from './records.mjs';
+import { toolingPackages } from './tooling.mjs';
 
 const round = (n) => +n.toFixed(6);
 
@@ -75,14 +77,17 @@ export function compareMove(ctx, scenario, weights) {
   requireField(typeof scenario.run_id === 'string' && scenario.run_id.length, 'set run_id from the saved decomposition record');
   const pair = selectGroups(loadRecords(ctx), scenario, gen);
   const moved = movingFiles(pair[0], scenario.member);
-  const graph = Graph.fromStore(ctx.store);
-  const tests = testSet(graph);
-  const inScope = scopePredicate(graph, pair[0].scope?.entries ?? []);
+  const raw = Graph.fromStore(ctx.store);
+  const tests = testSet(raw);
+  const tooling = toolingPackages(raw, tests);
+  const inScope = scopePredicate(raw, pair[0].scope?.entries ?? []);
+  const graph = collapseBarrels(raw);
   const front = pair[0].target === 'frontend';
-  const modules = graph.nodes('module').filter((n) => !tests.has(n.id) && !n.attrs.placeholder && inScope(n) && isFrontendModule(graph, n) === front).map((n) => n.id);
+  const modules = graph.nodes('module').filter((n) => !tests.has(n.id) && !n.attrs.placeholder
+    && !tooling.modules.has(n.id) && inScope(n) && isFrontendModule(graph, n) === front).map((n) => n.id);
   const eligible = new Set(modules);
   for (const rec of pair) requireField(rec.candidate.modules.every((id) => eligible.has(id)), 'saved member missing from target graph, rerun map and decompose');
-  const affinity = buildAffinity(graph, { modules, weights });
+  const affinity = buildAffinity(graph, { modules, weights, importGraph: raw });
   const imports = graph.edges('IMPORTS').filter((e) => graph.node(e.from)?.type === 'module' && graph.node(e.to)?.type === 'module' &&
     !tests.has(e.from) && !tests.has(e.to) && e.attrs.via !== 'namespace' && e.attrs.confidence !== 'low' && !e.attrs.low)
     .map(({ from, to }) => ({ from, to }));

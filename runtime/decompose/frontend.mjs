@@ -35,7 +35,7 @@ export function featureOf(path) {
  * Route groups, closures and the frontend signals of the vocabulary.
  * @returns {{modules: string[], groups: object[], signals: object, violations: object[], gaps: string[]}}
  */
-export function analyzeFrontend(graph, { scopeFilter = () => true } = {}) {
+export function analyzeFrontend(graph, { scopeFilter = () => true, routeGraph = graph } = {}) {
   const modules = graph.nodes('module').filter((n) => isFrontendModule(graph, n) && scopeFilter(n)).map((n) => n.id);
   const set = new Set(modules);
   const gaps = [];
@@ -70,7 +70,7 @@ export function analyzeFrontend(graph, { scopeFilter = () => true } = {}) {
       const [id, d] = queue.shift();
       if (seen.has(id) || !set.has(id) || d > 6) continue;
       seen.add(id);
-      for (const e of graph.out(id, 'IMPORTS')) queue.push([e.to, d + 1]);
+      for (const e of routeGraph.out(id, 'IMPORTS')) queue.push([e.to, d + 1]);
     }
     closures.set(r.id, seen);
   }

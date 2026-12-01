@@ -32,9 +32,11 @@ function hasStableSplit(input, nodes, countFiles, threshold, seed) {
  * every candidate without moving the partition of the rest.
  * @returns {{candidates: object[], modularity: number, stats: object}}
  */
-export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, keep = () => true, now = new Date().toISOString(), groupedHistory = false } = {}) {
+export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, keep = () => true, cycleGraph = graph, canCluster = null, now = new Date().toISOString(), groupedHistory = false } = {}) {
   const input = { nodes: affinity.nodes, edges: affinity.edges.map(({ a, b, w }) => ({ a, b, w })) };
-  const rob = robustness(input, { seed });
+  const representative = (id) => units?.files.get(id)?.[0] ?? id;
+  const clustering = canCluster ? { ...input, edges: input.edges.filter(({ a, b }) => canCluster(representative(a), representative(b))) } : input;
+  const rob = robustness(clustering, { seed });
   const partition = rob.baseline;
   const cm = clusterMetrics(input, partition, { sizeBand });
   const stability = new Map();
@@ -42,12 +44,12 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
   for (const c of rob.communities) for (const m of c.members) stability.set(m, c.stability), brokenBy.set(m, c.broken_by);
   const cache = new Map();
   const tableOwners = ownersOfTables(graph, cache);
-  const sccs = sccsOf(graph).map((c) => c.members);
+  const sccs = sccsOf(cycleGraph).map((c) => c.members);
   const countFiles = (members) => units ? members.reduce((n, u) => n + units.files.get(u).length, 0) : members.length;
   // A project alone in its community is still a candidate when it holds two files or more.
   const clusters = cm.clusters.filter((cl) => countFiles(cl.members) >= 2);
   // A build unit already holds its files; folding siblings is a file-level repair.
-  const { folds, absorbed } = units ? { folds: new Map(), absorbed: new Set() } : foldSiblings(graph, clusters.map((cl) => cl.members), eligible);
+  const { folds, absorbed } = units ? { folds: new Map(), absorbed: new Set() } : foldSiblings(cycleGraph, clusters.map((cl) => cl.members), eligible, canCluster);
   const label = units ? unitLabels([...units.files.keys()], graph) : null;
   const totalFiles = countFiles(input.nodes);
   const candidates = clusters
@@ -65,7 +67,7 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
       const named = remainder ? { name: 'tangled core / remainder', basis: 'remainder' }
         : units ? unitName(parts, label, units.files) : describeContent(all, graph);
       const partOf = units ? (m) => units.unitOf.get(m) : (m) => m;
-      const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now, groupedHistory });
+      const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, cycleGraph, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now, groupedHistory });
       // Share of the affinity weight touching the candidate that stays inside, and that leaves it.
       metrics.metrics['boundary.cohesion'] = +cl.cohesion.toFixed(3);
       if (touching > 0) metrics.metrics['boundary.coupling'] = +(cl.external / touching).toFixed(3);
@@ -263,7 +265,7 @@ export function ownersOfTables(graph, cache) {
  * Spec §15A.4 metrics for one candidate. Unmeasurable metrics are omitted and listed in
  * `gaps`, so the pattern engine reports them as insufficient evidence.
  */
-export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners, sccs, candidateOf, self, workspace = null, now = new Date().toISOString(), groupedHistory = false }) {
+export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners, sccs, candidateOf, self, workspace = null, cycleGraph = graph, now = new Date().toISOString(), groupedHistory = false }) {
   const m = {};
   const gaps = [];
   // `details` carries the ids each metric was measured on, for the record's evidence, and the
@@ -544,12 +546,12 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   m['boundary.internal_imports'] = internalImports;
   // A cycle that crosses the boundary blocks extraction; one wholly inside it does not
   // (it is the candidate's own problem, reported separately).
-  const touching = (sccs ?? sccsOf(graph).map((c) => c.members)).filter((c) => c.some((x) => members.has(x)));
+  const touching = (sccs ?? sccsOf(cycleGraph).map((c) => c.members)).filter((c) => c.some((x) => members.has(x)));
   const crossingCycles = touching.filter((c) => c.some((x) => !members.has(x)));
   m['cycle.size'] = crossingCycles.length ? Math.max(...crossingCycles.map((c) => c.length)) : 0;
   const worst = crossingCycles.slice().sort((a, b) => b.length - a.length)[0] ?? [];
   const inCycle = new Set(worst);
-  const closing = worst.flatMap((x) => graph.out(x, 'IMPORTS').filter((e) => inCycle.has(e.to) && members.has(x) !== members.has(e.to)).map((e) => e.id));
+  const closing = worst.flatMap((x) => cycleGraph.out(x, 'IMPORTS').filter((e) => inCycle.has(e.to) && members.has(x) !== members.has(e.to)).map((e) => e.id));
   details.evidence['cycle.size'] = [...worst, ...closing];
   // `cycle.size` counts only cycles that cross the boundary; the cycle wholly inside it is
   // `boundary.internal_cycle_size`. `cycle.crossing_size` names the first so neither reads as "the cycle".
@@ -558,7 +560,7 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   // The candidate's own part in a cycle (#73): collapsed to one node, its boundary edges that lie on
   // a cycle through it. An edge out lies on one when its target reaches the candidate again, an edge
   // in when the candidate reaches its source, both through files outside it.
-  const imports = (id, dir) => graph[dir](id, 'IMPORTS').filter((e) => !e.attrs?.intra_package);
+  const imports = (id, dir) => cycleGraph[dir](id, 'IMPORTS').filter((e) => !e.attrs?.intra_package);
   const outward = [...members].flatMap((x) => imports(x, 'out').filter((e) => !members.has(e.to)));
   const inward = [...members].flatMap((x) => imports(x, 'in').filter((e) => !members.has(e.from)));
   const walk = (starts, next) => {
@@ -578,7 +580,7 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   m['boundary.internal_cycle_size'] = wholly.length ? wholly[0].length : 0;
   if (wholly.length) {
     // The stored breakdown of that component, the one `graph cycles` and diagnose read.
-    const b = sccsOf(graph).find((c) => c.members.join() === wholly[0].join()) ?? cycleBreakdown(cycleView(graph), wholly[0], { edgeTypes: ['IMPORTS'], maxCycles: MAX_CYCLES });
+    const b = sccsOf(cycleGraph).find((c) => c.members.join() === wholly[0].join()) ?? cycleBreakdown(cycleView(cycleGraph), wholly[0], { edgeTypes: ['IMPORTS'], maxCycles: MAX_CYCLES });
     details.cycle_detail = { scope: 'internal', size: wholly[0].length, members: b.members, cycles: b.cycles.map((c) => c.nodes), cycles_truncated: b.truncated, cut: b.cut, declared_only: b.cut.filter((e) => e.declared_only).length };
   }
   // Consumers, contracts, per-unit CI and chattiness (spec §15A.4 and the card vocabulary).
