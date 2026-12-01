@@ -176,6 +176,7 @@ All notable changes are documented here. The format follows
 - An incremental map no longer fails the JavaScript link after a package loses its last importer and another file imports it: emptied reverse references are dropped. The first map after the upgrade links in full once (#441).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
+- Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).
 - A map whose worker published successfully is no longer reported as `UK_TOOL_FAILED: map worker exited during cleanup`: the worker waits for its final message to be flushed before disconnecting (#422).
 - Initialization errors point to `unknot init` in the terminal and `/unknot:init` in Claude Code. They explain that read-only assessment needs no approval after init (#387).
 - `decompose` lists its driver IDs in help and rejects unknown `--driver` values before analysis, with a suggestion when the underscore form is valid (#382).
