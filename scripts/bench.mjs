@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Published benchmark (spec §28): deterministic fixture repositories, cold and incremental
-// `unknot map` timed in-process, with peak RSS, store size and time per phase. Numbers come from
+// supervised maps, with peak RSS, store size and time per phase. Numbers come from
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--gate] [--release-gate] [--vacuum] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
-// Each size runs in its own child process so `maxRSS` (a process-lifetime high-water mark)
-// is attributable to that size alone. Fixtures are generated under --work (default: the system
+// Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
+// Fixtures are generated under --work (default: the system
 // temp directory), never inside this repository, and removed afterwards unless --keep is given.
 // 1m (a million files) runs only when named in --sizes.
 
@@ -16,6 +16,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MAP_PHASES } from '../runtime/graph/map-memory.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SHAPE = JSON.parse(readFileSync(join(here, '..', 'tests', 'fixtures', 'bench', 'shape.json'), 'utf8'));
@@ -253,7 +254,7 @@ function measureVacuum(store) {
 }
 
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum) {
+async function runOne(label, count, work, vacuum, budget) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   delete process.env.CLAUDECODE;
@@ -268,22 +269,22 @@ async function runOne(label, count, work, vacuum) {
     g(dir, 'commit', '-qm', 'fixture');
     const { openProject } = await import('../runtime/context.mjs');
     const { loadConfig } = await import('../runtime/policy/config.mjs');
-    const { mapRepository } = await import('../runtime/graph/builder.mjs');
+    const { superviseMap } = await import('../runtime/graph/map-supervisor.mjs');
     const ctx = openProject(dir, { create: true });
-    writeFileSync(join(dir, '.unknot', 'config.yaml'), 'version: 1\nmode: assist\n');
+    writeFileSync(join(dir, '.unknot', 'config.yaml'), 'version: 1\nmode: assist\n' +
+      (budget === null ? '' : `limits:\n  max_map_rss_mb: ${budget}\n`));
     g(dir, 'add', '-A');
     g(dir, 'commit', '-qm', 'config');
     const cfg = loadConfig(ctx);
     const setupMs = Date.now() - t0;
     log(`setup (generate, git) ${(setupMs / 1000).toFixed(0)} s`);
 
-    const rss = () => Math.round(process.resourceUsage().maxRSS / 1024); // KB → MB
     const stage = async (name) => {
       const s0 = Date.now();
-      const r = await mapRepository(ctx, { config: cfg.config, configDigest: cfg.digest });
+      const r = await superviseMap(ctx, { config: cfg.config, configDigest: cfg.digest });
       const wall = Date.now() - s0;
-      log(`${name}: ${(wall / 1000).toFixed(1)} s, peak RSS ${rss()} MB`);
-      return { wall_ms: wall, peak_rss_mb: rss(), nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, status: r.status, failures: r.failure_count };
+      log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
+      return { wall_ms: wall, peak_rss_mb: Math.round(r.memory.os_peak_rss_mb), memory: r.memory, nodes: r.nodes, edges: r.edges, extracted: r.cache?.extracted, reused: r.cache?.hits, phases: r.phases, status: r.status, failures: r.failure_count };
     };
     const cold = await stage('cold map');
     const unchanged = await stage('re-map, no change');
@@ -323,15 +324,24 @@ export function machineDescription() {
   return { cpu: os.cpus()[0]?.model ?? 'unknown', cores: os.cpus().length, ram_gb: Math.round(os.totalmem() / 2 ** 30), platform: `${os.platform()} ${os.arch()}`, node: process.version };
 }
 
-const PHASES = ['census_ms', 'extraction_ms', 'all_facts_ms', 'link_ms', 'discovery_ms', 'history_ms', 'coverage_ms', 'projection_ms'];
+const PHASES = ['census_ms', 'extraction_ms', 'all_facts_ms', 'link_ms', 'discovery_ms', 'history_ms', 'coverage_ms', 'projection_ms', 'derived_ms'];
 
 export function toMarkdown(machine, results) {
   const sec = (ms) => (ms === undefined ? 'n/a' : `${(ms / 1000).toFixed(1)} s`);
-  const rows = results.map((r) => `| ${r.label} | ${r.files.toLocaleString('en-US')} | ${sec(r.cold.wall_ms)} | ${sec(r.unchanged?.wall_ms)} | ${sec(r.incremental.wall_ms)} | ${r.incremental.peak_rss_mb} MB | ${r.store_mb ?? 'n/a'} MB |`);
+  const rows = results.map((r) => {
+    const peak = Math.max(r.cold.peak_rss_mb, r.unchanged?.peak_rss_mb ?? 0, r.incremental.peak_rss_mb);
+    return `| ${r.label} | ${r.files.toLocaleString('en-US')} | ${sec(r.cold.wall_ms)} | ${sec(r.unchanged?.wall_ms)} | ${sec(r.incremental.wall_ms)} | ${peak} MiB | ${r.store_mb ?? 'n/a'} MB |`;
+  });
   const phaseRows = [];
+  const memoryRows = [];
+  const mb = (value) => value == null ? '—' : value.toFixed(1);
   for (const r of results) {
     for (const [name, run] of [['cold', r.cold], ['no change', r.unchanged], [`${r.incremental.touched_files} changed`, r.incremental]]) {
       if (run?.phases) phaseRows.push(`| ${r.label} ${name} | ${PHASES.map((p) => sec(run.phases[p])).join(' | ')} |`);
+      if (run?.memory) {
+        const m = run.memory;
+        memoryRows.push(`| ${r.label} ${name} | ${m.sample_interval_ms} | ${MAP_PHASES.map((p) => mb(m.phases[p]?.peak_rss_mb)).join(' | ')} | ${mb(m.sampled_peak_rss_mb)} | ${mb(m.os_peak_rss_mb)} | ${mb(m.os_minus_sampled_rss_mb)} |`);
+      }
     }
   }
   const gateRows = results.filter((r) => r.gate).map((r) => `| ${r.label} | ${Object.keys(GATES).map((k) => `${r.gate.ratios[k]} (${r.gate.over.includes(k) ? 'over' : 'within'} ${GATES[k]})`).join(' | ')} |`);
@@ -340,15 +350,23 @@ export function toMarkdown(machine, results) {
   return [
     `Machine: ${machine.cpu}, ${machine.cores} cores, ${machine.ram_gb} GB RAM, ${machine.platform}, Node ${machine.node}.`,
     '',
-    '| Fixture | Files | Cold map | Re-map, no change | Re-map, files changed | Peak RSS (whole run) | Store size |',
+    '| Fixture | Files | Cold map | Re-map, no change | Re-map, files changed | Highest OS peak RSS | Store size |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...rows,
     '',
     ...(gateRows.length ? ['| Fixture | No change / cold | Changed / no change | Store / tree |', '| --- | ---: | ---: | ---: |', ...gateRows, ''] : []),
-    '| Run | Census | Extraction | All facts | Link | Discovery | History | Coverage | Projection |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Run | Census | Extraction | All facts | Link | Discovery | History | Coverage | Projection | Derived |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...phaseRows,
     '',
+    ...(memoryRows.length ? [
+      'Peak RSS by phase in MiB. The OS high-water mark covers the map process alone.',
+      '',
+      `| Run | Interval (ms) | ${MAP_PHASES.join(' | ')} | Sampled peak | OS peak | OS − sampled |`,
+      `| --- |${' ---: |'.repeat(MAP_PHASES.length + 4)}`,
+      ...memoryRows,
+      '',
+    ] : []),
     ...(vacuumRows.length ? ['| Fixture | Compaction | Free pages before | Free pages after | DB bytes before | DB bytes after |',
       '| --- | ---: | ---: | ---: | ---: | ---: |', ...vacuumRows, ''] : []),
   ].join('\n');
@@ -359,10 +377,12 @@ async function main() {
   const flag = (k) => args.includes(k);
   const opt = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : null);
   const work = opt('--work') ?? os.tmpdir();
+  const budget = flag('--max-map-rss-mb') ? Number(opt('--max-map-rss-mb')) : null;
+  if (budget !== null && (!Number.isFinite(budget) || budget < 0)) throw new Error('--max-map-rss-mb needs a nonnegative number');
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -377,7 +397,7 @@ async function main() {
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     // Large graphs are held in memory while linking: raise the heap limit above Node's default.
     const heap = `--max-old-space-size=${Number(opt('--heap-mb') ?? 16384)}`;
-    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...(flag('--keep') ? ['--keep'] : []), ...(flag('--vacuum') ? ['--vacuum'] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawnSync(process.execPath, [heap, fileURLToPath(import.meta.url), '--child', label, '--work', work, ...(flag('--keep') ? ['--keep'] : []), ...(flag('--vacuum') ? ['--vacuum'] : []), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     results.push(JSON.parse(child.stdout.trim().split('\n').at(-1)));
   }
