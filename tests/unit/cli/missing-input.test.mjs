@@ -57,8 +57,9 @@ test('a missing node, campaign or id is an error, and --limit takes a number', (
 
 test('an unknown --only, a bad --max-nodes and a missing argument are errors (#460)', () => {
   for (const [args, code, message] of [
-    [['diagnose', '--only', 'nope'], 1, /--only nope: no detector has this id or prefix; the groups are .*module/],
-    [['diagnose', '--only', 'module,'], 1, /no detector has this id or prefix/],
+    [['diagnose', '--only', 'nope'], 1, /--only nope: no such detector group; the groups are .*module/],
+    [['diagnose', '--only', 'module.hub-module'], 1, /no such detector group/],
+    [['diagnose', '--only', 'module,'], 1, /no such detector group/],
     [['architecture', '--max-nodes', 'abc'], 1, /--max-nodes needs a whole number of at least 1/],
     [['graph', 'cycles', '--max-cycles', 'abc'], 1, /--max-cycles needs a whole number/],
     [['slice'], 2, /usage: unknot slice/],
@@ -70,5 +71,5 @@ test('an unknown --only, a bad --max-nodes and a missing argument are errors (#4
     assert.equal(r.code, code, `${args.join(' ')}: ${r.err}`);
     assert.match(r.err, message);
   }
-  assert.equal(unknot('diagnose', '--only', 'module.hub,code').code, 0);
+  assert.equal(unknot('diagnose', '--only', 'module,local').code, 0);
 });
