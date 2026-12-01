@@ -18,8 +18,9 @@ async function cliIn(run, dir, ...argv) {
   let err = '';
   const o = process.stdout.write;
   const e = process.stderr.write;
-  process.stdout.write = (c) => { out += c; return true; };
-  process.stderr.write = (c) => { err += c; return true; };
+  // The test runner's own reporter writes binary events to stdout while an async map runs: pass those through.
+  process.stdout.write = (c, ...a) => (typeof c === 'string' ? ((out += c), true) : o.call(process.stdout, c, ...a));
+  process.stderr.write = (c, ...a) => (typeof c === 'string' ? ((err += c), true) : e.call(process.stderr, c, ...a));
   try {
     await run({ positional, flags });
   } finally {

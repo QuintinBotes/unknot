@@ -158,6 +158,7 @@ Any other name can be run by hand with `unknot exec <name> [args]`. If an obliga
 | `max_runtime_minutes` | 30 | Timeout for each brokered command. |
 | `max_network_requests` | 0 | 0 disables network for the model and for brokered commands. |
 | `max_files_read` | 250000 | Files read in a run: the map's own reads (each file once, however many adapters read it) and the model's. A map of a repository with more files to analyse stops before reading, naming this setting. |
+| `max_map_rss_mb` | `null` | Sampled resident memory limit in MiB for `unknot map`, including its extraction subprocesses. |
 | `max_bytes_read` | 4294967296 | Bytes read in a run, counted the same way. |
 | `max_file_bytes` | 2097152 | Largest file read when mapping. |
 | `max_commands` | 200 | Brokered commands per run. |
@@ -168,6 +169,17 @@ Any other name can be run by hand with `unknot exec <name> [args]`. If an obliga
 | `workers` | `null` | Worker threads for mapping; `null` picks a default. |
 
 A breach is recorded in the ledger and blocks the operation and the run. There is no "ask for more".
+
+**Map memory.** `unknot map` runs in a supervised process. The supervisor samples the
+mapper and its subprocesses every 100 ms and counts extraction threads in the mapper's
+RSS. The mapper also reports its RSS at phase boundaries. With
+`limits.max_map_rss_mb` set, an over-budget sample names the phase and the limit.
+The map stops, the preceding graph and its derived records stay readable, and completed
+cache work can be reused. The supervisor checks RSS again before the generation
+commits. Checkpointing and compaction run after that commit. Sampling can miss peaks
+between observations. In environments that block process listing, the supervisor can still
+measure the mapper and stops a budgeted map before starting any extraction subprocess it
+cannot measure. See the `memory` field of `unknot map --json`.
 
 **Usage budgets.** On every PreToolUse hook during an active run, the runtime reads the session transcript named by the hook event (`transcript_path`) incrementally, at most 8 MB per call and complete lines only. It counts assistant API requests made after the run started: one turn per request, with entries sharing a message id counted once. Tokens are input plus output plus cache writes plus cache reads. Cost is tokens times `limits.pricing`. A breach denies the tool call (`UK_BUDGET_EXCEEDED`) and records a `budget.breach` ledger event. If the transcript cannot be read, or `max_cost_usd` is set without `pricing`, a `budget.unmeasured` event is recorded once per run and that budget is not enforced. Only usage in the transcript passed to the hook is counted; subagent sidecar transcripts may not be.
 

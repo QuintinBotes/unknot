@@ -141,6 +141,11 @@
           ],
           "minimum": 0
         },
+        "max_map_rss_mb": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "Optional sampled RSS limit in MiB for unknot map and its extraction subprocesses."
+        },
         "max_bytes_read": {
           "type": [
             "number",
