@@ -633,40 +633,56 @@ export function ormAttrs(entities, members, access, classes = []) {
  */
 export function ormAccess(factsByFile, extractorPrefix, pv, opts = {}) {
   const own = (f) => String(f.provenance?.extractor ?? '').startsWith(extractorPrefix);
-  const entities = new Map(); // entity name -> [{ path, id, orm }]
-  const members = new Map(); // member name -> [entity name]
-  const users = [];
-  const classes = new Map(); // type name -> [{ path, lang, ...class record }]
-  const holders = new Map(); // member name -> the types that declare it as an ORM set
-  const navs = new Map(); // member name -> [{ e: element entity, c: the type declaring it as a collection navigation }]
+  const records = [];
   const typeBases = new Map(); // every declared type name -> its base names, from the type nodes
+  const users = [];
   for (const [path, facts] of factsByFile) {
     for (const f of facts) {
-      if (f.kind === 'node' && Array.isArray(f.attrs?.extends) && own(f)) {
-        const bs = [...f.attrs.extends, ...(f.attrs.implements ?? []), ...(f.attrs.bases ?? [])].map((b) => lastName(norm(b)));
-        typeBases.set(f.name, [...(typeBases.get(f.name) ?? []), ...bs]);
-      }
+      if (f.kind === 'node' && Array.isArray(f.attrs?.extends) && own(f)) typeBases.set(f.name, [...(typeBases.get(f.name) ?? []), ...baseNames(f.attrs)]);
       if (f.kind !== 'node' || f.type !== 'module' || !own(f)) continue;
       const a = f.attrs;
-      for (const e of a.orm_entities ?? []) {
-        if (!entities.has(e.n)) entities.set(e.n, []);
-        entities.get(e.n).push({ path, id: e.t, orm: e.o });
-      }
-      for (const m of a.orm_members ?? []) {
-        if (m.nav) { navs.set(m.n, [...(navs.get(m.n) ?? []), { e: m.e, c: m.c }]); continue; }
-        if (!members.has(m.n)) members.set(m.n, []);
-        members.get(m.n).push(m.e);
-        if (m.c) holders.set(m.n, (holders.get(m.n) ?? new Set()).add(m.c));
-      }
+      records.push([path, { lang: a.language, e: a.orm_entities, m: a.orm_members, c: a.orm_classes }]);
       if (a.orm_access?.length) users.push({ path, access: a.orm_access });
-      for (const c of a.orm_classes ?? []) {
-        if (!classes.has(c.n)) classes.set(c.n, []);
-        classes.get(c.n).push({ ...c, path, lang: a.language });
-      }
       delete a.orm_classes;
       delete a.orm_entities;
       delete a.orm_members;
       delete a.orm_access;
+    }
+  }
+  const idx = ormIndex(records, typeBases);
+  for (const { path, facts } of inheritedFacts(idx, pv, opts)) factsByFile.get(path).push(...facts);
+  return users.flatMap(({ path, access }) => resolveAccess(idx, path, access, pv));
+}
+
+/** The last names of a type's bases: its `extends`, `implements` and `bases` attributes. */
+export const baseNames = (attrs) => [...(attrs.extends ?? []), ...(attrs.implements ?? []), ...(attrs.bases ?? [])].map((b) => lastName(norm(b)));
+
+/**
+ * The repository-wide tables `ormAccess` resolves access through, from each file's ORM records in path
+ * order (`[path, { lang, e: orm_entities, m: orm_members, c: orm_classes }]`) and every declared type's
+ * base names (`typeBases`, name -> baseNames of every type of that name, in path order; only `get` and `has` are read). `inherited` are the concrete types that are entities through
+ * their bases, sorted by path then name; they are in `entities` too.
+ */
+export function ormIndex(records, typeBases) {
+  const entities = new Map(); // entity name -> [{ path, id, orm }]
+  const members = new Map(); // member name -> [entity name]
+  const classes = new Map(); // type name -> [{ path, lang, ...class record }]
+  const holders = new Map(); // member name -> the types that declare it as an ORM set
+  const navs = new Map(); // member name -> [{ e: element entity, c: the type declaring it as a collection navigation }]
+  for (const [path, r] of records) {
+    for (const e of r.e ?? []) {
+      if (!entities.has(e.n)) entities.set(e.n, []);
+      entities.get(e.n).push({ path, id: e.t, orm: e.o });
+    }
+    for (const m of r.m ?? []) {
+      if (m.nav) { navs.set(m.n, [...(navs.get(m.n) ?? []), { e: m.e, c: m.c }]); continue; }
+      if (!members.has(m.n)) members.set(m.n, []);
+      members.get(m.n).push(m.e);
+      if (m.c) holders.set(m.n, (holders.get(m.n) ?? new Set()).add(m.c));
+    }
+    for (const c of r.c ?? []) {
+      if (!classes.has(c.n)) classes.set(c.n, []);
+      classes.get(c.n).push({ ...c, path, lang: r.lang });
     }
   }
   // Inheritance: how a class reaches an ORM through its bases: 'entity' through a concrete entity
@@ -696,16 +712,35 @@ export function ormAccess(factsByFile, extractorPrefix, pv, opts = {}) {
       }
     }
   }
-  for (const { name, r, row } of inherited.sort((x, y) => (x.r.path < y.r.path ? -1 : x.r.path > y.r.path ? 1 : x.name < y.name ? -1 : 1))) {
-    const declared = r.nm?.[row.orm];
-    const table = declared ?? CONVENTIONS[row.convention](name, { path: r.path });
-    const m = { orm: row.orm, entity: name, table, basis: declared ? 'declared' : 'convention' };
-    const spec = { name: table, path: r.path, attrs: opts.attrs ? opts.attrs(row.orm, name, table) : { orm: row.orm, model: name } };
-    factsByFile.get(r.path).push(...tableFacts(m, { key: table, spec, from: `module:${r.path}`, edgeAttrs: { orm: row.orm, model: name }, pv: pv(r.path, r.l ?? 1) }));
-    if (!entities.has(name)) entities.set(name, []);
-    entities.get(name).push({ path: r.path, id: table, orm: row.orm });
+  inherited.sort((x, y) => (x.r.path < y.r.path ? -1 : x.r.path > y.r.path ? 1 : x.name < y.name ? -1 : 1));
+  for (const i of inherited) {
+    const declared = i.r.nm?.[i.row.orm];
+    i.table = declared ?? CONVENTIONS[i.row.convention](i.name, { path: i.r.path });
+    i.basis = declared ? 'declared' : 'convention';
+    if (!entities.has(i.name)) entities.set(i.name, []);
+    entities.get(i.name).push({ path: i.r.path, id: i.table, orm: i.row.orm });
   }
-  const pick = (name, path) => {
+  const setMapped = new Set([...members.values()].flat()); // entity types a context maps with a set
+  return { entities, members, holders, navs, typeBases, setMapped, inherited };
+}
+
+/** The table facts of each type `idx` found to be an entity through its bases, per declaring file: `[{ path, facts }]` in path order. */
+export function inheritedFacts(idx, pv, opts = {}) {
+  const out = [];
+  for (const { name, r, row, table, basis } of idx.inherited) {
+    const m = { orm: row.orm, entity: name, table, basis };
+    const spec = { name: table, path: r.path, attrs: opts.attrs ? opts.attrs(row.orm, name, table) : { orm: row.orm, model: name } };
+    const facts = tableFacts(m, { key: table, spec, from: `module:${r.path}`, edgeAttrs: { orm: row.orm, model: name }, pv: pv(r.path, r.l ?? 1) });
+    if (out.at(-1)?.path === r.path) out.at(-1).facts.push(...facts);
+    else out.push({ path: r.path, facts });
+  }
+  return out;
+}
+
+/** The MUTATES and QUERIES edges of one file's ORM access candidates (`orm_access`), through the tables of `ormIndex`. */
+export function resolveAccess(idx, path, access, pv) {
+  const { entities, members, holders, navs, typeBases, setMapped } = idx;
+  const pick = (name) => {
     const all = entities.get(name) ?? [];
     const here = all.filter((e) => e.path === path);
     const ids = new Set((here.length ? here : all).map((e) => e.id));
@@ -717,7 +752,6 @@ export function ormAccess(factsByFile, extractorPrefix, pv, opts = {}) {
     seen.add(t);
     return Boolean(holders.get(n)?.has(t)) || (typeBases.get(t) ?? []).some((b) => holds(b, n, seen));
   };
-  const setMapped = new Set([...members.values()].flat()); // entity types a context maps with a set
   // The entity type that collection navigation `n` of type `t` (or a type it inherits from) holds.
   const navOf = (t, n, seen = new Set()) => {
     if (seen.has(t)) return null;
@@ -726,45 +760,43 @@ export function ormAccess(factsByFile, extractorPrefix, pv, opts = {}) {
   };
   const out = [];
   const done = new Set();
-  for (const { path, access } of users) {
-    // A resolved call first, so a file's edge to a table keeps the better confidence.
-    for (const c of [...access].sort((x, y) => (x.u ?? 0) - (y.u ?? 0))) {
-      let hit = null;
-      let shape = null;
-      let low = Boolean(c.u);
-      let nav = null;
-      if (c.rt) {
-        const rt = lastName(norm(c.rt));
-        // A receiver whose type is declared in the repository and holds no such set reaches another member of that name,
-        // unless the receiver is a mapped entity and the member one of its collection navigations: an inferred write to the element's table.
-        if (!holds(rt, c.n)) {
-          nav = setMapped.has(rt) ? navOf(rt, c.n) : null;
-          if (!nav && typeBases.has(rt)) continue;
-          low = true;
-        }
+  // A resolved call first, so a file's edge to a table keeps the better confidence.
+  for (const c of [...access].sort((x, y) => (x.u ?? 0) - (y.u ?? 0))) {
+    let hit = null;
+    let shape = null;
+    let low = Boolean(c.u);
+    let nav = null;
+    if (c.rt) {
+      const rt = lastName(norm(c.rt));
+      // A receiver whose type is declared in the repository and holds no such set reaches another member of that name,
+      // unless the receiver is a mapped entity and the member one of its collection navigations: an inferred write to the element's table.
+      if (!holds(rt, c.n)) {
+        nav = setMapped.has(rt) ? navOf(rt, c.n) : null;
+        if (!nav && typeBases.has(rt)) continue;
+        low = true;
       }
-      if (nav) {
-        hit = pick(nav, path);
-        if (!hit || !rowOf(hit.orm)?.navigations?.verbs.includes(c.v)) continue;
-        shape = 'member';
-      } else if (c.via === '@member') {
-        const names = [...new Set(members.get(c.n) ?? [])];
-        const entity = names.length === 1 ? pick(names[0], path) : null;
-        if (entity) { hit = entity; shape = 'member'; }
-      } else {
-        hit = pick(c.n, path);
-        shape = c.via === '@arg' ? 'arg' : 'static';
-      }
-      const row = hit ? rowOf(hit.orm) : null;
-      const spec = row?.access?.[shape];
-      if (!spec || (shape === 'static' && !spec.through.includes(c.via))) continue;
-      const type = spec[WRITE]?.includes(c.v) ? 'MUTATES' : spec[READ]?.includes(c.v) ? 'QUERIES' : null;
-      if (!type) continue;
-      const key = `${type}|${path}|${hit.id}`;
-      if (done.has(key)) continue;
-      done.add(key);
-      out.push(edgeFact(type, `module:${path}`, `table:${hit.id}`, { via: 'orm', orm: hit.orm, entity: c.n, kind: c.v, line: c.l }, low ? pv(path, c.l, 'low') : pv(path, c.l)));
     }
+    if (nav) {
+      hit = pick(nav);
+      if (!hit || !rowOf(hit.orm)?.navigations?.verbs.includes(c.v)) continue;
+      shape = 'member';
+    } else if (c.via === '@member') {
+      const names = [...new Set(members.get(c.n) ?? [])];
+      const entity = names.length === 1 ? pick(names[0]) : null;
+      if (entity) { hit = entity; shape = 'member'; }
+    } else {
+      hit = pick(c.n);
+      shape = c.via === '@arg' ? 'arg' : 'static';
+    }
+    const row = hit ? rowOf(hit.orm) : null;
+    const spec = row?.access?.[shape];
+    if (!spec || (shape === 'static' && !spec.through.includes(c.via))) continue;
+    const type = spec[WRITE]?.includes(c.v) ? 'MUTATES' : spec[READ]?.includes(c.v) ? 'QUERIES' : null;
+    if (!type) continue;
+    const key = `${type}|${hit.id}`;
+    if (done.has(key)) continue;
+    done.add(key);
+    out.push(edgeFact(type, `module:${path}`, `table:${hit.id}`, { via: 'orm', orm: hit.orm, entity: c.n, kind: c.v, line: c.l }, low ? pv(path, c.l, 'low') : pv(path, c.l)));
   }
   return out;
 }

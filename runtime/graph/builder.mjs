@@ -454,7 +454,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
     const start = global.length;
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
       pushAll(global, (linked ?? []).map(assertFact));
       incremental.commit();
       if (linked?.pages) {
@@ -990,6 +990,8 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
   return { facts, commits, stats: { ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }), window_days: d.history_days, window_measured: windowGap ? false : partial ? 'partial' : true, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
 }
 
+// The most facts a projection's change adds, drops or recounts for it to narrow what it merges again (prepareProjection).
+const SMALL_CHANGE = 20000;
 const PLACEHOLDER_TYPE = (id) => {
   const t = id.slice(0, id.indexOf(':'));
   return t !== 'constant' && NODE_TYPES.has(t) ? t : null; // a constant exists only if its adapter kept it (the cap)
@@ -1075,13 +1077,32 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const stale = new Set(staleIds);
   // An edge into a touched node of that kind comes and goes with it: its evidence on unread pages is found by target.
   const into = store.db.prepare("SELECT id, subject, predicate FROM facts WHERE object = ? AND kind = 'edge'");
-  if (!runs.full) for (const id of [...touchedNodes]) if (invalidEnd(id)) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
+  // The narrowing below (#145) spares a small change reading every page of a project; a large one (a release that
+  // changes every page) merges as before, without its lookups per node and edge or what they hold in memory.
+  const small = !runs.full && fresh.length + staleIds.length + recount.length <= SMALL_CHANGE;
+  // A node that was real and stays so (a fresh fact states it) keeps the edges into it: reading them again would read
+  // every page holding such an edge's source, every file of a project for its CONTAINS edge.
+  const stated = new Set(small ? fresh.filter(({ f }) => f.kind === 'node').map(({ f }) => f.id) : []);
+  const real = store.db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
+  if (!runs.full) for (const id of [...touchedNodes]) if (invalidEnd(id) && !(stated.has(id) && real.get(id))) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
   // Pass 2: merge the facts of every touched node and edge, in fact order (the merge depends on it).
   const nodes = new Map();
   const edges = new Map();
   const referenced = new Set(); // ids in `recheck` some edge fact (touched or not) still names
-  const recheck = new Set([...touchedNodes, ...ends]); // nodes to rebuild and compare
+  // Nodes to rebuild and compare: the touched ones, and the ends of touched edges whose placeholder may come or go.
+  // A real node no fact of which changed keeps its row whatever its edges do.
+  const PLACEHOLDER = canonicalJSON({ placeholder: true });
+  const rowAttrs = store.db.prepare('SELECT attrs FROM nodes WHERE id = ?');
+  const recheck = new Set([...touchedNodes, ...(small ? [...ends].filter((id) => touchedNodes.has(id) || (rowAttrs.get(id)?.attrs ?? PLACEHOLDER) === PLACEHOLDER) : ends)]);
   const touchedFrom = new Set([...touchedEdges.values()].map(([, from]) => from));
+  // A source whose few touched edges have all their facts on pages read anyway needs no page listing it (projection-runs `each`).
+  const edgeFacts = store.db.prepare("SELECT id FROM facts WHERE object = ? AND subject = ? AND predicate = ? AND kind = 'edge'");
+  const near = new Set();
+  if (small) {
+    for (const [from, list] of Map.groupBy([...touchedEdges.values()], ([, f]) => f)) {
+      if (!recheck.has(from) && list.length <= 64 && list.every(([type, , to]) => edgeFacts.all(to, from, type).every((r) => runs.lone(r.id)))) near.add(from);
+    }
+  }
   runs.each(runs.full ? null : new Set([...recheck, ...touchedFrom]), (f, key) => {
     if (f.kind === 'node') {
       if (!recheck.has(f.id)) return;
@@ -1104,7 +1125,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       e.sources.push(f.provenance);
       e.fact_ids.push(key().slice(0, ID_LEN));
     }
-  });
+  }, near);
   // An edge into a node from a page not read names it in the facts table.
   if (!runs.full) {
     for (const id of recheck) {
@@ -1207,7 +1228,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
-    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
+    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
   } };
 }
 
