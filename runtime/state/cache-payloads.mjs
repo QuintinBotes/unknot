@@ -35,5 +35,10 @@ export function registerCachePayloads(db) {
     const body = packTextBytes(bytes, packed.length);
     return body && Buffer.concat([packed, body]);
   });
+  db.function('unknot_pack_attr', { deterministic: true }, (text) => {
+    if (text == null || Buffer.byteLength(text) < 256) return text;
+    const body = packTextBytes(Buffer.from(text), packed.length);
+    return body ? Buffer.concat([packed, body]) : text;
+  });
   db.function('unknot_unpack_cache', { deterministic: true }, (bytes) => unpackTextBytes(bytes));
 }

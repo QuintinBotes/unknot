@@ -313,11 +313,13 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   const previous = new Map();
   const located = new Set();
   for (let i = 0; i < wanted.length; i += 512) {
-    // Fact IDs use lowercase hexadecimal. Each range uses the primary-key index.
+    // A six-byte prefix bounds a range of packed 12-byte IDs in facts_id_key.
     const matches = store.all(`SELECT p.value AS prefix, f.id, f.digest, d.blob AS copies
       FROM json_each(?) p CROSS JOIN fact_rows f
-      LEFT JOIN file_index d ON d.path=f.id AND d.adapter=? AND d.config_digest=?
-      WHERE f.id >= p.value AND f.id < p.value || 'g'`,
+      LEFT JOIN store_paths path ON path.path=f.id
+      LEFT JOIN file_rows d ON d.path=path.id AND d.adapter=(SELECT id FROM store_keys WHERE key=?)
+        AND d.config=(SELECT id FROM store_keys WHERE key=?)
+      WHERE f.id_key >= unhex(substr(p.value,3)) AND f.id_key < unhex(substr(p.value,3)||'ffffffffffff00')`,
       JSON.stringify(wanted.slice(i, i + 512)), DUPLICATES, RUN_FORMAT);
     for (const row of matches) {
       if (removed.has(row.prefix)) {

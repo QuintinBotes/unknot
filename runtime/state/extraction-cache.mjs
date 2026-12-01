@@ -81,7 +81,7 @@ export function extractionRows(db) {
 export function lazyExtractions(db, { prepare = () => {}, lost = () => {} } = {}) {
   const member = pageReader(db, () => reads.pages++);
   const retry = db.prepare(`SELECT i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
-    (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id) AS live FROM file_index i
+    (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id AND adapter<>'quality:link') AS live FROM file_index i
     LEFT JOIN extraction_pages p ON p.id=i.extraction_page WHERE i.adapter=? AND i.path=?`);
   const parts = new Map();
   const loaded = new Map();

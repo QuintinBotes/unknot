@@ -29,8 +29,10 @@ function member(page, slot) {
   return { json, sparse: page.sparse };
 }
 
+// The quality linker can pin a page after extraction retires one of its members.
+// Count only extraction owners when deciding whether to repack a sparse page.
 export function pageReader(db, onRead = () => {}) {
-  const select = db.prepare(`SELECT payload, (SELECT COUNT(*) FROM file_index WHERE extraction_page=?) AS live
+  const select = db.prepare(`SELECT payload, (SELECT COUNT(*) FROM file_index WHERE extraction_page=? AND adapter<>'quality:link') AS live
     FROM extraction_pages WHERE id=?`);
   // In census order neighbouring files usually read the same page. Keep at most
   // 16 pages (4 MiB of uncompressed JSON). IDs are never reused after publication.

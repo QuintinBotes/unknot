@@ -1,6 +1,8 @@
 // Linkers keep one result per source path. Compress nearby paths together to amortize
 // SQLite and inflate overhead. A changed map rewrites only pages containing edits.
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { pageReader } from '../state/extraction-pages.mjs';
+import { linkPayload, QUALITY_LINK, qualityPayloads, readLinkPayload } from '../state/link-payloads.mjs';
 
 const MAX_FILES = 64;
 const MAX_BYTES = 256 * 1024;
@@ -8,6 +10,7 @@ const MAX_BYTES = 256 * 1024;
 export function linkFileCache(store, id, key) {
   const adapter = id + ':link';
   let pages = null;
+  const page = pageReader(store.db);
   return {
     read(metaKey, stamp) {
       const files = new Map();
@@ -33,16 +36,18 @@ export function linkFileCache(store, id, key) {
     // One row per path (#145 M4), so a result is read alone: `blob` holds how many facts its page projects.
     single: {
       // Rows of another layout (or key) mean the kept results cannot be read by path.
-      usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version<>'3' OR config_digest<>?) LIMIT 1", adapter, key),
+      usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version NOT IN ('3','4') OR config_digest<>?) LIMIT 1", adapter, key),
       index(metaKey, stamp) {
         const rows = store.all(`SELECT path, blob FROM file_index WHERE adapter=? AND config_digest=?
           AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, metaKey, stamp);
         return new Map(rows.map((r) => [r.path, Number(r.blob)]));
       },
       get(path, metaKey, stamp) {
-        const row = store.get(`SELECT facts FROM file_index WHERE adapter=? AND config_digest=? AND path=?
-          AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, path, metaKey, stamp);
-        return row ? JSON.parse(inflateRawSync(row.facts))[0][1] : undefined;
+        const row = store.get(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
+          FROM file_index f LEFT JOIN extraction_pages p ON p.id=f.extraction_page
+          WHERE f.adapter=? AND f.config_digest=? AND f.path=?
+            AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, path, metaKey, stamp);
+        return row ? readLinkPayload(row, page) : undefined;
       },
       // `stale` (null: every row) is dropped, then `updates` written with `counts`.
       write(updates, counts, stale) {
@@ -51,8 +56,12 @@ export function linkFileCache(store, id, key) {
           const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
           for (const p of stale) drop.run(adapter, p);
         }
-        const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'3',?,?,?)");
-        for (const [path, data] of updates) put.run(path, adapter, key, String(counts?.get(path) ?? 0), deflateRawSync(JSON.stringify([[path, data]]), { level: 1 }));
+        const put = store.db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
+        const qualityPage = adapter === QUALITY_LINK ? qualityPayloads(store.db) : null;
+        for (const [path, data] of updates) {
+          const packed = linkPayload(path, data, qualityPage);
+          put.run(path, adapter, packed.version, key, String(counts?.get(path) ?? 0), packed.facts, packed.page);
+        }
       },
     },
 

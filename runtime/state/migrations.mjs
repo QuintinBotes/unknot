@@ -21,8 +21,9 @@ import { scheduleEdgeEvidence } from './edge-evidence.mjs';
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
 import { migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
-import { migrateCompactGraph } from './compact-graph.mjs';
-import { migrateStoreKeys } from './store-keys.mjs';
+import { migrateCompactGraph, migrateFactKeysAndAttrs } from './compact-graph.mjs';
+import { migrateLinkPayloads } from './link-payloads.mjs';
+import { migrateFileRows, migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
 // Edges keyed by (src, type, dst) in the table itself: the text id is computed, not stored, and the
@@ -118,6 +119,16 @@ export const MIGRATIONS = [
   // Breaks: older releases write file_index and link_refs as tables.
   { id: 18, name: 'interned-store-keys', breaks: true, up: migrateStoreKeys },
   { id: 19, name: 'compact-graph-and-cache', breaks: true, up: migrateCompactGraph },
+  {
+    id: 20,
+    name: 'packed-fact-keys-and-cache',
+    breaks: true,
+    up: (db) => {
+      migrateFactKeysAndAttrs(db);
+      migrateFileRows(db);
+      migrateLinkPayloads(db);
+    },
+  },
 ];
 
 export const PENDING_VACUUM = 'store:pending-vacuum';
