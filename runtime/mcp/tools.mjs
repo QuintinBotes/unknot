@@ -12,7 +12,7 @@ import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, impactOf, impactRank } from '
 import { guidanceFor } from '../core/guidance.mjs';
 import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
 import { neighbourhood, rankHubs, resolveRef, explainRef } from '../graph/algorithms.mjs';
-import { DERIVED_KINDS, readDerived } from '../graph/derived.mjs';
+import { DERIVED_KINDS, derivedDone, readDerived } from '../graph/derived.mjs';
 import { EDGE_TYPES } from '../graph/facts.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { sharedKernelModules } from '../graph/shared-kernel.mjs';
@@ -119,6 +119,20 @@ function edgeTypesArg(a) {
   return [...new Set(types)];
 }
 
+/** How long a loaded graph is kept after the last call that read it: a large one takes gigabytes. */
+const GRAPH_IDLE_MS = 60_000;
+let held = null; // { store, stamp, graph, timer }
+
+/** The stored graph, loaded once per published map while calls keep coming. Read-only: calls share it. */
+function graphOf(ctx) {
+  const stamp = `${ctx.store.meta('generation')}|${ctx.store.meta('mapped_at')}`;
+  clearTimeout(held?.timer);
+  if (held?.store !== ctx.store || held.stamp !== stamp) held = { store: ctx.store, stamp, graph: Graph.fromStore(ctx.store) };
+  held.timer = setTimeout(() => { held = null; }, GRAPH_IDLE_MS);
+  held.timer.unref();
+  return held.graph;
+}
+
 /**
  * Each entry: description, inputSchema, run(ctx, args) returning a plain object.
  * `needsWrite` marks the single tool that needs a writable store.
@@ -156,16 +170,17 @@ export const TOOLS = {
       full: { type: 'boolean' },
     }),
     run(ctx, a) {
-      const g = Graph.fromStore(ctx.store);
       const max = a.limit ?? 50;
       const full = a.full === true;
       if (a.derived) {
-        const facts = readDerived(ctx, a.derived, { graph: g });
+        // Stored facts need no graph; the key object only keeps them from being remembered.
+        const facts = readDerived(ctx, a.derived, { graph: derivedDone(ctx, Number(ctx.store.meta('generation') ?? 0)) ? {} : Graph.fromStore(ctx.store) });
         const rows = fitRows(facts.slice(0, max).map((r) => ({ key: r.key, ...r.body })), ['members']);
         const result = capResult({ derived: a.derived, generation: Number(ctx.store.meta('generation') ?? 0), facts: rows, total: facts.length }, ['facts'], 'lower limit');
         const cutHint = "a row with fields_cut had those lists shortened to fit (each value is the list's length before); `unknot graph cycles --json` prints every component in full";
         return rows.some((r) => r.fields_cut) ? { ...result, truncated: true, hint: result.hint ? `${result.hint}; ${cutHint}` : cutHint } : result;
       }
+      const g = graphOf(ctx);
       if (a.id) {
         const { ids, note, suggestions } = explainRef(g, a.id);
         if (!ids.length) {
@@ -204,7 +219,7 @@ export const TOOLS = {
       limit: limit(200),
     }),
     run(ctx, a) {
-      const g = Graph.fromStore(ctx.store);
+      const g = graphOf(ctx);
       const types = edgeTypesArg(a);
       const edgeTypes = types.length ? types : ['IMPORTS'];
       const pred = scopePredicate(g, a.scope ?? [], { edgeTypes });
@@ -220,7 +235,7 @@ export const TOOLS = {
       'Breadth-first subgraph around a node (id, module path or type name), up to three hops, optionally limited to edge_types. Compact by default; full: true returns every attribute. At most 300 nodes and about 40 KB; a cut result says how to narrow.',
     inputSchema: schema({ id: str(), depth: limit(3), edge_types: { type: 'array', items: str(), maxItems: 32 }, full: { type: 'boolean' } }, ['id']),
     run(ctx, a) {
-      const g = Graph.fromStore(ctx.store);
+      const g = graphOf(ctx);
       const { ids: roots, note, suggestions } = explainRef(g, a.id);
       if (!roots.length) {
         const msg = `no such node. Accepted: a path, module:<path>, <type>:<path>#<Name>, or a bare type name.${suggestions.length ? ` Did you mean ${suggestions.slice(0, 2).join(', ')}?` : ''}`;
@@ -324,7 +339,7 @@ export const TOOLS = {
     // Async: the scan reads files concurrently, and its time budget covers listing the files too.
     async run(ctx, a, opts = {}) {
       const { config } = loadConfig(ctx);
-      const graph = ctx.store.meta('generation') ? Graph.fromStore(ctx.store) : null;
+      const graph = ctx.store.meta('generation') ? graphOf(ctx) : null;
       const r = await searchTextConcurrent(ctx.root, { budgetSeconds: 20, ...opts, config, text: a.text, regex: Boolean(a.regex), scan: Boolean(a.scan), scope: a.scope ?? [], graph, store: ctx.store, limit: a.limit ?? 50 });
       return capResult(r, ['definitions', 'uses', 'via_constants'], 'narrow with a scope (a path or glob) or a more specific text');
     },
