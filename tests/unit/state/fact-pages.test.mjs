@@ -3,10 +3,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { catalogEvidenceAge } from '../../../runtime/artifacts/reports.mjs';
 import { project } from '../../../runtime/graph/builder.mjs';
-import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
+import { FileFacts } from '../../../runtime/graph/file-facts.mjs';
+import { edgeFact, factId, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { KEYS_STAMP, projectionChanges } from '../../../runtime/graph/projection-runs.mjs';
 import { textBind } from '../../../runtime/state/dictionary-keys.mjs';
 import { decodedCache, packExtractionMember, pageReader } from '../../../runtime/state/extraction-pages.mjs';
+import { FACT_REBIND } from '../../../runtime/state/fact-pages.mjs';
+import { mapStaging } from '../../../runtime/state/map-staging.mjs';
 import { Store } from '../../../runtime/state/store.mjs';
 
 const catalog = prov({ source_type: 'catalog', source_ref: 'catalog.json:2', extractor: 'fixture' });
@@ -77,6 +80,8 @@ test('decoded cache evicts by bytes and never retains an oversized extraction me
   assert.equal(cache.get(1), 'first');
   assert.equal(cache.set(4, 'oversize', 101), 'oversize');
   assert.equal(cache.get(4), undefined);
+  cache.set(1, 'oversize replacement', 101);
+  assert.equal(cache.get(1), undefined);
   cache.clear();
   assert.equal(cache.get(3), undefined);
 
@@ -90,6 +95,52 @@ test('decoded cache evicts by bytes and never retains an oversized extraction me
   assert.equal(read(largePage, 0).json.length, large.length);
   assert.equal(read(largePage, 0).json.length, large.length);
   assert.equal(decodes, 2);
+});
+
+test('staged rebind preserves the winning observation and generation for unchanged duplicate facts', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const first = nodeFact('module', 'src/code.js', {}, ast);
+  const last = { ...first, provenance: { ...first.provenance, confidence: 'low' } };
+  assert.equal(factId(first), factId(last));
+  const input = { epoch: '', sections: [{ id: '', rest: [first, last] }] };
+  const original = project({ store }, input, { observedAt: 'then', commit: 'old' });
+  const row = store.get('SELECT * FROM facts');
+  assert.equal(row.confidence, 'low');
+  const boundary = store.get('SELECT max(id) AS id FROM fact_blocks').id;
+  store.meta(FACT_REBIND, boundary);
+  const staged = mapStaging(store);
+  try {
+    const rebound = store.tx(() => project({ store }, input, { staged, observedAt: 'now', commit: 'new' }));
+    assert.equal(rebound.changed, false);
+    assert.equal(rebound.generation, original.generation);
+    assert.deepEqual(store.get('SELECT * FROM facts'), row);
+    assert.equal(store.meta(FACT_REBIND), null);
+    assert.equal(store.get('SELECT count(*) AS n FROM fact_blocks WHERE id<=?', boundary).n, 0);
+    assert.equal(project({ store }, input, { observedAt: 'later', commit: 'new' }).matched, 'runs');
+  } finally {
+    staged.close();
+  }
+});
+
+test('staged file facts evict large decoded files before reaching the file count limit', () => {
+  const paths = ['a.cs', 'b.cs', 'c.cs', 'd.cs'];
+  const detail = 'x'.repeat(512 * 1024);
+  const source = {
+    has: (path) => paths.includes(path),
+    of(path, account) {
+      const json = JSON.stringify([nodeFact('module', path, { attrs: { detail } }, ast)]);
+      account(json.length);
+      return JSON.parse(json);
+    },
+  };
+  const files = new FileFacts(source, paths, {});
+  const first = files.get(paths[0]);
+  assert.equal(files.get(paths[0]), first);
+  for (const path of paths.slice(1)) files.get(path);
+  const restored = files.get(paths[0]);
+  assert.notEqual(restored, first);
+  assert.deepEqual(restored, first);
 });
 
 test('fact block reads use bounded decoded data and allow querying only one field', (t) => {

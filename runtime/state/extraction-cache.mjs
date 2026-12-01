@@ -138,13 +138,13 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, resto
       partsOf(path).push({ adapter, ...part });
     },
     has: (path) => parts.has(path),
-    of(path) {
+    of(path, account) {
       let facts = loaded.get(path);
       if (facts) return facts;
       facts = [];
       const ps = partsOf(path);
       for (const p of ps) {
-        const batch = staged ? readPart(path, p) : p.facts ?? decode(path, p);
+        const batch = staged ? readPart(path, p, account) : p.facts ?? decode(path, p);
         if (!owners.has(path) && batch.some((f) => f.kind === 'node' && f.type === 'module')) owners.set(path, p.adapter);
         for (const f of batch) facts.push(f);
       }
@@ -212,8 +212,10 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, resto
     },
     repack,
   };
-  function readPart(path, p) {
-    const facts = JSON.parse(p.staged ? staged.get(path, p.adapter) : text(path, p.adapter, p.row));
+  function readPart(path, p, account) {
+    const json = p.staged ? staged.get(path, p.adapter) : text(path, p.adapter, p.row);
+    const facts = JSON.parse(json);
+    account?.(json.length);
     reads.facts += facts.length;
     return facts;
   }

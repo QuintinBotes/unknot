@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
-import { usesMapStaging } from '../../../runtime/state/map-staging.mjs';
+import { mapStaging, usesMapStaging } from '../../../runtime/state/map-staging.mjs';
 import * as K from '../../helpers/kernel.mjs';
 
 after(() => K.cleanup());
@@ -114,6 +114,20 @@ test('default staging applies to large cold or full maps and preserves the expli
   assert.equal(usesMapStaging(store, { config: {} }, 100_000), true);
   assert.equal(usesMapStaging(store, { config: { map: { staged: false } } }, 100_000), false);
   assert.equal(usesMapStaging(store, { config: {}, full: true }, 1000), true);
+});
+
+test('staged output bounds batch bytes and reads ranges across batches', (t) => {
+  const store = new K.store.Store(':memory:');
+  const staging = mapStaging(store);
+  t.after(() => { staging.close(); store.close(); });
+  const output = staging.output();
+  const facts = Array.from({ length: 4 }, (_, i) => ({ i, attrs: { detail: 'é'.repeat(280 * 1024) } }));
+  output.append(facts);
+  assert.equal(output.length, facts.length);
+  assert.deepEqual([...output.range(1, 3)], facts.slice(1, 3));
+  const { rows, bytes } = store.get('SELECT count(*) AS rows,max(length(CAST(facts AS BLOB))) AS bytes FROM temp.map_output');
+  assert.ok(rows > 1);
+  assert.ok(bytes <= 1024 * 1024);
 });
 
 test('a rejected staged publication leaves the previous graph readable and cleans up scratch data', async () => {

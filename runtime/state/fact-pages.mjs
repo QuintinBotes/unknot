@@ -63,7 +63,8 @@ const factValue = (f, field) => {
 const factValues = (f) => fields.map((_, field) => factValue(f, field));
 const idSQL = (key) => `CASE typeof(${key}) WHEN 'blob' THEN 'f-'||lower(hex(${key})) ELSE ${key} END`;
 const valueSQL = (field) => `unknot_page_fact(f.block, f.slot, ${fields.indexOf(field)}) AS ${field}`;
-const pack = (value) => brotliCompressSync(JSON.stringify(value), { params: { [constants.BROTLI_PARAM_QUALITY]: 3 } });
+const compression = { params: { [constants.BROTLI_PARAM_QUALITY]: 3 } };
+const pack = (value) => brotliCompressSync(JSON.stringify(value), compression);
 
 const unusedPage = `NOT EXISTS (SELECT 1 FROM file_rows WHERE extraction_page=extraction_pages.id)
   AND NOT EXISTS (SELECT 1 FROM fact_block_sources WHERE page=extraction_pages.id)`;
@@ -159,7 +160,7 @@ export function registerFactPages(db) {
   let readPage;
   let readBlock;
   const decodeSource = ([page, slot, path, extractor, layout]) => {
-    const key = `${page}:${slot}`;
+    const key = extractor ? JSON.stringify([page, slot, path, extractor, layout]) : `${page}:${slot}`;
     const cached = sources.get(key);
     if (cached) return cached;
     readPage ??= pageReader(db, undefined, { sparse: false });
@@ -172,7 +173,7 @@ export function registerFactPages(db) {
     else facts = Object.entries(data).flatMap(([group, entries]) => group === 'deps' ? []
       : entries.map((e) => unpackFact(group === 'renders' ? e[1] : e, path, extractor)));
     // Include the objects and the strings restored from the packed representation.
-    const bytes = 128 + 6 * json.length + facts.length * (256 + 8 * ((path?.length ?? 0) + (extractor?.length ?? 0)));
+    const bytes = 128 + key.length * 2 + 6 * json.length + facts.length * (256 + 8 * ((path?.length ?? 0) + (extractor?.length ?? 0)));
     return sources.set(key, facts, bytes);
   };
   const reader = { decodeSource, clear() { blocks.clear(); sources.clear(); readPage?.clear(); } };
@@ -226,7 +227,7 @@ export function migrateFactPages(db) {
     let rows = [], entries = [], bytes = 0;
     const flush = () => {
       if (!rows.length) return;
-      const id = block.run(pack([[], entries])).lastInsertRowid;
+      const id = block.run(brotliCompressSync(`[[],[${entries.join(',')}]]`, compression)).lastInsertRowid;
       refs.run(id);
       for (const [slot, r] of rows.entries()) {
         put.run(r.id_key, r.generation, r.observation_id, r.subject_key,
@@ -238,11 +239,12 @@ export function migrateFactPages(db) {
       bytes = 0;
     };
     for (const r of legacy.iterate(first, last)) {
-      const row = fields.map((f) => r[f]);
-      const size = Buffer.byteLength(JSON.stringify(row));
+      const row = JSON.stringify(fields.map((f) => r[f]));
+      const size = Buffer.byteLength(row) + 1;
       if (bytes + size > PAGE_BYTES) flush();
       entries.push(row);
-      rows.push(r);
+      const { id_key, generation, observation_id, subject_key, object_key, object, expires_at, source_type, path, digest } = r;
+      rows.push({ id_key, generation, observation_id, subject_key, object_key, object, expires_at, source_type, path, digest });
       bytes += size;
     }
     flush();
@@ -287,7 +289,7 @@ const factAnchor = (f) => f.kind === 'node' ? f.id : f.from;
 const candidateKey = (f) => JSON.stringify([f.kind, f.type, f.provenance.extractor, f.provenance.source_ref]);
 
 /** Write immutable references and the few projected values that differ from their source. */
-export function factPageWriter(store, { generation, observedAt, commit }) {
+export function factPageWriter(store, { generation, observedAt, commit, stagedRebind = false }) {
   const { db } = store;
   const saveDigest = digestWriter(db);
   const readSource = sourceReader(db, readers.get(db).decodeSource);
@@ -298,12 +300,17 @@ export function factPageWriter(store, { generation, observedAt, commit }) {
   const retire = db.prepare('UPDATE fact_block_refs SET origin=NULL WHERE id=?');
   const replace = db.prepare('UPDATE fact_lookup SET block=?,slot=? WHERE id_key=? AND block=? AND digest=?');
   const rebind = db.prepare('UPDATE fact_lookup SET block=?,slot=? WHERE id_key=? AND digest=? AND block<=? AND path IS NULL');
-  const upsert = db.prepare(`INSERT INTO fact_lookup
-    (id_key,generation,observation_id,subject_key,object_key,expires_at,block,slot,source_type,digest) VALUES(?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(id_key) DO UPDATE SET generation=excluded.generation,
+  if (stagedRebind) db.exec(`CREATE TEMP TABLE map_rebind_facts(
+    id_key BLOB PRIMARY KEY, generation INTEGER, observation_id INTEGER, subject_key INTEGER,
+    object_key INTEGER, expires_at TEXT, block INTEGER, slot INTEGER, source_type BLOB, digest BLOB,
+    path TEXT) WITHOUT ROWID`);
+  const columns = 'id_key,generation,observation_id,subject_key,object_key,expires_at,block,slot,source_type,digest';
+  const onConflict = `ON CONFLICT(id_key) DO UPDATE SET generation=excluded.generation,
       observation_id=excluded.observation_id,subject_key=excluded.subject_key,object_key=excluded.object_key,
       expires_at=excluded.expires_at,block=excluded.block,slot=excluded.slot,path=NULL,
-      source_type=excluded.source_type,digest=excluded.digest`);
+      source_type=excluded.source_type,digest=excluded.digest`;
+  const upsert = db.prepare(`INSERT INTO ${stagedRebind ? 'temp.map_rebind_facts' : 'fact_lookup'}
+    (${columns}) VALUES(?,?,?,?,?,?,?,?,?,?) ${onConflict}`);
   const nameKey = db.prepare(`SELECT n FROM edge_names WHERE ${textBind('name')}`);
   const insertName = db.prepare('INSERT INTO edge_names(name) VALUES(?)');
   const names = new Map();
@@ -431,6 +438,21 @@ export function factPageWriter(store, { generation, observedAt, commit }) {
   };
   return {
     rebindAll, writePage, add, flush,
+    publishRebind() {
+      const removed = store.run(`DELETE FROM fact_lookup WHERE NOT EXISTS
+        (SELECT 1 FROM temp.map_rebind_facts AS next WHERE next.id_key=fact_lookup.id_key)`).changes;
+      // Only the last observation of an ID belongs in the lookup. Compare the
+      // final digest before relocating its payload or recording a new observation.
+      store.run(`UPDATE fact_lookup AS old SET block=next.block,slot=next.slot
+        FROM temp.map_rebind_facts AS next WHERE old.id_key=next.id_key
+          AND old.digest IS next.digest AND old.block<=? AND old.path IS NULL`, legacyEnd);
+      const changed = store.run(`INSERT INTO fact_lookup (${columns})
+        SELECT ${columns.split(',').map((column) => `next.${column}`).join(',')}
+        FROM temp.map_rebind_facts next LEFT JOIN fact_lookup old ON old.id_key=next.id_key
+        WHERE old.id_key IS NULL OR old.digest IS NOT next.digest
+        ${onConflict}`).changes;
+      return Boolean(removed || changed);
+    },
     locate(fresh) { for (const { f } of fresh) wanted.add(f); },
     retire(origin) { const result = previous.get(origin); if (result) retire.run(result.id); },
     save(fresh) {
