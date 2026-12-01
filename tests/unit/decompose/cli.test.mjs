@@ -73,7 +73,9 @@ describe('decompose CLI', () => {
     const { out } = await cli('--summary', '--json', 'shop/**');
     const rows = JSON.parse(out);
     assert.ok(Array.isArray(rows) && rows.length >= 1);
-    for (const l of rows) assert.deepEqual(Object.keys(l), ['id', 'name', 'size', 'treatment', 'confidence', 'next_rejected']);
+    // name_share is present when the name stands for only part of the files (#393).
+    for (const l of rows) assert.deepEqual(Object.keys(l).filter((k) => k !== 'name_share'), ['id', 'name', 'size', 'treatment', 'confidence', 'next_rejected']);
+    for (const l of rows.filter((r) => r.name_share !== undefined)) assert.ok(l.name_share > 0 && l.name_share <= 1);
   });
 
   test('a scope that selects nothing warns on stderr and in the text, and writes no record', async () => {
@@ -121,6 +123,30 @@ describe('decompose CLI', () => {
     ]);
     writeFileSync(file, '{ nope');
     await assert.rejects(cli('shop/**', '--drivers-file', file), { code: 'UK_SCHEMA_INVALID' });
+  });
+
+  test('a shared quote is flagged and only specific words carry attribution (#395)', async () => {
+    const drivers = ['team_autonomy', 'independent_deploy', 'independent_scale'];
+    const args = ['shop/**', '--full', '--json', ...drivers.flatMap((id) => ['--driver', id])];
+    const quote = 'This is part of our modernization effort.';
+    const first = JSON.parse((await cli(...args, '--driver-quote', quote)).out).details[0];
+    assert.ok(first.driver_provenance.every((p) => p.quote_unspecific === true));
+    const path = join(r.dir, '.unknot/decompositions', `${first.id}.json`);
+    const legacy = JSON.parse(readFileSync(path, 'utf8'));
+    legacy.driver_provenance = legacy.driver_provenance.map(({ quote_unspecific, ...p }) => ({ ...p, carried_from: 'DEC-0999' }));
+    writeFileSync(path, JSON.stringify(legacy));
+    const shown = (await cli('show', first.id)).out;
+    assert.match(shown, /Unspecific driver quote \(shared context\)/);
+    assert.equal(shown.split(quote).length - 1, 1);
+    assert.doesNotMatch(shown, /carried from DEC-0999/);
+
+    const scopedQuote = 'Our deployment windows have to be independent.';
+    await cli(...args, '--driver-quote', `independent_deploy=${scopedQuote}`);
+    const rerun = JSON.parse((await cli(...args)).out);
+    assert.deepEqual(rerun.driver_provenance_missing, ['team_autonomy', 'independent_scale']);
+    const byId = Object.fromEntries(rerun.details[0].driver_provenance.map((p) => [p.driver, p]));
+    assert.equal(byId.independent_deploy.quote, scopedQuote);
+    assert.ok(drivers.filter((id) => id !== 'independent_deploy').every((id) => byId[id].quote === quote && byId[id].quote_unspecific && !byId[id].carried_from));
   });
 
   test('drivers without any provenance, and none to carry, are named at the top of the output', async () => {
