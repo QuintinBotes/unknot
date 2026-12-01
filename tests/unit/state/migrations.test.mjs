@@ -81,6 +81,27 @@ test('a fresh store records the schema version and applied names', () => {
   rmSync(dir, { recursive: true });
 });
 
+test('adding run ownership leaves earlier active runs and their budgets intact', () => {
+  const dir = tmp();
+  const file = join(dir, 's.db');
+  const old = new DatabaseSync(file);
+  runMigrations(old, { ddl: DDL_V1, migrations: MIGRATIONS.filter(({ id }) => id <= 20) });
+  old.prepare(`INSERT INTO runs (id, schema_version, command, mode, state, scope, actor, budget, usage, started_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run('run-old', '1.0', 'map', 'observe', 'ACTIVE', '[]', 'human:test', '{"max_files_read":5}', '{}', '2026-01-01T00:00:00Z');
+  old.prepare('INSERT INTO counters (scope, name, value) VALUES (?, ?, ?)').run('run-old', 'files_read', 4);
+  old.close();
+
+  const s = new Store(file);
+  const run = s.get('SELECT owner, ended_at, budget FROM runs WHERE id = ?', 'run-old');
+  assert.equal(run.owner, null);
+  assert.equal(run.ended_at, null);
+  assert.deepEqual(JSON.parse(run.budget), { max_files_read: 5 });
+  assert.deepEqual(s.counters('run-old'), { files_read: 4 });
+  assert.equal(s.meta('schema_version'), '20');
+  s.close();
+  rmSync(dir, { recursive: true });
+});
+
 test('a store from before names were recorded (version 1, no list) is named, not rebuilt', () => {
   const dir = tmp();
   const file = join(dir, 's.db');

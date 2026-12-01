@@ -7,11 +7,12 @@ import { randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { appendEvent } from './ledger.mjs';
+import { runOwnerState } from './run-owner.mjs';
 import { parseJSONColumns } from './store.mjs';
 
 export const RUN_SCHEMA_VERSION = '1.0';
 
-const JSON_COLS = ['scope', 'budget', 'usage'];
+const JSON_COLS = ['scope', 'budget', 'usage', 'owner'];
 
 // Commands and what they may do. `writes` is the run-level ceiling; mode can only narrow it.
 export const COMMANDS = Object.freeze({
@@ -48,9 +49,19 @@ export function getRun(store, id) {
 /** A run whose command writes nothing (map, diagnose, decompose, ...). */
 export const isReadOnlyRun = (run) => COMMANDS[run?.command]?.writes === 'none';
 
-/** The run hooks should enforce, or null. Interrupted runs stay active until ended. */
+/** The run hooks should enforce, or null. */
 export function activeRun(store) {
   return parseJSONColumns(store.get('SELECT * FROM runs WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1'), JSON_COLS);
+}
+
+/** Close a proven-dead command run and record its final usage exactly once. */
+export function abandonStaleRun(ctx) {
+  const run = activeRun(ctx.store);
+  if (!run || runOwnerState(run) !== 'dead') return null;
+  return ctx.store.tx(() => {
+    if (activeRun(ctx.store)?.id !== run.id) return null;
+    return endRun(ctx, run.id, { outcome: 'abandoned', reason: 'owner_exited' });
+  });
 }
 
 /**
@@ -58,9 +69,10 @@ export function activeRun(store) {
  * UK_STATE_CONFLICT unless `supersede` is set, in which case the old one ends as
  * `superseded` (its evidence stays attributed to it).
  */
-export function startRun(ctx, { command, scope = [], actor, session_id = null, campaign_id = null, slice_id = null, config, configDigest, supersede = false, parent_run_id = null }) {
+export function startRun(ctx, { command, scope = [], actor, session_id = null, campaign_id = null, slice_id = null, config, configDigest, supersede = false, parent_run_id = null, owner = { kind: 'persistent' } }) {
   if (!COMMANDS[command]) throw new UnknotError('UK_CONFIG_INVALID', `unknown command ${command}`);
   return ctx.store.tx(() => {
+    abandonStaleRun(ctx);
     const current = activeRun(ctx.store);
     if (current) {
       if (!supersede) {
@@ -91,6 +103,7 @@ export function startRun(ctx, { command, scope = [], actor, session_id = null, c
       config_digest: configDigest,
       started_at: nowISO(),
       parent_run_id,
+      owner,
     };
     ctx.store.insert('runs', row);
     appendEvent(ctx, { type: 'run.started', run_id: id, campaign_id, slice_id, actor, scope, budget, payload: { command, mode: config.mode, commit: row.commit_sha } });
@@ -98,14 +111,14 @@ export function startRun(ctx, { command, scope = [], actor, session_id = null, c
   });
 }
 
-export function endRun(ctx, runId, { outcome = 'completed', actor = 'runtime:unknot' } = {}) {
+export function endRun(ctx, runId, { outcome = 'completed', actor = 'runtime:unknot', reason = null } = {}) {
   return ctx.store.tx(() => {
     const run = getRun(ctx.store, runId);
     if (!run) throw new UnknotError('UK_NOT_FOUND', `no run ${runId}`);
     if (run.ended_at) return run;
     const usage = ctx.store.counters(runId);
     ctx.store.update('runs', runId, run.version, { ended_at: nowISO(), outcome, state: 'ENDED', usage });
-    appendEvent(ctx, { type: 'run.ended', run_id: runId, actor, payload: { outcome, usage } });
+    appendEvent(ctx, { type: 'run.ended', run_id: runId, actor, payload: { outcome, usage, ...(reason && { reason }) } });
     return getRun(ctx.store, runId);
   });
 }

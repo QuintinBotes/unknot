@@ -154,6 +154,8 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Standalone maps use a fresh run budget on each invocation. The CLI ends runs whose owner process is confirmed dead as `abandoned` and records the recovery in the audit ledger. Explicitly opened runs still share their budgets across commands (#378).
+
 - ASP.NET endpoints inherit the nearest base controller's `[Route]` prefix, including across files and generic base classes (#368). Route tokens use the derived controller and action names. The generic extractor is now 0.1.29 so existing maps refresh their C# route facts.
 
 - `decompose` runtime weighting finds a service's entry modules when the handler is a method inside a class (#256): the modules a `RUNTIME_CALLS` row between two services couples are now those with an EXPOSES edge anywhere inside them, as #236 did for the seam check, so a Spring `@RestController` (module, class, method) is an entry module. Before, such a service fell back to its first 20 modules under `code_root` and the runtime signal coupled the wrong modules.

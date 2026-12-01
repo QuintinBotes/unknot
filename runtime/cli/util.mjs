@@ -184,35 +184,59 @@ export function table(rows, columns) {
   return [fmt(columns), fmt(widths.map((w) => '-'.repeat(w))), ...rows.map((r) => fmt(columns.map((c) => cell(c, r[c]))))].join('\n');
 }
 
-/**
- * Use the active run when there is one for this command family; otherwise start one and
- * end it when `fn` finishes, so a human-terminal invocation never leaves a run open.
- */
+/** Use a deliberately open run, or claim a command run and end it when `fn` finishes. */
 export async function withRun(ctx, cfg, command, { actor, scope = [], slice_id = null, campaign_id = null, persist = false }, fn) {
-  const { activeRun, startRun, endRun, setRunSlice } = await import('../state/runs.mjs');
-  const existing = activeRun(ctx.store);
-  if (existing) {
-    if (slice_id && existing.slice_id !== slice_id) setRunSlice(ctx, existing.id, slice_id, actor, { mode: cfg.config.mode });
-    return fn(activeRun(ctx.store));
-  }
-  const run = startRun(ctx, { command, actor, scope, slice_id, campaign_id, session_id: agentSession(), config: cfg.config, configDigest: cfg.digest });
-  const telemetry = await import('../telemetry/otel.mjs');
-  telemetry.configureTelemetry(cfg.config, { root: ctx.root });
-  const t0 = Date.now();
-  let outcome = 'completed';
+  const { abandonStaleRun, activeRun, startRun, endRun, setRunSlice } = await import('../state/runs.mjs');
+  const { commandRunOwner } = await import('../state/run-owner.mjs');
   let keep = persist && !isHuman(actor);
+  const { run, owned } = ctx.store.tx(() => {
+    abandonStaleRun(ctx);
+    const existing = activeRun(ctx.store);
+    if (existing?.owner?.kind === 'process') {
+      throw new UnknotError('UK_STATE_CONFLICT', `run ${existing.id} (${existing.command}) owns this project. Wait for it to finish or check unknot status.`, { run_id: existing.id });
+    }
+    // A map run from before owners were recorded (#378) can only be one a killed map left open: map never
+    // keeps its run on purpose. Supersede it, so its counters do not charge this map.
+    if (existing && !existing.owner && existing.command === 'map' && command === 'map' && !keep) {
+      const run = startRun(ctx, {
+        command, actor, scope, slice_id, campaign_id, session_id: agentSession(), config: cfg.config, configDigest: cfg.digest,
+        supersede: true, owner: commandRunOwner(),
+      });
+      return { run, owned: true };
+    }
+    if (existing) {
+      const run = slice_id && existing.slice_id !== slice_id
+        ? setRunSlice(ctx, existing.id, slice_id, actor, { mode: cfg.config.mode }) : existing;
+      return { run, owned: false };
+    }
+    const run = startRun(ctx, {
+      command, actor, scope, slice_id, campaign_id, session_id: agentSession(), config: cfg.config, configDigest: cfg.digest,
+      ...(keep ? {} : { owner: commandRunOwner() }),
+    });
+    return { run, owned: true };
+  });
+  if (!owned) {
+    return fn(run);
+  }
+  const t0 = Date.now();
+  let telemetry;
+  let outcome = 'completed';
   try {
+    telemetry = await import('../telemetry/otel.mjs');
+    telemetry.configureTelemetry(cfg.config, { root: ctx.root });
     return await telemetry.withSpan('unknot.run', { 'unknot.command': command, 'unknot.mode': cfg.config.mode }, () => fn(run));
   } catch (err) {
     outcome = err?.code === 'UK_BUDGET_EXCEEDED' ? 'budget_exceeded' : 'failed';
     keep = false;
     throw err;
   } finally {
-    telemetry.metric('unknot.run.duration', Date.now() - t0, { 'unknot.outcome': outcome });
-    telemetry.metric('unknot.run.count', 1, { 'unknot.outcome': outcome });
-    await telemetry.flush();
-    // An agent's apply keeps its run (and so the hooks' enforcement) until the Stop hook
-    // ends it; a human's terminal command never leaves a run behind.
-    if (!keep) endRun(ctx, run.id, { outcome, actor });
+    try {
+      telemetry?.metric('unknot.run.duration', Date.now() - t0, { 'unknot.outcome': outcome });
+      telemetry?.metric('unknot.run.count', 1, { 'unknot.outcome': outcome });
+      await telemetry?.flush();
+    } finally {
+      // An agent's apply keeps hook enforcement until the Stop hook ends the run.
+      if (!keep) endRun(ctx, run.id, { outcome, actor });
+    }
   }
 }

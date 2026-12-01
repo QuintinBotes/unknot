@@ -129,6 +129,16 @@ export const MIGRATIONS = [
       migrateLinkPayloads(db);
     },
   },
+  {
+    id: 21,
+    name: 'run-owner',
+    breaks: false,
+    up: (db) => {
+      if (!db.prepare('PRAGMA table_info(runs)').all().some((c) => c.name === 'owner')) {
+        db.exec('ALTER TABLE runs ADD COLUMN owner TEXT');
+      }
+    },
+  },
 ];
 
 export const PENDING_VACUUM = 'store:pending-vacuum';
