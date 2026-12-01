@@ -20,7 +20,12 @@ async function snapshot(ctx, config) {
       FROM facts f JOIN fact_rows r ON r.id=f.id ORDER BY r.rowid`),
     nodes: store.all('SELECT * FROM nodes ORDER BY id'),
     edges: store.all('SELECT * FROM edges ORDER BY id'),
-    derived: store.all('SELECT kind,key,body FROM derived ORDER BY rowid'),
+    // What readers see: the rows `_done` points at (a carried-forward generation or the new one), in key order.
+    derived: (() => {
+      const generation = Number(store.meta('generation') ?? 0);
+      const { rows, ...done } = JSON.parse(store.get("SELECT body FROM derived WHERE kind='_done' AND generation=?", generation)?.body ?? '{}');
+      return [...store.all("SELECT kind,key,body FROM derived WHERE generation=? AND kind!='_done' ORDER BY kind,key", rows ?? generation), done];
+    })(),
     findings: findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint)),
   };
 }
