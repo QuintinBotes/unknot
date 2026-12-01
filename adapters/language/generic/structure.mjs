@@ -299,8 +299,11 @@ export function csharpMemberDeclarations(code, { pm, bm, brackets }, type) {
         found.push([method.name === type.name ? '<ctor>' : method.name, 'method']);
       } else {
         const head = code.slice(skipAnnotations(code, pm, start, LANGUAGE_IDS.CSHARP), i).trim();
-        const term = /^(?!.*\b(?:class|struct|interface|record|enum|delegate)\b)[\w@.,<>\[\]?*:\s]+\s+@?([A-Za-z_]\w*)$/s.exec(head);
-        if (term) found.push([term[1], 'term']);
+        // Read from the end: a regex over the whole header would backtrack quadratically on hostile input.
+        let at = head.length;
+        while (at > 0 && /\w/.test(head[at - 1])) at--;
+        const before = head[at - 1] === '@' ? head.slice(0, at - 1) : head.slice(0, at);
+        if (/^[A-Za-z_]/.test(head.slice(at)) && /^[\w@.,<>\[\]?*:\s]+\s$/.test(before) && !/\b(?:class|struct|interface|record|enum|delegate)\b/.test(head)) found.push([head.slice(at), 'term']);
       }
     }
     if (c === '=') assigned = true;
@@ -323,8 +326,8 @@ export function csharpEnumMembers(code, { bm, brackets }, type) {
     if (code[i] === '[' && brackets[i] > i) i = brackets[i];
     else if (code[i] === ',') named = false;
     else if (!named && /[A-Za-z_@]/.test(code[i])) {
-      const name = /^@?(\w+)/.exec(code.slice(i, bm[open]))[1];
-      found.push([name, 'term']);
+      const name = /^@?(\w+)/.exec(code.slice(i, bm[open]))?.[1];
+      if (name) found.push([name, 'term']);
       named = true;
     }
   }

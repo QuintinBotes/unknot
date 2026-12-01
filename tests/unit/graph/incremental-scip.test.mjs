@@ -195,7 +195,7 @@ test('fresh SCIP documents retain references to declarations that survive edits 
   for (const [source, retained, expected] of [
     [`// comment only\n${files['A.cs']}`, 3, [['CALLS', 1], ['REFERENCES', 2]]],
     [files['A.cs'].replace('void Run(); int Count { get; }', '/* void Run(); int Count { get; } */'), 1, [['REFERENCES', 1]]],
-    [`// ${files['A.cs'].trim().replace('\n', '\n// ')}\nnamespace Other;\npublic interface IFoo { void Run(); int Count { get; } }\n`, 0, []],
+    [`// ${files['A.cs'].trim().replaceAll('\n', '\n// ')}\nnamespace Other;\npublic interface IFoo { void Run(); int Count { get; } }\n`, 0, []],
   ]) {
     writeFileSync(join(p.dir, 'A.cs'), source);
     const result = await map(p);
