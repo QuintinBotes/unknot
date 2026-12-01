@@ -62,6 +62,23 @@ export function metricMismatches(rec) {
   return out;
 }
 
+/** A quote repeated across drivers is shared context, even in records written before this flag. */
+export function flagUnspecificQuotes(provenance) {
+  const keyOf = (p) => typeof p.quote === 'string' ? p.quote.trim().replace(/\s+/g, ' ') : '';
+  const drivers = new Map();
+  for (const p of provenance) {
+    const key = keyOf(p);
+    if (!key) continue;
+    if (!drivers.has(key)) drivers.set(key, new Set());
+    drivers.get(key).add(p.driver);
+  }
+  return provenance.map((p) => {
+    if (!p.quote_unspecific && !(drivers.get(keyOf(p))?.size > 1)) return p;
+    const { carried_from, ...shared } = p;
+    return { ...shared, quote_unspecific: true };
+  });
+}
+
 /** Every readable record, sorted by id. Unreadable files are skipped. */
 export function loadRecords(ctx) {
   const dir = dirOf(ctx);
@@ -69,7 +86,9 @@ export function loadRecords(ctx) {
   const out = [];
   for (const f of readdirSync(dir).filter((n) => /^DEC-\d+\.json$/.test(n)).sort()) {
     try {
-      out.push(upgradeDecomposition(JSON.parse(readFileSync(join(dir, f), 'utf8'))));
+      const rec = upgradeDecomposition(JSON.parse(readFileSync(join(dir, f), 'utf8')));
+      if (Array.isArray(rec.driver_provenance)) rec.driver_provenance = flagUnspecificQuotes(rec.driver_provenance);
+      out.push(rec);
     } catch {
       // a half-written file is not a record
     }
@@ -93,8 +112,9 @@ export function supersededBy(r, all, gen) {
   const by = all.find((o) => o.supersedes === r.id);
   if (by) return `replaced by ${by.id} (${Math.round((by.supersedes_overlap ?? 0) * 100)}% of members shared; its members changed, so it has a new id)`;
   if (!r.fingerprint) return 'written by an older version (no fingerprint), so no rerun overwrites it';
-  // Build units became the modules of compiled languages (#74): a file-module record of a target now decomposed by unit is replaced.
-  const byUnit = !r.candidate?.units && all.find((o) => o.target === r.target && o.candidate?.units && o.graph_generation === gen);
+  // Build units replaced legacy file partitions (#74). Current scoped records and explicit drill-downs are intentional file partitions.
+  const legacyFileRecord = !r.drill_down_of && !r.candidate?.units && (r.graph_generation !== gen || !r.scope);
+  const byUnit = legacyFileRecord && all.find((o) => o.target === r.target && o.candidate?.units && o.graph_generation === gen);
   if (byUnit) return `written with one module per file; this target is now decomposed by build unit (as in ${byUnit.id})`;
   // Build units are keyed by manifest path since #109: a record of name-keyed units may hold two same-named projects as one.
   const named = (x) => x.candidate?.units?.some((u) => u.kind === 'build_unit' && !u.manifest);
@@ -127,6 +147,7 @@ export function listRecords(ctx) {
   return all.map((r) => ({
     id: r.id,
     name: r.candidate.name ?? '',
+    ...(r.candidate.name_share !== undefined && { name_share: r.candidate.name_share }),
     target: r.target,
     treatment: r.treatment,
     confidence: r.confidence,
@@ -172,6 +193,7 @@ export function summaryLine(r) {
   return {
     id: r.id,
     name: r.candidate.name,
+    ...(r.candidate.name_share !== undefined && { name_share: r.candidate.name_share }),
     size: r.candidate.modules.length,
     treatment: r.treatment,
     confidence: r.confidence,

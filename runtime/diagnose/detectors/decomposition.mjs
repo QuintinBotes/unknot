@@ -37,7 +37,7 @@ const sharedTableWriters = {
       const writers = new Map();
       for (const e of [...graph.in(t.id, 'MUTATES'), ...graph.in(t.id, 'WRITES'), ...graph.in(t.id, 'OWNS_DATA')]) {
         const m = moduleOf(graph, e.from, cache);
-        if (!m) continue;
+        if (!m || graph.node(m)?.attrs?.is_test === true) continue;
         const g = groupOf(graph, m);
         if (!writers.has(g)) writers.set(g, []);
         writers.get(g).push(m);

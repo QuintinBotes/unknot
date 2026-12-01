@@ -9,7 +9,7 @@ import { analyse } from '../../golden/_harness.mjs';
 
 const { Graph } = await import('../../../runtime/graph/graph.mjs');
 const { nodeFact, edgeFact, prov } = await import('../../../runtime/graph/facts.mjs');
-const { boundaryMetrics, describeName, disambiguate } = await import('../../../runtime/decompose/candidates.mjs');
+const { boundaryMetrics, describeName, disambiguate, findCandidates } = await import('../../../runtime/decompose/candidates.mjs');
 const { decompose } = await import('../../../runtime/decompose/index.mjs');
 const { fingerprintOf, listRecords, showRecord, summaryLine } = await import('../../../runtime/decompose/records.mjs');
 const { readinessFor, selectTreatment } = await import('../../../runtime/decompose/select.mjs');
@@ -17,6 +17,21 @@ const { readinessFor, selectTreatment } = await import('../../../runtime/decompo
 const p = prov({ source_type: 'ast', extractor: 'test@1.0.0' });
 const mod = (path, attrs = {}) => nodeFact('module', path, { path, attrs }, p);
 const imp = (a, b, attrs = {}) => edgeFact('IMPORTS', `module:${a}`, `module:${b}`, attrs, p);
+
+function unitCandidates(sizes, links) {
+  const entries = Object.entries(sizes);
+  const id = (name) => `package:${name}`;
+  const files = new Map(entries.map(([name, count]) => [id(name), Array.from({ length: count }, (_, i) => `module:${name}/F${i}.cs`)]));
+  const unitOf = new Map([...files].flatMap(([unit, members]) => members.map((m) => [m, unit])));
+  const graph = Graph.fromFacts([
+    ...entries.map(([name]) => nodeFact('package', name, { name }, p)),
+    ...[...unitOf.keys()].map((m) => mod(m.slice(7))),
+  ]);
+  return findCandidates(graph, {
+    nodes: [...files.keys()],
+    edges: links.map(([a, b]) => ({ a: id(a), b: id(b), w: 1 })),
+  }, { units: { files, unitOf } }).candidates;
+}
 
 // ---- names ------------------------------------------------------------------------------
 
@@ -28,6 +43,30 @@ describe('names', () => {
     mod('src/other/F.cs'),
   ]);
   const ids = (...n) => n.map((x) => `module:${x}`);
+
+  test('build-unit candidate names follow file share instead of alphabetical order (#393)', () => {
+    const [candidate] = unitCandidates({ Applications: 10, Checkout: 12 }, [['Applications', 'Checkout']]);
+    assert.equal(candidate.name, 'Checkout (+1 more)');
+    assert.equal(candidate.name_share, 12 / 22);
+  });
+
+  test('an unstable large group with no stable split is retained as the remainder (#393)', () => {
+    const links = [['A', 'B'], ['B', 'C'], ['C', 'D'], ['D', 'A']];
+    const candidates = unitCandidates({ A: 510, B: 510, C: 510, D: 510, Stable: 1100 }, links);
+    const unstable = candidates.filter((c) => !c.robust);
+    assert.ok(unstable.length > 0);
+    for (const candidate of unstable) {
+      assert.equal(candidate.name, 'tangled core / remainder');
+      assert.equal(candidate.name_basis, 'remainder');
+      const inputs = { target: 'backend', drivers: [], signals: { 'cycle.boundary_edges': 3, 'tests.present': 1 } };
+      assert.equal(selectTreatment(inputs).treatment, 'T1');
+      const selected = selectTreatment({ ...inputs, retainBecause: candidate.retain_because });
+      assert.equal(selected.treatment, 'T0');
+      assert.match(selected.retain_reason, /no stable split/);
+    }
+    assert.equal(candidates.find((c) => c.robust)?.name, 'Stable');
+    assert.ok(unitCandidates({ A: 10, B: 10, C: 10, D: 10 }, links).every((c) => c.name_basis !== 'remainder'));
+  });
 
   test('the deepest namespace a strict majority of the members share names the candidate, outliers noted', () => {
     const r = describeName(ids('src/shop/A.cs', 'src/shop/B.cs', 'src/shop/C.cs', 'src/shop/D.cs', 'src/other/E.cs'), g);

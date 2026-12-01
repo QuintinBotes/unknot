@@ -5,6 +5,7 @@
 // is honest: anything destructive is roll_forward or restore, never a casual revert.
 
 import { packageName } from '../../core/paths.mjs';
+import { moduleOf } from '../../decompose/affinity.mjs';
 
 /** Tables at or above this many estimated rows are "large" (heuristic, spec leaves it open). */
 const LARGE_TABLE_ROWS = 100_000;
@@ -60,10 +61,12 @@ function ownerOf(graph, id) {
 /** Distinct owners that mutate a table, from MUTATES edges whose source is code. */
 function writersOf(graph, tid) {
   const owners = new Map();
+  const cache = new Map();
   for (const e of graph.in(tid, 'MUTATES')) {
     const src = graph.node(e.from);
     // A test that writes a table does not make its package an owner of it.
     if (!src || ['query', 'plan', 'migration'].includes(src.type) || src.attrs?.is_test === true) continue;
+    if (graph.node(moduleOf(graph, src.id, cache))?.attrs?.is_test === true) continue;
     const o = ownerOf(graph, src.id);
     if (!owners.has(o)) owners.set(o, []);
     owners.get(o).push(src.id);

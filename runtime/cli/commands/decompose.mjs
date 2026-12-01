@@ -24,9 +24,18 @@ const DRIVER_IDS = recommendationSchema.$defs.driver.enum;
 const DRIVER_LIST = DRIVER_IDS.join(', ');
 export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
 
+// The share of a candidate's files its name stands for (#393), so a name never overstates its content.
+const shareOf = (r) => (r.name_share !== undefined && r.name_share < 1 ? ` (name covers ${Math.round(r.name_share * 100)}% of files)` : '');
+
 const BOOLEAN_FLAGS = ['json', 'full', 'summary', 'dry_run'];
 
 const cell = (v) => (v === null || v === undefined ? 'unmeasured' : String(v));
+const counted = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+
+function unitCounts(units) {
+  const files = units.filter((id) => id.startsWith('module:')).length;
+  return `${counted(units.length - files, 'build unit')}${files ? ` + ${counted(files, 'standalone file')}` : ''}`;
+}
 
 /** The routes the candidate calls or serves, with the client interfaces per route and, from a workspace map, who serves it. */
 function contractsText(c, m) {
@@ -40,16 +49,23 @@ function contractsText(c, m) {
 function showText(rec) {
   const c = rec.candidate;
   const m = c.metrics ?? {};
+  const size = [counted(c.modules.length, 'file'), c.units && unitCounts(c.units.map((u) => u.id))].filter(Boolean).join(' across ');
   const lines = [
-    `${rec.id}  ${c.name}  (${rec.target}, ${c.modules.length} modules, naming basis: ${c.name_basis ?? 'path'})${rec.stale ? '  STALE: the graph was rebuilt since this was written' : ''}${rec.superseded ? `  SUPERSEDED: ${rec.superseded}` : ''}${rec.supersedes ? `  (replaces ${rec.supersedes}, ${Math.round((rec.supersedes_overlap ?? 0) * 100)}% of members shared)` : ''}`,
+    `${rec.id}  ${c.name}  (${rec.target}, ${size}, naming basis: ${c.name_basis ?? 'path'})${rec.stale ? '  STALE: the graph was rebuilt since this was written' : ''}${rec.superseded ? `  SUPERSEDED: ${rec.superseded}` : ''}${rec.supersedes ? `  (replaces ${rec.supersedes}, ${Math.round((rec.supersedes_overlap ?? 0) * 100)}% of members shared)` : ''}`,
     `Treatment ${rec.treatment}, confidence ${rec.confidence}. ${rec.selection_reason ?? rec.retain_reason ?? ''}`,
     `Drivers: ${rec.driver.join(', ') || 'none recorded'}`,
   ];
-  for (const p of rec.driver_provenance ?? []) lines.push(`  ${p.driver}: ${p.source ?? 'no source'}${p.quote ? ` - "${p.quote}"` : ' (no quote: the person\'s words are not recorded)'}${p.carried_from ? ` (carried from ${p.carried_from})` : ''}`);
-  if (rec.scope) lines.push(`Scope: ${rec.scope.entries.length ? rec.scope.entries.join(' ') : 'everything'} (${rec.scope.matched} of ${rec.scope.total} modules)`);
+  const sharedQuotes = new Set();
+  for (const p of rec.driver_provenance ?? []) {
+    if (p.quote_unspecific && p.quote) sharedQuotes.add(p.quote.trim().replace(/\s+/g, ' '));
+    lines.push(`  ${p.driver}: ${p.source ?? 'no source'}${p.quote_unspecific ? ' (shared quote is unspecific)' : p.quote ? ` - "${p.quote}"` : ' (no quote: the person\'s words are not recorded)'}${p.carried_from ? ` (carried from ${p.carried_from})` : ''}`);
+  }
+  for (const quote of sharedQuotes) lines.push(`  Unspecific driver quote (shared context): "${quote}"`);
+  if (rec.scope) lines.push(`Scope: ${rec.scope.entries.length ? rec.scope.entries.join(' ') : 'everything'} (${rec.scope.matched} of ${counted(rec.scope.total, 'file')})`);
+  if (c.name_share !== undefined) lines.push(`Candidate name represents ${Math.round(c.name_share * 100)}% of its files.`);
   lines.push('', `Top files: ${(c.top_files ?? []).join(', ') || '-'}`);
   if (c.folded_siblings?.length) lines.push(`Folded siblings: ${c.folded_siblings.map((f) => `${f.module.replace(/^module:/, '')} (${f.reason})`).join('; ')}`);
-  if (c.owners?.length) lines.push(`Owners (${c.owners.length}${m['owners.count'] > c.owners.length ? ` of ${m['owners.count']}` : ''}): ${c.owners.map((o) => `${o.owner} ${o.modules} modules, ${Math.round(o.share * 100)}%`).join(', ')}${c.unowned_modules ? `; ${c.unowned_modules} unowned` : ''}`);
+  if (c.owners?.length) lines.push(`Owners (${c.owners.length}${m['owners.count'] > c.owners.length ? ` of ${m['owners.count']}` : ''}): ${c.owners.map((o) => `${o.owner} ${counted(o.modules, 'file')}, ${Math.round(o.share * 100)}%`).join(', ')}${c.unowned_modules ? `; ${c.unowned_modules} unowned` : ''}`);
   if (c.robustness_detail) lines.push(`Not robust (stability ${c.robustness_detail.stability}, need ${c.robustness_detail.threshold}): ${c.robustness_detail.broken_by.map((b) => `${b.run} (seed ${b.seed}) moved ${b.moved_total}: ${b.moved.slice(0, 3).map((x) => x.replace(/^module:/, '')).join(', ')}${b.moved_total > 3 ? ', ...' : ''}`).join('; ') || 'no single run isolates it'}`);
   lines.push(`Boundary: cohesion ${cell(m['boundary.cohesion'])}, coupling ${cell(m['boundary.coupling'])}, stability ${cell(m['boundary.stability'])}, outbound dependencies ${cell(m['boundary.outbound_dependencies'] ?? m['boundary.reverse_deps'])} (import edges from the candidate into the rest, the number treatment selection uses; into tests: ${cell(m['boundary.outbound_dependencies_test'] ?? m['boundary.reverse_deps_test'])}), reaching ${cell(m['boundary.outbound_dependency_modules'])} distinct modules (boundary.outbound_dependency_modules)`);
   const outbound = c.outbound_dependency_targets ?? c.reverse_dependency_targets;
@@ -147,10 +163,12 @@ const provenanceNotice = (res) => (res.driver_provenance_missing?.length
   ? `Notice: no source or quote is recorded for driver${res.driver_provenance_missing.length > 1 ? 's' : ''} ${res.driver_provenance_missing.join(', ')}, and none could be carried from an earlier record. Evidence that a driver came from the person is the safeguard behind treatment selection: pass --driver-source <id>=<url> and --driver-quote <id>=<their words> (repeatable), or --drivers-file <json>.`
   : null);
 
-/** What no driver means, and which oversized build units were drilled into, as notices. */
+/** Driver provenance and build-unit drill-down notices. */
 const driverNotices = (res) => [...(res.drivers?.length ? [] : [
   'No driver was given, so only treatments that need no driver can be recommended (retain T0, modularize in place T1, the frontend modular monolith). Service extraction (T3) and micro-frontends (T7) need one: add --driver <id> (independent_deploy, independent_scale, availability_isolation, security_isolation, team_autonomy, technology_divergence or build_time), in the user\'s own words.',
-]), ...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
+]), ...(res.details.some((r) => r.driver_provenance?.some((p) => p.quote_unspecific))
+  ? ['Notice: a quote shared across drivers is unspecific. Use --driver-quote <id>=<their words> to record evidence for each driver.'] : []),
+...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
 
 export async function run({ positional, flags }) {
   for (const id of flags['driver[]'] ?? []) {
@@ -186,7 +204,7 @@ export async function run({ positional, flags }) {
   if (sub === 'list') {
     const rows = listRecords(ctx);
     if (flags.json) return output(rows, { json: true });
-    return output(table(rows.map((r) => ({ ...r, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'size', 'stale', 'superseded', 'replaces', 'why']));
+    return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'files', 'stale', 'superseded', 'replaces', 'why']));
   }
   if (sub === 'prune') {
     const res = pruneRecords(ctx, { dryRun: Boolean(flags.dry_run) });
@@ -210,7 +228,7 @@ export async function run({ positional, flags }) {
       for (const n of notices) process.stderr.write(`unknot: ${n}\n`);
       return output(lines, { json: true });
     }
-    const out = lines.map((l) => `${l.id}  ${l.name}  ${l.size} modules  ${l.treatment}  ${l.confidence}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
+    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
     return output([...notices, ...(provenanceNotice(res) ? [provenanceNotice(res)] : []), ...(res.warning ? [res.warning] : []), ...(out.length ? out : ['(no candidates)'])].join('\n'));
   }
   if (flags.json) return output({ ...(flags.full ? res : { ...res, details: undefined }), notices }, { json: true });
@@ -219,9 +237,10 @@ export async function run({ positional, flags }) {
   if (res.warning) lines.push(`Warning: ${res.warning}`, '');
   lines.push(`Targets: ${res.targets.join(', ') || 'none'} · drivers: ${res.drivers.join(', ') || 'none recorded (service extraction and micro-frontends will not be offered)'}${res.dry_run ? ' · dry run: nothing written' : ''}`);
   for (const [t, a] of Object.entries(res.analyses)) {
-    lines.push(`${t}: ${a.modules} modules${a.units ? ` (build units, ${a.files} files; candidate sizes count files)` : ''}, modularity Q=${a.modularity}, ${a.robustness.robust}/${a.robustness.communities} candidates robust (weights are heuristics)`);
+    const size = a.units ? `${unitCounts(a.units)} (${counted(a.files, 'file')} total)` : counted(a.modules, 'file');
+    lines.push(`${t}: ${size}, modularity Q=${a.modularity}, ${a.robust_candidates}/${a.candidates} top-level candidates robust (weights are heuristics)`);
   }
-  lines.push('', table(res.recommendations.map((r) => ({ ...r, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'size', 'treatment', 'sequence', 'confidence']));
+  lines.push('', table(res.recommendations.map((r) => ({ ...r, files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'sequence', 'confidence']));
   lines.push('', res.dry_run ? 'Dry run: ids shown are the records a real run would overwrite; "new" gets an id when written.' : 'Details: unknot decompose show <DEC-id> · .unknot/decompositions/<DEC-id>.json · Next: /unknot:plan "<objective>" to turn a recommendation into a campaign.');
   output(lines.join('\n'));
 }

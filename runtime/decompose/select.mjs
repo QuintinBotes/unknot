@@ -123,7 +123,7 @@ export function readinessFor({ target, signals, thresholds = {}, treatments, fre
  * @param {Set<string>} [p.stale] signals measured on expired evidence: never enough on their own to favour a treatment
  * @returns recommendation core (treatment, evaluations, rejected, gaps, confidence)
  */
-export function selectTreatment({ target, signals: given, drivers, thresholds = {}, stale = new Set() }) {
+export function selectTreatment({ target, signals: given, drivers, thresholds = {}, stale = new Set(), retainBecause = null }) {
   const signals = given;
   const cards = new Map([...treatmentCards(target)].map(([t, c]) => [t, withThresholds(c, thresholds)]));
   // Missing tests do not rule out a behaviour-preserving treatment; they put a
@@ -177,6 +177,10 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
       rejected.push({ treatment: e.treatment, reason: rejection(failed, e.gaps, e.stale_only) || 'insufficient evidence: unmeasured conditions', ...extra });
       continue;
     }
+    if (retainBecause) {
+      rejected.push({ treatment: e.treatment, reason: retainBecause });
+      continue;
+    }
     viable.push({ ...e, serves });
   }
   // Prefer a treatment that serves a driver; among those, the least invasive. Without a
@@ -202,7 +206,7 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
   // the evidence the decision is missing — contracts, runtime observability, ownership —
   // not to change structure or move data (spec §32 Scenario B).
   const prepare = [];
-  if (!chosen && drivers.length) {
+  if (!chosen && drivers.length && !retainBecause) {
     if (signals['contracts.present'] !== 1) prepare.push('contracts');
     if (signals['traces.available'] !== 1) prepare.push('observability');
     if (signals['ownership.alignment'] === undefined) prepare.push('ownership');
@@ -228,7 +232,7 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
     evaluations: evaluations.map(({ treatment: t, fit, reasons }) => ({ treatment: t, fit, reasons })),
     prepare,
     selection_reason: chosen ? selectionReason({ treatment, chosen, favouring, drivers }) : null,
-    retain_reason: chosen ? null : prepare.length ? `retain until the evidence exists: ${prepare.join(', ')} come first, then decomposition is re-evaluated` : 'no treatment both fits the measured evidence and serves a recorded driver; retaining is the least risky correct answer until that changes',
+    retain_reason: chosen ? null : retainBecause ?? (prepare.length ? `retain until the evidence exists: ${prepare.join(', ')} come first, then decomposition is re-evaluated` : 'no treatment both fits the measured evidence and serves a recorded driver; retaining is the least risky correct answer until that changes'),
   };
 }
 
