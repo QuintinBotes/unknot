@@ -187,6 +187,7 @@ All notable changes are documented here. The format follows
 - A repository without commits is mapped "at working tree", and a damaged or read-only store is reported with its file and what to do (#457).
 - `plan --from-upgrade` leaves out projects that already target the framework (#455).
 - A decomposition candidate without a shared directory is named by its directories instead of `.`, and `plan` leaves the selected option out of the alternatives (#454).
+- `diagnose --only` refuses an id no detector has, `architecture --max-nodes` a value that is no number, and `slice`, `rollback`, `exec` and `graph node` print their usage (exit 2) without an argument (#460).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).

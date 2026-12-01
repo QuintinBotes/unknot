@@ -21,7 +21,7 @@ const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 function intFlag(flags, name, fallback, max = Infinity) {
   const v = flags[name];
   if (v === undefined) return fallback;
-  if (v === true || !/^\d+$/.test(String(v)) || Number(v) < 1) throw usage(`--${name} needs a whole number of at least 1`);
+  if (v === true || !/^\d+$/.test(String(v)) || Number(v) < 1) throw usage(`--${name.replace(/_/g, '-')} needs a whole number of at least 1`);
   return Math.min(max, Number(v));
 }
 
@@ -103,6 +103,7 @@ export async function run({ positional, flags }) {
     return output(`${table(rows, ['id', 'type', 'label'])}${total > rows.length ? `\n(${rows.length} of ${total} nodes; raise --limit or narrow with a type, --name or --path)` : ''}`);
   }
   if (sub === 'node') {
+    if (!arg) throw new UnknotError('UK_USAGE', 'usage: unknot graph node <id>');
     const n = ctx.store.get(`SELECT * FROM nodes WHERE ${textBind('id')}`, arg);
     if (!n) throw new UnknotError('UK_NOT_FOUND', `no node ${arg}`);
     const out = ctx.store.all(`SELECT type, dst, label FROM edges WHERE ${textBind('src')} LIMIT ?`, arg, limit);

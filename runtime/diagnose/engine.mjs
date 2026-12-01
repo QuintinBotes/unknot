@@ -204,6 +204,8 @@ export function mergeFunctionFindings(findings) {
 async function loadDetectors(config, only) {
   const out = [];
   const errors = [];
+  const unknown = only?.find((o) => !o || !DETECTORS.some((entry) => entry.id.startsWith(o)));
+  if (unknown !== undefined) throw new UnknotError('UK_SCHEMA_INVALID', `--only ${unknown}: no detector has this id or prefix; the groups are ${[...new Set(DETECTORS.map((d) => d.id.split('.')[0]))].join(', ')}`);
   for (const entry of DETECTORS) {
     if (only && !only.some((o) => entry.id.startsWith(o))) continue;
     if (config.detectors?.[entry.id]?.enabled === false) continue;
