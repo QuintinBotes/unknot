@@ -29,6 +29,13 @@ export function moduleOf(graph, id, cache = new Map()) {
   return out;
 }
 
+export function moduleGroup(graph, id) {
+  const pkg = graph.in(id, 'CONTAINS').find((e) => graph.node(e.from)?.type === 'package');
+  if (pkg) return pkg.from;
+  const p = (graph.node(id)?.path ?? id.slice(7)).split('/');
+  return `dir:${p.slice(0, p.length > 2 ? 2 : 1).join('/')}`;
+}
+
 /** EXPOSES edges of a node and everything it contains: a Spring or ASP.NET handler is a method inside a class inside the module. */
 export function exposesWithin(graph, id) {
   const out = [];
@@ -63,14 +70,28 @@ export function buildUnits(graph, modules) {
 }
 
 /** The affinity graph between units: the weights between their files, summed; a unit's own weight is a self-loop, as when the community code aggregates. */
-export function unitAffinity(affinity, unitOf) {
+export function unitAffinity(affinity, unitOf, evolution, evolutionaryWeight) {
   const pairs = new Map();
+  const add = (a, b, w) => {
+    const k = pairKey(a, b);
+    pairs.set(k, { a, b, w: (pairs.get(k)?.w ?? 0) + w });
+  };
   for (const { a, b, w } of affinity.edges) {
     const [x, y] = [unitOf.get(a), unitOf.get(b)].sort();
-    const k = pairKey(x, y);
-    pairs.set(k, { a: x, b: y, w: (pairs.get(k)?.w ?? 0) + w });
+    add(x, y, w);
   }
-  return { ...affinity, nodes: [...new Set(affinity.nodes.map((n) => unitOf.get(n)))].sort(), edges: [...pairs.values()].sort((p, q) => pairKey(p.a, p.b).localeCompare(pairKey(q.a, q.b))) };
+  if (evolution) {
+    const edges = [...evolution.pairs];
+    for (const [id, count] of evolution.internal) edges.push({ a: id, b: id, degree: count / evolution.revisions.get(id) });
+    const max = edges.reduce((m, e) => Math.max(m, e.degree), 0);
+    if (evolutionaryWeight > 0) for (const { a, b, degree } of edges) add(a, b, evolutionaryWeight * degree / max);
+  }
+  return {
+    ...affinity,
+    ...(evolution && { components: { ...affinity.components, evolutionary: evolution.pairs.length }, weights: { ...affinity.weights, evolutionary: evolutionaryWeight } }),
+    nodes: [...new Set(affinity.nodes.map((n) => unitOf.get(n)))].sort(),
+    edges: [...pairs.values()].sort((p, q) => pairKey(p.a, p.b).localeCompare(pairKey(q.a, q.b))),
+  };
 }
 
 /**

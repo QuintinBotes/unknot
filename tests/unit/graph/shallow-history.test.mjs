@@ -2,10 +2,10 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as K from '../../helpers/kernel.mjs';
 
 const BIN = fileURLToPath(new URL('../../../bin/unknot', import.meta.url));
@@ -139,4 +139,46 @@ test('#337 SC2: a boundary 30 days back leaves co-change unmeasured', () => {
   assert.equal(h.window_measured, false);
   assert.equal(h.co_change_pairs, null);
   assert.match(h.unmeasured, /history is shallow/);
+});
+
+test('#381: a blob:none promisor clone reports unreadable changes and measures after refetch', () => {
+  const p = project(4);
+  const clone = join(p.dir, 'partial-clone');
+  K.git(p.dir, 'config', 'uploadpack.allowFilter', 'true');
+  K.git(p.dir, 'clone', '-q', '--filter=blob:none', pathToFileURL(p.dir).href, clone);
+  assert.equal(K.git(clone, 'config', 'remote.origin.promisor'), 'true');
+  const offline = spawnSync('git', ['-c', 'protocol.allow=never', 'log', '--no-merges', '--numstat', '-M'], { cwd: clone, encoding: 'utf8' });
+  assert.notEqual(offline.status, 0);
+  assert.match(offline.stderr, /from promisor remote/);
+
+  mkdirSync(join(clone, '.unknot'));
+  const ctx = K.context.openProject(clone, { create: true });
+  writeFileSync(ctx.paths.config, CONFIG);
+  K.configMod.recordAcceptedConfig(ctx, CONFIG, 'human:test');
+  ctx.store.close();
+
+  const text = cli(clone, 'map');
+  assert.equal(text.code, 0, text.err);
+  assert.match(text.out, /History: 5 commits listed, 5 with unreadable changes, co-change unmeasured/);
+  assert.match(text.err, /partial clone with missing Git objects/);
+  assert.match(text.err, /remove the remote's partial clone filter and run `git fetch --refetch`/i);
+  assert.doesNotMatch(text.err, /history is too short/);
+  const json = cli(clone, 'map', '--json');
+  assert.equal(json.code, 0, json.err);
+  const h = JSON.parse(json.out).history;
+  assert.equal(h.commits_listed, 5);
+  assert.equal(h.commits_unreadable, 5);
+  assert.equal(h.co_change_pairs, null);
+  assert.match(h.unmeasured, /partial clone/);
+  assert.equal(decompose(clone).analyses.backend.components.evolutionary, 'unmeasured');
+
+  K.git(clone, 'config', '--unset', 'remote.origin.partialclonefilter');
+  K.git(clone, 'fetch', '-q', '--refetch');
+  const recovered = cli(clone, 'map', '--json');
+  assert.equal(recovered.code, 0, recovered.err);
+  const restored = JSON.parse(recovered.out).history;
+  assert.equal(restored.commits_listed, 5);
+  assert.equal(restored.commits_unreadable, 0);
+  assert.ok(restored.co_change_pairs > 0);
+  assert.equal(restored.unmeasured, undefined);
 });

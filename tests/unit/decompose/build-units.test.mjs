@@ -3,13 +3,20 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { analyse } from '../../golden/_harness.mjs';
+import { analyse, git } from '../../golden/_harness.mjs';
 
 const { decompose } = await import('../../../runtime/decompose/index.mjs');
 const { sizeBandFor } = await import('../../../runtime/decompose/candidates.mjs');
+const { unitAffinity } = await import('../../../runtime/decompose/affinity.mjs');
+const { groupedCoChange } = await import('../../../runtime/graph/history.mjs');
 const { run: graphCli } = await import('../../../runtime/cli/commands/graph.mjs');
+const { run: decomposeCli } = await import('../../../runtime/cli/commands/decompose.mjs');
 const { parseArgs } = await import('../../../runtime/cli/util.mjs');
+const { mapRepository } = await import('../../../runtime/graph/builder.mjs');
+const { diagnose } = await import('../../../runtime/diagnose/engine.mjs');
 
 async function run(name, { config = {}, extra = {} } = {}) {
   const r = await analyse(name, { config, extra, skipDiagnose: true });
@@ -196,4 +203,65 @@ test('census test projects do not count as table writers for findings or T2/T3 (
   assert.equal(candidate.candidate.metrics['boundary.shared_table_writers'], 0);
   const checks = candidate.readiness.filter((x) => ['T2', 'T3'].includes(x.treatment) && x.kind === 'contraindication' && x.signal === 'boundary.shared_table_writers');
   assert.deepEqual(checks.map(({ treatment, met }) => [treatment, met]), [['T2', false], ['T3', false]]);
+});
+
+test('#391: build units and candidates retain repeated cross-group changes spread over different files', async () => {
+  const paths = ['Product', 'Order', 'Page'].map((name, g) => [0, 1, 2, 3].map((i) => `src/${NAMES[g]}/${name}${i}.cs`));
+  const extra = Object.fromEntries(paths.flatMap((files, g) => files.map((path, i) => {
+    const name = ['Product', 'Order', 'Page'][g];
+    return [path, `namespace ${NAMES[g]}\n{\n    public class ${name}${i}\n    {\n        ${name}${(i + 1) % 4} next;\n    }\n}\n`];
+  })));
+  const r = await analyse('dotnet-projects', { extra, skipDiagnose: true, config: {
+    decomposition: { min_shared_commits: 3, weights: { structural: 0.9, data: 0, evolutionary: 0.1, semantic: 0, runtime: 0 } },
+  } });
+  function change(files) {
+    for (const file of files) appendFileSync(join(r.dir, file), '// changed\n');
+    git(r.dir, 'commit', '-qm', 'change', '--', ...files);
+  }
+  change([...paths[0].slice(0, 2), ...paths[1].slice(0, 2)]);
+  for (const i of [2, 3]) change([paths[0][i], paths[1][i]]);
+  for (const files of paths) for (let i = 0; i < 3; i++) change(files);
+  const mapped = await mapRepository(r.ctx, { config: r.config, configDigest: r.cfg.digest });
+  assert.equal(mapped.history.commits, 13);
+
+  async function cli(command, ...args) {
+    const { positional, flags } = parseArgs([...args, '--cwd', r.dir]);
+    let out = '';
+    const write = process.stdout.write;
+    process.stdout.write = (c) => { out += c; return true; };
+    try { await command({ positional, flags }); } finally { process.stdout.write = write; }
+    return out;
+  }
+  const filePairs = JSON.parse(await cli(graphCli, 'edges', 'CO_CHANGES', '--json'));
+  assert.deepEqual(filePairs.find((e) => e.src === `module:${paths[0][0]}` && e.dst === `module:${paths[0][1]}`),
+    { type: 'CO_CHANGES', src: `module:${paths[0][0]}`, dst: `module:${paths[0][1]}`, label: 'observed', shared: 5, degree: 1 });
+  assert.ok(filePairs.every((e) => e.src.split('/')[1] === e.dst.split('/')[1]));
+
+  const res = JSON.parse(await cli(decomposeCli, '--dry-run', '--json', '--full'));
+  const backend = res.analyses.backend;
+  assert.equal(backend.components.evolutionary, 1);
+  assert.deepEqual(backend.co_change.modules, [{ a: UNITS[0], b: UNITS[1], shared: 4, degree: 4 / 7 }]);
+  const candidates = UNITS.slice(0, 2).map((u) => res.details.find((d) => d.candidate.units.some((unit) => unit.id === u))?.candidate);
+  assert.ok(candidates.every(Boolean));
+  assert.notEqual(candidates[0].id, candidates[1].id);
+  const [a, b] = candidates.map((c) => `candidate:${c.id}`).sort();
+  assert.deepEqual(backend.co_change.candidates, [{ a, b, shared: 4, degree: 4 / 7 }]);
+  for (const c of candidates) assert.equal(c.metrics['module.co_change_leak'], 0.444);
+  assert.match(await cli(decomposeCli, '--dry-run'), /Co-change pairs for candidates[^\n]*\n[^\n]*4 shared commits, degree 0\.571/);
+  const diag = await diagnose(r.ctx, { config: r.config, only: ['decomposition'] });
+  const leaks = diag.findings.filter((f) => f.kind === 'decomposition.co-change-leak');
+  assert.deepEqual(leaks.map((f) => f.measurements['module.co_change_leak']), [0.444, 0.444]);
+
+  await mapRepository(r.ctx, { config: r.config, configDigest: r.cfg.digest, history: false });
+  const skipped = await decompose(r.ctx, { config: r.config, dryRun: true });
+  assert.equal(skipped.analyses.backend.components.evolutionary, 'unmeasured');
+  assert.equal(skipped.analyses.backend.co_change, undefined);
+});
+
+test('#391: grouped evolutionary degree contributes to composite build-unit affinity', () => {
+  const unitOf = new Map([['a1', 'A'], ['a2', 'A'], ['b1', 'B'], ['b2', 'B'], ['c1', 'C']]);
+  const evolution = groupedCoChange([['a1', 'b1'], ['a2', 'b2'], ['a1'], ['a2'], ['b1', 'c1'], ['b2', 'c1']],
+    (path) => [unitOf.get(path)], 2);
+  const affinity = unitAffinity({ nodes: [...unitOf.keys()], edges: [], components: {}, weights: {} }, unitOf, evolution, 0.3);
+  assert.deepEqual(affinity.edges, [{ a: 'A', b: 'B', w: 0.225 }, { a: 'B', b: 'C', w: 0.3 }]);
 });

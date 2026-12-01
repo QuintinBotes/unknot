@@ -32,7 +32,7 @@ function hasStableSplit(input, nodes, countFiles, threshold, seed) {
  * every candidate without moving the partition of the rest.
  * @returns {{candidates: object[], modularity: number, stats: object}}
  */
-export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, keep = () => true, now = new Date().toISOString() } = {}) {
+export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, keep = () => true, now = new Date().toISOString(), groupedHistory = false } = {}) {
   const input = { nodes: affinity.nodes, edges: affinity.edges.map(({ a, b, w }) => ({ a, b, w })) };
   const rob = robustness(input, { seed });
   const partition = rob.baseline;
@@ -65,7 +65,7 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
       const named = remainder ? { name: 'tangled core / remainder', basis: 'remainder' }
         : units ? unitName(parts, label, units.files) : describeContent(all, graph);
       const partOf = units ? (m) => units.unitOf.get(m) : (m) => m;
-      const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now });
+      const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now, groupedHistory });
       // Share of the affinity weight touching the candidate that stays inside, and that leaves it.
       metrics.metrics['boundary.cohesion'] = +cl.cohesion.toFixed(3);
       if (touching > 0) metrics.metrics['boundary.coupling'] = +(cl.external / touching).toFixed(3);
@@ -263,7 +263,7 @@ export function ownersOfTables(graph, cache) {
  * Spec §15A.4 metrics for one candidate. Unmeasurable metrics are omitted and listed in
  * `gaps`, so the pattern engine reports them as insufficient evidence.
  */
-export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners, sccs, candidateOf, self, workspace = null, now = new Date().toISOString() }) {
+export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners, sccs, candidateOf, self, workspace = null, now = new Date().toISOString(), groupedHistory = false }) {
   const m = {};
   const gaps = [];
   // `details` carries the ids each metric was measured on, for the record's evidence, and the
@@ -422,22 +422,24 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
     }
   }
   // CCL: share of co-change weight that crosses the boundary.
-  let inside = 0;
-  let crossing = 0;
-  const leaks = [];
-  for (const id of members) {
-    for (const e of [...graph.out(id, 'CO_CHANGES'), ...graph.in(id, 'CO_CHANGES')]) {
-      const other = e.from === id ? e.to : e.from;
-      if (members.has(other)) inside += e.attrs.degree ?? 0;
-      else {
-        crossing += e.attrs.degree ?? 0;
-        leaks.push(e.id);
+  if (!groupedHistory) {
+    let inside = 0;
+    let crossing = 0;
+    const leaks = [];
+    for (const id of members) {
+      for (const e of [...graph.out(id, 'CO_CHANGES'), ...graph.in(id, 'CO_CHANGES')]) {
+        const other = e.from === id ? e.to : e.from;
+        if (members.has(other)) inside += e.attrs.degree ?? 0;
+        else {
+          crossing += e.attrs.degree ?? 0;
+          leaks.push(e.id);
+        }
       }
     }
+    details.evidence['module.co_change_leak'] = leaks;
+    if (inside + crossing > 0) m['module.co_change_leak'] = +(crossing / (inside + crossing)).toFixed(3);
+    else gaps.push('no co-change history in the window: co_change_leak unknown');
   }
-  details.evidence['module.co_change_leak'] = leaks;
-  if (inside + crossing > 0) m['module.co_change_leak'] = +(crossing / (inside + crossing)).toFixed(3);
-  else gaps.push('no co-change history in the window: co_change_leak unknown');
   // OA: largest single-owner share.
   const owners = new Map();
   const ownerOf = new Map();

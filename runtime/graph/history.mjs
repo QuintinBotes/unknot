@@ -81,15 +81,17 @@ function touched(commit, pathFilter) {
  * `minDegree` are dropped. Pairs sort by degree, shared, then path, so output is stable.
  * Cost is O(sum of k^2) over commits with k <= maxChangeset files.
  */
-export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, minDegree = 0, pathFilter } = {}) {
+export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, minDegree = 0, pathFilter, keepChanges = false } = {}) {
   const revisions = new Map();
   const shared = new Map();
+  const changes = [];
   let ignoredCommits = 0;
   let consideredCommits = 0;
   for (const c of commits) {
     if (new Set(c.files.map((f) => f.path)).size > maxChangeset) { ignoredCommits++; continue; }
     const paths = touched(c, pathFilter);
     if (!paths.length) continue;
+    if (keepChanges) changes.push(paths);
     consideredCommits++;
     for (const p of paths) revisions.set(p, (revisions.get(p) ?? 0) + 1);
     for (let i = 0; i < paths.length; i++) {
@@ -99,6 +101,10 @@ export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, mi
       }
     }
   }
+  return { revisions, pairs: changePairs(shared, revisions, minSharedCommits, minDegree), ignoredCommits, consideredCommits, options: { maxChangeset, minSharedCommits, minDegree }, ...(keepChanges && { changes }) };
+}
+
+function changePairs(shared, revisions, minSharedCommits, minDegree) {
   const pairs = [];
   for (const [key, n] of shared) {
     if (n < minSharedCommits) continue;
@@ -107,7 +113,56 @@ export function coChange(commits, { maxChangeset = 50, minSharedCommits = 10, mi
     if (degree >= minDegree) pairs.push({ a, b, shared: n, degree });
   }
   pairs.sort((x, y) => y.degree - x.degree || y.shared - x.shared || cmp(x.a, y.a) || cmp(x.b, y.b));
-  return { revisions, pairs, ignoredCommits, consideredCommits, options: { maxChangeset, minSharedCommits, minDegree } };
+  return pairs;
+}
+
+/** Count each pair once per eligible commit, including groups with overlapping membership. */
+export function groupedCoChange(changes, groupsOf, minSharedCommits) {
+  const revisions = new Map();
+  const shared = new Map();
+  const internal = new Map();
+  for (const paths of changes) {
+    const touchedGroups = new Map();
+    for (const path of paths) {
+      for (const group of groupsOf(path)) {
+        // Null means the commit touched multiple distinct files in this group.
+        touchedGroups.set(group, touchedGroups.has(group) ? null : path);
+      }
+    }
+    const groups = [...touchedGroups.keys()].sort();
+    for (let i = 0; i < groups.length; i++) {
+      const a = groups[i];
+      const first = touchedGroups.get(a);
+      revisions.set(a, (revisions.get(a) ?? 0) + 1);
+      if (first === null) internal.set(a, (internal.get(a) ?? 0) + 1);
+      for (let j = i + 1; j < groups.length; j++) {
+        const b = groups[j];
+        if (first !== null && first === touchedGroups.get(b)) continue;
+        const key = `${a}\0${b}`;
+        shared.set(key, (shared.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  for (const [group, count] of internal) if (count < minSharedCommits) internal.delete(group);
+  return { pairs: changePairs(shared, revisions, minSharedCommits, 0), internal, revisions };
+}
+
+/** Retained internal and crossing commit-pair weights per group. */
+export function coChangeBoundaries({ pairs, internal }) {
+  const groups = new Map();
+  const statsOf = (id) => {
+    if (!groups.has(id)) groups.set(id, { inside: internal.get(id) ?? 0, crossing: 0, partners: new Map() });
+    return groups.get(id);
+  };
+  for (const id of internal.keys()) statsOf(id);
+  for (const { a, b, shared } of pairs) {
+    for (const [id, other] of [[a, b], [b, a]]) {
+      const stats = statsOf(id);
+      stats.crossing += shared;
+      stats.partners.set(other, shared);
+    }
+  }
+  return groups;
 }
 
 /** Per-path commit count, lines added/deleted and the latest commit time. */
