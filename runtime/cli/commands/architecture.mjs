@@ -13,7 +13,7 @@ import { architectureViolations } from '../../graph/architecture-rules.mjs';
 import { BASELINE_PATH, baselineFor, writeBaseline } from '../../graph/architecture-baseline.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
-import { architectureViews, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
+import { architectureViews, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
 import { output, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
@@ -41,6 +41,7 @@ export async function run({ positional, flags }) {
     const result = architectureViews(graph, { scope: positional, maxNodes: flags.max_nodes ? Number(flags.max_nodes) : 60, container: flags.container ?? null, layers: layersFor(graph, configuredLayers(config)) });
     const pages = new Map();
     for (const [name, v] of Object.entries(result.views)) pages.set(`unknot-${name.replace(/_/g, '-')}.md`, renderViewPage(name, v));
+    pages.set('unknot-events.md', renderEventsPage(result.events));
     pages.set('styles.md', renderStylesPage(result.styles, result.labels));
     if (result.views.containers.structurizr) pages.set('workspace.dsl', `${result.views.containers.structurizr}\n`);
 

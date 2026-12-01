@@ -644,6 +644,20 @@ function buildDeployCoupling(graph, maxNodes) {
   return view(f.toString(), notes, used);
 }
 
+function eventCatalogue(graph, scoped) {
+  const rows = [];
+  const evidence = [];
+  for (const event of graph.nodes('event').sort((a, b) => a.id.localeCompare(b.id))) {
+    const links = graph.in(event.id, ['PUBLISHES', 'CONSUMES', 'SUBSCRIBES', 'CONTAINS']);
+    if (scoped && !links.length && !event.path) continue;
+    const modules = (types) => [...new Set(links.filter((e) => types.includes(e.type))
+      .map((e) => graph.node(e.from)?.path ?? graph.node(e.from)?.name ?? e.from))].sort();
+    rows.push({ id: event.id, event: event.name, publishers: modules(['PUBLISHES']), handlers: modules(['CONSUMES', 'SUBSCRIBES']) });
+    evidence.push(event, ...links);
+  }
+  return { rows, evidence: tally(evidence) };
+}
+
 /**
  * Build every view plus the style classification for a graph.
  * @param {import('../graph/graph.mjs').Graph} graph
@@ -674,7 +688,8 @@ export function architectureViews(graph, { scope = [], maxNodes = 60, container 
   };
   const views = {};
   for (const [name, build] of Object.entries(builders)) views[name] = timed(name, build);
-  return { styles, views, labels: tally([...g.nodes(), ...g.edges()]), timings };
+  const events = eventCatalogue(g, scope.length > 0);
+  return { styles, views, events, labels: tally([...g.nodes(), ...g.edges()]), timings };
 }
 
 export const VIEW_TITLES = {
@@ -691,6 +706,23 @@ export const VIEW_TITLES = {
 };
 
 const evidenceTable = (ev) => ['| Label | Elements |', '|---|---:|', ...Object.entries(ev).map(([k, v]) => `| ${k} | ${v} |`)].join('\n');
+
+export function renderEventsPage({ rows, evidence }) {
+  const cell = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+    .replace(/[\\`*_!~<>\[\]|&]/g, '\\$&');
+  const list = (values) => values.length ? values.map(cell).join(', ') : '—';
+  return [
+    '# Events catalogue',
+    '',
+    ...(rows.length ? ['| Event | Publishers | Handlers |', '|---|---|---|',
+      ...rows.map((r) => `| ${cell(r.event)} | ${list(r.publishers)} | ${list(r.handlers)} |`)] : ['No event evidence in this scope.']),
+    '',
+    '## Evidence labels',
+    '',
+    evidenceTable(evidence),
+    '',
+  ].join('\n');
+}
 
 /** One markdown page for a view: the diagram, its notes and how well it is evidenced. */
 export function renderViewPage(name, v) {

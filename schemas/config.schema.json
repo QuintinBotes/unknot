@@ -63,6 +63,22 @@
         }
       }
     },
+    "events": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "handler_interfaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$" }
+        },
+        "publisher_methods": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?$" }
+        }
+      }
+    },
     "scope": {
       "type": "object",
       "additionalProperties": false,

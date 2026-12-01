@@ -151,14 +151,13 @@ function nameList(s, sep = ',') {
   return out;
 }
 
-// Keep the first C# base's qualifier and generic arity for controller route lookup.
-function csharpBase(hdr) {
+function csharpBases(hdr) {
   const flat = stripGroups(hdr).replace(/^\s*<[^>]*>/, '').replace(/\bwhere\b[\s\S]*$/, '');
   const list = /(?<!:):(?!:)([\s\S]*)$/.exec(flat)?.[1];
-  if (!list) return null;
-  const first = splitTop(list, ',')[0].trim();
-  const ref = /^([\w.\s:]+?)(?:\s*<([\s\S]*)>)?$/.exec(first);
-  return ref ? [ref[1].replace(/\s/g, ''), ref[2] ? splitTop(ref[2], ',').length : 0] : null;
+  return list ? splitTop(list, ',').map((base) => {
+    const ref = /^([\w.\s:]+?)(?:\s*<([\s\S]*)>)?$/.exec(base.trim());
+    return ref ? [ref[1].replace(/\s/g, ''), ref[2] ? splitTop(ref[2], ',').map((arg) => arg.trim()) : []] : null;
+  }) : [];
 }
 
 function csharpNamespaces(code, bm) {
@@ -647,8 +646,12 @@ export function analyze(lx, lang) {
     if (namespaceScopes) {
       t.csNamespace = namespaceScopes.filter((s) => s.start < kwOff && kwOff < s.end).map((s) => s.name).join('.');
       const params = /^\s*<([^>]+)>/.exec(stripGroups(hdr))?.[1];
-      t.csArity = params ? splitTop(params, ',').length : 0;
-      t.csBase = csharpBase(hdr);
+      t.csTypeParams = params ? splitTop(params, ',').map((param) => param.trim()) : [];
+      t.csArity = t.csTypeParams.length;
+      const bases = csharpBases(hdr);
+      const first = bases[0];
+      t.csBase = first ? [first[0], first[1].length] : null;
+      t.csBases = bases.filter(Boolean);
     }
     if (syntax.structuralInterfaces && body >= 0) Object.assign(t, isIface ? interfaceMethods(code.slice(body + 1, end), lang) : { embeds: embeddedFields(code.slice(body + 1, end)) });
     types.push(t);

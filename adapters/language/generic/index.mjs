@@ -21,6 +21,7 @@ import { frameworkInfo } from './frameworks.mjs';
 import { httpKeys, httpLinker, httpSummary, rewriteHttp } from './http-link.mjs';
 import { baseNames, inheritedFacts, ormIndex, resolveAccess, tableFacts } from '../orm-maps.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
+import { csharpEventFacts } from '../messaging-ops.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
@@ -28,7 +29,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.29';
+const VERSION = '0.1.30';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -105,7 +106,6 @@ function cfgTestLines(code) {
 }
 
 function extract(file, text, ctx) {
-  void ctx;
   const path = file.path;
   if (file.kind === 'generated') {
     if (languageForPath(path)?.id !== LANGUAGE_IDS.CSHARP) return [];
@@ -276,6 +276,9 @@ function extract(file, text, ctx) {
     // A fluent mapping names an entity whose file may differ from this one: link() adds that owner.
     if (t.entity) (attrs.ef_tables ??= []).push({ entity: t.entity, table: t.name, line: t.line });
     body.push(...tableFacts(t, { key: t.name, spec: { name: t.name, attrs: { orm: t.orm, ...(t.model && { model: t.model }) } }, from: t.entity ? null : modId, edgeAttrs: { orm: t.orm }, pv }));
+  }
+  if (lang === LANGUAGE_IDS.CSHARP) {
+    body.push(...csharpEventFacts(path, lx, an.types, ctx?.options?.events, (line) => prov_(path, line, 'medium', 'inference')));
   }
 
   if (body.length + 1 > MAX_FACTS) {

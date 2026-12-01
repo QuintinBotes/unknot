@@ -72,8 +72,10 @@ const COMMITS_VERSION = 2;
 const LINK_STATE_VERSION = 5; // Generic results bind the declarations used for reuse.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
 
-function optionsDigest(adapter, config) {
-  return digest({ v: adapter.version, options: config.adapters?.[adapter.id] ?? {} });
+function extractionOptions(adapter, config) {
+  const options = config.adapters?.[adapter.id] ?? {};
+  if (adapter.id !== 'generic' || (!config.events && !Object.hasOwn(options, 'events'))) return options;
+  return { ...options, events: config.events ?? null };
 }
 
 const evidenceStampOf = (ctx, config) => Object.values(config.evidence ?? {}).flat().map((p) => {
@@ -322,7 +324,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.known.size > 0);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
-    const od = optionsDigest(adapter, config);
+    const options = extractionOptions(adapter, config);
+    const od = digest({ v: adapter.version, options });
     // Facts depend on how the census classified the file (a test, a context file), not only on
     // its bytes: a file that becomes test code under a newer rule must be extracted again.
     const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
@@ -345,7 +348,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       });
       emptyHits.length = 0;
     };
-    const options = config.adapters?.[adapter.id] ?? {};
     // Repository-level context files (kept outside the scope) go only to adapters that declare them.
     // `capabilities.sniff`: files of a glob that an adapter also reads when their first 4000 characters match.
     const sniff = adapter.capabilities?.sniff;

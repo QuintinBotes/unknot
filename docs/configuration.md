@@ -199,6 +199,23 @@ cannot measure. See the `memory` field of `unknot map --json`.
 |---|---|---|
 | `publishes_api` | boolean, `true` | Whether the repository publishes a library API that outside consumers use. Unknot cannot tell, so a person decides when accepting the configuration; `init` proposes `true`. With `true`, a public member or a file that exports symbols in the derived public surface is never a proven deletion. With `false` ("public members are internal"), they do not disqualify; every other criterion still applies. An organization `true` overrides a repository `false`. |
 
+### `events`
+
+These settings add C# conventions to the built-in event detection. Both lists default to empty.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `handler_interfaces` | list of strings | Generic handler interfaces. The first type argument names the event. Matching uses the simple interface name. |
+| `publisher_methods` | list of strings | Method names or `Interface.Method` pairs. A plain name matches on any receiver. A pair requires a receiver declared with that interface. |
+
+```yaml
+events:
+  handler_interfaces: [IAcmeEventHandler]
+  publisher_methods: [IAcmeEventBus.Broadcast]
+```
+
+Run `unknot map` after changing these settings, then `unknot architecture` to refresh the catalogue.
+
 ### `architecture.rules`
 
 Give each rule an id. A `forbid` rule disallows dependencies from its `from` selector to its `to` selector. A `layers` rule lists selectors from top to bottom. Dependencies may stay in one layer or point to a lower layer. The first matching selector assigns the layer. Endpoints outside the listed layers are unrestricted by that rule.
