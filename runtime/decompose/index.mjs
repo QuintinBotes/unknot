@@ -13,6 +13,7 @@ import { globalSignals } from '../diagnose/signals.mjs';
 import { collapseBarrels } from '../graph/barrels.mjs';
 import { readDerived, testSet } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { sharedKernelModules, sharedKernelSuggestions } from '../graph/shared-kernel.mjs';
 import { card } from '../patterns/engine.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { barrelPackageBoundary, buildAffinity, buildUnits, moduleGroup, unitAffinity } from './affinity.mjs';
@@ -21,6 +22,7 @@ import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { workspaceLinks } from '../enterprise/workspace.mjs';
 import { disambiguate, findCandidates, sizeBandFor, topFiles } from './candidates.mjs';
 import { declaredContext, readContextMap } from './context-map.mjs';
+import { typeAffinity } from './drill-down.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
 import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuotes, loadRecords, predecessorOf } from './records.mjs';
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
@@ -227,13 +229,20 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const scopedTooling = new Set([...tooling.modules].filter(([id]) => inScope(raw.node(id))).map(([, pkg]) => pkg));
   const excludedTooling = tooling.packages.filter((p) => inScope(p) || scopedTooling.has(p)).map((p) => p.attrs.dir);
   const toolingSummary = excludedTooling.length ? { excluded_tooling: excludedTooling } : {};
+  const selectors = config.decomposition.shared_kernel ?? [];
+  const { ids: excluded, notices: kernelNotices } = sharedKernelModules(raw, selectors);
+  const sharedKernelNotices = kernelNotices.length ? { shared_kernel_notices: kernelNotices } : {};
   // A scope that selects nothing (or names a seed that is not there) records nothing.
-  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [], ...toolingSummary };
+  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [], ...toolingSummary, ...sharedKernelNotices };
   const graph = collapseBarrels(raw);
   const isSource = (n) => n?.type === 'module' && !n.attrs.placeholder && !tests.has(n.id) && !tooling.modules.has(n.id);
   const canCluster = graph !== raw ? barrelPackageBoundary(raw, (n) => isSource(n) && partOfSystem(n.id)) : null;
-  const eligible = (n) => !tooling.modules.has(n.id) && inScope(n);
-  const source = graph.nodes('module').filter((n) => isSource(n) && inScope(n));
+  const eligible = (n) => !tooling.modules.has(n.id) && !excluded.has(n.id) && inScope(n);
+  const scopedSource = graph.nodes('module').filter((n) => isSource(n) && inScope(n));
+  const source = scopedSource.filter((n) => !excluded.has(n.id));
+  const sharedIds = scopedSource.filter((n) => excluded.has(n.id) && partOfSystem(n.id)).map((n) => n.id).sort();
+  const sharedKernel = selectors.length ? { selectors, count: sharedIds.length, ids: sharedIds.slice(0, 50) } : null;
+  const suggestions = sharedKernelSuggestions(ctx.store, new Set(source.filter((n) => partOfSystem(n.id)).map((n) => n.id)));
   const front = source.filter((n) => isFrontendModule(graph, n));
   const targets = target === 'auto' ? [source.length - front.length >= 2 ? 'backend' : null, front.length >= 2 ? 'frontend' : null].filter(Boolean) : [target];
   const global = globalSignals(raw, effective);
@@ -250,13 +259,18 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   };
   const contextMap = d.context_map ? readContextMap(ctx, d.context_map) : null;
   const gen = currentGeneration(ctx);
-  const heuristics = [`weights structural=${d.weights.structural} data=${d.weights.data} evolutionary=${d.weights.evolutionary} semantic=${d.weights.semantic}`, `ownership_alignment>=${d.thresholds.ownership_alignment}`, `co_change_leak<=${d.thresholds.co_change_leak}`, `chatty_calls_p95<=${d.thresholds.chatty_calls_p95}`, `robustness>=${d.thresholds.robustness}`];
+  const weightsUsed = `weights structural=${d.weights.structural} data=${d.weights.data} evolutionary=${d.weights.evolutionary}`;
+  const heuristics = [`ownership_alignment>=${d.thresholds.ownership_alignment}`, `co_change_leak<=${d.thresholds.co_change_leak}`, `chatty_calls_p95<=${d.thresholds.chatty_calls_p95}`, `robustness>=${d.thresholds.robustness}`];
   const bandUsed = {};
   const provenance = allDrivers.length ? provenanceFor(config, drivers, allDrivers, driverProvenance) : [];
   const workspace = workspaceLinks(ctx);
   const work = [];
   const analyses = {};
   const drillDown = [];
+  const bandFor = (affinity, kind = 'modules') => {
+    const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
+    return { band, bandText: `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} ${kind})`}` };
+  };
   // Candidates among `modules`: the run's own, or one oversized unit's files as a scoped run on its directory sees them.
   const partition = (t, modules) => {
     // A compiled language's build unit is the module; its files are the drill-down (#74).
@@ -267,8 +281,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     }, d.min_shared_commits);
     const fileAffinity = buildAffinity(graph, { modules, importGraph: raw, weights: evolution ? { ...d.weights, evolutionary: 0 } : d.weights });
     const affinity = units ? unitAffinity(fileAffinity, units.unitOf, evolution, d.weights.evolutionary) : fileAffinity;
-    const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
-    const bandText = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
+    const { band, bandText } = bandFor(affinity);
     return { units, affinity, evolution, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, cycleGraph: raw, canCluster, now, groupedHistory: !!changes }) };
   };
   for (const t of targets) {
@@ -278,9 +291,47 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     let fe = null;
     if (t === 'frontend') fe = analyzeFrontend(graph, { scopeFilter: eligible, routeGraph: raw });
     analyses[t] = { modules: affinity.nodes.length, ...(units && { units: affinity.nodes, files: modules.length }), affinity_edges: affinity.edges.length, components: { ...affinity.components, ...(historyGap && { evolutionary: 'unmeasured' }) }, modularity: found.modularity, robustness: found.stats, top_coupling: found.coupling.slice(0, 10), frontend: fe ? { groups: fe.groups.length, violations: fe.violations.length, shared_modules: fe.shared.length } : undefined };
-    const candidates = t === 'frontend' && fe?.groups.length >= 2
+    let candidates = t === 'frontend' && fe?.groups.length >= 2
       ? fe.groups.map((g, i) => ({ id: `R-${i + 1}`, name: `routes:/${g.name}`, name_basis: 'route', modules: g.modules, size: g.modules.length, robust: true, stability: 1, cohesion: null, metrics: { 'boundary.size': g.modules.length, gaps: [] }, teams: g.teams }))
       : found.candidates;
+    const innerWork = [];
+    const build = res.all && t === 'backend' ? units ?? buildUnits(graph, modules, { minProjects: 1 }) : null;
+    if (build) {
+      const robustUnits = new Set(candidates.filter((c) => c.robust)
+        .flatMap((c) => c.modules.map((id) => build.unitOf.get(id))));
+      const fullBuild = sharedKernel?.count ? buildUnits(graph, scopedSource.map((n) => n.id).filter(partOfSystem), { minProjects: 1 }) : build;
+      const drilled = new Set();
+      for (const [u, files] of build.files) {
+        const total = fullBuild?.files.get(u)?.length ?? files.length;
+        if (u.startsWith('module:') || total < d.drill_down_files || robustUnits.has(u)) continue;
+        const inner = typeAffinity(graph, files, d.weights);
+        const untyped = files.filter((id) => !inner.units.unitOf.has(id));
+        const sizing = bandFor(inner.affinity, 'type groups');
+        let bandText = sizing.bandText;
+        let cands = inner.affinity.edges.length ? findCandidates(graph, inner.affinity, {
+          units: inner.units, typeLevel: true, attachFiles: inner.attachFiles, sizeBand: sizing.band,
+          robustness: d.thresholds.robustness, workspace, now, groupedHistory: !!changes,
+        }).candidates.filter((c) => c.modules.length < files.length) : [];
+        const assigned = new Set(cands.flatMap((c) => c.modules));
+        let report = { level: 'type', unassigned_files: untyped.filter((id) => !assigned.has(id)).length };
+        const dir = graph.node(u)?.attrs?.dir;
+        if (!cands.length && units && files.length > d.drill_down_files && dir && dir !== '.') {
+          const scoped = partition(t, files);
+          bandText = scoped.bandText;
+          cands = scoped.found.candidates.filter((c) => c.modules.length < files.length);
+          report = { command: `unknot decompose '${dir}/**'` };
+        }
+        drillDown.push({ unit: u, files: total, candidates: cands.length, ...report, ...(changes && { co_change: candidateCoChange(changes, cands, outsideOf, d.min_shared_commits) }) });
+        for (const cand of cands) {
+          cand.top_files = topFiles(graph, cand.modules);
+          cand.drill_down_of = u;
+          if (report.level === 'type') cand.shared_layer_share = cand.modules.length / total;
+          drilled.add(cand.modules.join('\0'));
+          innerWork.push({ t, cand, fe: null, band: bandText });
+        }
+      }
+      if (drilled.size) candidates = candidates.filter((c) => !drilled.has(c.modules.join('\0')));
+    }
     analyses[t].candidates = candidates.length;
     analyses[t].robust_candidates = candidates.filter((c) => c.robust).length;
     if (changes) analyses[t].co_change = {
@@ -291,22 +342,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       cand.top_files = topFiles(graph, cand.modules);
       work.push({ t, cand, fe });
     }
-    // A build unit past decomposition.drill_down_files is one lump at unit level: its files are partitioned too (#338).
-    if (!res.all || !units) continue;
-    for (const [u, files] of units.files) {
-      const dir = graph.node(u)?.attrs?.dir;
-      // shortcut: a unit at the repository root has no directory to scope to and is not drilled into; give it one if such repositories show up.
-      if (u.startsWith('module:') || files.length <= d.drill_down_files || !dir || dir === '.') continue;
-      const inner = partition(t, files);
-      // A candidate holding the whole unit is the unit again.
-      const cands = inner.found.candidates.filter((c) => c.modules.length < files.length);
-      drillDown.push({ unit: u, files: files.length, candidates: cands.length, command: `unknot decompose '${dir}/**'`, ...(changes && { co_change: candidateCoChange(changes, cands, outsideOf, d.min_shared_commits) }) });
-      for (const cand of cands) {
-        cand.top_files = topFiles(graph, cand.modules);
-        cand.drill_down_of = u;
-        work.push({ t, cand, fe: null, band: inner.bandText });
-      }
-    }
+    work.push(...innerWork);
   }
   disambiguate(work.map((w) => w.cand));
   const known = fingerprintIndex(ctx);
@@ -374,6 +410,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       id: id === 'new' ? 'DEC-0000' : id,
       fingerprint,
       ...(cand.drill_down_of ? { drill_down_of: cand.drill_down_of } : {}),
+      ...(cand.shared_layer_share !== undefined && { shared_layer_share: cand.shared_layer_share }),
       ...(declared ? { declared_context: declared } : {}),
       ...(pred ? { supersedes: pred.id, supersedes_overlap: pred.overlap } : {}),
       graph_generation: gen,
@@ -431,7 +468,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       recovery: { type: (card0.rollback_strategies ?? ['revert'])[0] ?? 'revert' },
       irreversible: false,
       retain_score: sel.treatment === 'T0' ? 1 : +Math.max(0, 1 - 0.25 * sel.favoring_signals.length).toFixed(2),
-      heuristics_used: [...heuristics, band ?? bandUsed[t], ...Object.entries(relative).map(([metric, limit]) => `relative threshold ${metric}<=${limit} (25th percentile with absolute floor)`)],
+      heuristics_used: [cand.shared_layer_share === undefined ? `${weightsUsed} semantic=${d.weights.semantic}` : weightsUsed, ...heuristics, band ?? bandUsed[t], ...Object.entries(relative).map(([metric, limit]) => `relative threshold ${metric}<=${limit} (25th percentile with absolute floor)`)],
     };
     recommendations.push({ ...rec, id, reused: Boolean(existing), evaluations: sel.evaluations, sequence: sel.sequence, serves: sel.serves });
   }
@@ -452,7 +489,10 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   // Every driver whose saved provenance has neither: empty only when each record holds words for each driver.
   const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || (p.quote && !p.quote_unspecific)));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
-  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, sequence, ...toolingSummary, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, readiness: r.readiness, wave: r.wave, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
+  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, sequence,
+    ...(sharedKernel && { shared_kernel: sharedKernel }), ...sharedKernelNotices,
+    ...(suggestions.length && { candidate_shared_kernel: suggestions }),
+    ...toolingSummary, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), ...(r.shared_layer_share !== undefined && { shared_layer_share: r.shared_layer_share }), treatment: r.treatment, readiness: r.readiness, wave: r.wave, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
   if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: { ...summary, graph_generation: gen } });
   return { ...summary, details: recommendations };
 }

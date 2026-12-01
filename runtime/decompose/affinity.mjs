@@ -101,11 +101,11 @@ export function exposesWithin(graph, id) {
  * Build units (#74): a file of a language whose table row declares `buildUnit` belongs to the
  * project, Maven or Gradle module or crate that contains it (the package the language adapter
  * assigns it to, the nearest manifest); any other file is its own unit. Null with fewer than three
- * build units: one or two projects leave no groups of projects to choose between, so their files
- * stay the modules.
+ * build units by default: one or two projects leave no groups of projects to choose between, so
+ * their files stay the modules. A drill-down can lower `minProjects` to discover individual units.
  * @returns {{unitOf: Map<string, string>, files: Map<string, string[]>} | null}
  */
-export function buildUnits(graph, modules) {
+export function buildUnits(graph, modules, { minProjects = 3 } = {}) {
   const unitOf = new Map();
   const files = new Map();
   for (const id of modules) {
@@ -116,7 +116,7 @@ export function buildUnits(graph, modules) {
     if (!files.has(u)) files.set(u, []);
     files.get(u).push(id);
   }
-  return [...files.keys()].filter((u) => !u.startsWith('module:')).length >= 3 ? { unitOf, files } : null;
+  return [...files.keys()].filter((u) => !u.startsWith('module:')).length >= minProjects ? { unitOf, files } : null;
 }
 
 /** The affinity graph between units: the weights between their files, summed; a unit's own weight is a self-loop, as when the community code aggregates. */
@@ -143,6 +143,8 @@ export function unitAffinity(affinity, unitOf, evolution, evolutionaryWeight) {
     edges: [...pairs.values()].sort((p, q) => pairKey(p.a, p.b).localeCompare(pairKey(q.a, q.b))),
   };
 }
+
+export const MAX_TABLE_AFFINITY_USERS = MAX_DATA_USERS;
 
 /**
  * @param {import('../graph/graph.mjs').Graph} graph

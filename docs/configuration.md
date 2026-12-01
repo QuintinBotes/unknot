@@ -477,7 +477,8 @@ These are heuristics and each finding says so in its `thresholds`. `unknot learn
 | `max_changeset` | 50 | Commits touching more files than this are ignored for co-change. |
 | `history_days` | 365 | Git history window. |
 | `history_min_commits` | 1000 | Read at least this many recent commits when `history_days` holds fewer, so a quiet repository still has co-change evidence. |
-| `drill_down_files` | 1000 | A build unit with more files than this is also partitioned at file level in a whole-repository run, as a scoped run on its directory would be; see [decomposition](decomposition.md#the-affinity-graph). |
+| `shared_kernel` | `[]` | Exclude modules and their incident edges from decomposition affinity and graph hub rankings. Select by module ID (`module:src/Platform/Guard.cs`), repository-relative path or glob (`src/Platform/**`), namespace prefix (`ns:Shop.Platform`), or build-unit ID (`package:src/Platform/Platform.csproj`). |
+| `drill_down_files` | 1000 | Minimum source files for a type-level drill-down in a whole-repository run when the unit is in a non-robust candidate or the remainder. See [decomposition](decomposition.md#the-affinity-graph). |
 | `context_map` | unset | Path inside the repository to a [declared context map](decomposition.md#compare-with-a-declared-context-map). Annotates recommendations with the name and file share of a declared majority context. |
 | `size_band` | derived | Modules per candidate considered neither nano nor mega. Unset, it scales with the number of modules (5 to 20 at 100 modules; see [decomposition](decomposition.md#candidates)); a value set here is used unchanged. |
 | `thresholds.ownership_alignment` | 0.8 | Share of a candidate owned by one team. Overrides the value the pattern cards compare against (cards default to 0.8). |

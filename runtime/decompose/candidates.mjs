@@ -32,7 +32,7 @@ function hasStableSplit(input, nodes, countFiles, threshold, seed) {
  * every candidate without moving the partition of the rest.
  * @returns {{candidates: object[], modularity: number, stats: object}}
  */
-export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, keep = () => true, cycleGraph = graph, canCluster = null, now = new Date().toISOString(), groupedHistory = false } = {}) {
+export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness: threshold = 0.9, seed = 42, eligible = [], workspace = null, units = null, typeLevel = false, attachFiles, keep = () => true, cycleGraph = graph, canCluster = null, now = new Date().toISOString(), groupedHistory = false } = {}) {
   const input = { nodes: affinity.nodes, edges: affinity.edges.map(({ a, b, w }) => ({ a, b, w })) };
   const representative = (id) => units?.files.get(id)?.[0] ?? id;
   const clustering = canCluster ? { ...input, edges: input.edges.filter(({ a, b }) => canCluster(representative(a), representative(b))) } : input;
@@ -47,10 +47,11 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
   const sccs = sccsOf(cycleGraph).map((c) => c.members);
   const countFiles = (members) => units ? members.reduce((n, u) => n + units.files.get(u).length, 0) : members.length;
   // A project alone in its community is still a candidate when it holds two files or more.
-  const clusters = cm.clusters.filter((cl) => countFiles(cl.members) >= 2);
+  const clusters = cm.clusters.filter((cl) => typeLevel ? cl.members.length >= 2 : countFiles(cl.members) >= 2);
+  attachFiles?.(new Set(clusters.flatMap((cl) => cl.members)));
   // A build unit already holds its files; folding siblings is a file-level repair.
   const { folds, absorbed } = units ? { folds: new Map(), absorbed: new Set() } : foldSiblings(cycleGraph, clusters.map((cl) => cl.members), eligible, canCluster);
-  const label = units ? unitLabels([...units.files.keys()], graph) : null;
+  const label = units && !typeLevel ? unitLabels([...units.files.keys()], graph) : null;
   const totalFiles = countFiles(input.nodes);
   const candidates = clusters
     .map((cl, i) => {
@@ -65,7 +66,7 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
       const remainder = stab < threshold && all.length >= REMAINDER_FILES && all.length >= totalFiles * REMAINDER_SHARE
         && !hasStableSplit(input, parts, countFiles, threshold, seed);
       const named = remainder ? { name: 'tangled core / remainder', basis: 'remainder' }
-        : units ? unitName(parts, label, units.files) : describeContent(all, graph);
+        : label ? unitName(parts, label, units.files) : describeContent(all, graph);
       const partOf = units ? (m) => units.unitOf.get(m) : (m) => m;
       const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, cycleGraph, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now, groupedHistory });
       // Share of the affinity weight touching the candidate that stays inside, and that leaves it.
@@ -75,7 +76,7 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
       return {
         id: `C-${i + 1}`,
         modules: all,
-        ...(units && { units: parts.map((u) => ({ id: u, name: label(u), kind: u.startsWith('module:') ? 'file' : 'build_unit', ...(graph.node(u)?.attrs?.manifest && { manifest: graph.node(u).attrs.manifest }), files: units.files.get(u) })) }),
+        ...(label && { units: parts.map((u) => ({ id: u, name: label(u), kind: u.startsWith('module:') ? 'file' : 'build_unit', ...(graph.node(u)?.attrs?.manifest && { manifest: graph.node(u).attrs.manifest }), files: units.files.get(u) })) }),
         size: all.length,
         ...(folded.length ? { folded: folded.map((f) => ({ module: f.module, reason: foldReason(f) })) } : {}),
         clustered: cl.members,

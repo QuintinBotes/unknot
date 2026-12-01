@@ -630,21 +630,24 @@ export function partialModuleGroups(graph, ids) {
  * across the union, self loops ignored), for the cartographer's report. `hubs` above is the
  * threshold filter detectors use. With `nodeFilter` only accepted nodes are ranked; their
  * neighbours may be anywhere unless `within` is set, which counts only accepted neighbours.
- * @returns {{edge_type: string, edge_types: string[], barrels_collapsed: number, fan_in: {id, n}[], fan_out: {id, n}[]}}
+ * `excluded` removes nodes from both the ranking and neighbour counts.
+ * @returns {{edge_type: string, edge_types: string[], barrels_collapsed: number, fan_in: {id, n}[], fan_out: {id, n}[], shared_kernel_excluded?: number}}
  */
-export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'module', limit = 15, nodeFilter, within = false, noTests = false } = {}) {
+export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'module', limit = 15, nodeFilter, within = false, noTests = false, excluded = new Set() } = {}) {
   const types = edgeTypes?.length ? [...new Set(edgeTypes)] : [edgeType];
   const allNodes = graph.nodes(nodeType);
   const nodes = allNodes.filter((n) => !noTests || n.attrs?.is_test !== true);
   const modules = nodeType === 'module' ? allNodes : graph.nodes('module');
   const barrels = new Set(modules.filter((n) => n.attrs?.barrel).map((n) => n.id));
-  const ids = new Set(nodes.map((n) => n.id));
+  const ids = new Set(nodes.filter((n) => !excluded.has(n.id)).map((n) => n.id));
   const rankedIds = barrels.size ? new Set([...ids].filter((id) => !barrels.has(id))) : ids;
   const groups = nodeType === 'module' ? partialModuleGroups(graph, rankedIds) : new Map();
   const groupId = (id) => groups.get(id)?.files[0] ?? id;
   const accepted = nodeFilter && new Set(nodes.filter(nodeFilter).map((n) => n.id));
   const acceptedGroups = accepted && !within ? new Set([...accepted].map(groupId)) : accepted;
   const barrelsCollapsed = nodes.filter((n) => barrels.has(n.id) && (!accepted || accepted.has(n.id))).length;
+  const originalGroups = excluded.size && accepted && !within && nodeType === 'module'
+    ? partialModuleGroups(graph, new Set(nodes.map((n) => n.id))) : new Map();
   const inn = new Map();
   const out = new Map();
   const add = (degrees, id, neighbour) => {
@@ -667,7 +670,8 @@ export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'm
     const group = groups.get(id);
     return { id, n: neighbours.size, ...(group && { name: group.name, members: group.files }) };
   }).sort((a, b) => b.n - a.n || (a.id < b.id ? -1 : 1)).slice(0, limit);
-  return { edge_type: types.join(','), edge_types: types, barrels_collapsed: barrelsCollapsed, fan_in: rank(inn), fan_out: rank(out) };
+  const removed = excluded.size && nodes.filter((n) => excluded.has(n.id) && (!accepted || accepted.has(n.id) || originalGroups.get(n.id)?.files.some((id) => accepted.has(id)))).length;
+  return { edge_type: types.join(','), edge_types: types, barrels_collapsed: barrelsCollapsed, fan_in: rank(inn), fan_out: rank(out), ...(excluded.size > 0 && { shared_kernel_excluded: removed }) };
 }
 
 /**

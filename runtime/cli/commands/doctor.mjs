@@ -9,6 +9,8 @@ import { loadAdapters } from '../../../adapters/registry.mjs';
 import { scipChecks } from '../../../adapters/semantic/scip/locate.mjs';
 import { detectSandbox, sandboxInstallHint, sandboxRequired } from '../../broker/sandbox.mjs';
 import { findProjectRoot, isInitialized, unknotHome } from '../../core/project.mjs';
+import { storeGraph } from '../../graph/derived.mjs';
+import { sharedKernelModules } from '../../graph/shared-kernel.mjs';
 import { VERSION } from '../../core/version.mjs';
 import { hooksSeen } from '../../state/hooks-seen.mjs';
 import { verifyLedger } from '../../state/ledger.mjs';
@@ -74,6 +76,11 @@ export async function run({ flags }) {
         add('os sandbox required', true, 'security.require_os_sandbox: false: brokered commands run unsandboxed (explicitly allowed), with a private HOME', 'warn');
       }
       add('config', true, `mode ${cfg.config.mode}, digest ${cfg.digest.slice(0, 19)}…, sources ${cfg.sources.join(', ') || 'defaults'}`);
+      const selectors = cfg.config.decomposition.shared_kernel;
+      if (selectors.length && ctx.store.meta('generation')) {
+        const { notices } = sharedKernelModules(storeGraph(ctx.store), selectors);
+        for (const notice of notices) add('shared kernel', false, notice, 'warn');
+      }
       for (const b of cfg.org) add('org policy', true, `${b.file} (${b.signed ? 'signed' : 'unsigned'})`, b.signed ? 'ok' : 'warn');
       if (cfg.adjustments.length) add('org adjustments', true, `${cfg.adjustments.length} repo value(s) tightened by org policy`, 'info');
       const dbKey = ctx.store.meta('audit_public_key');

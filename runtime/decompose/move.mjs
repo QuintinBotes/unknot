@@ -3,6 +3,7 @@ import { scopePredicate } from '../core/scope.mjs';
 import { collapseBarrels } from '../graph/barrels.mjs';
 import { testSet } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { sharedKernelModules } from '../graph/shared-kernel.mjs';
 import { buildAffinity } from './affinity.mjs';
 import { ownersOfTables } from './candidates.mjs';
 import { isFrontendModule } from './frontend.mjs';
@@ -70,7 +71,7 @@ function measures(members, imports, writers, affinity) {
   };
 }
 
-export function compareMove(ctx, scenario, weights) {
+export function compareMove(ctx, scenario, weights, sharedKernel) {
   fields(scenario, ['version', 'graph_generation', 'run_id', 'from', 'to', 'member'], 'move scenario');
   const gen = currentGeneration(ctx);
   requireField(scenario.version === 1 && gen > 0 && scenario.graph_generation === gen, 'use scenario version 1 and the current graph generation');
@@ -80,6 +81,7 @@ export function compareMove(ctx, scenario, weights) {
   const raw = Graph.fromStore(ctx.store);
   const tests = testSet(raw);
   const tooling = toolingPackages(raw, tests);
+  const { ids: excluded } = sharedKernelModules(raw, sharedKernel);
   const inScope = scopePredicate(raw, pair[0].scope?.entries ?? []);
   const graph = collapseBarrels(raw);
   const front = pair[0].target === 'frontend';
@@ -87,7 +89,7 @@ export function compareMove(ctx, scenario, weights) {
     && !tooling.modules.has(n.id) && inScope(n) && isFrontendModule(graph, n) === front).map((n) => n.id);
   const eligible = new Set(modules);
   for (const rec of pair) requireField(rec.candidate.modules.every((id) => eligible.has(id)), 'saved member missing from target graph, rerun map and decompose');
-  const affinity = buildAffinity(graph, { modules, weights, importGraph: raw });
+  const affinity = buildAffinity(graph, { modules: modules.filter((id) => !excluded.has(id)), weights, importGraph: raw });
   const imports = graph.edges('IMPORTS').filter((e) => graph.node(e.from)?.type === 'module' && graph.node(e.to)?.type === 'module' &&
     !tests.has(e.from) && !tests.has(e.to) && e.attrs.via !== 'namespace' && e.attrs.confidence !== 'low' && !e.attrs.low)
     .map(({ from, to }) => ({ from, to }));

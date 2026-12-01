@@ -73,7 +73,7 @@ function wrap(text, first, indent) {
 
 export async function run({ positional, flags }) {
   const [sub = 'stats', arg] = positional;
-  const { ctx } = open(flags);
+  const { ctx, config } = open(flags);
   const limit = intFlag(flags, 'limit', 50);
   if (sub === 'stats') {
     const nodes = ctx.store.all('SELECT type, COUNT(*) AS n FROM nodes GROUP BY type ORDER BY n DESC');
@@ -263,13 +263,16 @@ export async function run({ positional, flags }) {
     const within = flags.within !== undefined;
     const { hubs: h, warning } = storedHubs(ctx.store, {
       edgeTypes: types.length ? types : ['IMPORTS'], scope, limit: Math.min(limit, 200),
-      within, noTests: Boolean(flags.no_tests),
+      within, noTests: Boolean(flags.no_tests), sharedKernel: config.decomposition.shared_kernel,
     });
     if (warning) process.stderr.write(`unknot: ${warning}\n`);
+    for (const notice of h.shared_kernel_notices ?? []) process.stderr.write(`unknot: ${notice}\n`);
     if (flags.json) return output(h, { json: true });
     // Full ids: the tail of a path is what tells two modules apart.
     const lines = (list) => (list.length ? list.map((x) => `${String(x.n).padStart(6)}  ${x.id}${x.name ? ` (${x.name}, ${x.members.length} files)` : ''}`) : ['     (none)']);
-    return output([`fan-in (${h.edge_type}, distinct sources${within ? ', in scope' : ''}):`, ...lines(h.fan_in), '', `fan-out (${h.edge_type}, distinct targets${within ? ', in scope' : ''}):`, ...lines(h.fan_out),
+    const n = h.shared_kernel_excluded;
+    const note = n !== undefined ? [`Excluded ${n} shared-kernel module${n === 1 ? '' : 's'}.`, ''] : [];
+    return output([...note, `fan-in (${h.edge_type}, distinct sources${within ? ', in scope' : ''}):`, ...lines(h.fan_in), '', `fan-out (${h.edge_type}, distinct targets${within ? ', in scope' : ''}):`, ...lines(h.fan_out),
       ...(h.barrels_collapsed ? ['', `Collapsed ${h.barrels_collapsed} re-export barrel${h.barrels_collapsed === 1 ? '' : 's'}.`] : [])].join('\n'));
   }
   if (sub === 'neighbourhood') {

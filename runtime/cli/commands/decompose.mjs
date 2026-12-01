@@ -27,6 +27,7 @@ export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend
 
 // The share of a candidate's files its name stands for (#393), so a name never overstates its content.
 const shareOf = (r) => (r.name_share !== undefined && r.name_share < 1 ? ` (name covers ${Math.round(r.name_share * 100)}% of files)` : '');
+const layerShare = (r) => r.shared_layer_share === undefined ? '' : ` (${+(r.shared_layer_share * 100).toPrecision(3)}% of ${r.drill_down_of})`;
 
 const BOOLEAN_FLAGS = ['json', 'full', 'summary', 'dry_run'];
 
@@ -78,6 +79,7 @@ function showText(rec) {
   if (rec.declared_context) lines.push(`Declared context: ${rec.declared_context.name} (${(rec.declared_context.share * 100).toFixed(1)}% of files)`);
   if (rec.scope) lines.push(`Scope: ${rec.scope.entries.length ? rec.scope.entries.join(' ') : 'everything'} (${rec.scope.matched} of ${counted(rec.scope.total, 'file')})`);
   if (c.name_share !== undefined) lines.push(`Candidate name represents ${Math.round(c.name_share * 100)}% of its files.`);
+  if (rec.shared_layer_share !== undefined) lines.push(`Shared layer${layerShare(rec)}.`);
   lines.push('', `Top files: ${(c.top_files ?? []).join(', ') || '-'}`);
   if (c.folded_siblings?.length) lines.push(`Folded siblings: ${c.folded_siblings.map((f) => `${f.module.replace(/^module:/, '')} (${f.reason})`).join('; ')}`);
   if (c.owners?.length) lines.push(`Owners (${c.owners.length}${m['owners.count'] > c.owners.length ? ` of ${m['owners.count']}` : ''}): ${c.owners.map((o) => `${o.owner} ${counted(o.modules, 'file')}, ${Math.round(o.share * 100)}%`).join(', ')}${c.unowned_modules ? `; ${c.unowned_modules} unowned` : ''}`);
@@ -183,7 +185,11 @@ const driverNotices = (res) => [...(res.drivers?.length ? [] : [
   'No driver was given, so only treatments that need no driver can be recommended (retain T0, modularize in place T1, the frontend modular monolith). Service extraction (T3) and micro-frontends (T7) need one: add --driver <id> (independent_deploy, independent_scale, availability_isolation, security_isolation, team_autonomy, technology_divergence or build_time), in the user\'s own words.',
 ]), ...(res.details.some((r) => r.driver_provenance?.some((p) => p.quote_unspecific))
   ? ['Notice: a quote shared across drivers is unspecific. Use --driver-quote <id>=<their words> to record evidence for each driver.'] : []),
-...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
+...(res.shared_kernel?.count ? [`Shared kernel (${counted(res.shared_kernel.count, 'module')} excluded)`] : []),
+...(res.shared_kernel_notices ?? []),
+...(res.drill_down ?? []).map((x) => x.level === 'type'
+  ? `Notice: type-level drill-down of ${x.unit} (${counted(x.files, 'file')}) yielded ${counted(x.candidates, 'inner candidate')}. ${counted(x.unassigned_files, 'file')} without a clustering type left in the unit remainder.`
+  : `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
 
 function contextMapText(report) {
   const lines = [`Declared context comparison (graph ${report.graph_generation}${report.run_id ? `, run ${report.run_id}` : ''})`];
@@ -224,7 +230,7 @@ export async function run({ positional, flags }) {
     }
     const manifest = readManifest(ctx, positional[1]);
     if (positional[0] === 'compare') {
-      const report = compareMove(ctx, manifest, config.decomposition.weights);
+      const report = compareMove(ctx, manifest, config.decomposition.weights, config.decomposition.shared_kernel);
       return flags.json ? output(report, { json: true }) : output(moveText(report));
     }
     const report = workflowReport(ctx, manifest);
@@ -243,7 +249,7 @@ export async function run({ positional, flags }) {
   if (sub === 'list') {
     const rows = listRecords(ctx);
     if (flags.json) return output(rows, { json: true });
-    return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'readiness', 'files', 'stale', 'superseded', 'replaces', 'why']));
+    return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}${layerShare(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'readiness', 'files', 'stale', 'superseded', 'replaces', 'why']));
   }
   if (sub === 'prune') {
     const res = pruneRecords(ctx, { dryRun: Boolean(flags.dry_run) });
@@ -264,11 +270,12 @@ export async function run({ positional, flags }) {
   if (res.excluded_tooling?.length) notices.push(`Excluded tooling packages: ${res.excluded_tooling.join(', ')}`);
   if (flags.summary) {
     const lines = res.details.map(summaryLine);
+    notices.push(...(res.candidate_shared_kernel ?? []).map((id) => `Candidate shared kernel: ${id}`));
     if (flags.json) {
       for (const n of notices) process.stderr.write(`unknot: ${n}\n`);
       return output(lines, { json: true });
     }
-    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}  readiness ${l.readiness}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
+    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}${layerShare(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}  readiness ${l.readiness}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
     const sequence = res.sequence.map((s) => s.step === 'enable'
       ? `  Wave 0  ${s.id}  ${s.name}  enable ${s.enable.join(' and ')}`
       : `  Wave ${s.wave}  ${s.id}  ${s.name}  ${s.treatment}  pain ${s.pain}${s.depends_on.length ? `  depends on ${s.depends_on.join(', ')}` : ''}${s.cycle ? '  coordinate cycle members' : ''}`);
@@ -289,7 +296,7 @@ export async function run({ positional, flags }) {
       for (const { a, b, shared, degree } of pairs.slice(0, 10)) lines.push(`    ${names.get(a) ?? a} ↔ ${names.get(b) ?? b}  ${shared} shared commits, degree ${degree.toFixed(3)}`);
     }
   }
-  lines.push('', table(res.recommendations.map((r) => ({ ...r, files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'readiness', 'sequence', 'confidence']));
+  lines.push('', table(res.recommendations.map((r) => ({ ...r, candidate: r.candidate + layerShare(r), files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'readiness', 'sequence', 'confidence']));
   lines.push('', res.dry_run ? 'Dry run: ids shown are the records a real run would overwrite; "new" gets an id when written.' : 'Details: unknot decompose show <DEC-id> · .unknot/decompositions/<DEC-id>.json · Next: /unknot:plan "<objective>" to turn a recommendation into a campaign.');
   output(lines.join('\n'));
 }
