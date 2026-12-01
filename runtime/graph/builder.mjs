@@ -33,7 +33,7 @@ import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { graphAttributeKeys } from '../state/graph-attributes.mjs';
 import { sourceTail } from '../state/fact-source-refs.mjs';
-import { unpackCacheFacts } from '../state/cache-payloads.mjs';
+import { unpackGraphAttrs } from '../state/cache-payloads.mjs';
 import { factIdKey } from '../state/compact-graph.mjs';
 import { edgeWriter, unusedGraphName } from '../state/edge-endpoints.mjs';
 import { factProfileWriter } from '../state/fact-source-profiles.mjs';
@@ -1311,7 +1311,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const db = store.db;
   const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const shareKeptFact = db.prepare(`UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id_key=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND ${unpackCacheFacts('attrs')}=?`);
+  const shareKeptFact = db.prepare(`UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id_key=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND ${unpackGraphAttrs('attrs')}=?`);
   const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
@@ -1394,7 +1394,7 @@ function factWriter(db, generation, observedAt, commit, writer, attributeKeys) {
   const insert = db.prepare(
     `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
       attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_attr(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_graph_text(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
   );
   return (f, id, sig, attrs, shared) => {
     // An edge with a missing endpoint can still have evidence.

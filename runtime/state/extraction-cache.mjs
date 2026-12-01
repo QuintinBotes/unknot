@@ -1,7 +1,7 @@
 // Only per-file extractor results use this encoding. Discovery, linker state and
 // projection keys share file_index but have their own formats.
-import { deflateSync, deflateRawSync, inflateSync } from 'node:zlib';
-import { PAGE_BYTES, pageReader } from './extraction-pages.mjs';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { packExtractionPage, PAGE_BYTES, pageReader } from './extraction-pages.mjs';
 import { FileFacts } from '../graph/file-facts.mjs';
 
 const MIN_PACKED_BYTES = 256;
@@ -210,7 +210,7 @@ export function extractionBatch(store, adapter, placed = () => {}) {
   let pending = [], bytes = 0;
   function write(rows, grouped) {
     store.tx(() => {
-      const page = grouped ? insertPage.run(deflateRawSync(rows.map((r) => r.json).join('\n'), { level: 1 })).lastInsertRowid : null;
+      const page = grouped ? insertPage.run(packExtractionPage(Buffer.from(rows.map((r) => r.json).join('\n')))).lastInsertRowid : null;
       let written = 0;
       for (const [slot, r] of rows.entries()) {
         if (!grouped && r.original !== undefined && typeof r.original !== 'string') continue;

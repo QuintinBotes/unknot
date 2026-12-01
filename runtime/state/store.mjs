@@ -12,6 +12,8 @@ import { pathToFileURL } from 'node:url';
 import { UnknotError } from '../core/errors.mjs';
 import { hooksSeen } from './hooks-seen.mjs';
 import { registerCachePayloads } from './cache-payloads.mjs';
+import { registerLinkRefs } from './link-refs.mjs';
+import { registerGraphFields } from './graph-fields.mjs';
 import { EDGES_TABLE, LATEST_SCHEMA_VERSION, PENDING_VACUUM, runMigrations } from './migrations.mjs';
 
 // node:sqlite prints an ExperimentalWarning on load. Hooks and the MCP server share stderr
@@ -148,6 +150,8 @@ export class Store {
     this.db = readOnly ? openReadOnly(file) : new DatabaseSync(file);
     this.depth = 0;
     registerCachePayloads(this.db);
+    registerLinkRefs(this.db);
+    registerGraphFields(this.db);
     // recursive_triggers makes REPLACE fire the delete trigger too.
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;');
     if (!readOnly) {
@@ -288,10 +292,12 @@ export class Store {
   update(table, id, expectedVersion, fields) {
     if (!VERSIONED.has(table)) throw new TypeError(`${table} is not a versioned table`);
     const cols = Object.keys(fields);
-    const assignments = cols.map((c) => `${assertIdent(c)} = ?`).join(', ');
+    // The logical findings view has INSTEAD OF triggers, which report zero changes.
+    const packed = table === 'findings' && this.get("SELECT 1 FROM sqlite_schema WHERE name='finding_rows'");
+    const assignments = cols.map((c) => `${assertIdent(c)} = ${packed && c === 'body' ? 'unknot_pack_attr(?)' : '?'}`).join(', ');
     const values = cols.map((c) => encode(fields[c]));
     const res = this.run(
-      `UPDATE ${table} SET ${assignments}${cols.length ? ', ' : ''}version = version + 1 WHERE id = ? AND version = ?`,
+      `UPDATE ${packed ? 'finding_rows' : table} SET ${assignments}${cols.length ? ', ' : ''}version = version + 1 WHERE id = ? AND version = ?`,
       ...values,
       id,
       expectedVersion,

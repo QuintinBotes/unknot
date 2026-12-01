@@ -6,6 +6,7 @@ import { BoundedMap } from '../core/bounded-map.mjs';
 import { sha256 } from '../core/canonical.mjs';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
 import { readExtraction, storedExtractions } from '../state/extraction-cache.mjs';
+import { writeRefGroups } from '../state/link-refs.mjs';
 import { UNUSED_PATH } from '../state/store-keys.mjs';
 import { cacheJSONBytes, packCacheJSON, putCacheJSON } from './cache-json.mjs';
 import { linkFileCache } from './link-file-cache.mjs';
@@ -128,9 +129,10 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       refsTo(keys) {
         load();
         try {
-          if (!store.get(`SELECT 1 AS x FROM link_refs WHERE from_p=${PATH_ID} AND adapter=${KEY_ID} LIMIT 1`, '', id)) return null;
-          refReaders ??= store.db.prepare(`SELECT f.path AS from_p FROM link_refs r JOIN store_paths f ON f.id=r.from_p
-            WHERE r.to_p=${PATH_ID} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
+          if (!store.get(`SELECT 1 AS x FROM link_ref_groups WHERE path=${PATH_ID} AND adapter=${KEY_ID}`, '', id)) return null;
+          refReaders ??= store.db.prepare(`SELECT f.path AS from_p FROM link_ref_dependents r
+            CROSS JOIN json_each(unknot_ref_ids(r.refs)) ids CROSS JOIN store_paths f ON f.id=ids.value
+            WHERE r.path=${PATH_ID} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
           const from = new Set();
           for (const k of keys) for (const r of refReaders.iterate(k, id, metaKey, stamp)) from.add(r.from_p);
           return store.meta(metaKey) === stamp ? from : null;
@@ -207,36 +209,19 @@ function writeRefs(store, id, entries, stale, staged) {
   db.prepare('INSERT OR IGNORE INTO store_keys(key) VALUES (?)').run(id);
   const adapter = db.prepare('SELECT id FROM store_keys WHERE key=?').get(id).id;
   const dropped = new Set();
-  const note = (r) => { dropped.add(r.from_p); dropped.add(r.to_p); };
-  if (!stale) {
-    for (const r of store.iterate('SELECT from_p, to_p FROM link_refs WHERE adapter=?', adapter)) note(r);
-    store.run('DELETE FROM link_refs WHERE adapter=?', adapter);
-  } else {
-    const rows = db.prepare(`SELECT from_p, to_p FROM link_refs WHERE from_p=${PATH_ID} AND adapter=?`);
-    const drop = db.prepare(`DELETE FROM link_refs WHERE from_p=${PATH_ID} AND adapter=?`);
-    for (const p of stale) {
-      for (const r of rows.all(p, adapter)) note(r);
-      drop.run(p, adapter);
-    }
-  }
   const add = db.prepare('INSERT OR IGNORE INTO store_paths(path) VALUES (?)');
   const get = db.prepare('SELECT id FROM store_paths WHERE path=?');
   const ids = staged ? new BoundedMap(8192) : new Map();
-  const idOf = (p) => {
+  const idOf = (p, create = true) => {
     let n = ids.get(p);
     if (n === undefined) {
-      add.run(p);
-      ids.set(p, (n = get.get(p).id));
+      if (create) add.run(p);
+      n = get.get(p)?.id;
+      if (n !== undefined) ids.set(p, n);
     }
     return n;
   };
-  const put = db.prepare('INSERT OR IGNORE INTO link_refs(from_p, adapter, to_p) VALUES (?, ?, ?)');
-  // A row naming no file, so a link whose files read nothing still has kept refs (refsTo).
-  put.run(idOf(''), adapter, idOf(''));
-  for (const [from, tos] of entries) {
-    const f = idOf(from);
-    for (const to of tos) put.run(f, adapter, idOf(to));
-  }
+  writeRefGroups(store, adapter, entries, stale, idOf, dropped);
   const unused = db.prepare(`DELETE FROM store_paths WHERE id=? AND ${UNUSED_PATH}`);
   for (const n of dropped) unused.run(n);
 }

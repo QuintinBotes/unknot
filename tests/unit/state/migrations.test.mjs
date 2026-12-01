@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, statSync } from 'node:fs';
@@ -14,12 +15,21 @@ import { factsView, packInlineObservations } from '../../../runtime/state/fact-o
 import { DDL_V1, Store } from '../../../runtime/state/store.mjs';
 import { SCHEMA_18, Schema18Store } from '../../helpers/schema-18-store.mjs';
 import { linkFileCache } from '../../../runtime/graph/link-file-cache.mjs';
+import { storedExtractions } from '../../../runtime/state/extraction-cache.mjs';
+import { qualityPayloads } from '../../../runtime/state/link-payloads.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const SCHEMA_19 = MIGRATIONS.filter(({ id }) => id <= 19);
 class Schema19Store extends Store {
   migrate() {
     return runMigrations(this.db, { ddl: DDL_V1, migrations: SCHEMA_19 });
+  }
+}
+
+const SCHEMA_20 = MIGRATIONS.filter(({ id }) => id <= 20);
+class Schema20Store extends Store {
+  migrate() {
+    return runMigrations(this.db, { ddl: DDL_V1, migrations: SCHEMA_20 });
   }
 }
 
@@ -74,7 +84,7 @@ function restoreInlineFacts(db) {
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '20', 'packed fact keys and caches require schema 20');
+  assert.equal(s.meta('schema_version'), '22', 'compact graph fields and references require schema 22');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -97,7 +107,7 @@ test('adding run ownership leaves earlier active runs and their budgets intact',
   assert.equal(run.ended_at, null);
   assert.deepEqual(JSON.parse(run.budget), { max_files_read: 5 });
   assert.deepEqual(s.counters('run-old'), { files_read: 4 });
-  assert.equal(s.meta('schema_version'), '20');
+  assert.equal(s.meta('schema_version'), '22');
   s.close();
   rmSync(dir, { recursive: true });
 });
@@ -171,7 +181,7 @@ test('additive migrations keep schema_version where older releases accept it; a 
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '20', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '22', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -689,7 +699,7 @@ test('a reader holding the old WAL snapshot can finish before the vacuum checkpo
     assert.equal(old.meta('schema_version'), '18');
     const store = new Store(file);
     t.after(() => store.close());
-    assert.equal(store.meta('schema_version'), '20');
+    assert.equal(store.meta('schema_version'), '22');
     assert.equal(store.meta(PENDING_VACUUM), '1');
     assert.equal(old.meta('schema_version'), '18');
     return store;
@@ -739,7 +749,7 @@ test('schema 20 preserves schema 19 graph and findings and the linker publicatio
   const before = read(old);
   old.close();
 
-  const upgraded = new Store(file);
+  const upgraded = new Schema20Store(file);
   assert.equal(upgraded.meta('schema_version'), '20');
   assert.deepEqual(read(upgraded), before);
   assert.deepEqual(limited(upgraded), provenance);
@@ -765,4 +775,154 @@ test('schema 20 preserves schema 19 graph and findings and the linker publicatio
   const reader = new Store(file, { readOnly: true });
   assert.deepEqual(read(reader), before);
   reader.close();
+});
+
+test('schema 22 preserves schema 20 graph, findings, extraction and linker rows in place', (t) => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const old = new Schema20Store(file);
+  const path = 'src/long-name/名.cs';
+  const node = `module:${path}`;
+  const target = 'module:src/other.cs';
+  const one = 'f-000000000000f00000000001';
+  const two = 'f-000000000000f00000000002';
+  const evidence = JSON.stringify([one, two]);
+  const attrs = '{"end_line":21,"exported":true,"language":"csharp","lines":18,"start_line":4}';
+  old.run("INSERT INTO nodes VALUES(?,'module','名',?,?,'corroborated',?)", node, path, attrs, evidence);
+  old.run("INSERT INTO nodes VALUES(?,'module','other','kept elsewhere','{}','custom','[ ]')", target);
+  const blobAttrs = Buffer.from('ff554b02' + '99'.repeat(40), 'hex');
+  old.run("INSERT INTO nodes VALUES('legacy:binary','module','binary',NULL,?,'custom',?)", blobAttrs, JSON.stringify([one]));
+  old.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES(?,'IMPORTS',?,?,'observed',?)", node, target, attrs, evidence);
+  old.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES(?,'custom|edge',?,'{}','custom','[ ]')", target, node);
+  old.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+  const addFact = `INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,attrs,observation_id,source_inline,source_tail,digest)
+    VALUES(unhex(substr(?,3)),2,0,(SELECT n FROM edge_names WHERE name=?),?,1,'["ast","test","high"]',':4','digest')`;
+  old.run(addFact, one, node, attrs);
+  old.run(addFact, two, node, ' {"unicode":"漢字🚀"} ');
+  old.run(`INSERT INTO derived VALUES(2,'layers','module','{"layer":"models"}')`);
+  const body = JSON.stringify({ evidence: [one, two], detail: 'Details 漢字🚀\n'.repeat(100) });
+  old.run(`INSERT INTO findings(id,fingerprint,schema_version,kind,category,status,priority,body,created_at,updated_at,version)
+    VALUES('F-1','fp-1','1.0','code.test','code','open',7,?,'then','then',3)`, body);
+  const extraction = [{ kind: 'node', type: 'module', attrs: { fingerprints: [[32, 1, 2], [123, 2, 3]], detail: 'detail'.repeat(200) } }];
+  const page = old.db.prepare('INSERT INTO extraction_pages(payload) VALUES(?)').run(deflateRawSync(JSON.stringify(extraction))).lastInsertRowid;
+  old.run("INSERT INTO file_index VALUES(?,'quality','1','rules','git:0123456789abcdef0123456789abcdef01234567','0',?)", path, page);
+  old.run("INSERT INTO store_paths(path) VALUES('src/other.cs'),('')");
+  old.run("INSERT INTO store_keys(key) VALUES('generic')");
+  const ref = `INSERT INTO link_refs(from_p,adapter,to_p) SELECT f.id,a.id,z.id
+    FROM store_paths f,store_keys a,store_paths z WHERE f.path=? AND a.key='generic' AND z.path=?`;
+  for (const [from, to] of [[path, 'src/other.cs'], ['', ''], ['src/other.cs', path], [path, path]]) old.run(ref, from, to);
+  const bucket = { 123: [2, [path, 'src/other.cs']], 2147483648: [1, [path]], 4294967295: [1, ['src/other.cs']] };
+  const largeBucket = Object.fromEntries(Array.from({ length: 520 }, (_, i) =>
+    [i, [1, [`src/postings/file-${i}.cs`]]]));
+  const quality = qualityPayloads(old.db);
+  for (const [path, data] of [['//postings/123', bucket], ['//postings/456', largeBucket]]) {
+    const params = quality(path, data);
+    old.run("INSERT INTO file_index VALUES(?,'quality:link',?,'rules','0',?,NULL)", path, params.version, params.facts);
+  }
+  old.meta('link:quality', 'publication');
+  const linked = new Map(Array.from({ length: 10 }, (_, index) => [
+    `src/module-${index}.cs`, { index, references: ['Company.Project.Shared.Type', 'Company.Project.Shared.OtherType'] },
+  ]));
+  for (const [source, data] of linked) old.run("INSERT INTO file_index VALUES(?,'generic:link','3','rules','1',?,NULL)",
+    source, deflateRawSync(JSON.stringify([[source, data]])));
+  old.meta('link:generic', 'publication');
+  const read = (s) => ['facts', 'nodes', 'edges', 'derived', 'findings'].map((table) =>
+    s.all(`SELECT * FROM ${table} ORDER BY ${table === 'derived' ? 'generation,kind,key' : 'id'}`));
+  const order = (s) => s.all('SELECT rowid,id FROM fact_rows ORDER BY rowid');
+  const refs = (s) => s.all('SELECT * FROM link_refs ORDER BY adapter,from_p,to_p');
+  const before = read(old), beforeOrder = order(old), beforeRefs = refs(old);
+  const beforeExtraction = [...storedExtractions(old, path)];
+  assert.deepEqual(beforeExtraction, [[path, extraction]]);
+  old.close();
+
+  const upgraded = new Store(file);
+  assert.equal(upgraded.meta('schema_version'), '22');
+  assert.deepEqual(read(upgraded), before);
+  const nodeStorage = upgraded.db.prepare(`SELECT n.path,n.label,hex(n.fact_ids) AS evidence FROM node_rows n
+    JOIN edge_names k ON k.n=n.name_key WHERE k.name=?`);
+  assert.deepEqual({ ...nodeStorage.get(node) }, {
+    path: new Uint8Array(), label: Uint8Array.of(2), evidence: `01${(one.slice(2) + two.slice(2)).toUpperCase()}`,
+  });
+  assert.equal(nodeStorage.get('legacy:binary').evidence, `01${one.slice(2).toUpperCase()}`);
+  assert.deepEqual(order(upgraded), beforeOrder);
+  assert.deepEqual(refs(upgraded), beforeRefs);
+  assert.deepEqual(upgraded.all(`SELECT ids.value AS from_p,r.adapter,r.path AS to_p FROM link_ref_dependents r
+    CROSS JOIN json_each(unknot_ref_ids(r.refs)) ids ORDER BY r.adapter,ids.value,r.path`), beforeRefs);
+  assert.deepEqual([...storedExtractions(upgraded, path)], beforeExtraction);
+  assert.equal(upgraded.get("SELECT adapter_version FROM file_index WHERE adapter='quality:link' AND path='//postings/123'").adapter_version, '5');
+  const buckets = linkFileCache(upgraded, 'quality', 'rules').single;
+  assert.deepEqual(buckets.get('//postings/123', 'link:quality', 'publication'), bucket);
+  assert.deepEqual(buckets.get('//postings/456', 'link:quality', 'publication'), largeBucket);
+  assert.equal(upgraded.get("SELECT count(*) AS n FROM file_index WHERE adapter='quality:posting-paths'").n, 2);
+  const addedBucket = { 707: [1, ['src/postings/added.cs']] };
+  upgraded.tx(() => {
+    buckets.write(new Map([['//postings/707', addedBucket]]), null, new Set(['//postings/707']));
+    upgraded.meta('link:quality', 'updated');
+  });
+  assert.deepEqual(buckets.get('//postings/456', 'link:quality', 'updated'), largeBucket);
+  assert.deepEqual(buckets.get('//postings/707', 'link:quality', 'updated'), addedBucket);
+  const linker = linkFileCache(upgraded, 'generic', 'rules').single;
+  assert.deepEqual(linker.index('link:generic', 'publication'), new Map([...linked.keys()].map((path) => [path, 1])));
+  for (const [path, data] of linked) assert.deepEqual(linker.get(path, 'link:generic', 'publication'), data);
+  assert.equal(upgraded.get("SELECT count(DISTINCT extraction_page) AS n FROM file_index WHERE adapter='generic:link' AND adapter_version='6'").n, 1);
+  assert.equal(upgraded.get('SELECT typeof(body) AS encoding FROM finding_rows').encoding, 'blob');
+  assert.deepEqual(upgraded.all('PRAGMA foreign_key_check'), []);
+  assert.throws(() => runMigrations(upgraded.db, { ddl: '', migrations: SCHEMA_20 }), /schema 22 is newer/);
+  assert.deepEqual(upgraded.migrate(), []);
+  upgraded.close();
+
+  const reader = new Store(file, { readOnly: true });
+  assert.deepEqual(read(reader), before);
+  reader.close();
+});
+
+test('schema 22 upgrades a generated store within fixed heap and RSS limits', (t) => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const before = new Schema20Store(file);
+  const count = 165_000;
+  const graphAttrs = JSON.stringify({ start_line: 1, end_line: 40, detail: 'symbol detail '.repeat(130) });
+  assert.ok(count * Buffer.byteLength(graphAttrs) > 256 * 2 ** 20);
+  before.tx(() => {
+    before.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+    before.run("INSERT INTO edge_names(name) VALUES('module:src/large.cs')");
+    const addFacts = before.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(?) UNION ALL SELECT i+1 FROM n WHERE i<?)
+      INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,attrs,observation_id,source_inline,source_tail,digest)
+      SELECT printf('legacy-%d',i),2,0,1,?,1,'["ast","test","high"]',':4','digest' FROM n`);
+    for (let start = 1; start <= count; start += 4096) addFacts.run(start, Math.min(start + 4095, count), graphAttrs);
+    before.run("INSERT INTO store_keys(key) VALUES('generic')");
+    before.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+      INSERT INTO store_paths(id,path) SELECT i,printf('src/file-%d.cs',i) FROM n`);
+    before.run("INSERT INTO link_refs SELECT id,1,50000 FROM store_paths WHERE id<50000 AND id % 3<>0");
+    before.run("INSERT INTO link_refs SELECT 50000,1,id FROM store_paths WHERE id<50000 AND id % 3=0");
+  });
+  const expectedRefs = before.get('SELECT count(*) AS n FROM link_refs').n;
+  before.close();
+
+  // A subprocess isolates migration from fixture generation. The heap limit
+  // applies throughout the synchronous upgrade, and maxRSS includes SQLite
+  // and the codecs even when JavaScript cannot sample between statements.
+  const metrics = JSON.parse(execFileSync(process.execPath, ['--max-old-space-size=256', '--input-type=module', '-e', `
+    import { Store } from ${JSON.stringify(new URL('../../../runtime/state/store.mjs', import.meta.url).href)};
+    const start = process.resourceUsage().maxRSS;
+    const s = new Store(process.argv[1]);
+    const peak = process.resourceUsage().maxRSS;
+    const stats = {
+      version: s.meta('schema_version'),
+      facts: s.get("SELECT count(*) AS n FROM fact_rows WHERE typeof(attrs)='blob'").n,
+      refs: s.get('SELECT count(*) AS n FROM link_refs').n,
+      reverse: s.get('SELECT count(*) AS n FROM link_ref_dependents r CROSS JOIN json_each(unknot_ref_ids(r.refs))').n,
+      growthMiB: (peak - start) / 1024,
+    };
+    s.close();
+    console.log(JSON.stringify(stats));
+  `, file], { encoding: 'utf8' }));
+  assert.equal(metrics.version, '22');
+  assert.equal(metrics.facts, count);
+  assert.equal(metrics.refs, expectedRefs);
+  assert.equal(metrics.reverse, expectedRefs);
+  t.diagnostic(`migration peak RSS grew by ${metrics.growthMiB.toFixed(1)} MiB`);
+  assert.ok(metrics.growthMiB < 256, `migration peak RSS grew by ${metrics.growthMiB.toFixed(1)} MiB`);
 });
