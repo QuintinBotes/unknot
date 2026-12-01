@@ -1,6 +1,6 @@
 # Getting runtime evidence out of a hosted observability vendor
 
-Unknot can query an explicitly configured Tempo backend. It also reads files you export and list under `evidence.traces`, `evidence.metrics` and `evidence.profiles` in `.unknot/config.yaml`. Without them, decomposition's runtime signals (chattiness, independent scaling, call coupling) stay unknown rather than zero. For call volumes, latency and errors across a boundary there is also one plain table you can import directly (see "Import table" below). This page shows how to produce those files from a hosted vendor. Vendor details were taken from the vendors' own documentation (linked per section); anything not verified is said so.
+Unknot can query an explicitly configured Tempo backend. It also reads files you export and list under `evidence.traces`, `evidence.metrics` and `evidence.profiles` in `.unknot/config.yaml`. Without them, decomposition's runtime signals (chattiness, independent scaling, call coupling) stay unknown rather than zero. You can also import [table usage](#import-table-usage) or [call volumes, latency and errors](#import-table-call-volumes-latency-and-errors) directly. This page shows how to produce those files from a hosted vendor. Vendor details were taken from the vendors' own documentation (linked per section); anything not verified is said so.
 
 ## Collecting traces from Tempo
 
@@ -59,6 +59,32 @@ Recognised metric names (others are ignored): `cpu_cores`, `container_cpu_usage_
 A Prometheus API response names its metric by the series' `__name__` label, else a `metric` label, else a top-level `"metric"` key you add to the saved file. Aggregations such as `sum by (service) (...)` drop `__name__`, so add the key (see below). A response with no name anywhere yields no samples; Unknot does not guess.
 
 Span attributes are allowlisted at import; unknown attributes (often personal data) are dropped. Still strip secrets and personal data before saving: do not commit files that contain tokens, and keep query strings and user identifiers out of exports where you can.
+
+## Import table usage
+
+Run `unknot map` first, then run `unknot import runtime exports/table-usage.csv --source apm --json`.
+The command detects table usage from the `table` field. Use a CSV header, a JSON array, or a JSON object with a `rows` array. The `caller` and `callee` fields identify a call export, so put those rows in a separate file.
+
+```csv
+endpoint,table,operation,count,window
+GET /orders/{id},dbo.orders,read,1200,P7D
+endpoint:POST /orders,dbo.orders,write,80,P7D
+,dbo.inventory,,45,
+```
+
+```json
+[{"endpoint":"GET /orders/{id}","table":"dbo.orders","operation":"read","count":1200,"window":"P7D"}]
+```
+
+- `table` and `count` are required. The count is a non-negative integer. Table matching is case-insensitive. Use a schema-qualified name to resolve tables that share a bare name.
+- `endpoint` is optional. Give a method and route template or the exact endpoint node ID. Template parameter names may differ from the mapped route. Omit the field for hits with no endpoint attribution.
+- `operation` is optional. Use `read` or `write` when the export identifies the operation.
+- `window` is an optional ISO start/end interval or duration such as `P7D`. When omitted, the import time is recorded as a point observation. Evidence expires at the observed end plus the runtime TTL.
+
+The report counts matched and unmatched rows, matched tables, endpoint-to-table edges and matched hits. Unmatched or ambiguous references are reported and skipped. A malformed row rejects the file.
+On the graph, matched rows add to the table's `runtime_hits`. Attributed rows also add to the endpoint's `RUNTIME_TABLE_ACCESS` edge. Inspect the edge with `unknot graph edges RUNTIME_TABLE_ACCESS --evidence --json`. Its `count` is broken down into `read_count`, `write_count` and `unknown_count`.
+
+Rows add across the export and across source labels. Use disjoint counts when combining endpoint-attributed and table-only rows. Re-importing identical contents with the same source is idempotent. A different file with that source replaces its previous rows. Maps re-match stored rows to the current graph.
 
 ## Import table: call volumes, latency and errors
 

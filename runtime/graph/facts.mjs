@@ -52,7 +52,7 @@ export const EDGE_TYPES = Object.freeze(new Set([
   'MOUNTS', 'SNAPSHOTS_TO', 'FAILS_OVER_TO', 'REPLICATES_ACROSS',
   'SIGNS', 'DEPLOYS', 'OBSERVES', 'COSTS_TO', 'PROTECTED_BY', 'VIOLATES_POLICY',
   // structure, history, runtime and UI (Unknot extensions)
-  'CONTAINS', 'CO_CHANGES', 'RUNTIME_CALLS', 'RENDERS', 'DEFINES',
+  'CONTAINS', 'CO_CHANGES', 'RUNTIME_CALLS', 'RUNTIME_TABLE_ACCESS', 'RENDERS', 'DEFINES',
   // deployable units that share release ids in imported delivery history
   'RELEASED_WITH',
 ]));

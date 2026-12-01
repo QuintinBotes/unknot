@@ -23,11 +23,11 @@ import { resolveScopes } from './mapped-scopes.mjs';
 import { isSecretPath, resolveInside } from '../core/paths.mjs';
 import { redactDeep } from '../core/redact.mjs';
 import { loadAdapters } from '../../adapters/registry.mjs';
-import { importFacts } from '../../adapters/runtime/imports.mjs';
+import { importFacts, tableUsageFacts } from '../../adapters/runtime/imports.mjs';
 import { statsImportFacts } from '../../adapters/database/stats/imports.mjs';
 import { deliveryImportFacts } from '../../adapters/delivery/history/imports.mjs';
 import { dependencySnapshot, eligibleDependencyFile, projectDependencies } from './dependency-imports.mjs';
-import { loadDeliveryImports, loadImports, loadStatsImports } from './runtime-imports.mjs';
+import { loadDeliveryImports, loadStatsImports, runtimeImportSnapshot } from './runtime-imports.mjs';
 import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
@@ -171,7 +171,7 @@ function* checkedLinkFacts(facts, skip) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null }, stage) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null, runtimeImport = null }, stage) {
   const t0 = Date.now();
   onPhase?.('census');
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
@@ -229,7 +229,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // notice, which depends on the branch now, is worked out again.
   const tempo = tempoSnapshot(ctx.store, tempoImport);
   const dependencies = dependencySnapshot(ctx.store, dependencyImport);
-  const imports = loadImports(ctx.store);
+  const runtime = runtimeImportSnapshot(ctx.store, runtimeImport);
+  const imports = runtime.entries;
+  const commitEvidence = () => {
+    dependencies.commit();
+    tempo.commit();
+    runtime.commit();
+  };
   const statsImports = loadStatsImports(ctx.store);
   const deliveryImports = loadDeliveryImports(ctx.store);
   const importsReadGraph = imports.length || statsImports.length || deliveryImports.length;
@@ -251,7 +257,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
-  if (last && !full && !dependencyImport && !tempoImport) {
+  if (last && !full && !dependencyImport && !tempoImport && !runtimeImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
       return publish(() => {
@@ -259,8 +265,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const stale = checkoutNotice(checkout, { expected: branchOk });
         if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
         ctx.store.tx(() => {
-          dependencies.commit();
-          tempo.commit();
+          commitEvidence();
           ctx.store.meta('mapped_commit', commit ?? '');
           ctx.store.meta('mapped_at', observedAt);
         });
@@ -699,9 +704,22 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // Imported runtime tables (`unknot import runtime`) are matched against the graph as mapped now.
   if (imports.length) {
     try {
-      const mapped = Graph.fromFacts([...fileFacts(), ...eachGlobalFact()]);
-      append(importFacts(imports, mapped, { options: config.adapters?.runtime ?? {} }).map(assertFact));
+      const callImports = imports.filter((entry) => entry.format !== 'table-usage');
+      const tableImports = imports.filter((entry) => entry.format === 'table-usage');
+      const inventory = [];
+      for (const batch of [fileFacts(), eachGlobalFact()]) {
+        for (const f of batch) {
+          if (callImports.length || (f.kind === 'node' && (f.type === 'endpoint' || f.type === 'table'))) inventory.push(f);
+        }
+      }
+      const mapped = Graph.fromFacts(inventory);
+      const options = config.adapters?.runtime ?? {};
+      append([
+        ...importFacts(callImports, mapped, { options }),
+        ...tableUsageFacts(tableImports, mapped, { options }),
+      ].map(assertFact));
     } catch (err) {
+      if (runtimeImport) throw err;
       failures.push({ path: '<runtime-import>', adapter: 'runtime', error: String(err?.message ?? err) });
     }
   }
@@ -840,7 +858,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
     // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
     const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
-    const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, staged, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+    const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, staged, commitEvidence });
     perFile.release();
     byFile.release();
     global.length = segments.length = 0;

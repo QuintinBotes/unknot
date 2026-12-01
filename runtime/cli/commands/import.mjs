@@ -1,9 +1,8 @@
 // unknot import runtime <file> [--source <label>]
 // unknot import database-stats <file> [--format pg|sqlserver|mysql|normalised] [--source <label>] [--window <w>]
 // unknot import deliveries <file> [--source <label>] [--environment <name>]
-// Reads a table of call volumes, latency and errors (docs/runtime-evidence.md, "Import
-// table"), matches each caller and callee to graph nodes, stores the rows with their
-// window, source and import time, and re-projects the graph so decompose sees them.
+// Reads call volumes or table usage (docs/runtime-evidence.md), matches rows to graph
+// nodes, and re-projects the graph with their window, source and import time.
 // Reading a named file is not a human-only act; the file must lie inside the repository,
 // outside `.unknot/`, and not be a credential path.
 
@@ -20,12 +19,12 @@ import { readCoverage } from '../../../adapters/quality/coverage.mjs';
 import { mapRepository } from '../../graph/builder.mjs';
 import { dependencyManifest } from '../../graph/dependency-imports.mjs';
 import { Graph } from '../../graph/graph.mjs';
-import { loadDeliveryImports, loadImports, loadStatsImports, saveDeliveryImport, saveImport, saveStatsImport } from '../../graph/runtime-imports.mjs';
+import { loadDeliveryImports, loadImports, loadStatsImports, saveDeliveryImport, saveStatsImport } from '../../graph/runtime-imports.mjs';
 import { STATS_COLUMNS, STATS_FORMATS, readStats } from '../../../adapters/database/stats/format.mjs';
 import { matchReport } from '../../../adapters/database/stats/imports.mjs';
 import { DELIVERY_COLUMNS, readDeliveries } from '../../../adapters/delivery/history/format.mjs';
 import { matchReport as deliveryMatchReport } from '../../../adapters/delivery/history/imports.mjs';
-import { IMPORT_COLUMNS, SOURCE_LABEL, matchRows, parseImport } from '../../../adapters/runtime/imports.mjs';
+import { IMPORT_COLUMNS, TABLE_USAGE_COLUMNS, SOURCE_LABEL, matchRows, matchTableRows, parseImport } from '../../../adapters/runtime/imports.mjs';
 import { historyNotice, output, table, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
@@ -35,7 +34,8 @@ export const USAGE = `usage: unknot import runtime <file> [--source <label>] [--
        unknot import tempo [--json]
        unknot import dependencies <manifest.json> [--json]
        unknot import coverage <file> [--commit <full SHA>] [--source <label>] [--json]
-  file    CSV or JSON rows with the columns ${IMPORT_COLUMNS.join(', ')} (see docs/runtime-evidence.md)
+  file    CSV or JSON call rows with the columns ${IMPORT_COLUMNS.join(', ')}
+          or table usage rows with the columns ${TABLE_USAGE_COLUMNS.join(', ')} (see docs/runtime-evidence.md)
   --source  names the data's origin; importing again with the same source replaces the earlier import (default: the file name)
   database-stats reads query statistics exported from a database (columns ${STATS_COLUMNS.join(', ')}; see docs/runtime-evidence.md)
   --format  which reader to use (default: detected from the columns)
@@ -43,7 +43,7 @@ export const USAGE = `usage: unknot import runtime <file> [--source <label>] [--
   deliveries reads deployment rows per deployable unit (columns ${DELIVERY_COLUMNS.join(', ')}; see docs/runtime-evidence.md)
   --environment  only rows of this environment count (default: production)`;
 
-const remap = (ctx, cfg, config, actor) => withRun(ctx, cfg, 'map', { actor, scope: [] }, (r) => mapRepository(ctx, { config, configDigest: cfg.digest, run: r, scope: [], history: true }));
+const remap = (ctx, cfg, config, actor, runtimeImport = null) => withRun(ctx, cfg, 'map', { actor, scope: [] }, (r) => mapRepository(ctx, { config, configDigest: cfg.digest, run: r, scope: [], history: true, runtimeImport }));
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const LISTED = 20;
@@ -100,16 +100,19 @@ export async function run({ positional, flags }) {
   const digest = createHash('sha256').update(text).digest('hex');
   const earlier = loadImports(ctx.store).find((e) => e.source === label);
   const unchanged = earlier?.digest === digest;
-  const entry = unchanged ? earlier : { source: label, file: rel, digest, imported_at: now, rows: parsed.rows };
-  if (!unchanged) saveImport(ctx.store, entry);
+  const entry = unchanged ? earlier : { source: label, file: rel, digest, imported_at: now, rows: parsed.rows, ...(parsed.format && { format: parsed.format }) };
 
   // Re-project so the graph holds the rows, unless the same file was already imported.
   if (!unchanged) {
-    historyNotice((await remap(ctx, cfg, config, actor)).history);
+    historyNotice((await remap(ctx, cfg, config, actor, { entry, previous: earlier?.digest ?? null })).history);
   }
   const options = config.adapters?.runtime ?? {};
-  const { matched, unmatched } = matchRows(Graph.fromStore(ctx.store), entry.rows, { serviceMap: options.service_map });
-  const edges = new Set(matched.map((m) => `${m.from}\0${m.to}`));
+  const tableUsage = entry.format === 'table-usage';
+  const graph = Graph.fromStore(ctx.store, { edgeTypes: tableUsage ? [] : null });
+  const { matched, unmatched } = tableUsage ? matchTableRows(graph, entry.rows) : matchRows(graph, entry.rows, { serviceMap: options.service_map });
+  const edges = new Set(matched.filter((m) => m.from).map((m) => `${m.from}\0${m.to}`));
+  const refs = tableUsage ? ['endpoint', 'table'] : ['caller', 'callee'];
+  const count = matched.reduce((n, m) => n + m.count, 0);
   const summary = {
     source: label,
     file: rel,
@@ -119,15 +122,15 @@ export async function run({ positional, flags }) {
     matched: matched.length,
     unmatched: unmatched.length,
     edges: edges.size,
-    calls_matched: matched.reduce((n, m) => n + m.count, 0),
-    unmatched_rows: unmatched.slice(0, LISTED).map((u) => ({ row: u.row.line, caller: u.row.caller, callee: u.row.callee, why: u.why })),
+    ...(tableUsage ? { tables: new Set(matched.map((m) => m.to)).size, hits_matched: count } : { calls_matched: count }),
+    unmatched_rows: unmatched.slice(0, LISTED).map(({ row, why }) => ({ row: row.line, [refs[0]]: row[refs[0]], [refs[1]]: row[refs[1]], why })),
   };
   if (flags.json) return output(summary, { json: true });
   const lines = [
-    `${unchanged ? 'Already imported (unchanged)' : earlier ? 'Replaced the earlier import of' : 'Imported'} ${rel} as source "${label}": ${summary.rows} rows, ${summary.matched} matched onto ${summary.edges} graph edge(s) (${summary.calls_matched} calls), ${summary.unmatched} unmatched.`,
+    `${unchanged ? 'Already imported (unchanged)' : earlier ? 'Replaced the earlier import of' : 'Imported'} ${rel} as source "${label}": ${summary.rows} rows, ${summary.matched} matched onto ${tableUsage ? `${summary.tables} table(s) and ` : ''}${summary.edges} graph edge(s) (${count} ${tableUsage ? 'table hits' : 'calls'}), ${summary.unmatched} unmatched.`,
   ];
   if (unmatched.length) {
-    lines.push('', `Unmatched rows${unmatched.length > LISTED ? ` (first ${LISTED} of ${unmatched.length})` : ''}:`, table(summary.unmatched_rows, ['row', 'caller', 'callee', 'why']));
+    lines.push('', `Unmatched rows${unmatched.length > LISTED ? ` (first ${LISTED} of ${unmatched.length})` : ''}:`, table(summary.unmatched_rows, ['row', ...refs, 'why']));
   }
   output(lines.join('\n'));
 }

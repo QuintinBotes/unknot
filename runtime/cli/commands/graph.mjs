@@ -161,6 +161,7 @@ export async function run({ positional, flags }) {
       const facts = ctx.store.db.prepare(`SELECT source_type, source_ref, extractor, confidence, attrs
         FROM facts WHERE kind = 'edge' AND subject = ? AND predicate = ? AND object = ? ORDER BY extractor, source_ref, id`);
       for (const r of rows) r.evidence = facts.all(r.src, r.type, r.dst).map(({ attrs, ...provenance }) => {
+        if (r.type === 'RUNTIME_TABLE_ACCESS') return { ...provenance, ...JSON.parse(attrs) };
         if (!provenance.extractor.startsWith('dependencies/')) return provenance;
         return { ...provenance, ...JSON.parse(attrs).external_dependency };
       });

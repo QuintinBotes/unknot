@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `unknot import runtime` accepts JSON and CSV table usage exports. Matched table hits and endpoint accesses are recorded with provenance and feed decomposition's data coupling and shared-writer evidence (#408).
+
 - Cold and full maps with at least 1,000 census files now stage extraction and link data in SQLite. Set `map.staged: true` to stage smaller cold or full maps, or `map.staged: false` to use the ordinary mapper. Incremental maps retain lazy cache reads (#249).
 
 - `unknot map` reports per-phase memory in its JSON summary. Set `limits.max_map_rss_mb` to bound the mapper's heap and sampled RSS. A memory breach reports the phase and keeps the previous graph readable (#249).

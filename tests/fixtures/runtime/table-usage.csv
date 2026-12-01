@@ -1,0 +1,6 @@
+endpoint,table,operation,count,window
+get /orders/{orderId},PUBLIC.ORDERS,write,15,1d
+GET /orders/:id,orders,read,9,1d
+,catalog,,50,
+GET /unknown,orders,write,100,1d
+GET /orders/:id,missing,read,100,1d

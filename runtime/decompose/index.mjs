@@ -334,6 +334,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       ...(historyGap && { unmeasured: ['evolutionary'] }),
       ...(Object.keys(freshness).length ? { evidence_age: freshness } : {}),
       ...(cand.details?.runtime && cand.metrics['runtime.cross_boundary_calls'] !== undefined ? { runtime_evidence: runtimeSummary(cand.details.runtime, cand.metrics) } : {}),
+      ...(cand.details?.tableAccess ? { table_access_evidence: cand.details.tableAccess } : {}),
       ...(cand.details?.transactions ? { transaction_evidence: cand.details.transactions } : {}),
       ...(cand.details?.delivery?.window ? { delivery_evidence: cand.details.delivery } : {}),
       ...(cap.capped ? { confidence_cap: cap.reason } : {}),

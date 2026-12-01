@@ -4,6 +4,7 @@
 // weights mean what they say. The default weights are heuristics and are reported as such.
 
 import { affinityTerms, language } from '../graph/languages.mjs';
+import { runtimeOwnersOf } from './runtime-evidence.mjs';
 
 const STOP = new Set(['src', 'lib', 'app', 'apps', 'packages', 'internal', 'pkg', 'cmd', 'main', 'index', 'utils', 'util', 'common', 'shared', 'core', 'helpers', 'helper', 'base', 'impl', 'types', 'type', 'model', 'models', 'service', 'services', 'controller', 'controllers', 'handler', 'handlers', 'module', 'modules', 'test', 'tests', 'spec', ...affinityTerms(), 'default', 'get', 'set', 'new', 'init']);
 
@@ -91,15 +92,21 @@ export function buildAffinity(graph, { modules, weights }) {
   for (const e of graph.edges('CALLS')) add(comp.S, moduleOf(graph, e.from, cache), moduleOf(graph, e.to, cache), 1);
   // D: shared tables, writes weighted above reads.
   const touch = new Map();
+  const touchBy = (table, module, weight) => {
+    if (!set.has(module)) return;
+    let t = touch.get(table);
+    if (!t) touch.set(table, (t = new Map()));
+    t.set(module, Math.max(t.get(module) ?? 0, weight));
+  };
   for (const type of ['QUERIES', 'MUTATES', 'OWNS_DATA', 'READS', 'WRITES']) {
     for (const e of graph.edges(type)) {
       const m = moduleOf(graph, e.from, cache);
-      if (!m || !set.has(m)) continue;
-      const w = type === 'QUERIES' || type === 'READS' ? 0.5 : 1;
-      let t = touch.get(e.to);
-      if (!t) touch.set(e.to, (t = new Map()));
-      t.set(m, Math.max(t.get(m) ?? 0, w));
+      touchBy(e.to, m, type === 'QUERIES' || type === 'READS' ? 0.5 : 1);
     }
+  }
+  for (const e of graph.edges('RUNTIME_TABLE_ACCESS')) {
+    if (e.attrs.count <= 0) continue;
+    for (const m of runtimeOwnersOf(graph, e.from)) touchBy(e.to, m, e.attrs.write_count > 0 ? 1 : 0.5);
   }
   for (const users of touch.values()) {
     const list = [...users.entries()];

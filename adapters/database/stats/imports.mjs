@@ -6,13 +6,14 @@ import { edgeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { redactStatement } from '../../runtime/util.mjs';
 import { statementFacts, freshness, ttlOf, TX_EDGE, EXTRACTOR } from './facts.mjs';
 
-/** A resolver from a statement's table name to a graph table id, or `{why}`. */
+/** A resolver from a table name to a unique graph table id, or null. */
 export function tableResolver(graph) {
   const exact = new Map();
   const bare = new Map();
   for (const n of graph.nodes('table')) {
+    if (n.fact_ids?.length === 0) continue;
     const key = n.id.slice('table:'.length).toLowerCase();
-    exact.set(key, n.id);
+    exact.set(key, exact.has(key) ? null : n.id);
     const last = key.split('.').pop();
     (bare.get(last) ?? bare.set(last, []).get(last)).push(n.id);
   }
