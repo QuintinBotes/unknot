@@ -17,9 +17,13 @@ const addKey = (value) => `INSERT INTO store_keys(key) SELECT ${value} WHERE NOT
 const addNames = (row) => `${addPath(`${row}.path`)} ${addKey(`${row}.adapter`)} ${addKey(`${row}.config_digest`)}`;
 
 // A path no row names any more is dropped; link-state drops link keys the same way.
-export const UNUSED_PATH = `NOT EXISTS (SELECT 1 FROM file_rows WHERE path=store_paths.id)
+const unusedLegacyPath = `NOT EXISTS (SELECT 1 FROM file_rows WHERE path=store_paths.id)
   AND NOT EXISTS (SELECT 1 FROM link_refs WHERE from_p=store_paths.id)
   AND NOT EXISTS (SELECT 1 FROM link_refs WHERE to_p=store_paths.id)`;
+
+export const UNUSED_PATH = `NOT EXISTS (SELECT 1 FROM file_rows WHERE path=store_paths.id)
+  AND NOT EXISTS (SELECT 1 FROM link_ref_groups WHERE path=store_paths.id)
+  AND NOT EXISTS (SELECT 1 FROM link_ref_dependents WHERE path=store_paths.id)`;
 
 const fileRows = (rowid = false) => `
 CREATE TABLE file_rows(
@@ -45,7 +49,7 @@ CREATE TABLE store_keys(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
 ${fileRows()}
 `;
 
-const fileIndex = (packed = false) => `
+export const fileIndex = (packed = false, grouped = false) => `
 CREATE VIEW file_index AS SELECT p.path AS path, a.key AS adapter, f.adapter_version, c.key AS config_digest,
   ${packed ? unpackBlob('f.blob') : 'f.blob'} AS blob, ${packed ? unpackCacheFacts('f.facts') : 'f.facts'} AS facts, f.extraction_page
   FROM file_rows f JOIN store_keys a ON a.id=f.adapter JOIN store_paths p ON p.id=f.path JOIN store_keys c ON c.id=f.config;
@@ -61,11 +65,11 @@ CREATE TRIGGER file_index_update INSTEAD OF UPDATE ON file_index BEGIN
     config=${key('NEW.config_digest')}, blob=${packed ? packBlob('NEW.blob') : 'NEW.blob'},
     facts=${packed ? packCacheFacts('NEW.facts') : 'NEW.facts'}, extraction_page=NEW.extraction_page
     WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path')};
-  DELETE FROM store_paths WHERE path=OLD.path AND OLD.path IS NOT NEW.path AND ${UNUSED_PATH};
+  DELETE FROM store_paths WHERE path=OLD.path AND OLD.path IS NOT NEW.path AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
 END;
 CREATE TRIGGER file_index_delete INSTEAD OF DELETE ON file_index BEGIN
   DELETE FROM file_rows WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path')};
-  DELETE FROM store_paths WHERE path=OLD.path AND ${UNUSED_PATH};
+  DELETE FROM store_paths WHERE path=OLD.path AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
 END;
 `;
 

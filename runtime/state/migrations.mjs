@@ -19,10 +19,13 @@ import { migrateFactSources } from './fact-source-profiles.mjs';
 import { migrateNodeFactAttributes } from './node-fact-attributes.mjs';
 import { scheduleEdgeEvidence } from './edge-evidence.mjs';
 import { scheduleEdgePacking } from './edge-endpoints.mjs';
-import { migrateExtractionPages } from './extraction-pages.mjs';
+import { compactExtractionPages, migrateExtractionPages } from './extraction-pages.mjs';
 import { migrateFactObservations } from './fact-observations.mjs';
-import { migrateCompactGraph, migrateFactKeysAndAttrs } from './compact-graph.mjs';
-import { migrateLinkPayloads } from './link-payloads.mjs';
+import { compactGraphFields, migrateCompactGraph, migrateFactKeysAndAttrs } from './compact-graph.mjs';
+import { migrateLinkPayloads, migrateSharedPostings } from './link-payloads.mjs';
+import { migrateSingleLinkPages } from './link-pages.mjs';
+import { migrateLinkRefs } from './link-refs.mjs';
+import { compactFindings } from './finding-payloads.mjs';
 import { migrateFileRows, migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
 
@@ -100,9 +103,12 @@ export const MIGRATIONS = [
     name: 'link-refs',
     breaks: false,
     always: true,
-    up: (db) => db.exec(`CREATE TABLE IF NOT EXISTS link_refs (adapter TEXT NOT NULL, from_p TEXT NOT NULL, to_p TEXT NOT NULL,
-      PRIMARY KEY (adapter, from_p, to_p)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS link_refs_to ON link_refs(adapter, to_p);`),
+    up: (db) => {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='link_ref_groups'").get()) return;
+      db.exec(`CREATE TABLE IF NOT EXISTS link_refs (adapter TEXT NOT NULL, from_p TEXT NOT NULL, to_p TEXT NOT NULL,
+        PRIMARY KEY (adapter, from_p, to_p)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS link_refs_to ON link_refs(adapter, to_p);`);
+    },
   },
   // The projection pages holding facts about a node they are not named after (#145 M4): a re-map merges
   // a node again from its own page and these. Additive and always, like link-refs: a projection whose
@@ -124,6 +130,7 @@ export const MIGRATIONS = [
     name: 'packed-fact-keys-and-cache',
     breaks: true,
     up: (db) => {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='edge_types'").get()) return;
       migrateFactKeysAndAttrs(db);
       migrateFileRows(db);
       migrateLinkPayloads(db);
@@ -137,6 +144,20 @@ export const MIGRATIONS = [
       if (!db.prepare('PRAGMA table_info(runs)').all().some((c) => c.name === 'owner')) {
         db.exec('ALTER TABLE runs ADD COLUMN owner TEXT');
       }
+    },
+  },
+  {
+    id: 22,
+    name: 'compact-store-references',
+    breaks: true,
+    up: (db) => {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='edge_types'").get()) return;
+      migrateLinkRefs(db);
+      compactExtractionPages(db);
+      migrateSharedPostings(db);
+      migrateSingleLinkPages(db);
+      compactFindings(db);
+      compactGraphFields(db);
     },
   },
 ];
@@ -175,9 +196,15 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
   };
   const before = readMeta(db);
   if (before.version > latest) refuse(before.version);
+  const references = migrations.find((m) => m.name === 'compact-store-references');
+  const useTempFile = references && before.version < references.id && !before.applied.includes(references.name)
+    && db.prepare('PRAGMA temp_store').get().temp_store === 2;
+  if (useTempFile) db.exec('PRAGMA temp_store=FILE');
   const done = [];
-  db.exec('BEGIN IMMEDIATE');
+  let began = false;
   try {
+    db.exec('BEGIN IMMEDIATE');
+    began = true;
     // Read again under the lock: another process may have migrated since.
     const cur = readMeta(db);
     if (cur.version > latest) refuse(cur.version);
@@ -207,8 +234,10 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
     if (compact && cur.version > 0 && changed) put.run(PENDING_VACUUM, '1');
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    if (began) db.exec('ROLLBACK');
     throw err;
+  } finally {
+    if (useTempFile) db.exec('PRAGMA temp_store=MEMORY');
   }
   return done;
 }

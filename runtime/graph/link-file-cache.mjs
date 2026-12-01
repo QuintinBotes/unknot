@@ -2,7 +2,8 @@
 // SQLite and inflate overhead. A changed map rewrites only pages containing edits.
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { pageReader } from '../state/extraction-pages.mjs';
-import { linkPayload, QUALITY_LINK, qualityPayloads, readLinkPayload } from '../state/link-payloads.mjs';
+import { linkPageWriter } from '../state/link-pages.mjs';
+import { linkPayload, postingPaths, QUALITY_LINK, qualityPayloads, readLinkPayload, readPostingPaths, sharedPostings } from '../state/link-payloads.mjs';
 
 const MAX_FILES = 64;
 const MAX_BYTES = 256 * 1024;
@@ -10,6 +11,8 @@ const MAX_BYTES = 256 * 1024;
 export function linkFileCache(store, id, key) {
   const adapter = id + ':link';
   let pages = null;
+  let postingStamp, dictionary, readSingle;
+  let lastPage = null;
   const page = pageReader(store.db);
   function* entries(metaKey, stamp) {
     pages = [];
@@ -29,7 +32,6 @@ export function linkFileCache(store, id, key) {
       }
     }
   }
-  let readOne;
   return {
     read: (metaKey, stamp) => new Map(entries(metaKey, stamp)),
     entries,
@@ -37,7 +39,7 @@ export function linkFileCache(store, id, key) {
     // One row per path (#145 M4), so a result is read alone: `blob` holds how many facts its page projects.
     single: {
       // Rows of another layout (or key) mean the kept results cannot be read by path.
-      usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version NOT IN ('3','4') OR config_digest<>?) LIMIT 1", adapter, key),
+      usable: () => !store.get("SELECT 1 AS x FROM file_index WHERE adapter=? AND (adapter_version NOT IN ('3','4','5','6') OR config_digest<>?) LIMIT 1", adapter, key),
       index(metaKey, stamp) {
         const rows = store.iterate(`SELECT path, blob FROM file_index WHERE adapter=? AND config_digest=?
           AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`, adapter, key, metaKey, stamp);
@@ -46,12 +48,24 @@ export function linkFileCache(store, id, key) {
         return index;
       },
       get(path, metaKey, stamp) {
-        readOne ??= store.db.prepare(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
-          FROM file_index f LEFT JOIN extraction_pages p ON p.id=f.extraction_page
+        // Skipping the already decoded page avoids copying it per file. The
+        // row and any new page still come from the same publication snapshot.
+        readSingle ??= store.db.prepare(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
+          FROM file_index f LEFT JOIN extraction_pages p ON p.id=f.extraction_page AND f.extraction_page IS NOT ?
           WHERE f.adapter=? AND f.config_digest=? AND f.path=?
             AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
-        const row = readOne.get(adapter, key, path, metaKey, stamp);
-        return row ? readLinkPayload(row, page) : undefined;
+        const row = readSingle.get(lastPage, adapter, key, path, metaKey, stamp);
+        if (!row) return undefined;
+        if (row.adapter_version === '5' && postingStamp !== stamp) {
+          dictionary = readPostingPaths(store, key, metaKey, stamp);
+          if (store.meta(metaKey) !== stamp) return undefined;
+          postingStamp = stamp;
+        }
+        const data = readLinkPayload(row, page, dictionary);
+        if (row.extraction_page != null && (row.adapter_version === '4' || row.adapter_version === '6')) {
+          lastPage = row.extraction_page;
+        }
+        return data;
       },
       // `stale` (null: every row) is dropped, then `updates` written with `counts`.
       write(updates, counts, stale) {
@@ -62,10 +76,23 @@ export function linkFileCache(store, id, key) {
         }
         const put = store.db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
         const qualityPage = adapter === QUALITY_LINK ? qualityPayloads(store.db) : null;
+        const postingNames = qualityPage ? postingPaths(store, key, !stale) : null;
+        const write = ({ path, data, json }, page, slot) => {
+          const count = String(counts?.get(path) ?? 0);
+          if (page != null) {
+            put.run(path, adapter, '6', key, count, slot, page);
+            return;
+          }
+          const packed = (postingNames && sharedPostings(path, data, postingNames)) || linkPayload(path, data, qualityPage, json);
+          put.run(path, adapter, packed.version, key, count, packed.facts, packed.page);
+        };
+        const packed = !qualityPage && linkPageWriter(store.db, write);
         for (const [path, data] of updates) {
-          const packed = linkPayload(path, data, qualityPage);
-          put.run(path, adapter, packed.version, key, String(counts?.get(path) ?? 0), packed.facts, packed.page);
+          if (packed) packed.add({ path, data, json: JSON.stringify(data) ?? 'null' });
+          else write({ path, data });
         }
+        if (packed) packed.flush();
+        postingNames?.write();
       },
     },
 

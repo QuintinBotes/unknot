@@ -4,13 +4,13 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system temp directory) and removed
 // afterwards unless --keep is given.
 // 1m (a million files) runs only when named in --sizes.
-// --csharp-scip uses a C#-heavy fixture with a synthetic SCIP index and one working-tree edit.
+// --csharp-scip uses a C#-heavy fixture with a synthetic SCIP index and working-tree edits.
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -353,7 +353,7 @@ export async function verifyIncremental(ctx, options, work) {
 }
 
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum, budget, staged, verify, verifyEdited, csharpScip) {
+async function runOne(label, count, work, vacuum, budget, staged, verify, verifyEdited, csharpScip, touchFiles, full) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   if (csharpScip) {
@@ -394,9 +394,9 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
 
     const config = staged === undefined ? cfg.config : { ...cfg.config, map: { staged } };
     const options = { config, configDigest: cfg.digest };
-    const stage = async (name, expectedCoverage = covered) => {
+    const stage = async (name, expectedCoverage = covered, rebuild = false) => {
       const s0 = Date.now();
-      const r = await superviseMap(ctx, options);
+      const r = await superviseMap(ctx, { ...options, full: rebuild });
       const wall = Date.now() - s0;
       log(`${name}: ${(wall / 1000).toFixed(1)} s, OS peak RSS ${r.memory.os_peak_rss_mb.toFixed(1)} MiB`);
       if (csharpScip && (r.failure_count || r.scip?.covered !== expectedCoverage)) {
@@ -407,13 +407,18 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
     };
     const cold = await stage('cold map');
     if (verify) cold.graph_digests = await graphDigests(ctx, cfg.config);
+    const rebuilt = full ? await stage('full map on the populated store', covered, true) : undefined;
+    if (verify && rebuilt) rebuilt.graph_digests = await graphDigests(ctx, cfg.config);
     const unchanged = await stage('re-map, no change');
 
     // Leave the SCIP edit in the working tree so only the edited file goes lexical.
     const rnd = prng(shape.seed + 1);
     const editable = csharpScip ? paths.filter((p) => p.endsWith('.cs') && !p.endsWith('Tests.cs')) : paths;
-    for (let i = 0; i < shape.incrementalTouchedFiles; i++) {
-      const rel = editable[Math.floor(rnd() * editable.length)];
+    const touched = new Set();
+    const edits = touchFiles ?? shape.incrementalTouchedFiles;
+    if (edits > editable.length) throw new Error(`only ${editable.length} fixture files can be edited`);
+    while (touched.size < edits) touched.add(editable[Math.floor(rnd() * editable.length)]);
+    for (const rel of touched) {
       const abs = join(dir, rel);
       writeFileSync(abs, touch(rel, readFileSync(abs, 'utf8')));
     }
@@ -421,12 +426,20 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
       g(dir, 'add', '-A');
       g(dir, 'commit', '-qm', 'small change');
     }
-    const changed = await stage(`re-map, ${shape.incrementalTouchedFiles} files changed`, covered - Number(csharpScip));
+    const changed = await stage(`re-map, ${edits} files changed`, csharpScip ? covered - edits : covered);
     const storeBytes = dirSize(join(dir, '.unknot'));
     if (verifyEdited) {
       if (changed.status !== 'complete' || changed.failures) throw new Error('incremental map was incomplete');
       changed.graph_digests = await verifyIncremental(ctx, options, work);
       log('incremental graph rows match a cold map of the edited tree');
+    }
+    // shortcut: node:sqlite builds without SQLITE_ENABLE_DBSTAT_VTAB (Node 22.13) have no dbstat, so the breakdown is omitted there.
+    let sqliteBytes;
+    try {
+      sqliteBytes = Object.fromEntries(ctx.store.all('SELECT name, sum(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY name')
+        .map(({ name, bytes }) => [name, bytes]));
+    } catch (error) {
+      if (!/no such table: dbstat/.test(error.message)) throw error;
     }
     return {
       label,
@@ -435,10 +448,12 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
       setup_ms: setupMs,
       store_mb: Math.round(storeBytes / 2 ** 20),
       store_bytes: storeBytes,
-      tree_bytes: dirSize(dir, ['.git', '.unknot']),
+      sqlite_bytes: sqliteBytes,
+      tree_bytes: dirSize(dir, ['.git', '.unknot', ...(csharpScip ? ['index.scip'] : [])]),
       cold,
+      ...(rebuilt && { full: rebuilt }),
       unchanged,
-      incremental: { ...changed, touched_files: shape.incrementalTouchedFiles },
+      incremental: { ...changed, touched_files: edits },
       ...(vacuum && { vacuum: measureVacuum(ctx.store) }),
     };
   } catch (error) {
@@ -467,8 +482,8 @@ const PHASES = ['census_ms', 'extraction_ms', 'all_facts_ms', 'link_ms', 'discov
 export function toMarkdown(machine, results) {
   const sec = (ms) => (ms === undefined ? 'n/a' : `${(ms / 1000).toFixed(1)} s`);
   const rows = results.map((r) => {
-    const peak = Math.max(r.cold.peak_rss_mb, r.unchanged?.peak_rss_mb ?? 0, r.incremental.peak_rss_mb);
-    return `| ${r.label} | ${r.files.toLocaleString('en-US')} | ${sec(r.cold.wall_ms)} | ${sec(r.unchanged?.wall_ms)} | ${sec(r.incremental.wall_ms)} | ${peak} MiB | ${r.store_mb ?? 'n/a'} MB |`;
+    const peak = Math.max(r.cold.peak_rss_mb, r.full?.peak_rss_mb ?? 0, r.unchanged?.peak_rss_mb ?? 0, r.incremental.peak_rss_mb);
+    return `| ${r.label} | ${r.files.toLocaleString('en-US')} | ${sec(r.cold.wall_ms)} | ${sec(r.full?.wall_ms)} | ${sec(r.unchanged?.wall_ms)} | ${sec(r.incremental.wall_ms)} | ${peak} MiB | ${r.store_mb ?? 'n/a'} MB |`;
   });
   const phaseRows = [];
   const linkRows = [];
@@ -478,7 +493,7 @@ export function toMarkdown(machine, results) {
     for (const [id, ms] of Object.entries(r.incremental.phases?.link_adapters ?? {})) {
       linkRows.push(`| ${r.label} | ${id} | ${ms.toFixed(1)} | ${r.incremental.link?.[id]?.relinked ?? '—'} |`);
     }
-    for (const [name, run] of [['cold', r.cold], ['no change', r.unchanged], [`${r.incremental.touched_files} changed`, r.incremental]]) {
+    for (const [name, run] of [['cold', r.cold], ['full', r.full], ['no change', r.unchanged], [`${r.incremental.touched_files} changed`, r.incremental]]) {
       if (run?.phases) phaseRows.push(`| ${r.label} ${name} | ${PHASES.map((p) => sec(run.phases[p])).join(' | ')} |`);
       if (run?.memory) {
         const m = run.memory;
@@ -492,8 +507,8 @@ export function toMarkdown(machine, results) {
   return [
     `Machine: ${machine.cpu}, ${machine.cores} cores, ${machine.ram_gb} GB RAM, ${machine.platform}, Node ${machine.node}.`,
     '',
-    '| Fixture | Files | Cold map | Re-map, no change | Re-map, files changed | Highest OS peak RSS | Store size |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Fixture | Files | Cold map | Full map | Re-map, no change | Re-map, files changed | Highest OS peak RSS | Store size |',
+    '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...rows,
     '',
     ...(gateRows.length ? ['| Fixture | No change / cold | Changed / no change | Store / tree |', '| --- | ---: | ---: | ---: |', ...gateRows, ''] : []),
@@ -522,13 +537,15 @@ async function main() {
   const opt = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : null);
   const work = opt('--work') ?? os.tmpdir();
   const budget = flag('--max-map-rss-mb') ? Number(opt('--max-map-rss-mb')) : null;
+  const touchFiles = flag('--touch-files') ? Number(opt('--touch-files')) : null;
+  if (touchFiles !== null && (!Number.isSafeInteger(touchFiles) || touchFiles < 1)) throw new Error('--touch-files needs a positive integer');
   if (budget !== null && (!Number.isFinite(budget) || budget < 0)) throw new Error('--max-map-rss-mb needs a nonnegative number');
   if (flag('--staged') && flag('--ordinary')) throw new Error('choose either --staged or --ordinary');
   const staged = flag('--staged') ? true : flag('--ordinary') ? false : undefined;
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip'), touchFiles, flag('--full')))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -544,7 +561,16 @@ async function main() {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
     const heap = opt('--heap-mb');
-    const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
+    const childArgs = [
+      ...(heap ? [`--max-old-space-size=${Number(heap)}`] : []),
+      fileURLToPath(import.meta.url), '--child', label, '--work', work,
+      ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip', '--full'].filter(flag),
+      ...(touchFiles !== null ? ['--touch-files', String(touchFiles)] : []),
+      ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : []),
+    ];
+    const child = spawnSync(process.execPath, childArgs, {
+      encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'],
+    });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
     result.gate = gate(result);

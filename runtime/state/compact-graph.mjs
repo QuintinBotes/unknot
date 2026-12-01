@@ -1,10 +1,11 @@
 import { packEdgeEndpoints, edgeWriteTriggers, unusedGraphName } from './edge-endpoints.mjs';
-import { packEdgeEvidence } from './edge-evidence.mjs';
+import { compactEdgeFields, packEdgeEvidence } from './edge-evidence.mjs';
 import { MAX_PROFILES, MAX_SOURCE_BYTES } from './fact-source-profiles.mjs';
 import { packFactObjects } from './fact-objects.mjs';
 import { packSourceRefs, SOURCE_REF_SQL } from './fact-source-refs.mjs';
 import { packGraphAttributes } from './graph-attributes.mjs';
-import { packCacheFacts, unpackCacheFacts } from './cache-payloads.mjs';
+import { packCacheFacts, packGraphAttrs, unpackCacheFacts, unpackGraphAttrs } from './cache-payloads.mjs';
+import { packEvidence, packLabel, packNodePath, readEvidence, readLabel, readNodePath, registerGraphFields } from './graph-fields.mjs';
 import { packFileRows } from './store-keys.mjs';
 
 export const factIdKey = (id) => typeof id === 'string' && id.length === 26 && /^f-[0-9a-f]{24}$/.test(id)
@@ -47,8 +48,8 @@ const factIndexes = `
   END;
 `;
 
-function factsView(packed = false) {
-  const attrs = (value) => packed ? unpackCacheFacts(value) : value;
+function factsView(packed = false, compact = false) {
+  const attrs = (value) => compact ? unpackGraphAttrs(value) : packed ? unpackCacheFacts(value) : value;
   const sourceRef = SOURCE_REF_SQL.replaceAll('f.subject', 's.name');
   const source = (field, index) => `coalesce((SELECT ${field} FROM fact_source_profiles WHERE id=f.source_profile),
     json_extract(f.source_inline,'$[${index}]')) AS ${field}`;
@@ -81,17 +82,25 @@ const nodeRows = `
   );
 `;
 
-function nodeViews(packed = false) {
-  const writeAttrs = packed ? packCacheFacts('NEW.attrs') : 'NEW.attrs';
-  const readAttrs = packed ? unpackCacheFacts('n.attrs') : 'n.attrs';
-  const nodeFacts = (row) => `CASE WHEN typeof(${row}.fact_ids)='blob' THEN ${idList(row + '.fact_ids')} ELSE ${row}.fact_ids END`;
+const legacyEvidence = (value) => `CASE WHEN typeof(${value})='blob' THEN ${idList(value)} ELSE ${value} END`;
+
+function nodeViews(packed = false, compact = false) {
+  const writeAttrs = compact ? packGraphAttrs('NEW.attrs') : packed ? packCacheFacts('NEW.attrs') : 'NEW.attrs';
+  const readAttrs = compact ? unpackGraphAttrs('n.attrs') : packed ? unpackCacheFacts('n.attrs') : 'n.attrs';
+  const nodeFacts = (row) => (compact ? readEvidence : legacyEvidence)(row + '.fact_ids');
+  const writePath = compact ? packNodePath('NEW.path', 'NEW.id') : 'NEW.path';
+  const readPath = compact ? readNodePath('n.path', 'k.name') : 'n.path';
+  const writeLabel = compact ? packLabel('NEW.label') : 'NEW.label';
+  const shownLabel = compact ? readLabel('n.label') : 'n.label';
+  const writeEvidence = compact ? packEvidence(legacyEvidence('NEW.fact_ids')) : compactList('NEW.fact_ids');
   const nameKey = (name) => `(SELECT n FROM edge_names WHERE name=${name})`;
   const ensureName = `INSERT INTO edge_names(name) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE name=NEW.id);`;
   const pruneName = (id) => `DELETE FROM edge_names WHERE name=${id} AND ${unusedGraphName};`;
   // Preserve shared attributes before a node changes or is replaced. Looking at
   // the previous node also works on connections with recursive triggers off.
   const firstFact = `json_extract(CASE WHEN json_valid(${nodeFacts('n')}) THEN ${nodeFacts('n')} END,'$[0]')`;
-  const factMatch = packed
+  const factMatch = compact ? `fact_rows.id_key=CASE WHEN typeof(n.fact_ids)='blob' AND length(n.fact_ids)=13
+      AND substr(n.fact_ids,1,1)=x'01' THEN substr(n.fact_ids,2) ELSE ${compactId(firstFact)} END` : packed
     ? `fact_rows.id_key=CASE WHEN typeof(n.fact_ids)='blob' AND length(n.fact_ids)=12
       THEN n.fact_ids ELSE ${compactId(firstFact)} END`
     : `fact_rows.id=${firstFact}`;
@@ -100,17 +109,17 @@ function nodeViews(packed = false) {
       AND ${factMatch};`;
   return `
     CREATE INDEX nodes_type ON node_rows(type);
-    CREATE VIEW nodes AS SELECT k.name AS id,n.type,n.name,n.path,${readAttrs} AS attrs,n.label,${nodeFacts('n')} AS fact_ids
+    CREATE VIEW nodes AS SELECT k.name AS id,n.type,n.name,${readPath} AS path,${readAttrs} AS attrs,${shownLabel} AS label,${nodeFacts('n')} AS fact_ids
       FROM node_rows n JOIN edge_names k ON k.n=n.name_key;
     CREATE TRIGGER nodes_insert INSTEAD OF INSERT ON nodes BEGIN
       ${ensureName}
-      INSERT INTO node_rows VALUES(${nameKey('NEW.id')},NEW.type,NEW.name,NEW.path,${writeAttrs},NEW.label,${compactList('NEW.fact_ids')});
+      INSERT INTO node_rows VALUES(${nameKey('NEW.id')},NEW.type,NEW.name,${writePath},${writeAttrs},${writeLabel},${writeEvidence});
       ${pruneName('NEW.id')}
     END;
     CREATE TRIGGER nodes_update INSTEAD OF UPDATE ON nodes BEGIN
       ${ensureName}
-      UPDATE node_rows SET name_key=${nameKey('NEW.id')},type=NEW.type,name=NEW.name,path=NEW.path,
-        attrs=${writeAttrs},label=NEW.label,fact_ids=${compactList('NEW.fact_ids')}
+      UPDATE node_rows SET name_key=${nameKey('NEW.id')},type=NEW.type,name=NEW.name,path=${writePath},
+        attrs=${writeAttrs},label=${writeLabel},fact_ids=${writeEvidence}
         WHERE name_key=${nameKey('OLD.id')};
       ${pruneName('NEW.id')}
       ${pruneName('OLD.id')}
@@ -233,4 +242,36 @@ export function migrateFactKeysAndAttrs(db) {
     ${nodeViews(true)}
     ${edgeWriteTriggers(unusedGraphName)}
   `);
+}
+
+export function compactGraphFields(db) {
+  registerGraphFields(db);
+  db.exec(`
+    DROP VIEW facts;
+    DROP VIEW nodes;
+    DROP INDEX nodes_type;
+    DROP TRIGGER node_attrs_replace; DROP TRIGGER node_attrs_update; DROP TRIGGER node_attrs_delete;
+  `);
+  // A bounded range keeps the materialized values off the JS heap and gives
+  // V8 a chance to reclaim compression buffers between SQLite statements.
+  for (const [table, extra] of [['node_rows', ''], ['fact_rows', 'AND attr_key IS NULL AND node_attrs=0']]) {
+    const boundary = db.prepare(`SELECT max(id) AS id FROM (
+      SELECT rowid AS id FROM ${table} WHERE rowid>? ORDER BY rowid LIMIT 512)`);
+    const update = db.prepare(`WITH packed AS MATERIALIZED (
+        SELECT rowid AS id,unknot_repack_graph(attrs) AS value FROM ${table}
+        WHERE rowid>? AND rowid<=? AND length(CAST(attrs AS BLOB))>=32 ${extra})
+      UPDATE ${table} SET attrs=packed.value FROM packed
+        WHERE rowid=packed.id AND length(CAST(packed.value AS BLOB))<length(CAST(attrs AS BLOB))`);
+    const fields = table === 'node_rows' && db.prepare(`UPDATE node_rows AS n
+      SET path=${packNodePath('n.path', 'k.name')}, label=${packLabel('n.label')},
+        fact_ids=${packEvidence(legacyEvidence('n.fact_ids'))}
+      FROM edge_names k WHERE n.name_key=k.n AND n.rowid>? AND n.rowid<=?`);
+    let after = Number.MIN_SAFE_INTEGER;
+    for (let end; (end = boundary.get(after).id) !== null; after = end) {
+      if (fields) fields.run(after, end);
+      update.run(after, end);
+    }
+  }
+  db.exec(`${factsView(true, true)} ${nodeViews(true, true)}`);
+  compactEdgeFields(db, edgeWriteTriggers(unusedGraphName));
 }

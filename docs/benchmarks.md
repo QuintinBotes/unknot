@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -16,18 +16,23 @@ adapters, history length) will move them.
   language's own namespaces or packages, a few branches and functions; every tenth file is a test
   importing code under test; three files per module import each other in a cycle (not Go). A
   `go.mod` and `package.json` sit at the root. The tree is written under `--work` (default: the
-  system temp directory, never this repository), committed to a throwaway git repository, and
+  system temp directory), committed to a throwaway git repository, and
   removed afterwards unless `--keep` is given.
 - **Cold map** runs through the same supervisor as `unknot map`, with a temporary
   `UNKNOT_HOME` and an empty index.
 - **Re-map, no change** starts a fresh mapper against the unchanged commit and warm store.
 - **Re-map, 10 files changed** appends a function to 10 files spread across the repository,
   commits the change, and starts a fresh mapper against the warm store. Unchanged files are
-  served from the file-level cache.
+  served from the file-level cache. The SCIP tier defaults to one edit and leaves edited
+  files in the working tree. `--touch-files 10` gives both tiers the same edit count.
+- **Full map** with `--full` times a rebuild on the unchanged checkout after the cold
+  map. The full map uses the same cache bypass as `unknot map --full`.
 - **Phase timings** in `phases` cover census, extraction and cache writes, preparation of the
   facts for linking, cross-file linking, discovery, history, coverage, projection and derived
   facts. The quality adapter runs during linking and gets a separate RSS phase.
 - **Store size** is the size of the project's `.unknot` directory after the last map.
+  In `results.json`, `sqlite_bytes` gives the allocated bytes for each SQLite table and index.
+  The SCIP index file is generated tooling input and is excluded from `tree_bytes`.
 - **Compaction** is measured with `--vacuum`. After recording the store size and map times, the
   harness frees pages by writing and dropping a scratch table. It reports the time for SQLite
   to compact and checkpoint the database, and the file size and freelist before and after.
@@ -36,9 +41,9 @@ adapters, history length) will move them.
   of the mapper's event loop. Process-tree samples sum the mapper and its subprocesses, with all
   extraction threads already included in the mapper's RSS. When the OS blocks process listing,
   `process_tree_samples` is zero and RSS covers the mapper process. The optional
-  `--max-map-rss-mb` sets the fixture's `limits.max_map_rss_mb` for all three maps.
+  `--max-map-rss-mb` sets the fixture's `limits.max_map_rss_mb` for every map.
 - **OS high-water mark** is `process.resourceUsage().maxRSS` for that map process. The size
-  column uses the highest high-water mark across the three maps. Use `--heap-mb` to override
+  column uses the highest high-water mark across the run. Use `--heap-mb` to override
   the mapper's heap ceiling. The report also gives OS peak minus the highest
   sampled RSS for each map. A short-lived peak can appear only in the OS figure. A subprocess can
   bring the sampled total above the mapper's OS figure.
@@ -1029,6 +1034,63 @@ sidecars. Both tiers retained the same node and edge counts.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 10k | 4,937,589 | 93,757,992 | 18.99× | 78,180,904 | 15.83× |
 | 50k | 24,481,117 | 474,338,013 | 19.38× | 403,456,733 | 16.48× |
+
+### Compact references and payloads (schema 22, #145)
+
+Schema 22 stores outgoing and reverse linker references as sorted lists of path IDs,
+encoded as differences between consecutive IDs. Extraction and linker results share
+compressed pages. Quality posting buckets share a paged path dictionary per configuration.
+
+Nodes can recover paths already present in their graph IDs. A fixed dictionary compresses
+graph attributes and canonical node evidence arrays use 12 bytes per fact ID plus an encoding
+tag. Edge records use integer edge type keys, and finding bodies use the packed-text format.
+The compatibility views continue to expose the original graph and finding values.
+
+The migration uses indexed batches for JavaScript codecs and lets SQLite copy graph rows
+and hold the posting dictionary. The migration test generates 165,000 fact rows with more
+than 256 MiB of attributes and 50,000 paths with uneven reference fan-out. It runs the upgrade
+in a child with a 256 MiB V8 old-space limit, checks both reference directions and asserts
+that peak RSS grows by less than 256 MiB.
+
+The generated migration test measured 150 MiB of peak RSS growth on an Apple M5 Max
+with Node v26.13.1. A separate 500,000-fact probe measured 153 MiB. On a closed 1k
+C# SCIP fixture, SQLite shrank from 8,765,440 to 6,647,808 bytes. Ordered digests
+matched all 14,885 facts, 4,137 nodes, 7,799 edges, 161 derived rows, 15 findings
+and 11,142 linker references.
+
+The performance comparison used `node scripts/bench.mjs --sizes 50k --full --touch-files 10`
+with and without `--csharp-scip` on an Apple M5 Max with 64 GB RAM and Node v26.13.1.
+The baseline was `origin/main` (`26669f2`, store schema 20). Both versions used
+default map staging. Every timed cold and full map reported zero extraction failures.
+The full map ran on the populated store at the cold map's checkout.
+
+| Fixture | Order | Base cold | Branch cold | Base full | Branch full |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 50k mixed | Base, branch | 153.5 s | 136.4 s | 74.7 s | 60.2 s |
+| 50k mixed | Branch, base | 143.0 s | 226.6 s | 68.2 s | 68.0 s |
+| 50k C# SCIP | Branch, base | 242.7 s | 128.9 s | 81.2 s | 73.6 s |
+| 50k C# SCIP | Base, branch | 260.2 s | 264.6 s | 142.2 s | 294.9 s |
+
+The mixed full maps were faster on the branch in both orders. The mixed cold
+timings crossed over, with extraction and linking both taking roughly twice as
+long on the slower branch run. In the second SCIP full comparison, extraction
+took 59.1 s on the base and 250.0 s on the branch, while linking took 75.2 s and
+36.2 s respectively. The one-minute host load sampled during those full maps rose
+from about 33 to 57 on 18 cores. Compressing a sample of 256 quality extraction
+pages (16.2 MB uncompressed) used 24–27 ms of process CPU with DEFLATE and
+31–32 ms with Brotli. The SCIP full-map regression remains unconfirmed under
+comparable load.
+
+The mixed tier kept 195,493 nodes and 597,813 edges. In the first pair, its store
+fell from 444.9 MB to 380.7 MB after the ten-file re-map. The C# SCIP tier kept
+206,303 nodes and 398,725 edges, and its store fell from 419.8 MB to 335.7 MB.
+The store sizes include SQLite, CAS and live sidecars.
+
+Upgrading the retained 50k SCIP baseline store after the ten-file re-map took
+11.5 s and increased peak RSS by 232.7 MiB. SQLite shrank from 415,809,536 to
+311,263,232 bytes. The first full map after the upgrade took 103.3 s and
+matched the baseline's 206,313 nodes, 398,762 edges and SCIP coverage at that
+checkout. It reported zero extraction failures.
 
 ## Real C# monolith: map, cold and warm
 

@@ -1,4 +1,5 @@
 import { EDGE_FACT_IDS_SQL } from '../state/edge-evidence.mjs';
+import { readLabel } from '../state/graph-fields.mjs';
 
 // SQLite BINARY orders UTF-8 by Unicode scalar value. JavaScript's default comparison
 // has the same order for BMP strings, but supplementary characters sort differently.
@@ -40,14 +41,17 @@ export function* storedEdges(store, nodes, types) {
   // Carry integer keys through the sort instead of expanding the same JSON for
   // each row. Parse it per edge so callers can edit one edge independently.
   const shared = store.get("SELECT 1 FROM sqlite_schema WHERE name='graph_attr_values'");
+  const compact = shared && store.get("SELECT 1 FROM sqlite_schema WHERE name='edge_types'");
   const attributes = new Map();
   if (shared) {
     for (const { id, attrs } of store.iterate('SELECT id,attrs FROM graph_attr_values')) attributes.set(id, attrs);
   }
-  const columns = shared ? `coalesce(attr_key,attrs) AS attrs,label,${EDGE_FACT_IDS_SQL} AS fact_ids` : 'attrs,label,fact_ids';
-  const table = shared ? 'edge_records' : 'edge_rows';
-  const rows = store.iterate(`SELECT src_key,type,dst_key,${columns},
-    substr(type||'|',1,instr(type||'|','|')) AS prefix FROM ${table} ORDER BY prefix`);
+  const label = compact ? `${readLabel('label')} AS label` : 'label';
+  const columns = shared ? `coalesce(attr_key,attrs) AS attrs,${label},${EDGE_FACT_IDS_SQL} AS fact_ids` : 'attrs,label,fact_ids';
+  const table = compact ? 'edge_records JOIN edge_types t ON t.id=edge_records.type' : shared ? 'edge_records' : 'edge_rows';
+  const type = compact ? 't.name' : 'type';
+  const rows = store.iterate(`SELECT src_key,${type} AS type,dst_key,${columns},
+    substr(${type}||'|',1,instr(${type}||'|','|')) AS prefix FROM ${table} ORDER BY prefix`);
   for (const r of rows) {
     if (r.prefix !== prefix) {
       yield* sortGroup();
