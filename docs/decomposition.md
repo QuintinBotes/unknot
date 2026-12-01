@@ -52,7 +52,7 @@ Each component is first scaled to the range 0 to 1 (divided by its largest value
 
 | Component | What it measures | Source |
 |---|---|---|
-| S, structural | Imports (weighted by number of imported names) and calls, rolled up to modules | Language adapters |
+| S, structural | Imports (weighted by number of imported names) and calls, rolled up to modules. Imports through pure JavaScript and TypeScript re-export barrels are attributed to the modules supplying those names. Each untraceable name or namespace import divides its weight among all reachable re-export targets. Cycle checks read the original imports. | Language adapters |
 | D, data | Modules touching the same table, with a weight of 1.0 for a write and 0.5 for a read. Each unordered EF Core entity pair adds one relationship between its modules. Tables with more than 40 users and EF entities with more than 40 module neighbours are skipped as hubs | Database adapter, ORM and SQL facts |
 | E, evolutionary | Git co-change degree between modules. Each eligible commit counts once per pair of modules it touches, including build units with many changed files. Commits touching more than `max_changeset` files (default 50) are ignored. The minimum `min_shared_commits` (default 10) applies to each pair after counting the commits. Degree is the shared count divided by the mean of the two modules’ revision counts. The window is `history_days` (default 365), extended as configured by `history_min_commits` | `git log` |
 | M, semantic | Overlap of domain words in paths and exported names, for modules already related or in the same directory | Paths and symbols |
@@ -65,6 +65,10 @@ When co-change is unmeasured, `map` reports the reason, such as a shallow bounda
 ## Candidates
 
 The summary reports the number of top-level candidates written and how many met the configured robustness threshold. In JSON, `analyses.<target>.candidates` and `robust_candidates` give those counts, while `robustness` describes all clustering communities. Drill-down counts are reported separately. `list`, `show` and `--summary` give candidate sizes in files. `show` also gives build-unit counts when applicable and reports the scope counts in files.
+
+Pure re-export barrels remain in the affinity graph and keep their forwarding links for candidate membership and first-slice scope. If production code in another package imports a barrel, clustering respects the boundary of the package that owns it. Coupling metrics still include the full affinity across that boundary.
+
+Decomposition excludes private JavaScript workspace packages whose mapped files are entirely tooling, such as configuration, lint rules, test setup and build scripts. Workspace membership comes from npm workspaces, pnpm or Lerna declarations. A runtime dependency declaration or an import from another package’s production source keeps a package eligible, including imports through a path alias or relative path. Development dependencies and imports from tests or tooling files do not prevent exclusion. The summary names excluded packages by path. JSON includes those paths under `excluded_tooling` when exclusions apply.
 
 An unstable candidate with at least 1,000 files and at least 20% of the analysed files is checked again on its own. If the check yields fewer than two stable groups of at least two files each, the record names it **tangled core / remainder** and recommends retaining it (T0).
 

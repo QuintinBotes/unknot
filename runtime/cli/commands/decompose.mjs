@@ -261,6 +261,7 @@ export async function run({ positional, flags }) {
   const res = opts.dryRun ? await decompose(ctx, opts) : await withRun(ctx, cfg, 'decompose', { actor, scope: rest }, (r) => decompose(ctx, { ...opts, run: r }));
   if (res.warning) process.stderr.write(`unknot: ${res.warning}\n`);
   const notices = driverNotices(res);
+  if (res.excluded_tooling?.length) notices.push(`Excluded tooling packages: ${res.excluded_tooling.join(', ')}`);
   if (flags.summary) {
     const lines = res.details.map(summaryLine);
     if (flags.json) {

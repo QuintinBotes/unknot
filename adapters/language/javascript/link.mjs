@@ -23,6 +23,22 @@ const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
 
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
+function forwardedExports(exports, imp) {
+  const pairs = [];
+  for (const e of exports) {
+    if (e.from) {
+      if (e.from !== imp.specifier || e.line !== imp.line) continue;
+      if (e.name === '*' && !imp.bindings?.length) pairs.push(['*', '*']);
+      const b = imp.bindings?.find((binding) => binding.local === e.name);
+      if (b) pairs.push([e.name, b.imported]);
+    } else if (imp.kind === 'static' || imp.kind === 'type') {
+      const b = imp.bindings?.find((binding) => binding.local === e.local);
+      if (b) pairs.push([e.name, b.imported]);
+    }
+  }
+  return pairs;
+}
+
 const mapRecord = (rec, fn) => Object.fromEntries(Object.entries(rec).map(([k, vs]) => [k, k === 'deps' ? vs : vs.map((v) => (k === 'renders' ? [v[0], fn(v[1])] : fn(v)))]));
 const pack = (rec, path) => mapRecord(rec, (f) => packFact(f, path, EXTRACTOR));
 const unpack = (rec, path) => mapRecord(rec, (f) => unpackFact(f, path, EXTRACTOR));
@@ -358,6 +374,7 @@ export function linkFacts(ctx) {
           edges.set(to, agg);
         }
         for (const nm of imp.names) agg.names.add(nm);
+        if (attrs.barrel) (agg.forwarded ??= []).push(...forwardedExports(attrs.exports, imp));
         agg.kinds.add(imp.kind);
         agg.line = Math.min(agg.line, imp.line);
       }
@@ -366,6 +383,7 @@ export function linkFacts(ctx) {
       for (const agg of aggs) {
         const kinds = KIND_ORDER.filter((k) => agg.kinds.has(k));
         const attrs = { names: [...agg.names].sort(), kind: kinds[0], line: agg.line };
+        if (agg.forwarded?.length) attrs.barrel_exports = agg.forwarded;
         if (kinds.length > 1) attrs.kinds = kinds;
         // `import type` and `export type ... from` are erased at compile time: no runtime edge.
         if (kinds.length === 1 && kinds[0] === 'type') attrs.type_only = true;

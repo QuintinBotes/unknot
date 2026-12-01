@@ -57,6 +57,8 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
   const tern = []; // bracket depths of open ternaries
   const usedQ = new Map();
   const exportedLocals = new Set();
+  const forwarding = new Map(); // token spans of static import and re-export statements
+  const forwardingBindings = new Set();
   let pend = []; // decorators waiting for a class
 
   const top = () => (frames.length ? frames[frames.length - 1] : ROOT);
@@ -310,6 +312,11 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
     if (local && !from) exportedLocals.add(local);
   }
 
+  function forward(start, end) {
+    if ((isId(end, 'with') || isId(end, 'assert')) && isP(end + 1, '{')) end = match[end + 1] + 1;
+    if (end > start) forwarding.set(start, end);
+  }
+
   function onImport(i) {
     const line = tokens[i].l;
     if (isP(i + 1, '(')) {
@@ -378,6 +385,10 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
       const kind = typeOnly || (any && allType) ? 'type' : 'static';
       const names = bindings.map((b) => b.imported);
       addImport({ specifier: at(k + 1).v, names: [...new Set(names)].sort(), bindings, kind, line });
+      if (bindings.length) {
+        forward(i, end);
+        for (const { local } of bindings) forwardingBindings.add(local);
+      }
       return end;
     }
     return i + 1;
@@ -395,8 +406,9 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
       if (isId(k + 1, 'as') && at(k + 2).t === 'id') { alias = at(k + 2).v; k += 2; }
       if (isId(k + 1, 'from') && at(k + 2).t === 'str') {
         const spec = at(k + 2).v;
-        addImport({ specifier: spec, names: ['*'], bindings: [], kind: typeOnly ? 'type' : 'reexport', line });
+        addImport({ specifier: spec, names: ['*'], bindings: alias ? [{ imported: '*', local: alias }] : [], kind: typeOnly ? 'type' : 'reexport', line });
         addExport(alias ?? '*', 'reexport', line, null, spec);
+        forward(i, k + 3);
       }
       return i + 1;
     }
@@ -416,6 +428,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
       if (from) {
         addImport({ specifier: from, names: [...new Set(bindings.map((b) => b.imported))].sort(), bindings, kind: typeOnly ? 'type' : 'reexport', line });
       }
+      if (close > k && (!from || bindings.length)) forward(i, from ? close + 3 : close + 1);
       return i + 1;
     }
     // `export default from './x'` (the same proposal, re-exporting another module's default).
@@ -423,6 +436,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
       const spec = at(k + 1).v;
       addImport({ specifier: spec, names: ['default'], bindings: [{ imported: 'default', local: 'default' }], kind: 'reexport', line });
       addExport('default', 'reexport', line, null, spec);
+      forward(i, k + 2);
       return i + 1;
     }
     // Babel's export-default-from proposal, common in older React and Meteor code:
@@ -434,6 +448,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
         const spec = at(k + 2).v;
         addImport({ specifier: spec, names: ['default'], bindings: [{ imported: 'default', local }], kind: 'reexport', line });
         addExport(local, 'reexport', line, null, spec);
+        forward(i, k + 2);
         return i + 1;
       }
       const j = k + 2;
@@ -447,13 +462,15 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
         }
         addImport({ specifier: spec, names: [...new Set(bindings.map((b) => b.imported))].sort(), bindings, kind: 'reexport', line });
         for (const b of bindings) addExport(b.local, 'reexport', line, null, spec);
+        forward(i, match[j] + 3);
         return i + 1;
       }
       if (isP(j, '*') && isId(j + 1, 'as') && at(j + 2).t === 'id' && isId(j + 3, 'from') && at(j + 4).t === 'str') {
         const spec = at(j + 4).v;
-        addImport({ specifier: spec, names: ['*', 'default'], bindings: [{ imported: 'default', local }], kind: 'reexport', line });
+        addImport({ specifier: spec, names: ['*', 'default'], bindings: [{ imported: 'default', local }, { imported: '*', local: at(j + 2).v }], kind: 'reexport', line });
         addExport(local, 'reexport', line, null, spec);
         addExport(at(j + 2).v, 'reexport', line, null, spec);
+        forward(i, j + 5);
         return i + 1;
       }
     }
@@ -500,7 +517,11 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
         break;
       }
       default:
-        if (isDefault) exportDefaultExpr(k, line);
+        if (isDefault) {
+          exportDefaultExpr(k, line);
+          if (at(k).t === 'id' && (isP(k + 1, ';') || k + 1 === n
+            || (at(k + 1).l > at(k).l && ['import', 'export'].includes(at(k + 1).v)))) forward(i, k + 1);
+        }
     }
     return i + 1;
   }
@@ -1125,6 +1146,13 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
   }
 
   // ---- post-processing ------------------------------------------------------------
+
+  if (out.exports.length && forwarding.size) {
+    const locals = new Set(out.exports.filter((e) => !e.from).map((e) => e.local));
+    let end = 0;
+    while (end < n && (forwarding.has(end) || isP(end, ';'))) end = forwarding.get(end) ?? end + 1;
+    out.barrel = end === n && locals.size === forwardingBindings.size && [...locals].every((name) => forwardingBindings.has(name));
+  }
 
   for (const f of out.functions) {
     delete f._seen;

@@ -10,7 +10,7 @@ import { LANGUAGE_IDS, adapterGlobs } from '../../../runtime/graph/languages.mjs
 
 export default {
   id: LANGUAGE_IDS.JAVASCRIPT,
-  version: '0.1.17',
+  version: '0.1.18',
   kind: 'language',
   capabilities: {
     statement_flow: true,

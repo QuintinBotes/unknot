@@ -2,7 +2,7 @@ import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
 import { rankHubs } from './algorithms.mjs';
 import { storeGraph } from './derived.mjs';
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const MAX_HUBS = 200;
 
 /** Rank module degrees without loading the graph's unrelated nodes, edges or provenance. */
@@ -18,13 +18,21 @@ export function storedHubs(store, { edgeTypes, scope, limit, within, noTests }) 
     const graph = storeGraph(store);
     const modules = store.all("SELECT id, path, attrs FROM nodes WHERE type = 'module' ORDER BY id")
       .map((row) => ({ ...row, type: 'module', attrs: JSON.parse(row.attrs) }));
+    const byId = new Map(modules.map((n) => [n.id, n]));
+    const node = graph.node;
+    graph.node = (id) => byId.get(id) ?? node(id);
+    const hasBarrels = modules.some((n) => n.attrs.barrel);
     graph.nodes = (type) => type === 'module' ? modules : store.all(`SELECT id, name, json_extract(attrs, '$.files') AS files
       FROM nodes WHERE type = ? AND json_extract(attrs, '$.partial') = 1 AND json_array_length(attrs, '$.files') > 1`, type)
       .map((r) => ({ ...r, attrs: { partial: true, files: JSON.parse(r.files) } }));
     graph.edges = function* (type) {
-      for (const row of store.iterate(`SELECT src, dst, json_extract(attrs, '$.package_level') AS package_level
+      const names = type === 'IMPORTS' && hasBarrels ? ", id, json_extract(attrs, '$.names') AS names" : '';
+      for (const row of store.iterate(`SELECT src, dst, json_extract(attrs, '$.package_level') AS package_level${names}
         FROM edges WHERE type = ?`, type)) {
-        yield { from: row.src, to: row.dst, attrs: row };
+        yield { id: row.id, type, from: row.src, to: row.dst, attrs: {
+          package_level: row.package_level,
+          ...(row.names && byId.get(row.dst)?.attrs.barrel && { names: JSON.parse(row.names) }),
+        } };
       }
     };
     const pred = scopePredicate(graph, scope, { edgeTypes });

@@ -299,6 +299,7 @@ function codeFacts(file, text, as = {}) {
     security_signals: fw.security,
     parse_quality: degraded ? 'degraded' : 'ok',
     imports: analysis.imports,
+    ...(analysis.barrel && !degraded && !as.templateNames && { barrel: true }),
     calls: analysis.calls,
     directives: analysis.directives,
     ...(aliases.length && { bundler_aliases: aliases }),

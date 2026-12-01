@@ -269,7 +269,8 @@ export async function run({ positional, flags }) {
     if (flags.json) return output(h, { json: true });
     // Full ids: the tail of a path is what tells two modules apart.
     const lines = (list) => (list.length ? list.map((x) => `${String(x.n).padStart(6)}  ${x.id}${x.name ? ` (${x.name}, ${x.members.length} files)` : ''}`) : ['     (none)']);
-    return output([`fan-in (${h.edge_type}, distinct sources${within ? ', in scope' : ''}):`, ...lines(h.fan_in), '', `fan-out (${h.edge_type}, distinct targets${within ? ', in scope' : ''}):`, ...lines(h.fan_out)].join('\n'));
+    return output([`fan-in (${h.edge_type}, distinct sources${within ? ', in scope' : ''}):`, ...lines(h.fan_in), '', `fan-out (${h.edge_type}, distinct targets${within ? ', in scope' : ''}):`, ...lines(h.fan_out),
+      ...(h.barrels_collapsed ? ['', `Collapsed ${h.barrels_collapsed} re-export barrel${h.barrels_collapsed === 1 ? '' : 's'}.`] : [])].join('\n'));
   }
   if (sub === 'neighbourhood') {
     if (!arg) throw usage('graph neighbourhood needs a node id, module path or type name');
