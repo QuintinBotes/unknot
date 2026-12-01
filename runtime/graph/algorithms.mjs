@@ -4,6 +4,7 @@
 // identical output.
 
 import { Graph } from './graph.mjs';
+import { collapseBarrels, collapsedImports } from './barrels.mjs';
 
 const DEFAULT_EDGES = ['IMPORTS'];
 
@@ -544,8 +545,10 @@ export function condense(graph, groupFn, edgeTypes = DEFAULT_EDGES) {
 
 /** Nodes with high fan-in or fan-out, busiest first. Thresholds are inclusive. */
 export function hubs(graph, { edgeTypes = DEFAULT_EDGES, minFanIn = 10, minFanOut = 10 } = {}) {
+  if (edgeTypes.includes('IMPORTS')) graph = collapseBarrels(graph);
   const found = [];
   for (const id of universe(graph)) {
+    if (graph.node(id)?.attrs?.barrel) continue;
     const fi = fanIn(graph, id, edgeTypes);
     const fo = fanOut(graph, id, edgeTypes);
     if (fi >= minFanIn || fo >= minFanOut) found.push({ id, fanIn: fi, fanOut: fo });
@@ -627,23 +630,29 @@ export function partialModuleGroups(graph, ids) {
  * across the union, self loops ignored), for the cartographer's report. `hubs` above is the
  * threshold filter detectors use. With `nodeFilter` only accepted nodes are ranked; their
  * neighbours may be anywhere unless `within` is set, which counts only accepted neighbours.
- * @returns {{edge_type: string, edge_types: string[], fan_in: {id, n}[], fan_out: {id, n}[]}}
+ * @returns {{edge_type: string, edge_types: string[], barrels_collapsed: number, fan_in: {id, n}[], fan_out: {id, n}[]}}
  */
 export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'module', limit = 15, nodeFilter, within = false, noTests = false } = {}) {
   const types = edgeTypes?.length ? [...new Set(edgeTypes)] : [edgeType];
-  const nodes = graph.nodes(nodeType);
-  const ids = new Set(nodes.filter((n) => !noTests || n.attrs?.is_test !== true).map((n) => n.id));
-  const groups = nodeType === 'module' ? partialModuleGroups(graph, ids) : new Map();
+  const allNodes = graph.nodes(nodeType);
+  const nodes = allNodes.filter((n) => !noTests || n.attrs?.is_test !== true);
+  const modules = nodeType === 'module' ? allNodes : graph.nodes('module');
+  const barrels = new Set(modules.filter((n) => n.attrs?.barrel).map((n) => n.id));
+  const ids = new Set(nodes.map((n) => n.id));
+  const rankedIds = barrels.size ? new Set([...ids].filter((id) => !barrels.has(id))) : ids;
+  const groups = nodeType === 'module' ? partialModuleGroups(graph, rankedIds) : new Map();
   const groupId = (id) => groups.get(id)?.files[0] ?? id;
   const accepted = nodeFilter && new Set(nodes.filter(nodeFilter).map((n) => n.id));
   const acceptedGroups = accepted && !within ? new Set([...accepted].map(groupId)) : accepted;
+  const barrelsCollapsed = nodes.filter((n) => barrels.has(n.id) && (!accepted || accepted.has(n.id))).length;
   const inn = new Map();
   const out = new Map();
   const add = (degrees, id, neighbour) => {
     if (!degrees.has(id)) degrees.set(id, new Set());
     degrees.get(id).add(neighbour);
   };
-  for (const type of types) for (const e of graph.edges(type)) {
+  const edges = (type) => type === 'IMPORTS' && barrels.size ? collapsedImports(graph, barrels) : graph.edges(type);
+  for (const type of types) for (const e of edges(type)) {
     if (!ids.has(e.from) || !ids.has(e.to)) continue;
     const from = groupId(e.from);
     const to = groupId(e.to);
@@ -651,14 +660,14 @@ export function rankHubs(graph, { edgeType = 'IMPORTS', edgeTypes, nodeType = 'm
     const fromIn = !acceptedGroups || acceptedGroups.has(within ? e.from : from);
     const toIn = !acceptedGroups || acceptedGroups.has(within ? e.to : to);
     if (within && !(fromIn && toIn)) continue;
-    if (toIn && !(e.attrs?.package_level && nodeType === 'module')) add(inn, to, e.from);
-    if (fromIn) add(out, from, e.to);
+    if (toIn && rankedIds.has(e.to) && !(e.attrs?.package_level && nodeType === 'module')) add(inn, to, e.from);
+    if (fromIn && rankedIds.has(e.from)) add(out, from, e.to);
   }
   const rank = (degrees) => [...degrees].map(([id, neighbours]) => {
     const group = groups.get(id);
     return { id, n: neighbours.size, ...(group && { name: group.name, members: group.files }) };
   }).sort((a, b) => b.n - a.n || (a.id < b.id ? -1 : 1)).slice(0, limit);
-  return { edge_type: types.join(','), edge_types: types, fan_in: rank(inn), fan_out: rank(out) };
+  return { edge_type: types.join(','), edge_types: types, barrels_collapsed: barrelsCollapsed, fan_in: rank(inn), fan_out: rank(out) };
 }
 
 /**

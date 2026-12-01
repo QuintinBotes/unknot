@@ -77,3 +77,14 @@ test('read-only CLI preserves the tree and ledger, reports missing data and reje
   partition([a, m], [m, b]);
   assert.throws(() => compareMove(p.ctx, scenario, weights), /ambiguous/);
 });
+
+test('move accepts a barrel in a saved group and measures the resolved imports', () => {
+  const { p, nodes: [a, barrel, b], scenario } = fixture('js', false);
+  p.ctx.store.run('UPDATE nodes SET attrs = ? WHERE id = ?', '{"barrel":true}', barrel);
+  p.ctx.store.run("INSERT INTO edges(src,type,dst,attrs,label,fact_ids) VALUES (?,'IMPORTS',?,?,'observed','[]')",
+    barrel, b, '{"barrel_exports":[["*","*"]]}');
+  const report = compareMove(p.ctx, scenario, weights);
+  assert.deepEqual(report.moved, [barrel]);
+  assert.deepEqual(report.groups[0].before.evidence.outbound, [{ from: a, to: b }]);
+  assert.deepEqual(report.groups[0].after.evidence.outbound, [{ from: a, to: b }]);
+});

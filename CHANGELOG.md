@@ -89,6 +89,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- JavaScript and TypeScript barrel imports count toward the modules supplying the exports in hub rankings and decomposition coupling. Graph queries retain the original imports, and decomposition keeps barrels in candidate and slice scope. Decomposition excludes private tooling-only JavaScript workspace packages without production consumers and reports their paths (#386).
+
 - Warm maps rewrite only the generic summary chunks affected by an edit. JavaScript and Python can reuse links when SCIP covers only files from other languages. Literal discovery loads cached observations in a batch and rescans cache misses. Map JSON reports per-adapter durations in `phases.link_adapters` and `phases.discovery_adapters` (#145).
 
   Run `node scripts/bench.mjs --csharp-scip --sizes 10k,50k` for the synthetic C#-heavy fixture. These single runs used an Apple M5 Max with Node 26.13.1. Background test load varied. The fixture contains C# and TypeScript source, so Python timings measure linker overhead. JavaScript relinked 751 files at 10k and 5,001 at 50k on main, and zero at either tier with the port. Generic and quality each relinked one file, and literal discovery rescanned one file. Both tiers remain above the 2× warm edit target.

@@ -10,11 +10,12 @@ import { isDotDirectoryPath } from '../core/paths.mjs';
 import { assertArtifact } from '../core/schema.mjs';
 import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
 import { globalSignals } from '../diagnose/signals.mjs';
+import { collapseBarrels } from '../graph/barrels.mjs';
 import { readDerived, testSet } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { card } from '../patterns/engine.mjs';
 import { appendEvent } from '../state/ledger.mjs';
-import { buildAffinity, buildUnits, moduleGroup, unitAffinity } from './affinity.mjs';
+import { barrelPackageBoundary, buildAffinity, buildUnits, moduleGroup, unitAffinity } from './affinity.mjs';
 import { coChangeBoundaries, groupedCoChange } from '../graph/history.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { workspaceLinks } from '../enterprise/workspace.mjs';
@@ -26,6 +27,7 @@ import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.m
 import { compareReadiness, extractionReadiness } from './readiness.mjs';
 import { sequenceCandidates, valueTierMatcher } from './sequence.mjs';
 import { EXPOSE_EVENTS_CARD, readinessFor, relativeLimits, selectTreatment } from './select.mjs';
+import { toolingPackages } from './tooling.mjs';
 
 const OBLIGATION_KINDS = new Set(['characterization', 'parse', 'lint', 'typecheck', 'unit', 'integration', 'contract', 'architecture-fitness', 'architecture-rules', 'security-scan', 'secrets-scan', 'migration-rehearsal', 'reconciliation', 'infra-plan', 'performance', 'smoke', 'rollback-rehearsal', 'human-review', 'api-compatibility', 'no-new-cycles', 'diff-budget', 'scope-check']);
 
@@ -208,25 +210,33 @@ function candidateCoChange(changes, candidates, outsideOf, minShared) {
  *   `now` is the reference time the age and expiry of imported evidence are measured against.
  */
 export async function decompose(ctx, { config, run = null, scope = [], target = 'auto', drivers = [], driverProvenance = null, dryRun = false, onProgress = null, now = new Date().toISOString() }) {
-  const graph = Graph.fromStore(ctx.store);
+  const raw = Graph.fromStore(ctx.store);
   // Co-change the map could not measure (shallow, too short or no history) is unmeasured, never 0 (#78).
   const history = JSON.parse(ctx.store.meta('mapped_history') ?? 'null');
   const historyGap = history?.unmeasured ? `co-change history unmeasured: ${history.unmeasured}` : null;
-  if (!graph.size.nodes) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
-  readDerived(ctx, 'scc', { graph }); // seeds the stored facts candidates read
-  const tests = testSet(graph);
+  if (!raw.size.nodes) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
+  readDerived(ctx, 'scc', { graph: raw }); // seeds the stored facts candidates read
+  const tests = testSet(raw);
   const allDrivers = [...new Set([...(config.decomposition.drivers ?? []).map((d) => d.id), ...drivers])];
   const effective = { ...config, decomposition: { ...config.decomposition, drivers: allDrivers.map((id) => ({ id })) } };
-  const inScope = scopePredicate(graph, scope);
+  const inScope = scopePredicate(raw, scope);
   const res = inScope.scope;
   const scopeInfo = { entries: scope, matched: res.matched, total: res.total, unresolved: res.unresolved };
   const warning = emptyScopeWarning(res);
+  const tooling = toolingPackages(raw, tests);
+  const scopedTooling = new Set([...tooling.modules].filter(([id]) => inScope(raw.node(id))).map(([, pkg]) => pkg));
+  const excludedTooling = tooling.packages.filter((p) => inScope(p) || scopedTooling.has(p)).map((p) => p.attrs.dir);
+  const toolingSummary = excludedTooling.length ? { excluded_tooling: excludedTooling } : {};
   // A scope that selects nothing (or names a seed that is not there) records nothing.
-  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [] };
-  const source = graph.nodes('module').filter((n) => !tests.has(n.id) && !n.attrs.placeholder && inScope(n));
+  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [], ...toolingSummary };
+  const graph = collapseBarrels(raw);
+  const isSource = (n) => n?.type === 'module' && !n.attrs.placeholder && !tests.has(n.id) && !tooling.modules.has(n.id);
+  const canCluster = graph !== raw ? barrelPackageBoundary(raw, (n) => isSource(n) && partOfSystem(n.id)) : null;
+  const eligible = (n) => !tooling.modules.has(n.id) && inScope(n);
+  const source = graph.nodes('module').filter((n) => isSource(n) && inScope(n));
   const front = source.filter((n) => isFrontendModule(graph, n));
   const targets = target === 'auto' ? [source.length - front.length >= 2 ? 'backend' : null, front.length >= 2 ? 'frontend' : null].filter(Boolean) : [target];
-  const global = globalSignals(graph, effective);
+  const global = globalSignals(raw, effective);
   const d = config.decomposition;
   const changes = mappedHistoryChanges(ctx, history);
   const outsideGroups = new Map();
@@ -255,18 +265,18 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       const unit = units.unitOf.get(`module:${path}`);
       return unit ? [unit] : [];
     }, d.min_shared_commits);
-    const fileAffinity = buildAffinity(graph, { modules, weights: evolution ? { ...d.weights, evolutionary: 0 } : d.weights });
+    const fileAffinity = buildAffinity(graph, { modules, importGraph: raw, weights: evolution ? { ...d.weights, evolutionary: 0 } : d.weights });
     const affinity = units ? unitAffinity(fileAffinity, units.unitOf, evolution, d.weights.evolutionary) : fileAffinity;
     const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
     const bandText = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
-    return { units, affinity, evolution, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, now, groupedHistory: !!changes }) };
+    return { units, affinity, evolution, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, cycleGraph: raw, canCluster, now, groupedHistory: !!changes }) };
   };
   for (const t of targets) {
     const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id).filter(partOfSystem);
     const { units, affinity, evolution, bandText, found } = partition(t, modules);
     bandUsed[t] = bandText;
     let fe = null;
-    if (t === 'frontend') fe = analyzeFrontend(graph, { scopeFilter: inScope });
+    if (t === 'frontend') fe = analyzeFrontend(graph, { scopeFilter: eligible, routeGraph: raw });
     analyses[t] = { modules: affinity.nodes.length, ...(units && { units: affinity.nodes, files: modules.length }), affinity_edges: affinity.edges.length, components: { ...affinity.components, ...(historyGap && { evolutionary: 'unmeasured' }) }, modularity: found.modularity, robustness: found.stats, top_coupling: found.coupling.slice(0, 10), frontend: fe ? { groups: fe.groups.length, violations: fe.violations.length, shared_modules: fe.shared.length } : undefined };
     const candidates = t === 'frontend' && fe?.groups.length >= 2
       ? fe.groups.map((g, i) => ({ id: `R-${i + 1}`, name: `routes:/${g.name}`, name_basis: 'route', modules: g.modules, size: g.modules.length, robust: true, stability: 1, cohesion: null, metrics: { 'boundary.size': g.modules.length, gaps: [] }, teams: g.teams }))
@@ -442,7 +452,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   // Every driver whose saved provenance has neither: empty only when each record holds words for each driver.
   const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || (p.quote && !p.quote_unspecific)));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
-  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, sequence, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, readiness: r.readiness, wave: r.wave, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
+  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, sequence, ...toolingSummary, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, readiness: r.readiness, wave: r.wave, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
   if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: { ...summary, graph_generation: gen } });
   return { ...summary, details: recommendations };
 }

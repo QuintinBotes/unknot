@@ -12,7 +12,7 @@ const edges = (facts, type) => facts.filter((f) => f.kind === 'edge' && f.type =
 
 test('adapter contract: identity and capabilities', () => {
   assert.equal(adapter.id, 'javascript');
-  assert.equal(adapter.version, '0.1.17');
+  assert.equal(adapter.version, '0.1.18');
   assert.equal(adapter.capabilities.statement_flow, true);
   assert.equal(adapter.kind, 'language');
   assert.deepEqual(adapter.capabilities.executes, []);
@@ -32,6 +32,15 @@ test('every fact carries provenance with the extractor id and a path:line source
     assert.equal(f.provenance.source_type, 'ast');
   }
   assert.equal(facts.find((f) => f.id === 'class:src/a.ts#C').provenance.source_ref, 'src/a.ts:2');
+});
+
+test('only modules made entirely of re-exports are barrels', () => {
+  const barrel = (source) => moduleAttrs(extractOne('src/index.ts', source), 'src/index.ts').barrel;
+  assert.equal(barrel("export type { Item } from './item';\nexport * as tools from './tools'"), true);
+  assert.equal(barrel("import value from './value'\nexport default value"), true);
+  for (const statement of ["import './setup'", "export {} from './setup'", 'const local = 1', 'setup()', "'use client'", "import unused from './unused'"]) {
+    assert.equal(barrel(`${statement}; export * from './item';`), undefined, statement);
+  }
 });
 
 test('imports of every kind are stored raw on the module', () => {
