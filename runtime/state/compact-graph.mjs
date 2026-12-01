@@ -4,9 +4,11 @@ import { MAX_PROFILES, MAX_SOURCE_BYTES } from './fact-source-profiles.mjs';
 import { packFactObjects } from './fact-objects.mjs';
 import { packSourceRefs, SOURCE_REF_SQL } from './fact-source-refs.mjs';
 import { packGraphAttributes } from './graph-attributes.mjs';
+import { packCacheFacts, unpackCacheFacts } from './cache-payloads.mjs';
 import { packFileRows } from './store-keys.mjs';
 
-export const factIdKey = (id) => Buffer.from(id.slice(2), 'hex');
+export const factIdKey = (id) => typeof id === 'string' && id.length === 26 && /^f-[0-9a-f]{24}$/.test(id)
+  ? Buffer.from(id.slice(2), 'hex') : id;
 
 const idText = (key) => `'f-'||lower(hex(${key}))`;
 const packedId = (id) => `unhex(substr(${id},3))`;
@@ -17,10 +19,10 @@ const idList = (key) => `'["f-'||lower(hex(${key}))||'"]'`;
 const compactList = (list) => `CASE WHEN length(${list})=30 AND ${list}=${idList(firstId(list))}
   THEN ${firstId(list)} ELSE ${list} END`;
 
-const factRows = `
+const factRows = (binaryKey = false) => `
   CREATE TABLE fact_rows(
     id_key BLOB,
-    id TEXT GENERATED ALWAYS AS (CASE WHEN typeof(id_key)='blob' THEN ${idText('id_key')} ELSE id_key END) VIRTUAL UNIQUE,
+    id TEXT GENERATED ALWAYS AS (CASE WHEN typeof(id_key)='blob' THEN ${idText('id_key')} ELSE id_key END) VIRTUAL${binaryKey ? '' : ' UNIQUE'},
     generation INTEGER NOT NULL,
     kind_key BLOB NOT NULL,
     kind TEXT GENERATED ALWAYS AS (CASE kind_key WHEN 0 THEN 'node' WHEN 1 THEN 'edge' ELSE kind_key END) VIRTUAL,
@@ -45,13 +47,14 @@ const factIndexes = `
   END;
 `;
 
-function factsView() {
+function factsView(packed = false) {
+  const attrs = (value) => packed ? unpackCacheFacts(value) : value;
   const sourceRef = SOURCE_REF_SQL.replaceAll('f.subject', 's.name');
   const source = (field, index) => `coalesce((SELECT ${field} FROM fact_source_profiles WHERE id=f.source_profile),
     json_extract(f.source_inline,'$[${index}]')) AS ${field}`;
   const select = (object, join) => `SELECT f.id, f.generation, f.kind, s.name AS subject, f.predicate, ${object} AS object,
     CASE WHEN f.attr_key IS NOT NULL THEN (SELECT attrs FROM graph_attr_values WHERE id=f.attr_key)
-      WHEN f.node_attrs=1 THEN (SELECT attrs FROM node_rows WHERE name_key=f.subject_key) ELSE f.attrs END AS attrs,
+      WHEN f.node_attrs=1 THEN (SELECT ${attrs('attrs')} FROM node_rows WHERE name_key=f.subject_key) ELSE ${attrs('f.attrs')} END AS attrs,
     ${source('source_type', 0)},
     ${sourceRef} AS source_ref,
     ${source('extractor', 1)},
@@ -62,8 +65,12 @@ function factsView() {
     CASE typeof(f.contradicts) WHEN 'null' THEN '[]' WHEN 'blob' THEN NULL ELSE f.contradicts END AS contradicts,
     f.path, f.expires_at, f.digest
     FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key ${join}`;
-  return `CREATE VIEW facts AS ${select('f.object', 'WHERE f.object_key IS NULL')}
-    UNION ALL ${select('o.name', 'JOIN edge_names o ON o.n=f.object_key')};`;
+  const direct = select('f.object', 'WHERE f.object_key IS NULL');
+  const interned = select('o.name', 'JOIN edge_names o ON o.n=f.object_key');
+  // Schema 19's ID lookups returned each arm in text ID order. Keep that
+  // order for provenance readers that take the first few matching IDs.
+  const ordered = (sql) => packed ? `SELECT * FROM (${sql} ORDER BY f.id)` : sql;
+  return `CREATE VIEW facts AS ${ordered(direct)} UNION ALL ${ordered(interned)};`;
 }
 
 const nodeRows = `
@@ -74,29 +81,36 @@ const nodeRows = `
   );
 `;
 
-function nodeViews() {
+function nodeViews(packed = false) {
+  const writeAttrs = packed ? packCacheFacts('NEW.attrs') : 'NEW.attrs';
+  const readAttrs = packed ? unpackCacheFacts('n.attrs') : 'n.attrs';
   const nodeFacts = (row) => `CASE WHEN typeof(${row}.fact_ids)='blob' THEN ${idList(row + '.fact_ids')} ELSE ${row}.fact_ids END`;
   const nameKey = (name) => `(SELECT n FROM edge_names WHERE name=${name})`;
   const ensureName = `INSERT INTO edge_names(name) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE name=NEW.id);`;
   const pruneName = (id) => `DELETE FROM edge_names WHERE name=${id} AND ${unusedGraphName};`;
   // Preserve shared attributes before a node changes or is replaced. Looking at
   // the previous node also works on connections with recursive triggers off.
+  const firstFact = `json_extract(CASE WHEN json_valid(${nodeFacts('n')}) THEN ${nodeFacts('n')} END,'$[0]')`;
+  const factMatch = packed
+    ? `fact_rows.id_key=CASE WHEN typeof(n.fact_ids)='blob' AND length(n.fact_ids)=12
+      THEN n.fact_ids ELSE ${compactId(firstFact)} END`
+    : `fact_rows.id=${firstFact}`;
   const detach = (keys) => `UPDATE fact_rows SET attrs=n.attrs,node_attrs=0 FROM node_rows n
     WHERE n.name_key IN (${keys}) AND fact_rows.node_attrs=1 AND fact_rows.subject_key=n.name_key
-      AND fact_rows.id=json_extract(CASE WHEN json_valid(${nodeFacts('n')}) THEN ${nodeFacts('n')} END,'$[0]');`;
+      AND ${factMatch};`;
   return `
     CREATE INDEX nodes_type ON node_rows(type);
-    CREATE VIEW nodes AS SELECT k.name AS id,n.type,n.name,n.path,n.attrs,n.label,${nodeFacts('n')} AS fact_ids
+    CREATE VIEW nodes AS SELECT k.name AS id,n.type,n.name,n.path,${readAttrs} AS attrs,n.label,${nodeFacts('n')} AS fact_ids
       FROM node_rows n JOIN edge_names k ON k.n=n.name_key;
     CREATE TRIGGER nodes_insert INSTEAD OF INSERT ON nodes BEGIN
       ${ensureName}
-      INSERT INTO node_rows VALUES(${nameKey('NEW.id')},NEW.type,NEW.name,NEW.path,NEW.attrs,NEW.label,${compactList('NEW.fact_ids')});
+      INSERT INTO node_rows VALUES(${nameKey('NEW.id')},NEW.type,NEW.name,NEW.path,${writeAttrs},NEW.label,${compactList('NEW.fact_ids')});
       ${pruneName('NEW.id')}
     END;
     CREATE TRIGGER nodes_update INSTEAD OF UPDATE ON nodes BEGIN
       ${ensureName}
       UPDATE node_rows SET name_key=${nameKey('NEW.id')},type=NEW.type,name=NEW.name,path=NEW.path,
-        attrs=NEW.attrs,label=NEW.label,fact_ids=${compactList('NEW.fact_ids')}
+        attrs=${writeAttrs},label=NEW.label,fact_ids=${compactList('NEW.fact_ids')}
         WHERE name_key=${nameKey('OLD.id')};
       ${pruneName('NEW.id')}
       ${pruneName('OLD.id')}
@@ -161,7 +175,7 @@ export function migrateCompactGraph(db) {
         AND length(CAST(f.source_type||f.extractor||f.confidence AS BLOB))<=${MAX_SOURCE_BYTES}
       GROUP BY f.source_type,f.extractor,f.confidence ORDER BY count(*) DESC
       LIMIT (SELECT max(0,${MAX_PROFILES}-count(*)) FROM fact_source_profiles);
-    ${factRows}
+    ${factRows()}
     INSERT INTO fact_rows(rowid,id_key,generation,kind_key,subject_key,predicate,object,object_key,
       attrs,node_attrs,attr_key,source_ref,source_tail,observation_id,source_profile,source_inline,scope,contradicts,path,expires_at,digest)
       SELECT f.rowid,${compactId('f.id')},f.generation,CASE f.kind WHEN 'node' THEN 0 WHEN 'edge' THEN 1 ELSE f.kind END,
@@ -191,4 +205,32 @@ export function migrateCompactGraph(db) {
     DELETE FROM meta WHERE key IN ('facts:inline-through','facts:share-node-attrs','facts:pack-source-profiles');
   `);
   packFileRows(db);
+}
+
+// The text ID remains a virtual column for reads, but the only ID index
+// carries the packed keys. Preserve rowids to keep the graph's merge order.
+export function migrateFactKeysAndAttrs(db) {
+  const beforeAttrs = 'generation,kind_key,subject_key,predicate,object,object_key';
+  const afterAttrs = 'node_attrs,attr_key,source_ref,source_tail,observation_id,source_profile,source_inline,scope,contradicts,path,expires_at,digest';
+  db.exec(`
+    DROP VIEW facts;
+    DROP VIEW nodes;
+    DROP TRIGGER node_attrs_replace; DROP TRIGGER node_attrs_update; DROP TRIGGER node_attrs_delete;
+    DROP TRIGGER edges_insert; DROP TRIGGER edges_update; DROP TRIGGER edges_delete;
+    DROP INDEX nodes_type;
+    ALTER TABLE fact_rows RENAME TO fact_rows_v19;
+    ${factRows(true)}
+    INSERT INTO fact_rows(rowid,id_key,${beforeAttrs},attrs,${afterAttrs})
+      SELECT rowid,${compactId('id')},${beforeAttrs},${packCacheFacts('attrs')},${afterAttrs}
+      FROM fact_rows_v19 ORDER BY rowid;
+    DROP TABLE fact_rows_v19;
+    CREATE UNIQUE INDEX facts_id_key ON fact_rows(id_key);
+    ${factIndexes}
+    UPDATE node_rows SET attrs=${packCacheFacts('attrs')}
+      WHERE (typeof(attrs)='text' AND length(CAST(attrs AS BLOB))>=256)
+        OR (typeof(attrs)='blob' AND substr(attrs,1,3)=x'ff554b');
+    ${factsView(true)}
+    ${nodeViews(true)}
+    ${edgeWriteTriggers(unusedGraphName)}
+  `);
 }

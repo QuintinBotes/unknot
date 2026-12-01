@@ -21,13 +21,11 @@ export const UNUSED_PATH = `NOT EXISTS (SELECT 1 FROM file_rows WHERE path=store
   AND NOT EXISTS (SELECT 1 FROM link_refs WHERE from_p=store_paths.id)
   AND NOT EXISTS (SELECT 1 FROM link_refs WHERE to_p=store_paths.id)`;
 
-const SCHEMA = `
-CREATE TABLE store_paths(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
-CREATE TABLE store_keys(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+const fileRows = (rowid = false) => `
 CREATE TABLE file_rows(
   adapter INTEGER NOT NULL, path INTEGER NOT NULL, adapter_version TEXT NOT NULL, config INTEGER NOT NULL,
   blob TEXT NOT NULL, facts TEXT NOT NULL, extraction_page INTEGER REFERENCES extraction_pages(id),
-  PRIMARY KEY (adapter, path)) WITHOUT ROWID;
+  PRIMARY KEY (adapter, path))${rowid ? '' : ' WITHOUT ROWID'};
 CREATE INDEX file_rows_path ON file_rows(path);
 CREATE INDEX extraction_members ON file_rows(extraction_page) WHERE extraction_page IS NOT NULL;
 CREATE TRIGGER extraction_page_deleted AFTER DELETE ON file_rows WHEN OLD.extraction_page IS NOT NULL BEGIN
@@ -39,6 +37,12 @@ CREATE TRIGGER extraction_page_changed AFTER UPDATE OF extraction_page ON file_r
   DELETE FROM extraction_pages WHERE id=OLD.extraction_page AND NOT EXISTS
     (SELECT 1 FROM file_rows WHERE extraction_page=OLD.extraction_page);
 END;
+`;
+
+const SCHEMA = `
+CREATE TABLE store_paths(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+CREATE TABLE store_keys(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
+${fileRows()}
 `;
 
 const fileIndex = (packed = false) => `
@@ -109,6 +113,22 @@ export function packFileRows(db) {
       WHERE (typeof(blob)='text' AND length(blob) IN (44,68,71)) OR typeof(blob)='blob'
         OR (typeof(facts)='text' AND length(CAST(facts AS BLOB))>=256)
         OR (typeof(facts)='blob' AND substr(facts,1,3)=x'ff554b');
+    ${fileIndex(true)}
+  `);
+}
+
+// WITHOUT ROWID index pages spill records above about 1 KiB on a 4 KiB
+// database page. Link payloads frequently exceed that, wasting an overflow
+// page each. A rowid table keeps up to about 4 KiB local.
+export function migrateFileRows(db) {
+  db.exec(`
+    DROP VIEW file_index;
+    DROP INDEX file_rows_path; DROP INDEX extraction_members;
+    DROP TRIGGER extraction_page_deleted; DROP TRIGGER extraction_page_changed;
+    ALTER TABLE file_rows RENAME TO file_rows_v19;
+    ${fileRows(true)}
+    INSERT INTO file_rows SELECT * FROM file_rows_v19;
+    DROP TABLE file_rows_v19;
     ${fileIndex(true)}
   `);
 }
