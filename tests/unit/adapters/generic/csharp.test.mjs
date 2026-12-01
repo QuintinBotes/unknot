@@ -26,6 +26,40 @@ function build(sources) {
 
 const cls = (ns, name, body = '', head = '') => `${head}namespace ${ns}\n{\n    public class ${name}\n    {\n${body}\n    }\n}\n`;
 
+test('controller routes use the nearest matching base and keep each action linked to its own route', () => {
+  const g = build({
+    'Root.cs': `namespace Shop;
+[Route("root")]
+public abstract class Root : ControllerBase { }
+[Route("plain")]
+public abstract class Base : Root { }`,
+    'Base.cs': `namespace Shop.Api {
+    [RouteAttribute("api/[controller]"), ApiController]
+    public abstract class Base<T> : Root { }
+}
+namespace Shop.Other {
+    [Route("other")]
+    public abstract class Base<T> : Root { }
+}`,
+    'Controllers.cs': `using Microsoft.AspNetCore.Mvc;
+namespace Shop;
+public class ItemsController : Api.Base<int> {
+    [HttpGet("items")]
+    public int Get() { return 1; }
+}
+[Route("")]
+public class EmptyController : Base {
+    [HttpGet("items")]
+    public int Get() { return 1; }
+}`,
+  });
+  assert.deepEqual(g.edges('EXPOSES').map((e) => [e.from, e.to]).sort(), [
+    ['method:Controllers.cs#EmptyController.Get', 'endpoint:GET /items'],
+    ['method:Controllers.cs#ItemsController.Get', 'endpoint:GET /api/items/items'],
+  ]);
+  assert.ok(g.all.every((f) => !f.attrs.controller_routes && !f.attrs.route_controller));
+});
+
 test('same-namespace reference links; unreferenced neighbours and fan-out do not', () => {
   const g = build({
     'Orders/Order.cs': cls('Shop.Orders', 'Order'),

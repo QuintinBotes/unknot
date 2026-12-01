@@ -5,11 +5,11 @@ import local from '../../../../runtime/diagnose/detectors/local.mjs';
 import { Graph } from '../../../../runtime/graph/graph.mjs';
 import { lineOf, loadFixture } from './helpers.mjs';
 
-const EXTRACTOR = 'generic@0.1.28';
+const EXTRACTOR = 'generic@0.1.29';
 
 test('adapter contract', () => {
   assert.equal(adapter.id, 'generic');
-  assert.equal(adapter.version, '0.1.28');
+  assert.equal(adapter.version, '0.1.29');
   assert.equal(adapter.kind, 'language');
   assert.deepEqual(adapter.capabilities.executes, []);
   assert.equal(adapter.capabilities.network, false);

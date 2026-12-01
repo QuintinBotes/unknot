@@ -4,8 +4,8 @@
 // Regexes run on `lx.plain` (comments gone, strings intact) and are filtered through
 // `lx.code` so a match whose first character sits inside a string literal is discarded.
 
-import { clientPath, operations, parseArgs, typeBase } from '../http-ops.mjs';
-import { language } from '../../../runtime/graph/languages.mjs';
+import { clientPath, operations, parseArgs, readMarker, typeBase } from '../http-ops.mjs';
+import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
 import { ASSIGN_SYNTAX, MARKER_SYNTAX, PARENT_SYNTAX, accessCandidates, mapEntities, ormAttrs, ormLanguages, pluralize, snake } from '../orm-maps.mjs';
 import { scanRouteGroups } from './route-groups.mjs';
 
@@ -361,18 +361,19 @@ function declarationAfter(lx, from, lang) {
  * interface, an abstract type or on a method without a body the operation is a client's;
  * anywhere else it is an endpoint of the handler that follows.
  */
-function markedOperations(lx, an, lang, endpoints, clients) {
+function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes) {
   const markerSyntax = genericFramework(lang).markers;
   if (!markerSyntax) return;
   const kind = markerSyntax.kind;
   const all = markersOf(lx, an, lang);
   const skip = nested(lx, all.map((m) => m.off));
   const runs = [];
+  const gap = lang === LANGUAGE_IDS.CSHARP ? /^\s*,?\s*$/ : /^\s*$/;
   for (const m of all) {
     if (skip.has(m.off)) continue;
     const last = runs[runs.length - 1];
     const prev = last?.[last.length - 1];
-    if (prev && m.off >= prev.end && /^\s*$/.test(lx.plain.slice(prev.end, m.off))) last.push(m);
+    if (prev && m.off >= prev.end && gap.test(lx.plain.slice(prev.end, m.off))) last.push(m);
     else runs.push([m]);
   }
   const typeRuns = new Map();
@@ -383,7 +384,13 @@ function markedOperations(lx, an, lang, endpoints, clients) {
     if (!decl) continue;
     if (decl.type) {
       const t = an.types.find((x) => x.name === decl.type && x.nameOff >= from && x.nameOff - from < 400);
-      if (t) typeRuns.set(t, run);
+      if (t) {
+        typeRuns.set(t, run);
+        if (lang === LANGUAGE_IDS.CSHARP && t.typeKind === 'class') {
+          const routes = run.map((m) => readMarker(lang, m.name.replace(/Attribute$/, ''), m.args)).filter((m) => m?.base);
+          if (routes.length) controllerPrefixes.set(t, routes.find((m) => m.route)?.route ?? '');
+        }
+      }
     } else methodRuns.push({ run, decl });
   }
   const byType = new Map();
@@ -395,7 +402,10 @@ function markedOperations(lx, an, lang, endpoints, clients) {
     const bodiless = /^[^;{=]*;/.test(afterParams) || /\babstract\b/.test(decl.head);
     const client = t.kind === 'interface' || (abstract && bodiless);
     const names = { controller: t.name.replace(/Controller$/, '').toLowerCase(), action: decl.name.toLowerCase() };
-    const ops = operations(lang, run, { base: typeBase(lang, typeRuns.get(t) ?? []), client, norm: normPath, names });
+    const base = (!client ? controllerPrefixes.get(t) : undefined) ?? typeBase(lang, typeRuns.get(t) ?? []);
+    const inherit = !client && t.typeKind === 'class' && t.csBase && !controllerPrefixes.has(t) && !base;
+    // Keep the distinction between an absolute action route and a relative one until linking.
+    const ops = operations(lang, run, { base, client, norm: inherit ? (p) => p : normPath, names });
     if (!ops.length) continue;
     const line = run[0].line;
     if (client) {
@@ -403,7 +413,13 @@ function markedOperations(lx, an, lang, endpoints, clients) {
       for (const o of ops) byType.get(t).push({ ...o, path: clientPath(o.path, normPath), name: decl.name, line });
     } else {
       const handler = an.funcs.find((f) => f.nameOff === decl.nameOff) ?? null;
-      for (const o of ops) endpoints.push({ method: o.method, path: o.path, line, handler, framework: kind });
+      for (const o of ops) {
+        const controller = inherit && !o.path.startsWith('/') ? t : null;
+        endpoints.push({
+          method: o.method, path: inherit ? normPath(o.path) : o.path, line, handler, framework: kind,
+          ...(controller && { controller, action: names.action }),
+        });
+      }
     }
   }
   for (const [t, ops] of byType) clients.push({ type: t, framework: kind, ops });
@@ -416,8 +432,9 @@ function markedOperations(lx, an, lang, endpoints, clients) {
 export function frameworkInfo(lx, an, lang, path) {
   const endpoints = [];
   const clients = [];
+  const controllerPrefixes = new Map();
   const framework = genericFramework(lang);
-  markedOperations(lx, an, lang, endpoints, clients);
+  markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes);
   const rg = framework.routeGroups ? scanRouteGroups(lx, an, lang) : null;
   if (framework.routes === 'minimal_api') minimalApis(lx, endpoints, rg);
   else if (framework.routes === 'router') goRoutes(lx, an, endpoints, rg);
@@ -428,5 +445,5 @@ export function frameworkInfo(lx, an, lang, path) {
     else sinatraRoutes(lx, endpoints);
   }
   const orm = ormTables(lx, an, lang, path);
-  return { endpoints, clients, tables: orm.tables, ormLinks: orm.links, sql: sqlLiterals(lx), signals: securitySignals(lx, lang), routeLinks: rg?.moduleAttrs() ?? {} };
+  return { endpoints, clients, controllerPrefixes, tables: orm.tables, ormLinks: orm.links, sql: sqlLiterals(lx), signals: securitySignals(lx, lang), routeLinks: rg?.moduleAttrs() ?? {} };
 }

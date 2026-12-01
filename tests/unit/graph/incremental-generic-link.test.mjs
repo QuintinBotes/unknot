@@ -35,8 +35,7 @@ const money = '    public class Money\n    {\n        public int Cents() { retur
 const dbContext = (sets, name = 'ShopContext', more = '') => ns('Shop.Svc', `    public class ${name} : DbContext\n    {\n${sets.map(([e, m]) => `        public DbSet<${e}> ${m} { get; set; }`).join('\n')}${more}\n    }`, 'using Shop.Core;\n');
 const line = (attr) => ns('Shop.Core', `${attr ? `    [Table("${attr}")]\n` : ''}    public class Line\n    {\n        public int Id { get; set; }\n    }`);
 const rails = (body) => `${body}\n`;
-const baseController = (prefix) => ns('Shop.Web', `    ${prefix ? `[Route("${prefix}")]` : ''}
-    public class BaseController : ControllerBase { }`);
+const baseController = (prefix) => ns('Shop.Web', `${prefix ? `    [Route("${prefix}")]\n` : ''}    public abstract class BaseController : ControllerBase { }`);
 const itemsController = ns('Shop.Web', `    public class ItemsController : BaseController
     {
         [HttpGet("items")]
@@ -161,9 +160,9 @@ const SLOTS = {
 // set must be linked again for what the second changed, and a re-map that missed that differs from a
 // cold map. `set` names variants; `change` names the variants to draw from, one file drawn when `pick`.
 const SCENARIOS = [
-  { http: true, name: 'a base controller route attribute added', set: { 'Web/BaseController.cs': 0, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/BaseController.cs': [1] } },
-  { http: true, name: 'a base controller route attribute edited', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1 }, change: { 'Web/BaseController.cs': [2] } },
-  { http: true, name: 'a base controller route attribute removed', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1 }, change: { 'Web/BaseController.cs': [0] } },
+  { http: true, route: '/api/items', name: 'a base controller route attribute added', set: { 'Web/BaseController.cs': 0, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/BaseController.cs': [1] } },
+  { http: true, route: '/next/items', name: 'a base controller route attribute edited', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/BaseController.cs': [2] } },
+  { http: true, route: '/items', name: 'a base controller route attribute removed', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/BaseController.cs': [0] } },
   { http: true, name: 'a derived controller added', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 0, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/ItemsController.cs': [1] } },
   { http: true, name: 'a derived controller moved', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/ItemsController.cs': [0], 'Web/Moved/ItemsController.cs': [1] } },
   { http: true, name: 'a MapGroup prefix edited through a forwarded parameter', set: { 'Web/Program.cs': 0, 'Web/Routing/CatalogRoutes.cs': 0, 'Web/StockRoutes.cs': 0, 'Web/Other/StockRoutes.cs': 0 }, change: { 'Web/Program.cs': [1] } },
@@ -252,7 +251,7 @@ test('a re-map that links again only what a change reaches stores what a cold ma
       for (const e of a.edges) if (e.type === 'MUTATES' || e.type === 'QUERIES') orm.access.add(`${e.type} ${e.src} ${e.dst}`);
       if (a.edges.some((e) => e.type === 'OWNS_DATA' && /^module:app\/models\/(?:admin|post)\.rb$/.test(e.src))) orm.inherited++;
       if (a.edges.some((e) => e.type === 'DEPENDS_ON' && e.src === 'module:Svc/Wiring.cs')) orm.wired++;
-      return part;
+      return { part, relinked: got.link?.generic?.relinked, edges: a.edges };
     };
     const order = SCENARIOS.map((s) => [r(), s]).sort((x, y) => x[0] - y[0]).map(([, s]) => s);
     for (const s of order) {
@@ -262,12 +261,17 @@ test('a re-map that links again only what a change reaches stores what a cold ma
       const change = Object.entries(s.change);
       // A variant other than the file's current one, when there is one.
       const other = (path, vs) => vs.filter((i) => SLOTS[path][i] !== (files[path] ?? null));
-      const part = await step(`${s.name}: change`, (s.pick ? [pick(change)] : change).map(([path, vs]) => [path, pick(other(path, vs).length ? other(path, vs) : vs)]));
+      const { part, relinked, edges } = await step(`${s.name}: change`, (s.pick ? [pick(change)] : change).map(([path, vs]) => [path, pick(other(path, vs).length ? other(path, vs) : vs)]));
       // ORM evidence links only the files a change reaches (#145).
       // A context's new public member is a name no kept summary narrowed its member reads to, which links every file (#353).
       if (s.orm) orm.steps.push(Boolean(part));
       if (s.orm && !part) assert.equal(fullWhy,'unused-member name', `seed ${seed}, ${s.name}: links only part of the files again`);
       if (s.http) assert.ok(part, `seed ${seed}, ${s.name}: links only part of the files again (${fullWhy})`);
+      if (s.route) {
+        assert.equal(relinked, 2, `seed ${seed}, ${s.name}: links the base and its derived controller`);
+        assert.deepEqual(edges.filter((e) => e.type === 'EXPOSES' && e.src === 'method:Web/ItemsController.cs#ItemsController.Items').map((e) => e.dst),
+          [`endpoint:GET ${s.route}`], `seed ${seed}, ${s.name}: the derived action exposes the full route`);
+      }
     }
   }
   assert.ok(selective >= SCENARIOS.length, `most re-maps link only part of the files again (${selective})`);
@@ -286,7 +290,15 @@ test('one-file edits reach only affected files in an ASP.NET repo with routes an
     ...Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`Web/Other${i}.cs`, ns('Shop.Web', `    public class Other${i} { public int Value() { return ${i}; } }`)])),
     'Web/Web.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web" />\n',
     'Web/BaseController.cs': baseController('api'),
-    'Web/ItemsController.cs': itemsController,
+    'Web/ItemsController.cs': itemsController.replace(': BaseController', ': IntermediateController'),
+    'Web/IntermediateController.cs': ns('Shop.Web', '    public abstract class IntermediateController : BaseController { }'),
+    'Web/OverrideController.cs': ns('Shop.Web', `    [Route("fixed-prefix")]
+    public class OverrideController : BaseController
+    {
+        [HttpGet("health")]
+        public int Health() { return 1; }
+    }`),
+    'Web/BaseReader.cs': ns('Shop.Web', '    public class BaseReader { public bool Check(BaseController c) { return c != null; } }'),
     'Web/Program.cs': routePrefix('/v1'),
     'Web/Routing/CatalogRoutes.cs': routeForwarder,
     'Web/StockRoutes.cs': routeConsumer,
@@ -299,7 +311,7 @@ test('one-file edits reach only affected files in an ASP.NET repo with routes an
   const cold = await map(p);
   assert.equal(cold.failure_count, 0, JSON.stringify(cold.failures));
   const endpoints = (project) => project.ctx.store.all("SELECT id FROM nodes WHERE type='endpoint' ORDER BY id").map((n) => n.id);
-  assert.deepEqual(endpoints(p), ['endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+  assert.deepEqual(endpoints(p), ['endpoint:GET /api/items', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
   const proxy = (project) => project.ctx.store.get("SELECT id FROM nodes WHERE id='contract:Web/IRemote.cs#IProxy'");
   assert.ok(proxy(p));
   const edit = async (path, body, relinked) => {
@@ -316,17 +328,21 @@ test('one-file edits reach only affected files in an ASP.NET repo with routes an
     assert.deepEqual(dump(p.ctx), dump(fresh.ctx));
     return endpoints(fresh);
   };
-  assert.deepEqual(await edit('Web/BaseController.cs', baseController('next'), 1),
-    ['endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+  assert.deepEqual(await edit('Web/BaseController.cs', baseController('next'), 2),
+    ['endpoint:GET /fixed-prefix/health', 'endpoint:GET /next/items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
   // The old fixed route shared its node with the kept grouped route.
   assert.deepEqual(await edit('Web/FixedRoutes.cs', fixedRoute('/fixed'), 1),
-    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+    ['endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /next/items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
   assert.deepEqual(await edit('Web/Program.cs', routePrefix('/v2'), 2),
-    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v2/catalog/inventory/stock']);
+    ['endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /next/items', 'endpoint:GET /remote', 'endpoint:GET /v2/catalog/inventory/stock']);
   assert.deepEqual(await edit('Web/IRemote.cs', interfaces('Post', '/remote-v2'), 2),
-    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /v2/catalog/inventory/stock', 'endpoint:POST /remote-v2']);
+    ['endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /next/items', 'endpoint:GET /v2/catalog/inventory/stock', 'endpoint:POST /remote-v2']);
   assert.deepEqual(await edit('Web/Remote.cs', httpServer('[HttpGet("/local")]'), 2),
-    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /local', 'endpoint:GET /v2/catalog/inventory/stock']);
+    ['endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /local', 'endpoint:GET /next/items', 'endpoint:GET /v2/catalog/inventory/stock']);
+  assert.deepEqual(await edit('Web/BaseController.cs', baseController(null), 2),
+    ['endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /items', 'endpoint:GET /local', 'endpoint:GET /v2/catalog/inventory/stock']);
+  assert.deepEqual(await edit('Web/BaseController.cs', baseController('api'), 2),
+    ['endpoint:GET /api/items', 'endpoint:GET /fixed', 'endpoint:GET /fixed-prefix/health', 'endpoint:GET /local', 'endpoint:GET /v2/catalog/inventory/stock']);
   assert.ok(proxy(p));
 });
 
