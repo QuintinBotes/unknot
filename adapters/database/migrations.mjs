@@ -1159,7 +1159,9 @@ function liquibaseToSql(set, dialect, out) {
 // ---------------------------------------------------------------- analysis entry point
 
 /** Guess the SQL dialect from syntax hints when the caller does not say. */
-export function inferEngine(text) {
+export function inferEngine(sql) {
+  // Comments quote names in any style: Prisma's warnings use backticks whatever the database.
+  const text = sql.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ').replace(/--.*/g, ' ');
   if (/\[dbo\]|^\s*GO\s*$|\bIDENTITY\s*\(\s*\d+\s*,\s*\d+\s*\)|\b(?:N?VARCHAR\(MAX\)|NVARCHAR|UNIQUEIDENTIFIER|DATETIME2)\b|\bSET\s+NOCOUNT\b|\bsp_rename\b/im.test(text)) return 'mssql';
   if (/`[A-Za-z_]+`|\bENGINE\s*=|\bAUTO_INCREMENT\b|\bALGORITHM\s*=|\bDELIMITER\b/i.test(text)) return 'mysql';
   if (/\bAUTOINCREMENT\b|\bPRAGMA\b/i.test(text)) return 'sqlite';

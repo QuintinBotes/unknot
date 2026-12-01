@@ -13,7 +13,7 @@ import { LANGUAGE_IDS } from '../../runtime/graph/languages.mjs';
 import { entityQuery, mapEntities, tableFacts } from '../language/orm-maps.mjs';
 
 const ID = 'database';
-const VERSION = '0.1.7';
+const VERSION = '0.1.8';
 const EXTRACTOR = `${ID}@${VERSION}`;
 const MAX_FACTS = 5000;
 const NO_SCHEMA_ENGINES = new Set(['mysql', 'mariadb', 'sqlite']);
@@ -293,9 +293,27 @@ function emitDdl(F, parsed, { engine, p, migrationId, path }) {
 
 const PRISMA_TYPES = { Int: 'integer', String: 'text', BigInt: 'bigint', Boolean: 'boolean', DateTime: 'timestamp(3)', Json: 'jsonb', Float: 'double precision', Decimal: 'decimal(65,30)', Bytes: 'bytea' };
 
+const PRISMA_PROVIDER = /datasource\s+\w+\s*\{[^}]*provider\s*=\s*"(\w+)"/s;
+const prismaEngine = (provider) => (provider === 'cockroachdb' ? 'postgresql' : provider === 'sqlserver' ? 'mssql' : provider);
+
+/** Prisma migration directory → its database: what its `migration_lock.toml` names, else the `schema.prisma` beside it. */
+function prismaEngines(files, read) {
+  const locks = {};
+  const schemas = {};
+  for (const f of files) {
+    const name = baseName(f.path);
+    if (name !== 'migration_lock.toml' && name !== 'schema.prisma') continue;
+    const text = read(f) ?? '';
+    if (name === 'migration_lock.toml') locks[dirName(f.path)] = prismaEngine(/^\s*provider\s*=\s*"(\w+)"/m.exec(text)?.[1]);
+    else schemas[`${dirName(f.path)}/migrations`.replace(/^\//, '')] = prismaEngine(PRISMA_PROVIDER.exec(text)?.[1]);
+  }
+  const engines = Object.fromEntries(Object.entries({ ...schemas, ...locks }).filter(([, engine]) => engine).sort());
+  return Object.keys(engines).length ? { prismaEngines: engines } : null;
+}
+
 function extractPrisma(text, path, F, optsEngine) {
-  const provider = /datasource\s+\w+\s*\{[^}]*provider\s*=\s*"(\w+)"/s.exec(text)?.[1] ?? null;
-  const engine = optsEngine ?? (provider === 'cockroachdb' ? 'postgresql' : provider === 'sqlserver' ? 'mssql' : provider) ?? 'postgresql';
+  const provider = PRISMA_PROVIDER.exec(text)?.[1] ?? null;
+  const engine = optsEngine ?? prismaEngine(provider) ?? 'postgresql';
   if (provider === 'mongodb') return;
   const enums = new Set([...text.matchAll(/^\s*enum\s+(\w+)\s*\{/gm)].map((m) => m[1]));
   const models = [];
@@ -426,7 +444,7 @@ function extract(file, text, ctx) {
     return F.list();
   }
 
-  const mig = analyzeMigration(path, text, options);
+  const mig = analyzeMigration(path, text, { ...options, engine: options.engine ?? options.prismaEngines?.[dirName(dirName(path))] });
   if (mig) {
     if (mig.extra?.direction === 'down') return []; // undo/down files are resolved against their up file in link()
     const dsl = !['flyway', 'golang-migrate', 'prisma', 'sql'].includes(mig.framework);
@@ -836,6 +854,7 @@ export default {
     network: false,
   },
   extract,
+  repositoryOptions: prismaEngines,
   link,
   // What link reads (#145 M4): mapped tables, code that holds SQL, its own migrations and dialect columns.
   linkInput: {

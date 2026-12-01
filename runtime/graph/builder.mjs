@@ -337,7 +337,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const stalePage = pageReader(ctx.store.db, undefined, { sparse: false });
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   // `full`: a key no earlier map used, so no cached reference or link state matches.
-  const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
+  // Options an adapter reads from the repository itself (`repositoryOptions`): a change extracts its files again.
+  // Read through a copy: readEntry records a dirty file's blob, which the steps below still look for.
+  const readNow = (f) => { try { return readEntry(ctx.root, { ...f }); } catch { return null; } };
+  const fromRepository = new Map(loaded.map((a) => [a.id, a.repositoryOptions?.(cen.files, readNow)]));
+  const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, ...(fromRepository.get(a.id) ? [fromRepository.get(a.id)] : [])]), unavailable });
   // The published census profile says which adapters read a file and which have facts.
   // An unchanged profile needs no extraction cache lookup until someone asks for facts.
   const refs = cacheRefs(ctx.store, linkKey, loaded.map((a) => a.id), filesByPath, censusEntries);
@@ -364,7 +368,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.published);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
-    const options = extractionOptions(adapter, config);
+    const options = { ...extractionOptions(adapter, config), ...fromRepository.get(adapter.id) };
     const od = digest({ v: adapter.version, options });
     // Facts depend on how the census classified the file (a test, a context file), not only on
     // its bytes: a file that becomes test code under a newer rule must be extracted again.
