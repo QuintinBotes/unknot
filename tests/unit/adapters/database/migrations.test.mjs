@@ -20,7 +20,10 @@ test('detectFramework: path conventions', () => {
   assert.equal(d('shop/migrations/0001_initial.py'), 'django');
   assert.equal(d('alembic/versions/abc_init.py'), 'alembic');
   assert.equal(d('prisma/migrations/20240101000000_init/migration.sql'), 'prisma');
-  assert.equal(d('src/db.changelog-master.xml'), 'liquibase');
+  assert.equal(d('src/db.changelog-master.xml', '<databaseChangeLog/>'), 'liquibase');
+  assert.equal(d('db/changelog/changelog.yaml', 'databaseChangeLog:\n'), 'liquibase');
+  // The name alone says nothing (#448).
+  assert.equal(d('.github/workflows/changelog-check.yml', 'name: Changelog check\non:\n  pull_request:\n'), undefined);
   assert.equal(d('db/changes/a.sql', '--liquibase formatted sql\n--changeset a:1'), 'liquibase');
   assert.equal(d('migrations/20240101-add.js', 'exports.up = (knex) => knex.schema.createTable("a", () => {})'), 'knex');
   assert.equal(d('migrations/1700000000000-Add.ts', 'class X implements MigrationInterface {}'), 'typeorm');

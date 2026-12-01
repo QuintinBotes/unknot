@@ -267,7 +267,9 @@ describe('superseded records and prune', () => {
     assert.equal(now.supersedes, old.id);
     assert.ok(now.supersedes_overlap >= 0.5 && now.supersedes_overlap < 1);
     const row = listRecords(r.ctx).find((x) => x.id === old.id);
-    assert.match(row.superseded, new RegExp(`replaced by ${now.id}`));
+    assert.match(row.superseded, new RegExp(`replaced by ${now.id}.*its members changed`));
+    // The same members under other drivers (#449).
+    assert.match(records.supersededBy(old, [old, { ...old, id: 'DEC-9999', supersedes: old.id, supersedes_overlap: 1, driver: ['build_time'] }], 1), /100% of members shared; its drivers changed/);
     // A rerun keeps the link rather than looking again.
     const third = (await decompose(r.ctx, { config: r.config, scope: ['shop/**'] })).details.find((x) => x.id === now.id);
     assert.equal(third.supersedes, old.id);

@@ -111,7 +111,11 @@ const staleOf = (ctx, r) => (r.graph_generation === undefined ? null : r.graph_g
  */
 export function supersededBy(r, all, gen) {
   const by = all.find((o) => o.supersedes === r.id);
-  if (by) return `replaced by ${by.id} (${Math.round((by.supersedes_overlap ?? 0) * 100)}% of members shared; its members changed, so it has a new id)`;
+  if (by) {
+    const same = (key) => JSON.stringify([...(key(r) ?? [])].sort()) === JSON.stringify([...(key(by) ?? [])].sort());
+    const changed = [!same((x) => x.candidate?.modules) && 'members', !same((x) => x.driver) && 'drivers'].filter(Boolean).join(' and ');
+    return `replaced by ${by.id} (${Math.round((by.supersedes_overlap ?? 0) * 100)}% of members shared; its ${changed || 'members'} changed, so it has a new id)`;
+  }
   if (!r.fingerprint) return 'written by an older version (no fingerprint), so no rerun overwrites it';
   // Build units replaced legacy file partitions (#74). Current scoped records and explicit drill-downs are intentional file partitions.
   const legacyFileRecord = !r.drill_down_of && !r.candidate?.units && (r.graph_generation !== gen || !r.scope);
