@@ -153,7 +153,7 @@ export function createServer({ env = process.env } = {}) {
       if (!ctx) {
         const below = findProjects(realpathLenient(resolve(projects.root())));
         const hint = below.length ? ` Initialised projects below the session root: ${below.join(', ')}. Pass one as the tool's project argument, for example project: ${JSON.stringify(below[0])}.` : '';
-        return { result: toolResult({ code: 'UK_NOT_INITIALIZED', message: `This project is not initialised for Unknot. Ask the user to run /unknot:init: it writes only a proposal, and a read-only assessment needs nothing else.${hint}`, ...(below.length ? { projects: below } : {}) }, true) };
+        return { result: toolResult({ code: 'UK_NOT_INITIALIZED', message: `This project is not initialised for Unknot. Ask the user to run /unknot:init. Init only writes a proposed config. After init, map, diagnose, decompose and explain need no approval.${hint}`, ...(below.length ? { projects: below } : {}) }, true) };
       }
       const failed = (err) => {
         if (!(err instanceof UnknotError)) log(`tool ${params.name} failed: ${err?.stack ?? err}`);

@@ -1772,6 +1772,7 @@ Requirements:
 
 Error classes:
 
+- Usage.
 - Configuration.
 - Adapter unsupported.
 - Baseline invalid.

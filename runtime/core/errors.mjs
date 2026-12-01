@@ -2,6 +2,7 @@
 // model boundary as this one JSON shape, so callers branch on `code`, never on prose.
 
 export const ERROR_CLASSES = Object.freeze({
+  UK_USAGE: { class: 'usage', retryable: false },
   UK_CONFIG_INVALID: { class: 'configuration', retryable: false },
   UK_ADAPTER_UNSUPPORTED: { class: 'adapter-unsupported', retryable: false },
   UK_BASELINE_INVALID: { class: 'baseline-invalid', retryable: false },

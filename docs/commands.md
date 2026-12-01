@@ -25,7 +25,7 @@ Some commands (`slice`, `config show`, `graph stats|node`, `pattern show|fit`) a
 {"error": {"code": "UK_POLICY_DENIED", "class": "policy-denied", "message": "...", "run_id": null, "slice_id": null, "retryable": false, "details": {}}}
 ```
 
-Codes: `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK_NOT_INITIALIZED`, `UK_ADAPTER_UNSUPPORTED`, `UK_BASELINE_INVALID`, `UK_SCOPE_VIOLATION`, `UK_POLICY_DENIED`, `UK_APPROVAL_REQUIRED`, `UK_APPROVAL_STALE`, `UK_BUDGET_EXCEEDED`, `UK_TOOL_FAILED`, `UK_EVIDENCE_INCONCLUSIVE`, `UK_INSUFFICIENT_EVIDENCE`, `UK_KIND_NOT_ALLOWED`, `UK_VERIFICATION_FAILED`, `UK_STATE_CONFLICT`, `UK_RECOVERY_REQUIRED`, `UK_INTEGRITY`, `UK_WORKSPACE_UNACCEPTED`, `UK_SANDBOX_REQUIRED`. Set `UNKNOT_DEBUG=1` to print stack traces.
+Codes: `UK_USAGE`, `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK_NOT_INITIALIZED`, `UK_ADAPTER_UNSUPPORTED`, `UK_BASELINE_INVALID`, `UK_SCOPE_VIOLATION`, `UK_POLICY_DENIED`, `UK_APPROVAL_REQUIRED`, `UK_APPROVAL_STALE`, `UK_BUDGET_EXCEEDED`, `UK_TOOL_FAILED`, `UK_EVIDENCE_INCONCLUSIVE`, `UK_INSUFFICIENT_EVIDENCE`, `UK_KIND_NOT_ALLOWED`, `UK_VERIFICATION_FAILED`, `UK_STATE_CONFLICT`, `UK_RECOVERY_REQUIRED`, `UK_INTEGRITY`, `UK_WORKSPACE_UNACCEPTED`, `UK_SANDBOX_REQUIRED`. Set `UNKNOT_DEBUG=1` to print stack traces.
 
 **Exit codes.**
 
@@ -33,7 +33,7 @@ Codes: `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK_NOT_INITIAL
 |---|---|
 | 0 | Success. |
 | 1 | Error, or a command whose job is to report a verdict found a bad one: `verify` not reaching `REVIEW_READY`, `exec` not passing, `diagnose --fail-on` with a new finding at that severity, `doctor` with a failed check, `policy verify` on an invalid policy. |
-| 2 | Unknown command, or missing or unknown subcommand for `audit`, `backup`, `graph`, `learn`, `pattern`, `policy`, `workspace`. |
+| 2 | Usage error (`UK_USAGE`), unknown command, or missing or unknown subcommand for `audit`, `backup`, `graph`, `learn`, `pattern`, `policy`, `workspace`. |
 | 3 | `UK_POLICY_DENIED`, `UK_APPROVAL_REQUIRED`, `UK_INSUFFICIENT_EVIDENCE`, `UK_SANDBOX_REQUIRED` or `UK_KIND_NOT_ALLOWED`: policy refused the operation, approvals are missing, the slice rests on lexical-only evidence, a write mode would run a command with no OS sandbox, or `apply.allowed_kinds` does not accept the slice's kind of change. |
 | 4 | Integrity failure: `audit verify` found a broken ledger or one that fails its `--anchor`, or `backup verify` found an invalid archive. |
 | 5 | `diagnose --baseline`: the base could not be mapped. |
@@ -87,7 +87,7 @@ Codes: `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK_NOT_INITIAL
 
 ### `unknot init`
 
-Detects build, test and lint commands from `package.json`, Python, Go, Cargo, Maven, Gradle and Makefile projects (it reads files and runs nothing), creates `.unknot/`, and writes `.unknot/config.proposed.yaml` with `mode: plan` (nothing is activated; a read-only assessment needs nothing more). Records a `config.proposed` ledger event. It says what `.unknot/` is for and whether git already ignores it. Flag: `--json` (proposal, detected commands and `state_dir: { path, ignored, exclude_line }`).
+Run `unknot init` in a terminal or `/unknot:init` in Claude Code before the first assessment. Init detects build, test and lint commands from `package.json`, Python, Go, Cargo, Maven, Gradle and Makefile projects by reading files. It creates `.unknot/`, writes `.unknot/config.proposed.yaml` with `mode: plan`, and records a `config.proposed` ledger event. After init, `map`, `diagnose`, `decompose` and `explain` need no approval. Init says what `.unknot/` is for and whether git already ignores it. Flag `--json` returns the proposal, detected commands, and `state_dir: { path, ignored, exclude_line }`.
 
 ### `unknot config show | diff | accept`
 
@@ -123,6 +123,8 @@ Builds or refreshes the graph. Scope arguments are path prefixes. Scopes accumul
 | `--replace` | Map only the given scopes and forget the earlier ones. |
 | `--no-history` | Skip git history (co-change facts); decompose then reports co-change as `unmeasured`. |
 | `--json` | Summary as JSON. |
+
+The output reports the current mode as `reused`, `incremental` (refreshing an existing graph), or `full` (the first map or `--full`). It also says whether the run used SQLite staging. The JSON summary exposes both as `mode` and `staged`. See [map configuration](configuration.md#map) for the staging thresholds.
 
 Prints file, node and edge counts, cache use, history size, adapters that were unavailable, and any extraction failures (a partial map says `PARTIAL`). When the history is shallow, too short for co-change (fewer commits than `decomposition.min_shared_commits`) or absent, it says so on stderr with the fix, and `history.unmeasured` in `--json` holds the reason.
 
@@ -230,7 +232,7 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | Flag | Meaning |
 |---|---|
 | `--target backend\|frontend\|auto` | Default `auto`: backend if there are at least two non-frontend modules, frontend if at least two frontend modules. |
-| `--driver <id>` | Record a driver for this run. Repeatable. Drivers in `decomposition.drivers` are always included. |
+| `--driver <id>` | Record a driver for this run. Repeatable. Drivers in `decomposition.drivers` are always included. Run `unknot decompose --help` for the valid IDs. An unknown ID fails with `UK_USAGE` before analysis. |
 | `--driver-source <id>=<url or document>`, `--driver-quote <id>="<sentence>"` | Where the person's driver comes from, recorded as `driver_provenance`. Repeatable, one per driver; without `<id>=` the value applies to every `--driver` on the command line. A rerun carries an earlier record's source and quote forward for the same driver, noted as `carried_from`. |
 | `--drivers-file <json>` | Drivers with their `source` and `quote` in a small file: `[{"driver": "<id>", "source": "...", "quote": "..."}]` or `{"<id>": {...}}`. Flags override the file. |
 | `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. |

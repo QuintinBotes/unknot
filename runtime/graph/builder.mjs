@@ -268,6 +268,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const notices = [...new Set([...scopes.notes, ...(ps.namespaces.length || ps.seeds.length ? [NS_SEED_NOTE] : []), ...(saved.notices ?? []), ...(stale ? [stale] : [])])];
         const summary = {
           ...saved,
+          mode: 'reused',
+          staged: false,
+          full: undefined,
           ...(checkout && { checkout }),
           notices: notices.length ? notices : undefined,
           cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1, looked_up: 0 },
@@ -288,6 +291,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       });
     }
   }
+  const mode = full || !ctx.store.meta('generation') ? 'full' : 'incremental';
   staged = stage(cen.files.length);
   const cachedRows = extractionRows(ctx.store.db);
   // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
@@ -868,6 +872,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (staged) globalThis.gc?.();
     lap('derived_ms', 'publish');
     const summary = {
+      mode,
+      staged: Boolean(staged),
       ...(full && { full: true }),
       commit,
       generation: projection.generation,

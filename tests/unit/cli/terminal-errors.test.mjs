@@ -11,11 +11,12 @@ import { mkTmp } from '../../helpers/tmp.mjs';
 
 const { main } = await import('../../../runtime/cli/main.mjs');
 
-async function runMain(argv, { tty }) {
+async function runMain(argv, { tty, claude = {} }) {
   const env = { CLAUDECODE: process.env.CLAUDECODE, CLAUDE_CODE_ENTRYPOINT: process.env.CLAUDE_CODE_ENTRYPOINT };
   const tt = { in: process.stdin.isTTY, out: process.stdout.isTTY };
   delete process.env.CLAUDECODE;
   delete process.env.CLAUDE_CODE_ENTRYPOINT;
+  Object.assign(process.env, claude);
   process.stdin.isTTY = tty;
   process.stdout.isTTY = tty;
   let err = '';
@@ -28,7 +29,10 @@ async function runMain(argv, { tty }) {
     process.stderr.write = w;
     process.stdin.isTTY = tt.in;
     process.stdout.isTTY = tt.out;
-    for (const [k, v] of Object.entries(env)) if (v !== undefined) process.env[k] = v;
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
   return { code, err };
 }
@@ -39,16 +43,25 @@ const bare = () => {
   return dir;
 };
 
-test('4. in a terminal, map without .unknot names `unknot init`', async () => {
-  const r = await runMain(['map', '--cwd', bare()], { tty: true });
-  assert.equal(r.code, 1);
-  assert.match(r.err, /run unknot init\b/);
-  assert.doesNotMatch(r.err, /\/unknot:init/);
+test('4. map without .unknot names `unknot init` in a terminal and with redirected output', async () => {
+  const dir = bare();
+  for (const tty of [true, false]) {
+    const r = await runMain(['map', '--cwd', dir], { tty });
+    assert.equal(r.code, 1);
+    assert.match(r.err, /UK_NOT_INITIALIZED: .*run unknot init\b/);
+    assert.doesNotMatch(r.err, /\/unknot:init/);
+    assert.match(r.err, /Init only writes a proposed config\. After init, map, diagnose, decompose and explain need no approval\./);
+  }
 });
 
-test('4b. an agent session still sees the skill form', async () => {
-  const r = await runMain(['map', '--cwd', bare()], { tty: false });
-  assert.match(r.err, /run \/unknot:init/);
+test('4b. a Claude Code session still sees the skill form', async () => {
+  const dir = bare();
+  for (const claude of [{ CLAUDECODE: '1' }, { CLAUDE_CODE_ENTRYPOINT: 'cli' }]) {
+    const r = await runMain(['map', '--cwd', dir], { tty: false, claude });
+    assert.equal(r.code, 1);
+    assert.match(r.err, /run \/unknot:init/);
+    assert.match(r.err, /After init, map, diagnose, decompose and explain need no approval\./);
+  }
 });
 
 test('5. a mistyped command exits 2 and suggests the nearest one', async () => {

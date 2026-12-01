@@ -1,10 +1,14 @@
 // The decompose command line: subcommands, --summary, --dry-run and the warning stream.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { analyse } from '../../golden/_harness.mjs';
+import { mkTmp } from '../../helpers/tmp.mjs';
 
 const { run } = await import('../../../runtime/cli/commands/decompose.mjs');
 const { parseArgs } = await import('../../../runtime/cli/util.mjs');
@@ -30,6 +34,33 @@ async function cliIn(dir, ...argv) {
   return { out, err };
 }
 const cli = (...argv) => cliIn(r.dir, ...argv);
+
+const driverIds = ['independent_deploy', 'independent_scale', 'availability_isolation',
+  'security_isolation', 'team_autonomy', 'technology_divergence', 'build_time'];
+const bin = fileURLToPath(new URL('../../../bin/unknot', import.meta.url));
+
+test('unknown --driver values are usage errors before opening a project', () => {
+  const cwd = mkTmp(join(tmpdir(), 'uk-driver-'));
+  for (const id of ['bogus', 'team-autonomy']) {
+    const result = spawnSync(process.execPath, [bin, 'decompose', '--target', 'auto', '--driver', 'build_time', '--driver', id, '--json'], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    const { error } = JSON.parse(result.stdout);
+    assert.equal(error.code, 'UK_USAGE');
+    assert.equal(error.class, 'usage');
+    assert.match(error.message, new RegExp(`unknown --driver "${id}"`));
+    for (const valid of driverIds) assert.ok(error.message.includes(valid), valid);
+    if (id === 'team-autonomy') assert.match(error.message, /Did you mean --driver team_autonomy\?/);
+    else assert.doesNotMatch(error.message, /Did you mean/);
+  }
+  assert.equal(existsSync(join(cwd, '.unknot')), false);
+});
+
+test('decompose --help lists the valid driver IDs', () => {
+  const result = spawnSync(process.execPath, [bin, 'decompose', '--help'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^  --driver IDs: /m);
+  for (const id of driverIds) assert.match(result.stdout, new RegExp(`\\b${id}\\b`));
+});
 
 describe('decompose CLI', () => {
   test('--dry-run --summary prints one line per candidate and writes nothing', async () => {
