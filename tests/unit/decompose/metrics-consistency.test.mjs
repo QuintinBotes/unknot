@@ -92,7 +92,7 @@ describe('a record names each metric once', () => {
       assert.equal(m['clients.count'], interfaces.size);
       assert.ok(interfaces.size >= 1 && routes.length >= 1);
       // The readiness rows of the treatments that use the signals carry the value.
-      for (const row of rec.readiness.filter((x) => x.signal === 'contracts.present' || x.signal === 'clients.count')) assert.equal(row.value, m[row.signal]);
+      for (const row of rec.readiness_checks.filter((x) => x.signal === 'contracts.present' || x.signal === 'clients.count')) assert.equal(row.value, m[row.signal]);
       assert.ok(rec.evidence_gaps.some((g) => /client route/.test(g)), JSON.stringify(rec.evidence_gaps));
     }
     assert.ok(withRoutes >= 1, 'a candidate holds the client interface');
@@ -102,7 +102,7 @@ describe('a record names each metric once', () => {
     // The names a candidate can measure that treatment cards read: none may be filtered out of its metrics.
     const r = await analyse('modular-monolith', { extra, skipDiagnose: true });
     for (const rec of (await decompose(r.ctx, { config: r.config, scope: ['shop/**'], dryRun: true })).details) {
-      for (const row of rec.readiness) if (row.value !== null) assert.equal(rec.candidate.metrics[row.signal], row.value, row.signal);
+      for (const row of rec.readiness_checks) if (row.value !== null) assert.equal(rec.candidate.metrics[row.signal], row.value, row.signal);
     }
   });
 });

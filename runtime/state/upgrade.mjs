@@ -3,6 +3,8 @@
 // stored body is never touched, because approvals bind to its digest. Each step names the
 // release that introduced the field; add one per change to a stored shape (docs/operations.md).
 
+import { extractionReadiness } from '../decompose/readiness.mjs';
+
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const arr = (v) => (Array.isArray(v) ? v : []);
 
@@ -30,6 +32,9 @@ export function upgradeDecomposition(rec) {
   r.supersedes ??= null;
   r.rejected_treatments = arr(r.rejected_treatments);
   r.evidence_gaps = arr(r.evidence_gaps);
+  // Unreleased (#390): retain the old treatment predicate table alongside the numeric score.
+  if (Array.isArray(r.readiness)) r.readiness_checks ??= r.readiness;
+  if (typeof r.readiness !== 'number') r.readiness = extractionReadiness(c.metrics, c.modules.length, c.robust);
   return r;
 }
 

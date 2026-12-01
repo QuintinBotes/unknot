@@ -75,8 +75,53 @@ describe('decompose CLI', () => {
     const rows = JSON.parse(out);
     assert.ok(Array.isArray(rows) && rows.length >= 1);
     // name_share is present when the name stands for only part of the files (#393).
-    for (const l of rows) assert.deepEqual(Object.keys(l).filter((k) => k !== 'name_share'), ['id', 'name', 'size', 'treatment', 'confidence', 'next_rejected']);
+    for (const l of rows) assert.deepEqual(Object.keys(l).filter((k) => k !== 'name_share'), ['id', 'name', 'size', 'treatment', 'confidence', 'readiness', 'wave', 'sequencing', 'next_rejected']);
     for (const l of rows.filter((r) => r.name_share !== undefined)) assert.ok(l.name_share > 0 && l.name_share <= 1);
+  });
+
+  test('report, saved list, summary and show expose readiness and the treatment waves', async () => {
+    const { recommendations, sequence, details } = JSON.parse((await cli('shop/**', '--json', '--full')).out);
+    assert.ok(details.length >= 2);
+    const order = (rows) => rows.map(({ id, readiness }) => [id, readiness]);
+    const ranked = [...details].sort((a, b) => b.readiness - a.readiness || a.id.localeCompare(b.id));
+    assert.deepEqual(order(recommendations), order(ranked));
+    assert.deepEqual(order(JSON.parse((await cli('list', '--json')).out)), order(ranked));
+    const summary = JSON.parse((await cli('shop/**', '--summary', '--json')).out);
+    assert.deepEqual(order(summary), order(ranked));
+    const stages = sequence.filter((s) => s.step === 'treatment');
+    assert.deepEqual([...summary].sort((a, b) => a.sequencing.order - b.sequencing.order).map((s) => [s.id, s.wave]),
+      stages.map((s) => [s.id, s.wave]));
+    const text = (await cli('shop/**', '--summary')).out;
+    assert.match(text, /^Sequence:$/m);
+    assert.match(text, new RegExp(`Wave ${stages[0].wave} {2}${stages[0].id}`));
+    const shown = (await cli('show', ranked[0].id)).out;
+    assert.ok(shown.includes(`Extraction readiness: ${ranked[0].readiness}`));
+    const saved = JSON.parse(readFileSync(join(r.dir, '.unknot/decompositions', `${ranked[0].id}.json`), 'utf8'));
+    assert.equal(saved.wave, ranked[0].wave);
+    assert.equal(saved.readiness, ranked[0].readiness);
+  });
+
+  test('accepted config records percentile limits and declared value-tier advice', async () => {
+    const extra = Object.assign({}, ...Array.from({ length: 5 }, (_, i) => group(`area${i}`, [`a${i}`, `b${i}`, `c${i}`, `d${i}`, `e${i}`])));
+    const value_tiers = [
+      { tier: 'core', match: ['shop/area0/**'], source: 'ADR 12', quote: 'Area zero differentiates us.' },
+      { tier: 'generic', match: ['shop/area1/**'], source: 'ADR 13' },
+    ];
+    const project = await analyse('modular-monolith', { extra, skipDiagnose: true, config: { decomposition: { relative_thresholds: true, value_tiers } } });
+    const res = JSON.parse((await cliIn(project.dir, 'shop/**', '--json', '--full')).out);
+    assert.equal(res.details.length, 5);
+    for (const rec of res.details) {
+      assert.ok(rec.heuristics_used.includes('relative threshold boundary.interface_count<=5 (25th percentile with absolute floor)'));
+      assert.ok(rec.heuristics_used.includes('relative threshold boundary.outbound_dependencies<=3 (25th percentile with absolute floor)'));
+    }
+    const core = res.details.find((r) => r.value_tier?.tier === 'core');
+    const generic = res.details.find((r) => r.value_tier?.tier === 'generic');
+    assert.ok(core.wave < generic.wave);
+    assert.equal(core.value_tier.provenance[0].quote, value_tiers[0].quote);
+    assert.match(core.value_tier.treatment_note, /Rethink\/redesign/);
+    const shown = (await cliIn(project.dir, 'show', generic.id)).out;
+    assert.match(shown, /Value tier: generic.*buy-and-wrap or lift-and-shift/);
+    assert.match(shown, /ADR 13/);
   });
 
   test('a scope that selects nothing warns on stderr and in the text, and writes no record', async () => {

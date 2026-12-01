@@ -23,7 +23,9 @@ import { declaredContext, readContextMap } from './context-map.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
 import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuotes, loadRecords, predecessorOf } from './records.mjs';
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
-import { readinessFor, selectTreatment } from './select.mjs';
+import { compareReadiness, extractionReadiness } from './readiness.mjs';
+import { sequenceCandidates, valueTierMatcher } from './sequence.mjs';
+import { readinessFor, relativeLimits, selectTreatment } from './select.mjs';
 
 const OBLIGATION_KINDS = new Set(['characterization', 'parse', 'lint', 'typecheck', 'unit', 'integration', 'contract', 'architecture-fitness', 'architecture-rules', 'security-scan', 'secrets-scan', 'migration-rehearsal', 'reconciliation', 'infra-plan', 'performance', 'smoke', 'rollback-rehearsal', 'human-review', 'api-compatibility', 'no-new-cycles', 'diff-budget', 'scope-check']);
 
@@ -217,7 +219,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const scopeInfo = { entries: scope, matched: res.matched, total: res.total, unresolved: res.unresolved };
   const warning = emptyScopeWarning(res);
   // A scope that selects nothing (or names a seed that is not there) records nothing.
-  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], scope: scopeInfo, warning, dry_run: dryRun, details: [] };
+  if (!res.all && (res.matched === 0 || res.unresolved.length)) return { targets: [], drivers: allDrivers, analyses: {}, recommendations: [], sequence: [], scope: scopeInfo, warning, dry_run: dryRun, details: [] };
   const source = graph.nodes('module').filter((n) => !tests.has(n.id) && !n.attrs.placeholder && inScope(n));
   const front = source.filter((n) => isFrontendModule(graph, n));
   const targets = target === 'auto' ? [source.length - front.length >= 2 ? 'backend' : null, front.length >= 2 ? 'frontend' : null].filter(Boolean) : [target];
@@ -298,6 +300,17 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const prior = loadRecords(ctx);
   // Records this run writes again are nobody's predecessor.
   const claimed = new Set(work.map((w) => known.get(fingerprintOf({ target: w.t, drivers: allDrivers, modules: w.cand.modules }))).filter(Boolean));
+  const cohorts = new Map();
+  const cohortOf = (t, cand) => JSON.stringify([t, cand.drill_down_of ?? null]);
+  if (d.relative_thresholds) {
+    for (const { t, cand } of work) {
+      const key = cohortOf(t, cand);
+      if (!cohorts.has(key)) cohorts.set(key, []);
+      cohorts.get(key).push(cand);
+    }
+    for (const [key, candidates] of cohorts) cohorts.set(key, relativeLimits(candidates));
+  }
+  const valueTierFor = valueTierMatcher(graph, d.value_tiers);
   const recommendations = [];
   let done = 0;
   for (const { t, cand, fe, band } of work) {
@@ -310,7 +323,9 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     // Runtime and data signals measured on expired evidence: still reported, but marked stale (#239).
     const freshness = Object.fromEntries(Object.entries(cand.details?.freshness ?? {}).filter(([k]) => signals[k] !== undefined));
     const stale = Object.entries(freshness).filter(([, f]) => f.stale);
-    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, stale: new Set(stale.map(([k]) => k)), retainBecause: cand.retain_because });
+    const relative = cohorts.get(cohortOf(t, cand)) ?? {};
+    const valueTier = valueTierFor(cand.modules);
+    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, relative, stale: new Set(stale.map(([k]) => k)), retainBecause: cand.retain_because });
     const cap = capConfidence(cand.robust ? sel.confidence : 'low', sel.treatment, cand.details?.runtime);
     // heuristic: a boundary resting mostly on name-matched edges is one step less sure.
     // heuristic: nothing crosses an isolated boundary, so perturbing its edges never tested it; its stability earns no confidence (#161).
@@ -375,6 +390,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
         ...(cand.broken_by ? { robustness_detail: { stability: cand.stability, threshold: d.thresholds.robustness, broken_by: cand.broken_by } } : {}),
       },
       treatment: sel.treatment,
+      ...(valueTier ? { value_tier: valueTier } : {}),
       favoring_signals: sel.favoring_signals.map((f) => ({
         ...f,
         evidence: evidenceFor(f.signal, cand),
@@ -383,7 +399,8 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       ...(sel.drivers_not_served.length ? { drivers_not_served: sel.drivers_not_served } : {}),
       contraindications_checked: sel.contraindications_checked,
       rejected_treatments: rejectedTreatments,
-      readiness: readinessFor({ target: t, signals, thresholds: d.thresholds, treatments: [...rejectedTreatments.map((r) => r.treatment), 'T3', 'T2'], freshness }),
+      readiness: extractionReadiness(signals, cand.modules.length, Boolean(cand.robust)),
+      readiness_checks: readinessFor({ target: t, signals, thresholds: d.thresholds, relative, treatments: [...rejectedTreatments.map((r) => r.treatment), 'T3', 'T2'], freshness }),
       evidence_gaps: [...new Set([...(cand.metrics.gaps ?? []), ...(partialDependencies ? ['External dependency evidence is partial. Additional edges may cross this boundary.'] : []), ...seamGaps(cand, signals), ...(fe?.gaps ?? []), ...sel.evidence_gaps.map((g) => `${g} not measured`), ...(cap.capped ? [cap.reason] : []), ...(lowered ? [lowered] : []), ...(historyGap ? [historyGap] : [])])],
       confidence,
       ...(historyGap && { unmeasured: ['evolutionary'] }),
@@ -400,24 +417,28 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       recovery: { type: (card0.rollback_strategies ?? ['revert'])[0] ?? 'revert' },
       irreversible: false,
       retain_score: sel.treatment === 'T0' ? 1 : +Math.max(0, 1 - 0.25 * sel.favoring_signals.length).toFixed(2),
-      heuristics_used: [...heuristics, band ?? bandUsed[t]],
+      heuristics_used: [...heuristics, band ?? bandUsed[t], ...Object.entries(relative).map(([metric, limit]) => `relative threshold ${metric}<=${limit} (25th percentile with absolute floor)`)],
     };
-    assertArtifact('decomposition-recommendation', rec);
     recommendations.push({ ...rec, id, reused: Boolean(existing), evaluations: sel.evaluations, sequence: sel.sequence, serves: sel.serves });
   }
+  const sequence = sequenceCandidates(graph, recommendations);
+  recommendations.sort(compareReadiness);
+  const bodies = recommendations.map(({ reused, ...body }) => {
+    assertArtifact('decomposition-recommendation', body.id === 'new' ? { ...body, id: 'DEC-0000' } : body);
+    return body;
+  });
   if (!dryRun) {
     const dir = join(ctx.paths.base, 'decompositions');
     mkdirSync(dir, { recursive: true });
-    for (const r of recommendations) {
-      const { reused, ...body } = r;
-      writeFileSync(join(dir, `${r.id}.json`), `${JSON.stringify(JSON.parse(canonicalJSON(body)), null, 2)}\n`);
+    for (const body of bodies) {
+      writeFileSync(join(dir, `${body.id}.json`), `${JSON.stringify(JSON.parse(canonicalJSON(body)), null, 2)}\n`);
     }
   }
   // Drivers whose words are recorded nowhere: not given, not in the configuration, not carried from an earlier record.
   // Every driver whose saved provenance has neither: empty only when each record holds words for each driver.
   const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || (p.quote && !p.quote_unspecific)));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
-  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
+  const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, sequence, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, readiness: r.readiness, wave: r.wave, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
   if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: { ...summary, graph_generation: gen } });
   return { ...summary, details: recommendations };
 }

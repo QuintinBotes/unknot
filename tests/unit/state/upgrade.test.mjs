@@ -60,3 +60,11 @@ test('slice and campaign bodies missing list fields get empty lists, without tou
   assert.deepEqual(stored, { id: 'UK-0001', objective: 'x', scope: { include: ['a/**'] } });
   assert.deepEqual(upgradeCampaign({ id: 'C-1' }).alternatives, []);
 });
+
+test('older decomposition predicate rows survive the numeric readiness upgrade', () => {
+  const prior = { ...v10(), readiness: [{ treatment: 'T2', signal: 'cycle.size', value: 3 }] };
+  const upgraded = upgradeDecomposition(prior);
+  assert.equal(upgraded.readiness, 0.583);
+  assert.deepEqual(upgraded.readiness_checks, prior.readiness);
+  assert.equal(upgradeDecomposition({ ...prior, readiness: 0.9 }).readiness, 0.9);
+});

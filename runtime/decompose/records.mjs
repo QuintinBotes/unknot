@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { UnknotError } from '../core/errors.mjs';
 import { upgradeDecomposition } from '../state/upgrade.mjs';
+import { compareReadiness } from './readiness.mjs';
 import { INVASIVENESS } from './select.mjs';
 
 const ID = /^DEC-\d{4,}$/;
@@ -56,7 +57,7 @@ export function metricMismatches(rec) {
     if (value === null || value === undefined || !(metric in m)) return;
     if (m[metric] !== value) out.push({ metric, summary: m[metric], evaluation: value, where });
   };
-  for (const r of rec.readiness ?? []) check(r.signal, r.value, `readiness ${r.treatment}`);
+  for (const r of rec.readiness_checks ?? []) check(r.signal, r.value, `readiness ${r.treatment}`);
   for (const t of rec.rejected_treatments ?? []) for (const f of t.failed_predicates ?? []) check(f.signal, f.value, `rejected ${t.treatment}`);
   for (const f of rec.favoring_signals ?? []) check(f.signal, f.value, 'favouring signal');
   return out;
@@ -144,12 +145,13 @@ export function referencedIds(ctx) {
 export function listRecords(ctx) {
   const all = loadRecords(ctx);
   const gen = currentGeneration(ctx);
-  return all.map((r) => ({
+  return all.sort(compareReadiness).map((r) => ({
     id: r.id,
     name: r.candidate.name ?? '',
     ...(r.candidate.name_share !== undefined && { name_share: r.candidate.name_share }),
     target: r.target,
     treatment: r.treatment,
+    readiness: r.readiness,
     confidence: r.confidence,
     size: r.candidate.modules.length,
     graph_generation: r.graph_generation ?? null,
@@ -197,6 +199,9 @@ export function summaryLine(r) {
     size: r.candidate.modules.length,
     treatment: r.treatment,
     confidence: r.confidence,
+    readiness: r.readiness,
+    ...(r.wave !== undefined ? { wave: r.wave, sequencing: r.sequencing } : {}),
+    ...(r.value_tier ? { value_tier: r.value_tier.tier } : {}),
     next_rejected: next ? `${next.treatment}: ${next.reason}` : '',
   };
 }

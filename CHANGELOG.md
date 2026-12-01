@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Decomposition ranks candidates by extraction readiness and shows dependency-ordered treatment waves, including data and call-contract prerequisites. Opt in to relative T2/T3 thresholds with `decomposition.relative_thresholds` or declare value tiers and their provenance with `decomposition.value_tiers`. In record JSON, `readiness` is the score and `readiness_checks` holds the treatment predicate table (#390, #406, #407).
+
 - `unknot import runtime` accepts JSON and CSV table usage exports. Matched table hits and endpoint accesses are recorded with provenance and feed decomposition's data coupling and shared-writer evidence (#408).
 - C# domain-event mapping recognizes MediatR dispatches, common handler interfaces, custom event bus conventions and outbox adds. `unknot architecture` writes an events catalogue with publishing and handling modules (#410).
 - Configure C# team attributes for controllers, actions, and Minimal API endpoint metadata. Decomposition alignment uses the declared team when a file identifies one team (#403).
