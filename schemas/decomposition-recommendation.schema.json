@@ -18,6 +18,16 @@
       "type": "string",
       "minLength": 1
     },
+    "declared_context": {
+      "description": "The declared context containing the largest share of the candidate's files, when that share is a strict majority.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "share"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "share": { "type": "number", "exclusiveMinimum": 0.5, "maximum": 1 }
+      }
+    },
     "supersedes_overlap": {
       "description": "Share of members the two records have in common (of the larger).",
       "type": "number",

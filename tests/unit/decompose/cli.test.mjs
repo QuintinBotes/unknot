@@ -12,6 +12,7 @@ import { mkTmp } from '../../helpers/tmp.mjs';
 
 const { run } = await import('../../../runtime/cli/commands/decompose.mjs');
 const { parseArgs } = await import('../../../runtime/cli/util.mjs');
+const { decompose } = await import('../../../runtime/decompose/index.mjs');
 
 const imports = (names, self) => names.filter((m) => m !== self).map((m) => `import { f_${m} } from './${m}.js';`).join('\n');
 const group = (dir, names) => Object.fromEntries(names.map((n) => [`shop/${dir}/${n}.js`, `${imports(names, n)}\nexport function f_${n}() { return 1; }\n`]));
@@ -248,4 +249,71 @@ test('compare reads the run and membership emitted by a scoped decompose command
   assert.deepEqual(report.moved, [scenario.member]);
   assert.equal(report.groups[0].before.cohesion, from.candidate.metrics['boundary.cohesion']);
   assert.ok(report.groups[0].after.cohesion < report.groups[0].before.cohesion);
+});
+
+const contexts = {
+  Orders: ['shop/orders/o[0-2].js', './shop/orders/o0.js', 'shop/stock/s0.js'],
+  Payments: ['shop/orders/o3.js', 'shop/stock/s[1-2].js'],
+  Shipping: ['shop/orders/o4.js'],
+};
+
+test('compare scores three declared contexts against the latest run and shows candidates spanning them', async () => {
+  const previous = JSON.parse((await cli('shop/**', '--target', 'backend', '--json', '--full')).out);
+  assert.ok(previous.details.some((d) => d.candidate.modules.includes('module:shop/stock/s1.js')));
+  const { details: [order] } = JSON.parse((await cli('shop/orders/**', '--target', 'backend', '--json', '--full')).out);
+  assert.equal(order.candidate.modules.length, 5);
+  const file = join(r.dir, 'contexts.json');
+  writeFileSync(file, JSON.stringify({ contexts }));
+  const args = ['compare', '--context-map', 'contexts.json'];
+  const report = JSON.parse((await cli(...args, '--json')).out);
+  assert.equal(report.run_id, order.run_id);
+  assert.equal(report.graph_generation, order.graph_generation);
+  assert.deepEqual(report.top_level, {
+    contexts: [
+      { name: 'Orders', files: 4, best_match: order.id, jaccard: 0.5, purity: 0.6, coverage: 0.75 },
+      { name: 'Payments', files: 3, best_match: order.id, jaccard: 1 / 7, purity: 0.2, coverage: 1 / 3 },
+      { name: 'Shipping', files: 1, best_match: order.id, jaccard: 0.2, purity: 0.2, coverage: 1 },
+    ],
+    unmatched_contexts: ['Payments'],
+    spanning_candidates: [{ id: order.id, contexts: [
+      { name: 'Orders', share: 0.6 }, { name: 'Payments', share: 0.2 }, { name: 'Shipping', share: 0.2 },
+    ] }],
+  });
+  assert.deepEqual(report.drill_down.contexts.map((c) => c.best_match), [null, null, null]);
+  assert.deepEqual(report.drill_down.unmatched_contexts, Object.keys(contexts));
+  assert.deepEqual(report.drill_down.spanning_candidates, []);
+  const { out } = await cli(...args);
+  assert.match(out, /Top-level candidates\nname\s+files\s+best_match\s+jaccard\s+purity\s+coverage/);
+  assert.match(out, /Unmatched contexts: Payments/);
+  assert.match(out, /Spanning candidates:\n\s+DEC-\d+\s+Orders 60.0%, Payments 20.0%, Shipping 20.0%/);
+  assert.match(out, /Drill-down candidates/);
+
+  writeFileSync(file, JSON.stringify(Object.entries(contexts).map(([name, globs]) => ({ name, globs }))));
+  assert.deepEqual(JSON.parse((await cli(...args, '--json')).out), report);
+  writeFileSync(file, JSON.stringify({ contexts: { Bad: 'shop/**' } }));
+  await assert.rejects(cli(...args), { code: 'UK_SCHEMA_INVALID' });
+  await assert.rejects(cli('compare', 'move.json', '--context-map', 'contexts.json'), { code: 'UK_SCHEMA_INVALID' });
+});
+
+test('a configured map annotates saved majorities without changing candidate formation', async () => {
+  const own = await analyse('modular-monolith', {
+    config: { decomposition: { context_map: 'contexts.json' } },
+    extra: {
+      ...group('orders', ['o0', 'o1', 'o2', 'o3', 'o4']),
+      ...group('stock', ['s0', 's1', 's2', 's3', 's4']),
+      'contexts.json': JSON.stringify({ contexts }),
+    },
+    skipDiagnose: true,
+  });
+  const scope = ['shop/**'];
+  const { context_map, ...decomposition } = own.config.decomposition;
+  const baseline = await decompose(own.ctx, { config: { ...own.config, decomposition }, scope, dryRun: true });
+  const { details } = JSON.parse((await cliIn(own.dir, ...scope, '--json', '--full')).out);
+  const boundary = ({ fingerprint, candidate, treatment }) => ({ fingerprint, candidate, treatment });
+  assert.deepEqual(details.map(boundary), JSON.parse(JSON.stringify(baseline.details.map(boundary))));
+  assert.deepEqual(details.filter((d) => d.declared_context).map((d) => d.declared_context), [{ name: 'Orders', share: 0.6 }]);
+  const order = details.find((d) => d.declared_context);
+  const saved = JSON.parse((await cliIn(own.dir, 'show', order.id, '--json')).out);
+  assert.deepEqual(saved.declared_context, order.declared_context);
+  assert.match((await cliIn(own.dir, 'show', order.id)).out, /Declared context: Orders \(60.0% of files\)/);
 });

@@ -101,6 +101,27 @@ A candidate is named after what most of it is: the deepest namespace (module att
 - `unknot decompose prune [--dry-run]` removes the superseded records and says which; records that a campaign or slice references stay.
 - `unknot decompose show <DEC-id> [--json]` prints one record: metrics, a Contracts section (`contracts.present`, `clients.count`, then each route with its client interfaces and, when a workspace map supplied it, the repository that serves it; `unmeasured` when none was looked for or found), favouring signals with their evidence, rejections, a readiness table and the gaps. `list` and `show` are subcommands only as the first positional.
 
+### Compare with a declared context map
+
+After running `unknot map` and `unknot decompose`, run `unknot decompose compare --context-map contexts.json` for text tables, or add `--json` for a report with `top_level` and `drill_down` results. The command uses the latest saved decomposition results on the current graph. The existing `unknot decompose compare <scenario.json>` form still predicts the effect of moving a member.
+
+Put the JSON file inside the repository. Use either a `contexts` object or an array of `{ "name": "...", "globs": [...] }` entries with unique names.
+
+```json
+{
+  "contexts": {
+    "Billing": ["src/Billing/**", "src/Shared/Invoice.cs"],
+    "Shipping": ["src/Shipping/**/*.cs"]
+  }
+}
+```
+
+Paths and globs are anchored at the repository root and matched against mapped module files. Files outside the saved run's scope still count toward the declared context if they are mapped. A file counts once per matching context, and can belong to several contexts.
+
+Each level reports the saved record with the highest Jaccard score for each context. Jaccard divides shared files by all distinct files in the candidate or context. Purity divides shared files by the candidate's file count, and coverage divides them by the context's file count. Ties go to the first record by ID. With no shared files, the best match is empty and all three scores are zero. A context with a best Jaccard score below 0.2 is unmatched. A candidate is flagged as spanning contexts when at least three each contain more than 10% of its files.
+
+Set `decomposition.context_map: contexts.json` to annotate saved recommendations and `decompose show` with `declared_context: { name, share }` when a context contains more than half of the candidate's files. The largest share wins, with ties resolved by context name. The annotation leaves candidate formation and treatment selection unchanged.
+
 ### Metrics
 
 Computed for each candidate. They are relative to your repository, not absolute grades, and each missing one is listed in `evidence_gaps` instead of being guessed.

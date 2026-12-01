@@ -12,6 +12,7 @@ import recommendationSchema from '../../../schemas/decomposition-recommendation.
 import { UnknotError } from '../../core/errors.mjs';
 import { findProjectRoot, projectPaths } from '../../core/project.mjs';
 import { readManifest } from '../local-evidence.mjs';
+import { compareContextMap, readContextMap } from '../../decompose/context-map.mjs';
 import { compareMove, moveText } from '../../decompose/move.mjs';
 import { workflowReport, workflowText } from '../../decompose/workflows.mjs';
 import { decompose } from '../../decompose/index.mjs';
@@ -22,7 +23,7 @@ import { open } from './_shared.mjs';
 
 const DRIVER_IDS = recommendationSchema.$defs.driver.enum;
 const DRIVER_LIST = DRIVER_IDS.join(', ');
-export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
+export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | compare --context-map <file> [--json] | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
 
 // The share of a candidate's files its name stands for (#393), so a name never overstates its content.
 const shareOf = (r) => (r.name_share !== undefined && r.name_share < 1 ? ` (name covers ${Math.round(r.name_share * 100)}% of files)` : '');
@@ -61,6 +62,7 @@ function showText(rec) {
     lines.push(`  ${p.driver}: ${p.source ?? 'no source'}${p.quote_unspecific ? ' (shared quote is unspecific)' : p.quote ? ` - "${p.quote}"` : ' (no quote: the person\'s words are not recorded)'}${p.carried_from ? ` (carried from ${p.carried_from})` : ''}`);
   }
   for (const quote of sharedQuotes) lines.push(`  Unspecific driver quote (shared context): "${quote}"`);
+  if (rec.declared_context) lines.push(`Declared context: ${rec.declared_context.name} (${(rec.declared_context.share * 100).toFixed(1)}% of files)`);
   if (rec.scope) lines.push(`Scope: ${rec.scope.entries.length ? rec.scope.entries.join(' ') : 'everything'} (${rec.scope.matched} of ${counted(rec.scope.total, 'file')})`);
   if (c.name_share !== undefined) lines.push(`Candidate name represents ${Math.round(c.name_share * 100)}% of its files.`);
   lines.push('', `Top files: ${(c.top_files ?? []).join(', ') || '-'}`);
@@ -170,6 +172,22 @@ const driverNotices = (res) => [...(res.drivers?.length ? [] : [
   ? ['Notice: a quote shared across drivers is unspecific. Use --driver-quote <id>=<their words> to record evidence for each driver.'] : []),
 ...(res.drill_down ?? []).map((x) => `Notice: build unit ${x.unit} holds ${x.files} files (over decomposition.drill_down_files), so its files were partitioned too: ${x.candidates} inner candidate${x.candidates === 1 ? '' : 's'} with drill_down_of. To analyse it alone: ${x.command}`)];
 
+function contextMapText(report) {
+  const lines = [`Declared context comparison (graph ${report.graph_generation}${report.run_id ? `, run ${report.run_id}` : ''})`];
+  for (const [title, level] of [['Top-level candidates', report.top_level], ['Drill-down candidates', report.drill_down]]) {
+    const rows = level.contexts.map((row) => ({
+      ...row, best_match: row.best_match ?? '-', jaccard: row.jaccard.toFixed(3),
+      purity: row.purity.toFixed(3), coverage: row.coverage.toFixed(3),
+    }));
+    lines.push('', title, table(rows, ['name', 'files', 'best_match', 'jaccard', 'purity', 'coverage']),
+      `Unmatched contexts: ${level.unmatched_contexts.join(', ') || '(none)'}`,
+      'Spanning candidates:',
+      ...level.spanning_candidates.map(({ id, contexts }) => `  ${id}  ${contexts.map(({ name, share }) => `${name} ${(share * 100).toFixed(1)}%`).join(', ')}`));
+    if (!level.spanning_candidates.length) lines.push('  (none)');
+  }
+  return lines.join('\n');
+}
+
 export async function run({ positional, flags }) {
   for (const id of flags['driver[]'] ?? []) {
     if (DRIVER_IDS.includes(id)) continue;
@@ -178,11 +196,19 @@ export async function run({ positional, flags }) {
     const message = id === true ? '--driver needs an id' : `unknown --driver ${JSON.stringify(id)}`;
     throw new UnknotError('UK_USAGE', `${message}. Valid IDs: ${DRIVER_LIST}.${hint}`);
   }
+  const byContext = flags.context_map !== undefined;
+  if (byContext && (positional[0] !== 'compare' || typeof flags.context_map !== 'string' || !flags.context_map)) {
+    throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
+  }
   if (['workflows', 'compare'].includes(positional[0])) {
-    if (positional.length !== 2) throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
+    if (positional.length !== (byContext ? 1 : 2)) throw new UnknotError('UK_SCHEMA_INVALID', USAGE);
     const paths = projectPaths(findProjectRoot(flags.cwd));
     if (!existsSync(paths.db)) throw new UnknotError('UK_NOT_INITIALIZED', 'run unknot map and decompose first');
     const { ctx, config } = open(flags, { readOnly: true });
+    if (byContext) {
+      const report = compareContextMap(ctx, readContextMap(ctx, flags.context_map));
+      return flags.json ? output(report, { json: true }) : output(contextMapText(report));
+    }
     const manifest = readManifest(ctx, positional[1]);
     if (positional[0] === 'compare') {
       const report = compareMove(ctx, manifest, config.decomposition.weights);
