@@ -74,6 +74,7 @@ export class FileFacts extends Map {
       super.set(path, replacement);
     }
   }
+  get hasPageRewrites() { return this.#pageRewrites.size > 0; }
   pageSignature(path) { return this.#pageRewrites.get(path) ?? ''; }
   /** Runs the registered finishers on `facts`, a copy of some of `path`'s. */
   finishing(path, facts) {
@@ -96,7 +97,7 @@ export class FileFacts extends Map {
     return super.has(path) ? this.#src.part(path, id) : this.finishing(path, this.#src.part(path, id));
   }
   /** The files adapter `id` extracted facts from. */
-  extractedBy(id) { return this.#paths.filter((p) => this.#src.adaptersOf(p).includes(id)); }
+  extractedBy(id) { return this.#paths.filter((p) => this.#src.hasPart(p, id)); }
   /** Files read so far. */
   loaded() { return super.keys(); }
   /** The files in `paths` (sorted), read and written through this map; `part` reads only that adapter's facts. */

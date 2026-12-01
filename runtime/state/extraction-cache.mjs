@@ -2,13 +2,14 @@
 // projection keys share file_index but have their own formats.
 import { storePathId, textMatch } from './dictionary-keys.mjs';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { packExtractionPage, PAGE_BYTES, pageReader } from './extraction-pages.mjs';
+import { packExtractionMember, packExtractionPage, PAGE_BYTES, pageReader } from './extraction-pages.mjs';
 import { FileFacts } from '../graph/file-facts.mjs';
 
 const MIN_PACKED_BYTES = 256;
 const MAX_PACKED_BYTES = 16 * 1024 * 1024;
 const PREFETCH_FILES = 64;
 const PREFETCH_ROW_BYTES = 64 * 1024;
+const hasFacts = (part) => part.json !== '[]' && part.facts?.length !== 0;
 
 export function encodeExtraction(json) {
   const bytes = Buffer.byteLength(json);
@@ -75,12 +76,14 @@ export function extractionRows(db) {
 /**
  * The facts of each mapped file, decoded only when asked for (#145). `add` records, in adapter
  * order, a part of a file's facts: `{ facts }` in memory, `{ json }`, or `{ row }`, a valid paged
- * cache row whose page is read on demand. `prepare(path, facts)` runs once on a file's facts.
+ * cache row whose page is read on demand. `reuse` records a file from the published reference
+ * snapshot, with `restore` supplying its row metadata on the first read.
+ * `prepare(path, facts)` runs once on a file's facts.
  * `reads` counts what lazy reads decoded; `all` what reading every file (decodeAll) did. A row another writer
  * replaced is read again if its key is unchanged, else reported to `lost`. Members of sparse
  * pages are listed in `repack`.
  */
-export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, staged = null } = {}) {
+export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, restore, staged = null } = {}) {
   const member = pageReader(db, () => reads.pages++);
   const retry = db.prepare(`SELECT i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
     (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id AND adapter<>'quality:link') AS live FROM file_index_by_path i
@@ -113,7 +116,17 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
     reads.facts += p.facts.length;
     return p.facts;
   };
+  function partsOf(path) {
+    const stored = parts.get(path);
+    if (!stored || Array.isArray(stored)) return stored ?? [];
+    const { file, refs } = stored;
+    const restored = Object.keys(refs).filter((adapter) => refs[adapter] !== 0)
+      .map((adapter) => ({ adapter, row: restore(file, adapter, refs[adapter]) }));
+    parts.set(path, restored);
+    return restored;
+  }
   const self = {
+    reuse(file, refs) { parts.set(file.path, { file, refs }); },
     add(path, adapter, part) {
       if (!parts.has(path)) parts.set(path, []);
       if (!part) return;
@@ -122,14 +135,14 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
         staged.put(path, adapter, part.json);
         part = { staged: true };
       }
-      parts.get(path).push({ adapter, ...part });
+      partsOf(path).push({ adapter, ...part });
     },
     has: (path) => parts.has(path),
     of(path) {
       let facts = loaded.get(path);
       if (facts) return facts;
       facts = [];
-      const ps = parts.get(path) ?? [];
+      const ps = partsOf(path);
       for (const p of ps) {
         const batch = staged ? readPart(path, p) : p.facts ?? decode(path, p);
         if (!owners.has(path) && batch.some((f) => f.kind === 'node' && f.type === 'module')) owners.set(path, p.adapter);
@@ -142,7 +155,7 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
     },
     /** Adapter `adapter`'s facts of `path` alone, decoded without the other adapters' (#145 M4). */
     part(path, adapter) {
-      const p = parts.get(path)?.find((x) => x.adapter === adapter);
+      const p = partsOf(path).find((x) => x.adapter === adapter);
       if (!p) return [];
       if (staged) {
         const facts = readPart(path, p);
@@ -159,7 +172,16 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
     },
     moduleAdapter: (path) => owners.get(path),
     /** The adapters whose result for `path` holds facts. */
-    adaptersOf: (path) => (parts.get(path) ?? []).filter((p) => p.json !== '[]' && p.facts?.length !== 0).map((p) => p.adapter),
+    adaptersOf(path) {
+      const stored = parts.get(path);
+      if (!stored || Array.isArray(stored)) return (stored ?? []).filter(hasFacts).map((p) => p.adapter);
+      return Object.keys(stored.refs).filter((adapter) => stored.refs[adapter] !== 0);
+    },
+    hasPart(path, adapter) {
+      const stored = parts.get(path);
+      if (!stored || Array.isArray(stored)) return stored?.some((p) => p.adapter === adapter && hasFacts(p)) ?? false;
+      return Object.hasOwn(stored.refs, adapter) && stored.refs[adapter] !== 0;
+    },
     /** `fn()`'s decodes, counted as `all`. */
     asAll(fn) {
       const lazy = reads;
@@ -171,7 +193,7 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
       const lazy = reads;
       reads = all;
       const pending = [];
-      for (const path of paths) if (!loaded.has(path)) for (const p of parts.get(path) ?? []) if (p.row) pending.push([path, p]);
+      for (const path of paths) if (!loaded.has(path)) for (const p of partsOf(path)) if (p.row) pending.push([path, p]);
       pending.sort((a, b) => a[1].row.extraction_page - b[1].row.extraction_page);
       for (const [path, p] of pending) decode(path, p);
       for (const path of paths) self.of(path);
@@ -200,8 +222,10 @@ export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, stage
 
 // Fresh results are staged within an extraction chunk. Promotion of existing rows
 // compares their original bytes and metadata so a concurrent edit always wins.
-// `placed(path, page, slot)` learns where a grouped result was written.
-export function extractionBatch(store, adapter, placed = () => {}) {
+// `placed(path, page, slot)` learns where a result was written. A disk-backed map
+// needs page references for every result. An ordinary re-map also keeps its new
+// results in pages so later re-maps can reuse even a partial batch by reference.
+export function extractionBatch(store, adapter, placed = () => {}, { paged = false, pageNew = false } = {}) {
   const db = store.db;
   const insertPage = db.prepare('INSERT INTO extraction_pages(payload) VALUES(?)');
   const put = db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
@@ -210,24 +234,28 @@ export function extractionBatch(store, adapter, placed = () => {}) {
   const unchanged = db.prepare(`SELECT 1 AS ok FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND adapter_version=? AND config_digest=? AND blob=? AND facts=? AND extraction_page IS ?`);
   const discard = db.prepare('DELETE FROM extraction_pages WHERE id=?');
   let pending = [], bytes = 0;
-  function write(rows, grouped) {
+  function write(rows, payload) {
     store.tx(() => {
-      const page = grouped ? insertPage.run(packExtractionPage(Buffer.from(rows.map((r) => r.json).join('\n')))).lastInsertRowid : null;
+      const page = payload === null ? null : insertPage.run(payload).lastInsertRowid;
       let written = 0;
       for (const [slot, r] of rows.entries()) {
-        if (!grouped && r.original !== undefined && typeof r.original !== 'string') continue;
-        const value = grouped ? String(slot) : encodeExtraction(r.json);
+        if (page === null && r.original !== undefined && typeof r.original !== 'string') continue;
+        const value = page === null ? encodeExtraction(r.json) : String(slot);
         let n = 0;
         if (r.original === undefined) n = (put.run(r.path, adapter, r.version, r.config, r.blob, value, page), 1);
-        else if ((grouped || value !== r.original) && unchanged.get(r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null)) n = (promote.run(value, page, r.path, adapter), 1);
-        if (n) placed(r.path, grouped ? Number(page) : null, slot, r);
+        else if ((page !== null || value !== r.original) && unchanged.get(r.path, adapter, r.version, r.config, r.blob, r.original, r.page ?? null)) n = (promote.run(value, page, r.path, adapter), 1);
+        if (n) placed(r.path, page === null ? null : Number(page), slot, r);
         written += n;
       }
-      if (grouped && !written) discard.run(page);
+      if (page !== null && !written) discard.run(page);
     });
   }
   function flush() {
-    if (pending.length) write(pending, pending.length >= 8);
+    if (pending.length) {
+      const payload = paged || pending.length >= 8 || (pageNew && pending.every((r) => r.original === undefined))
+        ? packExtractionPage(Buffer.from(pending.map((r) => r.json).join('\n'))) : null;
+      write(pending, payload);
+    }
     pending = [];
     bytes = 0;
   }
@@ -236,7 +264,7 @@ export function extractionBatch(store, adapter, placed = () => {}) {
       const size = Buffer.byteLength(row.json);
       if (pending.length === 64 || bytes + size + 1 > PAGE_BYTES) flush();
       if (size > PAGE_BYTES || row.json.includes('\n')) {
-        write([row], false);
+        write([row], paged || (pageNew && row.original === undefined) ? packExtractionMember(row.json) : null);
         return;
       }
       bytes += size + (pending.length ? 1 : 0);

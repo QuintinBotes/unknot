@@ -49,7 +49,7 @@ import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
 import { readChunked, writeChunked } from './chunked-map.mjs';
 import { Graph } from './graph.mjs';
-import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, parseGitLog } from './history.mjs';
+import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, largeChangeset, parseGitLog } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -246,6 +246,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const dirtyDependencies = new Set(dependencies.entries.length && commit
     ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
+  const shallow = cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null;
   const fastKey = cen.files.every((f) => f.blob || (!analysable(f) && !generatedInputs.has(f.path))) ? digest({
     v: FAST_VERSION, analysisCoverage: 2, linkVersion: LINK_STATE_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
@@ -253,7 +254,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),
     ...(tempo.entry && { tempo: tempo.entry.digest }),
     imports: [imports, statsImports, deliveryImports],
-    shallow: cen.repo && git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true' ? shallowBoundary(ctx.root) : null,
+    shallow,
   }) : null;
   const last = fastKey && ctx.store.meta('map:last');
   if (last && !full && !dependencyImport && !tempoImport && !runtimeImport) {
@@ -283,7 +284,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
           link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
           facts_read: { files: 0, facts: 0, pages: 0, all: { files: 0, facts: 0, pages: 0 } },
-          projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
+          link_inputs: { checked: 0, loaded: 0 },
+          projection: saved.projection && { ...saved.projection, hashed: 0, metadata_chunks: 0, pages: { dirty: 0, read: 0 } },
           discover_files: undefined,
           staging_bytes: undefined,
           unchanged: true,
@@ -298,17 +300,22 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const mode = full || !ctx.store.meta('generation') ? 'full' : 'incremental';
   staged = stage(cen.files.length);
   const cachedRows = extractionRows(ctx.store.db);
+  const cacheKeys = new Map();
   // Each file's facts (all adapters), decoded when asked for (#145). The census decides what is test
   // code (test projects included); an adapter's own path rule only adds to it, so every command sees one classification.
   const byFile = lazyExtractions(ctx.store.db, {
     staged,
+    restore(file, adapter, [page, slot]) {
+      const { version, keyOf } = cacheKeys.get(adapter);
+      return { blob: file.blob, adapter_version: version, config_digest: keyOf(file), extraction_page: page, facts: String(slot) };
+    },
     prepare(path, facts) {
       if (filesByPath.get(path)?.kind === 'test') for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.attrs) f.attrs.is_test = true;
     },
     lost: (path, adapter) => failures.push({ path, adapter, error: 'its cache entry changed during the map: map again' }),
   });
   const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
-  const stalePage = pageReader(ctx.store.db);
+  const stalePage = pageReader(ctx.store.db, undefined, { sparse: false });
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   // `full`: a key no earlier map used, so no cached reference or link state matches.
   const linkKey = digest({ v: LINK_STATE_VERSION, ...(full && { full: randomUUID() }), configDigest, adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}]), unavailable });
@@ -316,8 +323,15 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   // same is not looked up again. A stale reference is read again by its key (lazyExtractions).
   const refs = cacheRefs(ctx.store, linkKey);
   const fileSig = (f) => f?.blob && `${f.blob.slice(-16)}${f.kind.slice(0, 2)}${f.is_test ? 1 : 0}${f.context ? 1 : 0}`;
-  const sigs = new Map(cen.files.map((f) => [f, fileSig(f)]));
-  const keptRefs = new Map(cen.files.map((f) => [f, refs.of(f.path, sigs.get(f))]));
+  const unchecked = [];
+  const reused = new Map();
+  for (const file of cen.files) {
+    const kept = refs.reuse(file.path, fileSig(file));
+    if (kept) {
+      byFile.reuse(file, kept);
+      for (const id of Object.keys(kept)) reused.set(id, (reused.get(id) ?? 0) + 1);
+    } else unchecked.push(file);
+  }
   const empty = emptyExtractions(ctx.store, scope.length > 0 || refs.known.size > 0);
   for (const adapter of loaded) {
     if (!adapter.extract && !adapter.extractBatch) continue;
@@ -327,24 +341,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     // its bytes: a file that becomes test code under a newer rule must be extracted again.
     const kindOf = (f) => `${f?.kind ?? ''}${f?.is_test ? '|test' : ''}${f?.context ? '|context' : ''}`;
     const keyOf = (f) => od + '|' + kindOf(f);
-    const emptyCache = empty.forAdapter(adapter.id, od);
-    const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot, row) => {
-      if (page !== null) refs.keep(path, sigs.get(filesByPath.get(path)), adapter.id, [page, slot]);
-      if (!staged || row.original !== undefined) return;
-      byFile.add(path, adapter.id, page === null ? { json: row.json } : { row: {
-        blob: row.blob, adapter_version: row.version, config_digest: row.config, extraction_page: page, facts: String(slot),
-      } });
-    });
-    const emptyHits = [];
-    const migrateEmpty = () => {
-      if (emptyHits.length) ctx.store.tx(() => {
-        for (const f of emptyHits) {
-          emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
-          refs.keep(f.path, sigs.get(f), adapter.id, 0);
-        }
-      });
-      emptyHits.length = 0;
-    };
+    cacheKeys.set(adapter.id, { version: adapter.version, keyOf });
     // Repository-level context files (kept outside the scope) go only to adapters that declare them.
     // `capabilities.sniff`: files of a glob that an adapter also reads when their first 4000 characters match.
     const sniff = adapter.capabilities?.sniff;
@@ -356,17 +353,42 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const reads = matcher(adapter.capabilities?.files);
     const readsContext = matcher(adapter.capabilities?.context_files);
     // A file whose census entry is unchanged is read by the adapters that read it at the last map.
-    const files = cen.files.filter((f) => {
-      const kept = keptRefs.get(f);
-      const read = kept ? adapter.id in kept : (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id);
+    const files = unchecked.filter((f) => {
+      const read = (analysable(f) && ((f.context ? readsContext : reads)(f.path) || sniffed(f))) || generatedInputs.get(f.path)?.includes(adapter.id);
       if (read) refs.reader(f.path);
       return read;
     });
+    const reusedCount = reused.get(adapter.id) ?? 0;
+    const fileCount = reusedCount + files.length;
+    stats.cached += reusedCount;
+    if (reusedCount) onProgress?.(reusedCount, fileCount, `map ${adapter.id} files`);
+    if (!files.length) {
+      stats.adapters[adapter.id] = { files: fileCount, extracted: 0, cached: reusedCount };
+      continue;
+    }
+    const emptyCache = empty.forAdapter(adapter.id, od);
+    const positives = extractionBatch(ctx.store, adapter.id, (path, page, slot, row) => {
+      if (page !== null) refs.keep(path, fileSig(filesByPath.get(path)), adapter.id, [page, slot]);
+      if (!staged || row.original !== undefined) return;
+      byFile.add(path, adapter.id, page === null ? { json: row.json } : { row: {
+        blob: row.blob, adapter_version: row.version, config_digest: row.config, extraction_page: page, facts: String(slot),
+      } });
+    }, { paged: Boolean(staged), pageNew: mode === 'incremental' });
+    const emptyHits = [];
+    const migrateEmpty = () => {
+      if (emptyHits.length) ctx.store.tx(() => {
+        for (const f of emptyHits) {
+          emptyCache.promote(f.path, f.blob, kindOf(f), keyOf(f));
+          refs.keep(f.path, fileSig(f), adapter.id, 0);
+        }
+      });
+      emptyHits.length = 0;
+    };
     const misses = [];
     function* filesToLookUp() {
-      let scanned = 0;
+      let scanned = reusedCount;
       for (const f of files) {
-        onProgress?.(scanned++, files.length, `map ${adapter.id} files`);
+        onProgress?.(scanned++, fileCount, `map ${adapter.id} files`);
         if (!f.blob) {
           try {
             readEntry(ctx.root, f);
@@ -375,16 +397,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
             continue;
           }
         }
-        const ref = keptRefs.get(f)?.[adapter.id];
-        if (ref !== undefined) {
-          byFile.add(f.path, adapter.id, ref === 0 ? undefined : { row: { blob: f.blob, adapter_version: adapter.version, config_digest: keyOf(f), extraction_page: ref[0], facts: String(ref[1]) } });
-          refs.keep(f.path, sigs.get(f), adapter.id, ref);
-          stats.cached++;
-          continue;
-        }
         if (!full && emptyCache.has(f.path, f.blob, kindOf(f))) {
           byFile.add(f.path, adapter.id);
-          refs.keep(f.path, sigs.get(f), adapter.id, 0);
+          refs.keep(f.path, fileSig(f), adapter.id, 0);
           stats.cached++;
           continue;
         }
@@ -396,7 +411,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (!full && hit && hit.blob === f.blob && hit.adapter_version === adapter.version && hit.config_digest === keyOf(f)) {
         if (hit.extraction_page != null) {
           byFile.add(f.path, adapter.id, { row: hit });
-          refs.keep(f.path, sigs.get(f), adapter.id, [hit.extraction_page, Number(hit.facts)]);
+          refs.keep(f.path, fileSig(f), adapter.id, [hit.extraction_page, Number(hit.facts)]);
         }
         else {
           const json = extractionJSON(hit.facts);
@@ -446,7 +461,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
               positives.add({ path: r.path, version: adapter.version, config: keyOf(entry), blob, json: text });
             } else {
               emptyCache.put(r.path, blob, kindOf(entry));
-              refs.keep(r.path, sigs.get(entry), adapter.id, 0);
+              refs.keep(r.path, fileSig(entry), adapter.id, 0);
             }
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
@@ -459,7 +474,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         }
         positives.flush();
       });
-      onProgress?.(files.length - misses.length + extracted, files.length, `map ${adapter.id} files`);
+      onProgress?.(fileCount - misses.length + extracted, fileCount, `map ${adapter.id} files`);
     };
     if (staged && !adapter.extractBatch && misses.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
       await extractParallel({
@@ -510,14 +525,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         writeResults(results, degraded);
       }
     }
-    stats.adapters[adapter.id] = { files: files.length, extracted, cached: files.length - misses.length };
+    stats.adapters[adapter.id] = { files: fileCount, extracted, cached: fileCount - misses.length };
   }
 
-  if (staged) {
-    sigs.clear();
-    keptRefs.clear();
-    globalThis.gc?.();
-  }
+  if (staged) globalThis.gc?.();
   lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
@@ -537,7 +548,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   let forAdapter = linkStates(ctx, linkKey, { perFile, filesByPath, extractedPaths, staleRows, staged });
   // What each linker reads of each file, kept between maps (#145 M4).
   let inputState = forAdapter('inputs');
-  let factsFor = linkInputs(inputState, perFile, loaded, staged);
+  const linkInputCounts = { checked: 0, loaded: 0 };
+  let factsFor = linkInputs(inputState, perFile, loaded, staged, linkInputCounts);
   const linkTimes = { inputs: performance.now() - linkStart };
   // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
   const segments = [];
@@ -572,10 +584,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (quality) onPhase?.('link');
   }
   const inputCommitStart = performance.now();
+  const inputsChanged = inputState.changed;
   inputState.commit();
+  const inputsStamp = inputState.stamps;
   linkTimes.inputs = +(linkTimes.inputs + (performance.now() - inputCommitStart)).toFixed(1);
   phases.link_adapters = linkTimes;
-  if (staged && !staged.incremental) staged.records('inputs').clear();
   forAdapter = inputState = null;
   const linkedEnd = global.length;
   const pageAt = new Uint8Array(linkedEnd);
@@ -625,6 +638,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           options: config.adapters?.[adapter.id] ?? {},
           evidence: config.evidence,
           now: observedAt,
+          stats,
           get factsByFile() { return (discoveryFacts ??= factsFor(adapter)); },
         });
         files.flush();
@@ -650,10 +664,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   }
   phases.discovery_adapters = discoveryTimes;
   factsFor = null;
-  if (staged?.incremental) {
-    staged.records('inputs').clear();
-    staged.records('inputs:kept').clear();
-  }
+  if (staged) staged.records('inputs').clear();
   if (tempo.entry) append(tempo.entry.facts.map(assertFact));
   // One id per thing, whichever adapter named it: an adapter that owns a node type's identity
   // (`canonicalId: { <type>: (id, options) => id }`) rewrites every id of that type.
@@ -751,8 +762,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     try {
       const sources = new Set(cen.files.filter((f) => f.kind === 'source' || f.kind === 'test').map((f) => f.path));
       // A clone deepened since the last map has the same HEAD: its shallow boundary is part of the key.
-      const shallow = git(ctx.root, ['rev-parse', '--is-shallow-repository'], { check: false }).stdout.trim() === 'true'
-        ? shallowBoundary(ctx.root) : null;
       const hkey = digest({ version: FAST_VERSION, day: nowISO().slice(0, 10), concentration: contributorAnalysisEnabled(config), commit, shallow, days: config.decomposition.history_days, floor: config.decomposition.history_min_commits, max: config.decomposition.max_changeset, min: config.decomposition.min_shared_commits, sources: [...sources].sort() });
       const hc = ctx.store.meta('history:cache');
       let h = null;
@@ -823,34 +832,40 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       return { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path), sources: () => byFile.adaptersOf(path).map((adapter) => ({ adapter })) };
     };
     // The staged writer consumes one page at a time.
-    const files = staged ? {
+    const files = {
       size: perFile.size,
       keys: () => perFile.keys(),
       has: (path) => perFile.has(path),
       get: filePage,
       *[Symbol.iterator]() { for (const path of perFile.keys()) yield [path, filePage(path)]; },
-    } : new Map();
-    if (!staged) for (const path of perFile.keys()) files.set(path, filePage(path));
-    const sections = [{ id: '', pages: files, rest: [] }];
+    };
+    const sections = [{ id: '', pages: files, rest: [], stamp: inputsStamp, changed: cleanFilePages && inputsChanged }];
     const restRange = (start, end) => output ? {
       *[Symbol.iterator]() { for (const f of output.range(start, end)) yield rewrite(f); },
     } : global.slice(start, end);
     let at = 0;
     for (const g of segments) {
       if (g.start > at) sections.push({ id: null, pages: null, rest: restRange(at, g.start) });
-      const pages = new Map();
-      for (const path of [...g.pages.keys()].sort(cmp)) {
-        const facts = g.pages.get(path);
-        if (typeof facts === 'function' || facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite), sources: g.source && (() => [{ adapter: g.id + ':link', ...g.source }]) });
-      }
+      const present = (facts) => typeof facts === 'function' || Boolean(facts?.length);
+      const pages = {
+        size: g.pages.size,
+        has: (path) => present(g.pages.get(path)),
+        *keys() { for (const [path, facts] of g.pages) if (present(facts)) yield path; },
+        get(path) {
+          const facts = g.pages.get(path);
+          return { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite), sources: g.source && (() => [{ adapter: g.id + ':link', ...g.source }]) };
+        },
+        *[Symbol.iterator]() { for (const path of this.keys()) yield [path, this.get(path)]; },
+      };
       const rest = output ? restRange(g.start, g.end) : [];
       if (!output) for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
-      sections.push({ id: g.id, pages, rest, stamp: g.stamp });
+      sections.push({ id: g.id, pages, rest, stamp: g.stamp, changed: g.relinked });
       at = g.end;
     }
     sections.push({ id: null, pages: null, rest: restRange(at, outputSize()) });
     return sections;
   }
+  const cleanFilePages = !failures.length && !semantic.size && !mutated.size && !perFile.hasPageRewrites;
   lap('coverage_ms', 'projection');
   const result = await publish(() => {
     // What was mapped, and whether it is behind what the team works on.
@@ -861,7 +876,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (stale) notes.push(stale);
     if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
     // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
-    const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
+    const epoch = [linkKey, cleanFilePages, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
     const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, staged, commitEvidence });
     perFile.release();
     byFile.release();
@@ -926,10 +941,11 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       facts: projection.facts,
       // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
       facts_read: byFile.counts,
+      link_inputs: linkInputCounts,
       // How many facts' keys were worked out again rather than kept from the last map, and whether the facts
       // were matched with the store from the runs a change reached (`runs`) or one by one (`store`) (#145).
       // and how many pages (one file's facts, or one linker's share for a file) changed and were read (#145 M4).
-      projection: { hashed: projection.hashed, matched: projection.matched, pages: projection.pages },
+      projection: { hashed: projection.hashed, matched: projection.matched, metadata_chunks: projection.metadataChunks, pages: projection.pages },
       nodes: projection.nodes,
       edges: projection.edges,
       ...(stats.constants && { constants: stats.constants }),
@@ -975,7 +991,12 @@ function cacheRefs(store, key) {
   const readers = new Map();
   return {
     known,
-    of: (path, sig) => (sig && known.get(path)?.[0] === sig ? known.get(path)[1] : undefined),
+    reuse(path, sig) {
+      const entry = known.get(path);
+      if (!sig || entry?.[0] !== sig) return undefined;
+      next.set(path, entry);
+      return entry[1];
+    },
     reader: (path) => readers.set(path, (readers.get(path) ?? 0) + 1),
     keep(path, sig, adapter, ref) {
       if (!sig) return;
@@ -986,7 +1007,10 @@ function cacheRefs(store, key) {
     save(drop) {
       for (const p of drop) next.delete(p);
       // Only a file every reading adapter has an entry for: its entry also says which adapters read it.
-      for (const [p, e] of next) if (Object.keys(e[1]).length !== readers.get(p)) next.delete(p);
+      for (const [p, n] of readers) {
+        const entry = next.get(p);
+        if (entry && Object.keys(entry[1]).length !== n) next.delete(p);
+      }
       store.tx(() => store.run("DELETE FROM file_index WHERE adapter='cache:refs'"));
       writeChunked(store, 'cache:refs.chunked', key, stamp(), next, prior);
     },
@@ -1154,7 +1178,7 @@ function historyFacts(root, config, sourcePaths, shallow, known, head) {
     facts.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
   }
   // Keep the requested calendar window separate from the extended co-change window.
-  const window = recent.filter((c) => !boundary.has(c.sha) && new Set(c.files.map((f) => f.path)).size <= d.max_changeset
+  const window = recent.filter((c) => !boundary.has(c.sha) && !largeChangeset(c.files, d.max_changeset)
     && c.files.some((f) => sourcePaths.has(f.path)));
   const windowGap = unmeasured ?? (window.length < need ? `only ${window.length} eligible commits in the ${d.history_days}-day window` : null);
   const activity = churn(windowGap ? [] : window);
@@ -1307,7 +1331,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       if (!counts) store.meta(COUNTS, JSON.stringify((counts = count(generation0))));
       store.meta('mapped_commit', commit ?? '');
       store.meta('mapped_at', observedAt);
-      return { generation: generation0, changed: false, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
+      return { generation: generation0, changed: false, hashed: runs.hashed, matched, metadataChunks: runs.metadataChunks, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
     } };
   }
   const generation = generation0 + 1;
@@ -1431,7 +1455,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
-    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
+    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, metadataChunks: runs.metadataChunks, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
   } };
 }
 

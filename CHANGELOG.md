@@ -91,6 +91,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- A re-map keeps extraction references for partial batches and checks link inputs only for changed files. Literal linking uses reverse references to recompute the affected strings, and projection opens only the metadata chunks reached by changed pages when its previous publication matches. Map JSON reports those reads alongside the extraction and projection counters (#145).
+
 - JavaScript and TypeScript barrel imports count toward the modules supplying the exports in hub rankings and decomposition coupling. Graph queries retain the original imports, and decomposition keeps barrels in candidate and slice scope. Decomposition excludes private tooling-only JavaScript workspace packages without production consumers and reports their paths (#386).
 
 - Warm maps rewrite only the generic summary chunks affected by an edit. JavaScript and Python can reuse links when SCIP covers only files from other languages. Literal discovery loads cached observations in a batch and rescans cache misses. Map JSON reports per-adapter durations in `phases.link_adapters` and `phases.discovery_adapters` (#145).

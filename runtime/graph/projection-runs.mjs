@@ -452,7 +452,7 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
     const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
     store.run('DELETE FROM file_index WHERE adapter=? AND config_digest<>?', PAGES, PAGES_FORMAT);
     const put = (path, value) => cache.putPage.run(path, PAGES, PAGES_FORMAT, String(generation), packPages(value));
-    put('', { g: String(generation), epoch, stamps });
+    put('', { g: String(generation), epoch, stamps, count: count - restCount });
     const read = store.db.prepare('SELECT key,value FROM temp.map_projection_pages WHERE chunk=?');
     for (let c = 0; c < PAGE_CHUNKS; c++) {
       const chunk = {};
@@ -461,29 +461,44 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
     }
   }
   store.meta(KEYS_STAMP, stampOf(generation, copies.size, restCount, order));
-  return { count, hashed: count, matched: 'store', pages: { dirty: pages, read: pages } };
+  return { count, hashed: count, matched: 'store', metadataChunks: 0, pages: { dirty: pages, read: pages } };
 }
 
-/** The last projection's head (`g`, `epoch`, `stamps`) and its pages (key → [sig, facts, hash]), or null. */
-function readPages(store) {
+/** Read only the metadata chunks reached by the changed pages when their base publication matches. */
+function readPages(store, sections, generation, epoch, currentRuns) {
   try {
-    let head = null;
-    const pages = new Map();
+    const read = store.db.prepare(`SELECT facts FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND config_digest=?`);
+    const row = read.get('', PAGES, PAGES_FORMAT);
+    if (!row) {
+      // The one row an earlier release wrote: its pages are written again in chunks.
+      const legacy = read.get('', PAGES, RUN_FORMAT);
+      if (!legacy) return null;
+      const snap = JSON.parse(brotliDecompressSync(legacy.facts));
+      return { ...snap, pages: new Map(Object.entries(snap.pages)), chunks: null };
+    }
+    const head = JSON.parse(brotliDecompressSync(row.facts));
+    const pageSections = sections.filter((s) => s.pages);
+    const sparse = currentRuns && head.g === generation && head.epoch === epoch
+      && Number.isSafeInteger(head.count) && Object.keys(head.stamps).length === pageSections.length
+      && pageSections.every((s) => s.changed && s.stamp?.was && s.stamp.now && head.stamps[s.id] === s.stamp.was);
     const chunks = [];
-    for (const row of store.iterate('SELECT path, facts FROM file_index WHERE adapter=? AND config_digest=?', PAGES, PAGES_FORMAT)) {
-      const value = JSON.parse(brotliDecompressSync(row.facts));
-      if (row.path === '') head = value;
-      else {
-        chunks[Number(row.path)] = value;
+    const pages = new Map();
+    if (sparse) {
+      for (const s of pageSections) for (const path of s.changed) {
+        const k = `${s.id}:${path}`;
+        const c = chunkOf(k);
+        const chunk = chunks[c] ??= JSON.parse(brotliDecompressSync(read.get(String(c), PAGES, PAGES_FORMAT).facts));
+        if (Object.hasOwn(chunk, k)) pages.set(k, chunk[k]);
+      }
+    } else {
+      for (const chunk of store.iterate("SELECT path, facts FROM file_index WHERE adapter=? AND config_digest=? AND path<>''", PAGES, PAGES_FORMAT)) {
+        const value = JSON.parse(brotliDecompressSync(chunk.facts));
+        chunks[Number(chunk.path)] = value;
         for (const k in value) pages.set(k, value[k]);
       }
+      if (Object.keys(chunks).length !== PAGE_CHUNKS) return null;
     }
-    if (head) return Object.keys(chunks).length === PAGE_CHUNKS ? { ...head, pages, chunks } : null;
-    // The one row an earlier release wrote: its pages, written again in chunks.
-    const row = store.get("SELECT facts FROM file_index WHERE path='' AND adapter=? AND config_digest=?", PAGES, RUN_FORMAT);
-    if (!row) return null;
-    const legacy = JSON.parse(brotliDecompressSync(row.facts));
-    return { ...legacy, pages: new Map(Object.entries(legacy.pages)), chunks: null };
+    return { ...head, pages, chunks, sparse };
   } catch {
     return null; // matched fact by fact
   }
@@ -492,7 +507,8 @@ function readPages(store) {
 /**
  * What a projection writes, from `input`: an array of facts, or `{ epoch, sections }`. A section is
  * `{ id, pages, rest, stamp }`: `pages` maps a path to `{ facts(), sig, dirty }`, the facts one file
- * contributed (in path order), and `rest` the section's other facts. Facts are merged in section
+ * contributed (in path order), and `rest` the section's other facts. `changed` optionally lists all
+ * paths added, removed or revised since `stamp.was`. Facts are merged in section
  * order, each section's pages before its rest. A page is projected again only when it is `dirty`,
  * its `sig` differs from the last projection's, the `epoch` changed, or its section's `stamp.was`
  * is not the `stamp.now` the last projection saw; any other page is read only when a node or edge
@@ -519,12 +535,14 @@ export function projectionChanges(store, input, generation, stamp) {
     bounds.push([start, rest.length]);
   }
   const runs = factRuns(store, rest, keyOf);
-  const snap = readPages(store);
+  const currentRuns = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder);
+  const snap = readPages(store, sections, generation, epoch, currentRuns);
   const hasPages = sections.some((s) => s.pages?.size);
-  const stamped = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder)
-    && (snap ? snap.g === generation : !hasPages);
+  const stamped = currentRuns && (snap ? snap.g === generation : !hasPages);
+  const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const pageKey = (s, path) => `${s.id}:${path}`;
   const memo = new Map();
+  let rebindReads = 0;
   const factsOf = (s, path) => {
     const k = pageKey(s, path);
     if (!memo.has(k)) memo.set(k, s.pages.get(path).facts());
@@ -541,23 +559,44 @@ export function projectionChanges(store, input, generation, stamp) {
     if (!hashes.has(k)) hashes.set(k, createHash('sha256').update(JSON.stringify(factsOf(s, path))).digest('base64').slice(0, 12));
     return hashes.get(k);
   };
-  const listed = []; // every page now: { s, path, p, k }
+  function* pages() {
+    for (const s of sections) for (const [path, p] of s.pages ?? []) yield { s, path, p, k: pageKey(s, path) };
+  }
+  const revised = []; // pages whose snapshot entry needs updating
+  let count = rest.length + (snap?.sparse ? snap.count : 0);
   let kept = 0; // pages the last projection also had
   for (const s of sections) {
-    if (!s.pages) continue;
-    const stale = !stamped || snap.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
-    for (const [path, p] of s.pages) {
+    if (!s.pages || (!snap?.sparse && !s.pages.size)) continue;
+    const stale = !stamped || snap?.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
+    const candidates = snap?.sparse ? s.changed : s.pages.keys();
+    for (const path of candidates) {
       const k = pageKey(s, path);
       const was = seen.get(k);
+      if (snap?.sparse) {
+        count -= was?.[1] ?? 0;
+        if (!s.pages.has(path)) {
+          if (was) gone.push(k);
+          continue;
+        }
+      }
       if (was) kept++;
-      const page = { s, path, p, k };
-      listed.push(page);
-      if ((stale || p.dirty || was?.[0] !== p.sig) && (!stamped || was?.[2] !== hashOf(s, path))) dirty.push(page);
+      const p = s.pages.get(path);
+      let size = was?.[1] ?? 0;
+      if (stale || p.dirty || was?.[0] !== p.sig) {
+        const page = { s, path, p, k };
+        const changed = !stamped || was?.[2] !== hashOf(s, path);
+        if (changed) dirty.push(page);
+        if (stamped && snap?.chunks && (changed || was?.[0] !== p.sig)) revised.push(page);
+        size = memo.get(k)?.length ?? size;
+      }
+      count += size;
     }
   }
-  if (kept < seen.size) {
-    const current = new Set(listed.map((x) => x.k));
-    for (const k of seen.keys()) if (!current.has(k)) gone.push(k);
+  if (!snap?.sparse && kept < seen.size) {
+    for (const k of seen.keys()) {
+      const end = k.indexOf(':');
+      if (!sectionOf.get(k.slice(0, end))?.pages?.has(k.slice(end + 1))) gone.push(k);
+    }
   }
 
   let changes = null;
@@ -600,18 +639,17 @@ export function projectionChanges(store, input, generation, stamp) {
       for (let i = bounds[si][0]; i < bounds[si][1]; i++) all.push({ f: rest[i], key: runs.key(i) });
     });
     changes = matchStore(store, all, generation !== null);
+    count = all.length;
   }
   const { fresh, staleIds, recount, duplicates, lone } = changes;
-  const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
-  let count = rest.length;
-  for (const { k } of listed) count += memo.get(k)?.length ?? seen.get(k)[1];
   return {
     fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
     /** Whether fact `id` is one copy on a page `each` reads anyway (see delta). */
     lone: (id) => Boolean(lone?.has(id)),
     get hashed() { return hashed; },
-    get pages() { return { dirty: dirty.length + gone.length, read: memo.size }; },
+    metadataChunks: snap?.chunks ? Object.keys(snap.chunks).length : 0,
+    get pages() { return { dirty: dirty.length + gone.length, read: memo.size + rebindReads }; },
     /**
      * Calls `fn(fact, key)` for every fact that can bear on the nodes and edges anchored at
      * `anchors` (a node id, or an edge's source), in merge order: the pages that hold such a fact
@@ -660,31 +698,32 @@ export function projectionChanges(store, input, generation, stamp) {
         return chunks.get(c) ?? chunks.set(c, whole ? {} : snap.chunks[c]).get(c);
       };
       if (whole) for (let c = 0; c < PAGE_CHUNKS; c++) chunks.set(c, {});
-      for (const { s, path, p, k } of listed) {
+      for (const { s, path, p, k } of whole ? pages() : revised) {
         const was = seen.get(k);
         const e = [p.sig, memo.get(k)?.length ?? was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
         if (whole || !was || was[0] !== e[0] || was[1] !== e[1] || was[2] !== e[2]) chunk(k)[k] = e;
       }
       if (!whole) for (const k of gone) delete chunk(k)[k];
-      for (const { s, path, k } of full ? listed : dirty) {
+      for (const { s, path, k } of full ? pages() : dirty) {
         const facts = factsOf(s, path);
         if (!full) dropAt.run(k);
         writePage(path, k, facts, keyOf, cache);
       }
       for (const k of gone) payloads.retire(k);
       payloads.locate(fresh);
-      for (const { path, p, k } of full || payloads.rebindAll ? listed : dirty) {
-        const facts = memo.get(k) ?? p.facts();
-        payloads.writePage(k, path, facts, keyOf, p.sources);
+      for (const { path, p, k } of full || payloads.rebindAll ? pages() : dirty) {
+        const facts = memo.get(k);
+        if (!facts) rebindReads++;
+        payloads.writePage(k, path, facts ?? p.facts(), keyOf, p.sources);
       }
       payloads.save(fresh);
       if (fresh.length || staleIds.length || dirty.length || gone.length || payloads.rebindAll) payloads.prune();
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
-      if (listed.length || snap) {
+      if (hasPages || snap) {
         // The one-row snapshot of an earlier release would describe pages this projection did not keep.
         store.run('DELETE FROM file_index WHERE adapter=? AND config_digest<>?', PAGES, PAGES_FORMAT);
         const put = (path, value) => putPage.run(path, PAGES, PAGES_FORMAT, String(nextGeneration), packPages(value));
-        put('', { g: String(nextGeneration), epoch, stamps });
+        put('', { g: String(nextGeneration), epoch, stamps, count: count - rest.length });
         for (const [c, value] of chunks) put(String(c), value);
       }
       store.meta(KEYS_STAMP, stampOf(nextGeneration, runs.copies.size, rest.length, runs.order));

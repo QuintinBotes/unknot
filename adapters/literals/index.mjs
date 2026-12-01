@@ -124,6 +124,96 @@ function flatLines(text) {
   return out;
 }
 
+const isSite = (f) => f.kind === 'edge' && (f.type === 'DEFINES' || f.type === 'REFERENCES') && f.to.startsWith('constant:');
+const emptyVote = () => ({ defs: 0, uses: 0, votes: {}, evidence: {}, names: [] });
+
+function addVote(total, vote) {
+  total.defs += vote.defs;
+  total.uses += vote.uses;
+  for (const [kind, n] of Object.entries(vote.votes)) {
+    total.votes[kind] = (total.votes[kind] ?? 0) + n;
+    total.evidence[kind] ??= vote.evidence[kind];
+  }
+  for (const name of vote.names) if (!total.names.includes(name)) total.names.push(name);
+}
+
+function siteSummary(facts) {
+  const values = new Map();
+  let capped = 0;
+  for (const f of facts ?? []) {
+    if (!isSite(f)) continue;
+    if (f.attrs.file_capped) capped++;
+    const value = f.to.slice('constant:'.length);
+    const vote = values.get(value) ?? values.set(value, emptyVote()).get(value);
+    if (f.type === 'DEFINES') {
+      vote.defs++;
+      const name = f.attrs.name;
+      if (name && !vote.names.includes(name)) vote.names.push(name);
+    } else vote.uses++;
+    const kind = f.attrs.subkind_hint;
+    if (kind && kind !== 'other') {
+      vote.votes[kind] = (vote.votes[kind] ?? 0) + 1;
+      vote.evidence[kind] ??= `${f.provenance.source_ref}: ${f.attrs.hint_why}`;
+    }
+  }
+  return { capped, values: Object.fromEntries(values) };
+}
+
+function linkSites(facts, inc) {
+  const previous = inc?.previous;
+  const kept = previous?.version === 1 && inc.kept();
+  const relink = (changed) => {
+    const by = new Map(changed ? previous.values : []);
+    const rows = new Map();
+    const refs = new Map();
+    const affected = new Map(); // string → edited files that now name it
+    const old = new Map();
+    let cappedFiles = changed ? previous.cappedFiles : 0;
+    const add = (value, vote) => {
+      const total = by.get(value) ?? by.set(value, { value, ...emptyVote() }).get(value);
+      addVote(total, vote);
+    };
+    const previousRow = (path) => {
+      if (!old.has(path)) old.set(path, kept.get(path));
+      return old.get(path);
+    };
+    for (const path of changed ?? facts.keys()) {
+      const prior = changed ? previousRow(path) : null;
+      const row = siteSummary(facts.get(path));
+      const values = Object.entries(row.values);
+      if (values.length) {
+        rows.set(path, row);
+        refs.set(path, values.map(([value]) => `literal:${value}`));
+      }
+      cappedFiles += row.capped - (prior?.capped ?? 0);
+      if (!changed) {
+        for (const [value, vote] of values) add(value, vote);
+        continue;
+      }
+      for (const value of Object.keys(prior?.values ?? {})) if (!affected.has(value)) affected.set(value, []);
+      for (const [value] of values) (affected.get(value) ?? affected.set(value, []).get(value)).push(path);
+    }
+    for (const [value, paths] of affected) {
+      const users = inc.refsTo([`literal:${value}`]);
+      if (!users) return null;
+      for (const path of changed) users.delete(path);
+      for (const path of paths) users.add(path);
+      by.delete(value);
+      for (const path of [...users].sort()) {
+        const row = rows.get(path) ?? previousRow(path);
+        if (!row || !Object.hasOwn(row.values, value)) return null;
+        add(value, row.values[value]);
+      }
+    }
+    if (!changed) inc?.resetFiles();
+    inc?.saveFiles(rows);
+    inc?.saveRefs(refs);
+    inc?.save({ version: 1, values: [...by], cappedFiles });
+    return { by, cappedFiles };
+  };
+  return (kept && relink(inc.changed)) || relink(null);
+}
+
 export default {
   id: 'literals',
   version: VERSION,
@@ -169,29 +259,15 @@ export default {
     return facts;
   },
 
-  // What link and discover read (#145 M4): the sites of each string.
-  linkInput: { copy: true, reads: (f) => f.kind === 'edge' && (f.type === 'DEFINES' || f.type === 'REFERENCES') && f.to.startsWith('constant:') },
+  // The sites of each string. Kept summaries let a re-map read only changed sites and
+  // the other files that name their strings.
+  linkInput: { single: true, reads: isSite },
 
   /** Constant nodes: one per string, sub-kind voted from where it appears, capped per repository. */
-  link({ factsByFile, options = {}, notes, stats }) {
+  link({ factsByFile, options = {}, notes, stats, incremental: inc }) {
     const max = options.max_per_repo ?? MAX_PER_REPO;
-    const by = new Map();
-    let cappedFiles = 0;
-    for (const facts of factsByFile.values()) {
-      for (const f of facts) {
-        if (f.kind !== 'edge' || (f.type !== 'DEFINES' && f.type !== 'REFERENCES') || !f.to.startsWith('constant:')) continue;
-        if (f.attrs.file_capped) cappedFiles++;
-        const value = f.to.slice('constant:'.length);
-        let c = by.get(value);
-        if (!c) by.set(value, (c = { value, defs: 0, uses: 0, votes: {}, evidence: {} }));
-        f.type === 'DEFINES' ? c.defs++ : c.uses++;
-        const k = f.attrs.subkind_hint;
-        if (k && k !== 'other') {
-          c.votes[k] = (c.votes[k] ?? 0) + 1;
-          c.evidence[k] ??= `${f.provenance.source_ref}: ${f.attrs.hint_why}`;
-        }
-      }
-    }
+    const { by, cappedFiles } = linkSites(factsByFile, inc);
+    if (stats) stats.literal_names = [...by].flatMap(([value, c]) => c.names.map((name) => [name, `constant:${value}`]));
     const ranked = [...by.values()].sort((a, b) => (b.defs > 0) - (a.defs > 0) || b.defs + b.uses - (a.defs + a.uses) || (a.value < b.value ? -1 : 1));
     const keep = ranked.slice(0, max);
     const out = keep.map((c) => {
@@ -214,15 +290,16 @@ export default {
   },
 
   /** Uses through a constant's name: `Metrics.CheckoutLatency` in another file is a use of its string. */
-  async discover({ census, readText, factsByFile, files: cache, options = {} }) {
+  async discover({ census, readText, factsByFile, files: cache, options = {}, stats }) {
     const names = new Map(); // constant name → ids defined under it
-    for (const facts of factsByFile.values()) {
-      for (const f of facts) {
-        const name = f.attrs?.name;
-        if (f.kind !== 'edge' || f.type !== 'DEFINES' || !name || name.length < MIN_NAME || !f.to.startsWith('constant:')) continue;
-        if (!/[a-z]/.test(name) && !name.includes('_')) continue;
-        names.set(name, (names.get(name) ?? new Set()).add(f.to));
-      }
+    const addName = (name, id) => {
+      if (!name || name.length < MIN_NAME || (!/[a-z]/.test(name) && !name.includes('_'))) return;
+      names.set(name, (names.get(name) ?? new Set()).add(id));
+    };
+    if (stats?.literal_names) {
+      for (const [name, id] of stats.literal_names) addName(name, id);
+    } else for (const facts of factsByFile.values()) {
+      for (const f of facts) if (isSite(f) && f.type === 'DEFINES') addName(f.attrs?.name, f.to);
     }
     const unique = new Map([...names].filter(([, v]) => v.size === 1).map(([n, v]) => [n, [...v][0]]));
     if (!unique.size) return [];

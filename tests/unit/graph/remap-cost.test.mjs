@@ -379,10 +379,33 @@ test('a ten-file edit decodes only the changed files\' cached facts, looks up an
   assert.ok(edit.cache.looked_up > 0 && edit.cache.looked_up <= 10 * Object.keys(edit.adapters).length, JSON.stringify(edit.cache));
   // Projection writes the pages of the edited files (each file's facts, and each linker's share for it) and reads few others.
   assert.equal(edit.projection.matched, 'runs');
+  assert.deepEqual(edit.link_inputs, { checked: 10, loaded: 0 });
+  assert.ok(edit.projection.metadata_chunks > 0 && edit.projection.metadata_chunks <= 10, JSON.stringify(edit.projection));
   assert.ok(edit.projection.pages.dirty <= 30 && edit.projection.pages.read < 60, JSON.stringify(edit.projection));
   const fresh = await map(K.makeProject({ files: tree }));
   assert.deepEqual([edit.coverage, edit.analysis], [fresh.coverage, fresh.analysis]);
   assert.deepEqual([edit.facts, edit.nodes, edit.edges], [fresh.facts, fresh.nodes, fresh.edges]);
+});
+
+test('a map reuses the extraction references of a partial disk-backed batch', async () => {
+  const tree = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [`src/partial/p${i}.js`, `export const n${i} = ${i};\n`]));
+  const p = K.makeProject({ files: tree });
+  const adapter = {
+    id: 'test', version: '1', capabilities: { files: ['src/partial/*.js'] },
+    extract: (file, text) => [nodeFact('module', file.path, { path: file.path, attrs: { text } },
+      prov({ source_type: 'ast', source_ref: `${file.path}:1`, extractor: 'test' }))],
+  };
+  const options = { config: { ...config, map: { staged: true } }, adapters: [adapter] };
+  const cold = await map(p, options);
+  assert.equal(cold.staged, true);
+  assert.equal(cold.cache.extracted, 7);
+  writeFileSync(join(p.dir, 'src/partial/p0.js'), 'export const n0 = 8;\n');
+  commit(p, 'edit a member of the batch');
+  const edit = await map(p, options);
+  assert.equal(edit.cache.looked_up, 1);
+  assert.equal(edit.cache.extracted, 1);
+  assert.equal(edit.facts_read.all.facts, 0);
+  assert.equal(edit.projection.pages.read, 1);
 });
 
 test('a changed map reuses and packs legacy extraction JSON while verification can read both representations', async () => {
