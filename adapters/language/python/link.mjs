@@ -396,6 +396,12 @@ export function link(ctx) {
     const { bind, targets, externals, reads: keys } = bindingsOf(path);
     for (const k of keys) refs?.add(k);
     const moduleId = `module:${path}`;
+    const forwarded = new Map();
+    if (a.barrel) {
+      for (const [exported, { path: target, symbol }] of bind) {
+        if (targets.has(target)) (forwarded.get(target) ?? forwarded.set(target, []).get(target)).push([exported, symbol ?? '*']);
+      }
+    }
     // A type held only through a member nothing reads (members.mjs): every name imported from a
     // module must be such a type, and nothing may import it for its effects or by `*`.
     const sem = ctx.semantic?.get(path) ?? null;
@@ -417,12 +423,17 @@ export function link(ctx) {
       for (const [target, t] of targets) if (found.has(target) && bound.get(target) !== t.names.length) found.get(target).decl = false;
     }
     const sorted = [...targets].sort((x, y) => (x[0] < y[0] ? -1 : 1));
-    const items = sorted.map(([target, t]) => ({
-      to: target,
-      line: t.line,
-      attrs: { names: [...new Set(t.names)].sort(), line: t.line, ...(t.lazy && { lazy: true }), ...(t.typeOnly && { type_only: true }), ...(t.inferred && { inferred: true, via: 'flat-sibling' }), ...(found.has(target) && declaredEdge(path, found.get(target), a.public_owners ?? {}, reach, MEMBER_SYNTAX.python).attrs) },
-      inferred: t.inferred,
-    }));
+    const items = sorted.map(([target, t]) => {
+      const routes = forwarded.get(target) ?? [];
+      if (a.barrel && t.names.includes('*')) routes.push(['*', '*']);
+      return {
+        to: target,
+        line: t.line,
+        attrs: { names: [...new Set(t.names)].sort(), line: t.line, ...(t.lazy && { lazy: true }), ...(t.typeOnly && { type_only: true }), ...(t.inferred && { inferred: true, via: 'flat-sibling' }), ...(found.has(target) && declaredEdge(path, found.get(target), a.public_owners ?? {}, reach, MEMBER_SYNTAX.python).attrs),
+          ...(routes.length && { barrel_exports: routes }) },
+        inferred: t.inferred,
+      };
+    });
     for (const e of withSemantic(sem, items)) {
       let attrs = e.attrs;
       if (attrs.via === 'type') {

@@ -1,7 +1,15 @@
 import { edgeId } from './facts.mjs';
 import { Graph } from './graph.mjs';
+import { LANGUAGE_IDS } from './languages.mjs';
 
 const isStar = ([exported]) => exported === '*';
+
+function suppliesStarExport(attrs, isBarrel, name) {
+  if (attrs?.language === LANGUAGE_IDS.PYTHON) {
+    return attrs.python_star_exports?.includes(name) ?? (isBarrel && !name.startsWith('_'));
+  }
+  return name !== 'default' && (isBarrel || attrs?.exports?.some((e) => e.name === name));
+}
 
 export const importWeight = (edge) => edge.importWeight ?? Math.max(1, edge.attrs.names?.length ?? 0);
 
@@ -34,9 +42,9 @@ function barrelTargets(graph, barrelIds) {
       const named = routes.filter(([exported]) => exported === requested);
       if (named.length) {
         for (const [, imported, to] of named) queue.push([to, imported]);
-      } else if (requested !== 'default') {
+      } else {
         for (const [, , to] of routes.filter(isStar)) {
-          if (barrels.has(to) || graph.node(to)?.attrs.exports?.some((e) => e.name === requested)) queue.push([to, requested]);
+          if (suppliesStarExport(graph.node(to)?.attrs, barrels.has(to), requested)) queue.push([to, requested]);
         }
       }
     }

@@ -3,7 +3,7 @@ import { rankHubs } from './algorithms.mjs';
 import { storeGraph } from './derived.mjs';
 import { sharedKernelModules } from './shared-kernel.mjs';
 
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const MAX_HUBS = 200;
 
 /** Rank module degrees without loading the graph's unrelated nodes, edges or provenance. */
