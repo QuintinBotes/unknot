@@ -30,7 +30,7 @@ test('a slice from a cycle finding is medium and not lane eligible; a long funct
     return [f, run('plan', `e2e ${kind}`, '--findings', f.id)];
   };
   const [cycle, text] = plan('module.dependency-cycle');
-  assert.equal(cycle.risk, 'medium');
+  assert.equal(cycle.risk, 'low', 'a finding is classed by the paths it touches; the slice by what it does');
   assert.match(text.stdout, /medium: module boundary or internal contract changes; lane: not eligible/);
   assert.match(text.stdout, /Selected: address_findings; alternatives considered: retain_and_document$/m);
   const [long, low] = plan('code.long-function');

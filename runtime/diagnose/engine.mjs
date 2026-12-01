@@ -16,7 +16,7 @@ import { Graph } from '../graph/graph.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
 import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, impactOf, impactRank } from './impact.mjs';
-import { classifyRisk, movesBoundary, requiredApprovals } from '../policy/risk.mjs';
+import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { DETECTORS } from './detectors/index.mjs';
 import { applyObjective } from './objectives.mjs';
@@ -111,7 +111,6 @@ function finalize(draft, detector, signals, config, graph) {
     ...(draft.surfaces ?? {}),
     destructive_infra: Boolean(draft.surfaces?.destructive_infra || (m['plan.deletes'] ?? 0) > 0 || (m['plan.replaces'] ?? 0) > 0),
     data_movement: Boolean(draft.surfaces?.data_movement),
-    module_boundary: Boolean(draft.surfaces?.module_boundary || movesBoundary(draft.kind)),
   };
   const risk = classifyRisk(
     { kind: KIND_TO_SLICE[detector.category] ?? 'code', changes: scope.map((path) => ({ path, description: `${draft.kind} ${draft.title}` })), objective: draft.title, treatment: draft.treatment },
