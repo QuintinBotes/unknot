@@ -1,3 +1,6 @@
+const STAGED_CACHE_BYTES = 8 * 1024 ** 2;
+const decodedBytes = (jsonLength, facts) => 128 + 6 * jsonLength + 256 * facts.length;
+
 // Every mapped file's facts as a Map in path order, each file decoded when first read (#145 M4).
 // Iterating the whole map decodes every file (counted as `all`); `get` decodes one. A linker that
 // drops link-only attributes from the files it reads registers `finish(fn)`, which runs on every
@@ -6,6 +9,7 @@ export class FileFacts extends Map {
   #src; #paths; #finishers = []; #handed = new Map();
   #pageRewrites = new Map();
   #staged; #edits = new Map();
+  #sizes = new Map(); #bytes = 0;
   /** `src` is lazyExtractions' reader; `paths` the mapped paths, sorted. */
   constructor(src, paths, staged) {
     super();
@@ -19,28 +23,54 @@ export class FileFacts extends Map {
     if (super.has(path)) return super.get(path);
     if (!this.#src.has(path)) return undefined;
     const edit = this.#edits.get(path);
-    let facts = edit === undefined ? this.#src.of(path) : JSON.parse(this.#staged.get(path, ''));
+    let length = 0;
+    let facts;
+    if (edit === undefined) facts = this.#src.of(path, this.#staged && ((size) => { length += size; }));
+    else {
+      const json = this.#staged.get(path, '');
+      length = json.length;
+      facts = JSON.parse(json);
+    }
     for (const { fn, rewrite } of this.#finishers.slice(edit ?? 0)) {
       if (rewrite) facts = rewrite.has(path) ? fn(path, facts) : facts;
       else fn(path, facts);
     }
     if (!this.#staged) this.#handed.set(path, [facts, facts.length]);
-    this.#remember(path, facts);
+    this.#remember(path, facts, this.#staged && this.#pageRewrites.has(path) ? JSON.stringify(facts).length : length);
     return facts;
   }
-  #remember(path, facts) {
+  #remember(path, facts, length) {
+    if (this.#staged) {
+      this.#forget(path);
+      const bytes = decodedBytes(length, facts);
+      if (bytes > STAGED_CACHE_BYTES) return this;
+      while (super.size >= 64 || this.#bytes + bytes > STAGED_CACHE_BYTES) this.#forget(super.keys().next().value);
+      this.#sizes.set(path, bytes);
+      this.#bytes += bytes;
+    }
     super.set(path, facts);
-    if (this.#staged && super.size > 64) super.delete(super.keys().next().value);
     return this;
+  }
+  #forget(path) {
+    this.#bytes -= this.#sizes.get(path) ?? 0;
+    this.#sizes.delete(path);
+    super.delete(path);
   }
   set(path, facts) {
     if (this.#staged) {
-      this.#staged.put(path, '', JSON.stringify(facts));
+      const json = JSON.stringify(facts);
+      this.#staged.put(path, '', json);
       this.#edits.set(path, this.#finishers.length);
+      return this.#remember(path, facts, json.length);
     }
     return this.#remember(path, facts);
   }
-  release() { if (this.#staged) super.clear(); }
+  release() {
+    if (!this.#staged) return;
+    super.clear();
+    this.#sizes.clear();
+    this.#bytes = 0;
+  }
   get staged() { return Boolean(this.#staged); }
   keys() { return this.#paths.values(); }
   *entries() {
@@ -71,7 +101,7 @@ export class FileFacts extends Map {
       const handed = this.#handed.get(path);
       // Other linkers' edits still need the ordinary mutation tracking.
       if (handed?.[0] === facts && handed[1] === facts.length) this.#handed.set(path, [replacement, replacement.length]);
-      super.set(path, replacement);
+      this.#remember(path, replacement, this.#staged ? JSON.stringify(replacement).length : 0);
     }
   }
   get hasPageRewrites() { return this.#pageRewrites.size > 0; }

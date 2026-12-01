@@ -35,7 +35,7 @@ import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { graphAttributeKeys } from '../state/graph-attributes.mjs';
 import { factIdKey } from '../state/compact-graph.mjs';
 import { edgeWriter } from '../state/edge-endpoints.mjs';
-import { factPageWriter, pagedGraphName } from '../state/fact-pages.mjs';
+import { FACT_REBIND, factPageWriter, pagedGraphName } from '../state/fact-pages.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
 import { mapStaging, usesMapStaging } from '../state/map-staging.mjs';
@@ -314,7 +314,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     },
     lost: (path, adapter) => failures.push({ path, adapter, error: 'its cache entry changed during the map: map again' }),
   });
-  const staleRows = new Map(); // path → encoded facts its cache rows held before this map re-extracted it
+  // Keep old linker inputs on disk during a rebind, when an adapter upgrade
+  // may re-extract many files at once.
+  const priorExtractions = staged && ctx.store.meta(FACT_REBIND) && staged.records('previous-extractions');
+  const staleRows = priorExtractions || new Map();
   const stalePage = pageReader(ctx.store.db, undefined, { sparse: false });
   const extractedPaths = new Set(); // paths extracted (not read from the cache) by this map
   // `full`: a key no earlier map used, so no cached reference or link state matches.
@@ -426,7 +429,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         misses.push(f);
         // What the file held before this change, for a linker that re-links incrementally (#88): read
         // now, as writing the new result can release a paged row's page.
-        if (hit && (!staged || staged.incremental)) staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), hit.extraction_page == null ? hit.facts : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]']);
+        if (hit && (!staged || staged.incremental)) {
+          const value = hit.extraction_page == null
+            ? (priorExtractions ? extractionJSON(hit.facts) : hit.facts)
+            : stalePage(hit.extraction_page, hit.facts)?.json ?? '[]';
+          staleRows.set(f.path, [...(staleRows.get(f.path) ?? []), value]);
+        }
       }
     }
     migrateEmpty();
@@ -590,6 +598,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   linkTimes.inputs = +(linkTimes.inputs + (performance.now() - inputCommitStart)).toFixed(1);
   phases.link_adapters = linkTimes;
   forAdapter = inputState = null;
+  if (priorExtractions) priorExtractions.clear();
+  stalePage.clear();
   const linkedEnd = global.length;
   const pageAt = new Uint8Array(linkedEnd);
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
@@ -1270,20 +1280,24 @@ const labelOf = (sources) => {
  */
 export function project(ctx, input, options) {
   const { store } = ctx;
-  if (options.staged && store.meta('generation') === null
-      && !store.get('SELECT 1 FROM fact_lookup UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1')) {
-    const generation = 1;
+  const prior = store.meta('generation');
+  const rebind = Boolean(options.staged && prior !== null && store.meta(FACT_REBIND));
+  if (rebind || (options.staged && prior === null
+      && !store.get('SELECT 1 FROM fact_lookup UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1'))) {
+    const next = Number(prior) + 1;
     options.commitEvidence?.();
     const projected = projectCold(store, input, {
-      generation, labelOf, placeholderType: PLACEHOLDER_TYPE,
-      payloads: factPageWriter(store, { ...options, generation }),
+      generation: next, labelOf, placeholderType: PLACEHOLDER_TYPE, rebind,
+      payloads: factPageWriter(store, { ...options, generation: next, stagedRebind: rebind }),
     });
+    const changed = projected.changed ?? true;
+    const generation = changed ? next : Number(prior);
     const counts = { generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n };
     store.meta('generation', generation);
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', options.commit ?? '');
     store.meta('mapped_at', options.observedAt);
-    return { ...projected, ...counts, from: null, changed: true };
+    return { ...projected, ...counts, from: prior === null ? null : Number(prior), changed };
   }
   compactPriorRuns(store);
   const prepare = () => prepareProjection(store, input, options);

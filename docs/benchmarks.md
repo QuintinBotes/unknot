@@ -1179,12 +1179,13 @@ matching and catalog age queries read the lookup without decoding evidence. Comm
 signatures share a digest key. The endpoint and path dictionaries keep the complete text
 once and compare it after each lookup in their short hash indexes.
 
-Migration 23 streams existing evidence in batches so `facts` is readable immediately.
-The next map reuses the extraction, linker and projection caches and moves references off
-the temporary legacy payloads. A surviving fact retains its generation, observation time
-and commit. Rebinding checks the lookup and visits each remaining legacy block once to
-discard slots that now refer to source pages. Block reference counts live apart from the
-compressed bodies.
+Migration 23 streams existing evidence in row- and byte-bounded batches so `facts` is
+readable immediately. The next map can reuse cached extraction and linker results and
+move references off the temporary legacy payloads. With staging enabled, the map sorts
+observations in SQLite and merges one node or edge at a time. Decoded fact caches have
+byte budgets. A matching fact retains its generation, observation time and commit.
+Rebinding checks the lookup and visits each remaining legacy block once to discard slots
+that now refer to source pages. Block reference counts live apart from the compressed bodies.
 
 New databases use incremental auto-vacuum. An older database gets one in-place SQLite
 rebuild after the WAL is checkpointed. SQLite can require up to twice the database size
@@ -1192,8 +1193,9 @@ in additional space for that conversion. Later reclamation checkpoints between b
 of at most 4,096 pages and limits each call to 65,536 pages. A pending marker preserves
 remaining work when a reader holds a WAL snapshot or when the call hits the page limit.
 
-In a 1,200-file mixed fixture on an Apple M5 Max with Node 26.13.1, the schema 22 cold
-map took 22.2 s. Opening and migrating took 2.8 s. The first schema 23 map took 5.0 s,
+In the original schema 23 measurements, the schema 22 cold map of a 1,200-file mixed
+fixture took 22.2 s on an Apple M5 Max with Node 26.13.1. Opening and migrating took
+2.8 s. The first schema 23 map took 5.0 s,
 reused the projection runs and performed zero extractions. The following map took
 1.2 s. A fresh schema 23 map of the same tree took 33.3 s. Migration and rebind used
 1.8 s of process CPU time, compared with 7.2 s for the schema 22 cold run. The migrated
@@ -1204,6 +1206,21 @@ under a 96 MiB V8 heap limit. Migration and reclamation took 2.0 s, grew peak RS
 56.3 MiB, and left a 1.5 MiB database with zero free pages. The fixture deliberately
 uses highly compressible attributes to exercise the decoded byte limit across several
 row batches and page flushes.
+
+For #433, `node scripts/bench.mjs --sizes 10k --keep` at schema-22 revision
+`4240edeb` produced the mixed fixture and its populated store. We opened copies
+of that store in fresh processes and measured the first supervised map separately.
+The benchmark used an Apple M5 Max and Node 26.13.1. Both rebinds reused 60,006
+extraction results. The node and edge rows and fact observation metadata matched.
+
+| Peak RSS | Untouched `4025ad7` | With #433 |
+| --- | ---: | ---: |
+| Schema 22 → 23 migration and reclamation | 202 MiB | 188 MiB |
+| First map after migration | 686 MiB | 569 MiB |
+
+A fresh cold map of the 10k fixture peaked at 679 MiB with #433. The regression
+test also migrates and maps a generated 1,100-file store with more than 110 MiB of
+decoded attributes under a 96 MiB V8 heap limit.
 
 The mixed synthetic fixtures ran on an Apple M5 Max with Node 26.13.1. Store
 size includes the SQLite database and other `.unknot` files. Wall-clock ratios

@@ -71,9 +71,9 @@ export function decodedCache(limit) {
       return entry?.value;
     },
     set(key, value, bytes) {
-      if (bytes > limit) return value;
       total -= entries.get(key)?.bytes ?? 0;
       entries.delete(key);
+      if (bytes > limit) return value;
       while (total + bytes > limit) {
         const [old, entry] = entries.entries().next().value;
         entries.delete(old);

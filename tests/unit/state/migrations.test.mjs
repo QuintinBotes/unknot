@@ -20,6 +20,7 @@ import { linkFileCache } from '../../../runtime/graph/link-file-cache.mjs';
 import { storedExtractions } from '../../../runtime/state/extraction-cache.mjs';
 import { qualityPayloads } from '../../../runtime/state/link-payloads.mjs';
 import { PAGE_BYTES } from '../../../runtime/state/extraction-pages.mjs';
+import { encodeExtraction } from '../../../runtime/state/extraction-cache.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const SCHEMA_19 = MIGRATIONS.filter(({ id }) => id <= 19);
@@ -1058,6 +1059,102 @@ test('schema 23 streams row batches and page flushes within fixed heap and RSS l
   t.diagnostic(`migration and compaction ${Math.round(metrics.elapsed_ms)} ms, peak RSS growth ${metrics.growth_mib.toFixed(1)} MiB, database ${mib(before)} to ${mib(statSync(file).size)} MiB`);
   assert.ok(metrics.growth_mib < 256, `migration peak RSS grew by ${metrics.growth_mib.toFixed(1)} MiB`);
   assert.ok(statSync(file).size < before / 2);
+});
+
+test('the first staged map of a schema 22 store rebinds multiple batches under a fixed heap', async (t) => {
+  const K = await import('../../helpers/kernel.mjs');
+  const factsURL = new URL('../../../runtime/graph/facts.mjs', import.meta.url).href;
+  const { factId, factSignature, nodeFact, prov } = await import(factsURL);
+  const { FACT_REBIND } = await import('../../../runtime/state/fact-pages.mjs');
+  const count = 1100;
+  const perFile = 12;
+  const detail = 'generated attribute payload '.repeat(350);
+  assert.ok(count * perFile * detail.length > 110 * 2 ** 20);
+  const paths = Array.from({ length: count }, (_, i) => `src/file-${i}.cs`);
+  const fixture = K.makeProject({ files: Object.fromEntries(paths.map((path) => [path, 'class A {}\n'])) });
+  t.after(() => K.cleanup());
+  const file = join(fixture.ctx.paths.state, 'legacy.db');
+  const old = new Schema22Store(file);
+  const blob = 'git:' + K.git(fixture.dir, 'rev-parse', 'HEAD:' + paths[0]);
+  const configDigest = K.canonical.digest({ v: '1', options: {} }) + '|source';
+  const source = (path) => prov({ source_type: 'ast', source_ref: path + ':1', extractor: 'fixture' });
+  const factsOf = (path) => Array.from({ length: perFile }, (_, i) => nodeFact('module', `${path}#${i}`, {
+    path, attrs: { detail },
+  }, source(path)));
+  const survivors = factsOf(paths[0]);
+  old.tx(() => {
+    old.meta('generation', '2');
+    old.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+    const name = old.db.prepare('INSERT INTO edge_names(name) VALUES(?)');
+    const put = old.db.prepare(`INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,attrs,observation_id,source_inline,source_ref,digest)
+      VALUES(unhex(substr(?,3)),2,0,?,?,1,'["ast","fixture","high"]',?,?)`);
+    const cache = old.db.prepare(`INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts)
+      VALUES(?,'fixture','1',?,?,?)`);
+    for (const path of paths) {
+      const facts = factsOf(path);
+      cache.run(path, configDigest, blob, encodeExtraction(JSON.stringify(facts)));
+      // One obsolete observation per file, plus an observation the map will add.
+      for (const f of facts.slice(1)) {
+        put.run(factId(f), name.run(f.id).lastInsertRowid, JSON.stringify(f.attrs), f.provenance.source_ref, factSignature(f));
+      }
+      const obsolete = nodeFact('module', path + '#obsolete', { path }, source(path));
+      put.run(factId(obsolete), name.run(obsolete.id).lastInsertRowid, '{}', obsolete.provenance.source_ref, factSignature(obsolete));
+    }
+  });
+  old.close();
+
+  const opts = { config: K.cfg({ mode: 'plan' }), configDigest: 'rules', history: false };
+  const moduleURL = (path) => JSON.stringify(new URL('../../../runtime/' + path, import.meta.url).href);
+  const project = { root: fixture.ctx.root, paths: fixture.ctx.paths, projectId: fixture.ctx.projectId };
+  const metrics = JSON.parse(execFileSync(process.execPath, ['--max-old-space-size=96', '--expose-gc', '--input-type=module', '-e', `
+    import { mapRepository } from ${moduleURL('graph/builder.mjs')};
+    import { Store } from ${moduleURL('state/store.mjs')};
+    const store = new Store(process.argv[1]);
+    const peaks = { migration: process.resourceUsage().maxRSS / 1024 };
+    const legacyEnd = Number(store.meta(${JSON.stringify(FACT_REBIND)}));
+    const ctx = { ...${JSON.stringify(project)}, store };
+    const options = { ...${JSON.stringify(opts)}, onPhase: (phase) => {
+      peaks[phase] ??= process.resourceUsage().maxRSS / 1024;
+    }, adapters: [{
+      id: 'fixture', version: '1', capabilities: { files: ['**/*.cs'] },
+      extract: () => { throw new Error('an upgrade must reuse this extraction'); },
+    }] };
+    const mapped = await mapRepository(ctx, options);
+    const next = await mapRepository(ctx, options);
+    const read = (id) => store.get('SELECT generation,observed_at,commit_sha,length(attrs) AS bytes FROM facts WHERE id=?', id);
+    console.log(JSON.stringify({
+      legacyEnd, mapped, nextUnchanged: next.unchanged, version: store.meta('schema_version'),
+      remaining: store.get('SELECT count(*) AS n FROM fact_blocks WHERE id<=?', legacyEnd).n,
+      rebound: store.get('SELECT count(*) AS n FROM fact_block_sources').n,
+      marker: store.meta(${JSON.stringify(FACT_REBIND)}),
+      facts: store.get('SELECT count(*) AS n FROM fact_lookup').n,
+      preserved: read(${JSON.stringify(factId(survivors[1]))}),
+      added: read(${JSON.stringify(factId(survivors[0]))}),
+      obsolete: read(${JSON.stringify(factId(nodeFact('module', paths[0] + '#obsolete', { path: paths[0] }, source(paths[0]))))}),
+      foreignKeys: store.all('PRAGMA foreign_key_check'),
+      peakMiB: process.resourceUsage().maxRSS / 1024,
+      peaks,
+    }));
+    store.close();
+  `, file], { encoding: 'utf8' }));
+  assert.equal(metrics.version, '23');
+  assert.ok(metrics.legacyEnd > 2 * count * perFile / 256, 'large attributes make the migration flush several blocks per row batch');
+  assert.equal(metrics.mapped.staged, true);
+  assert.equal(metrics.mapped.failure_count, 0);
+  assert.equal(metrics.mapped.cache.extracted, 0);
+  assert.equal(metrics.mapped.generation, 3);
+  assert.equal(metrics.facts, count * perFile);
+  assert.equal(metrics.rebound, count);
+  assert.equal(metrics.remaining, 0);
+  assert.equal(metrics.marker, null);
+  assert.equal(metrics.nextUnchanged, true);
+  assert.equal(metrics.obsolete, null);
+  assert.deepEqual(metrics.preserved, { generation: 2, observed_at: 'then', commit_sha: 'revision', bytes: JSON.stringify(survivors[1].attrs).length });
+  assert.equal(metrics.added.generation, 3);
+  assert.equal(metrics.added.commit_sha, fixture.commit);
+  assert.deepEqual(metrics.foreignKeys, []);
+  t.diagnostic(`migration and rebind peaked at ${metrics.peakMiB.toFixed(1)} MiB RSS under a 96 MiB V8 heap limit`);
+  assert.ok(metrics.peakMiB < 384, JSON.stringify(metrics.peaks));
 });
 
 test('an interrupted schema 23 migration rolls back and the schema 22 store migrates on retry', (t) => {

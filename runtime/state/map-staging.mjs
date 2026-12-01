@@ -20,9 +20,12 @@ export function mapStaging(store, { incremental = false } = {}) {
   const { db } = store;
   const tempStore = db.prepare('PRAGMA temp_store').get().temp_store;
   const cacheSize = db.prepare('PRAGMA main.cache_size').get().cache_size;
+  // A rebind sorts the incoming payloads and still has the old lookup to
+  // compare. Keep both page caches small while those streams are open.
+  const cacheKiB = store.meta(FACT_REBIND) ? 8192 : 32768;
   db.exec(`PRAGMA temp_store=FILE;
-    PRAGMA main.cache_size=-32768;
-    PRAGMA temp.cache_size=-32768;
+    PRAGMA main.cache_size=-${cacheKiB};
+    PRAGMA temp.cache_size=-${cacheKiB};
     PRAGMA temp.journal_mode=DELETE;
     CREATE TEMP TABLE map_input(path TEXT, adapter TEXT, facts TEXT NOT NULL, PRIMARY KEY(path, adapter)) WITHOUT ROWID;
     CREATE TEMP TABLE map_records(group_id TEXT, path TEXT, value TEXT NOT NULL, UNIQUE(group_id,path));
@@ -64,18 +67,23 @@ export function mapStaging(store, { incremental = false } = {}) {
         append(facts) {
           let next = size;
           store.tx(() => {
-            let batch = [];
+            const batch = [];
+            let bytes = 0;
+            const flush = () => {
+              putOutput.run(next, `[${batch.join(',')}]`);
+              next += batch.length;
+              batch.length = 0;
+              bytes = 0;
+            };
             for (const f of facts) {
-              batch.push(f);
-              if (batch.length < 128) continue;
-              putOutput.run(next, JSON.stringify(batch));
-              next += batch.length;
-              batch = [];
+              const json = JSON.stringify(f);
+              const length = Buffer.byteLength(json) + 1;
+              if (batch.length && bytes + length > MAX_RECORD_BATCH_BYTES) flush();
+              batch.push(json);
+              bytes += length;
+              if (batch.length === 128) flush();
             }
-            if (batch.length) {
-              putOutput.run(next, JSON.stringify(batch));
-              next += batch.length;
-            }
+            if (batch.length) flush();
           });
           size = next;
         },
@@ -148,6 +156,9 @@ export function mapStaging(store, { incremental = false } = {}) {
       // table in the publication transaction can journal its entire contents.
       if (tempStore === 1) {
         db.exec(`DROP TABLE IF EXISTS temp.map_derived_nodes;
+          DROP TABLE IF EXISTS temp.map_rebind_facts;
+          DROP TABLE IF EXISTS temp.map_rebind_nodes;
+          DROP TABLE IF EXISTS temp.map_rebind_edges;
           DROP TABLE IF EXISTS temp.map_projection_pages;
           DROP TABLE IF EXISTS temp.map_projection;
           DROP TABLE temp.map_input; DROP TABLE temp.map_records; DROP TABLE temp.map_seen; DROP TABLE temp.map_output`);

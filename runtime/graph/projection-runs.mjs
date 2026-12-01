@@ -383,7 +383,7 @@ function writePage(path, k, facts, keyOf, { putPage, dropPage, putAt }) {
 }
 
 /** Write the same incremental cache format as ordinary projection, one cold page at a time. */
-export function writeColdRuns(store, { sections, epoch }, generation, add, duplicates, payloads) {
+export function writeColdRuns(store, { sections, epoch }, add, duplicates, payloads) {
   const cache = pageStatements(store);
   store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
   store.run('DELETE FROM fact_pages');
@@ -392,18 +392,19 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
   const keyOf = (f) => factId(f) + factSignature(f);
   const hashes = [];
   const copies = new Map();
-  const rest = [];
   const prefixes = Buffer.alloc(RUN_CAP * PREFIX_BYTES);
+  let restHash;
+  let runSize = 0;
   let prev;
   let restCount = 0;
   function closeRun() {
-    if (!rest.length) return;
-    const h = createHash('sha256').update(JSON.stringify(rest)).digest('base64');
+    if (!runSize) return;
+    const h = restHash.update(']').digest('base64');
     hashes.push(h);
     const count = (copies.get(h) ?? 0) + 1;
     copies.set(h, count);
-    cache.putPage.run(h, KEYS_STAMP, RUN_FORMAT, String(count), prefixes.subarray(0, rest.length * PREFIX_BYTES));
-    rest.length = 0;
+    cache.putPage.run(h, KEYS_STAMP, RUN_FORMAT, String(count), prefixes.subarray(0, runSize * PREFIX_BYTES));
+    runSize = 0;
   }
   store.run('DELETE FROM file_index WHERE adapter IN (?,?)', KEYS_STAMP, DUPLICATES);
   let count = 0;
@@ -429,11 +430,14 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
     }
     for (const f of s.rest) {
       const anchor = anchorOf(f);
-      if (endsRun(rest.length, anchor, prev)) closeRun();
+      if (endsRun(runSize, anchor, prev)) closeRun();
       const key = keyOf(f);
-      prefixes.write(key.slice(2, 2 + PREFIX_BYTES * 2), rest.length * PREFIX_BYTES, 'hex');
-      rest.push(f);
-      add(f, key);
+      prefixes.write(key.slice(2, 2 + PREFIX_BYTES * 2), runSize * PREFIX_BYTES, 'hex');
+      restHash = runSize ? restHash.update(',') : createHash('sha256').update('[');
+      const json = JSON.stringify(f);
+      restHash.update(json);
+      runSize++;
+      add(f, key, json);
       payloads.add(f, key);
       prev = anchor;
       restCount++;
@@ -448,7 +452,12 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
   for (const [i, h] of hashes.entries()) bytes.writeUInt32LE(positions.get(h), i * 4);
   cache.putPage.run('', ORDER, RUN_FORMAT, order, bytes);
   for (const [id, n] of duplicates()) cache.putPage.run(id, DUPLICATES, RUN_FORMAT, String(n), '');
-  if (pages) {
+  function stamp(generation) {
+    store.meta(KEYS_STAMP, stampOf(generation, copies.size, restCount, order));
+    if (!pages) {
+      store.run('DELETE FROM file_index WHERE adapter=?', PAGES);
+      return;
+    }
     const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
     store.run('DELETE FROM file_index WHERE adapter=? AND config_digest<>?', PAGES, PAGES_FORMAT);
     const put = (path, value) => cache.putPage.run(path, PAGES, PAGES_FORMAT, String(generation), packPages(value));
@@ -460,8 +469,7 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
       put(String(c), chunk);
     }
   }
-  store.meta(KEYS_STAMP, stampOf(generation, copies.size, restCount, order));
-  return { count, hashed: count, matched: 'store', metadataChunks: 0, pages: { dirty: pages, read: pages } };
+  return { count, hashed: count, matched: 'store', pages: { dirty: pages, read: pages }, stamp };
 }
 
 /** Read only the metadata chunks reached by the changed pages when their base publication matches. */
