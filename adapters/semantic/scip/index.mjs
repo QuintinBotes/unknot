@@ -13,13 +13,13 @@ import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { sha256 } from '../../../runtime/core/canonical.mjs';
 import { fullAnalysis, incrementalAnalysis } from './analyze.mjs';
 import { declarationMatcher } from './declarations.mjs';
-import { indexContents, indexLanguages, indexStamp, indexTrustProblem, lastCommitTouching, locateIndexes, staleCoveredFiles, workingChanges } from './locate.mjs';
+import { indexContents, indexLanguages, indexStamp, indexTrustProblem, indexedCommit, locateIndexes, staleCoveredFiles, workingChanges } from './locate.mjs';
 import { INDEXERS, executableOnPath, indexerArgv, indexersForPaths, presentLanguages, runBudgets } from './indexers.mjs';
 import { matcher } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
@@ -233,29 +233,26 @@ async function link(ctx) {
   };
   const repo = ctx.checkout?.repo ?? isRepo(ctx.root);
   const head = ctx.checkout ? ctx.checkout.commit : repo ? git(ctx.root, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() : '';
-  const trustNext = {};
-  const lastFor = (entry, covered) => () => {
-    const was = prev?.trust?.[entry.rel];
-    const last = head && was?.[0] === entry.stamp && was[1] === head ? was[2] : lastCommitTouching(ctx.root, covered, repo);
-    if (head) trustNext[entry.rel] = [entry.stamp, head, last];
-    return last;
-  };
 
-  // Covered files a working-tree change made stale: read lexically, the rest of the index stands (#355).
+  // Covered files changed since an index was written: read lexically, the rest of the index stands (#355, #438).
   const stale = new Set();
-  let changes;
+  const changesSince = new Map(); // commit → paths changed since
   let coveredCount = 0;
   const trustProblem = (entry) => {
     const covered = coveredOf(entry);
-    const problem = indexTrustProblem(ctx.root, entry, covered, lastFor(entry, covered), repo);
-    if (!problem) {
-      coveredCount += covered.length;
-      if (repo) {
-        if (changes === undefined) changes = workingChanges(ctx.root);
-        for (const path of staleCoveredFiles(ctx.root, entry, covered, changes)) if (ctx.files.has(path)) stale.add(path);
-      }
+    const problem = indexTrustProblem(ctx.root, entry, covered, repo);
+    if (problem) return problem;
+    if (repo) {
+      const base = indexedCommit(ctx.root, entry);
+      if (!changesSince.has(base)) changesSince.set(base, workingChanges(ctx.root, base));
+      const changed = staleCoveredFiles(ctx.root, entry, covered, changesSince.get(base));
+      if (covered.length && changed.length === covered.length) return `every file ${entry.rel} covers changed since it was written; run the indexer again`;
+      // A requested run gives a current index: one that commits have outdated does not replace it.
+      if (options.run === true && changed.length && base !== head) return `${entry.rel} is older than commits that changed files it covers`;
+      for (const path of changed) if (ctx.files.has(path)) stale.add(path);
     }
-    return problem;
+    coveredCount += covered.length;
+    return null;
   };
 
   // Trust person-supplied indices exactly as before. An untrusted one is not allowed to
@@ -613,7 +610,7 @@ async function link(ctx) {
   else for (const [path, facts] of fbf) markSemantic(path, facts);
   if (inc) {
     inc.saveFiles(rows, counts);
-    inc.save({ v: STATE, id: keyNow, tkey: templates.key, tn: templates.saved, inc: [...res.included].sort((a, b) => a - b), stale: [...res.staleTargets], pm: res.present, dn: res.dn, sg: res.sg, retained: res.retained, trust: trustNext });
+    inc.save({ v: STATE, id: keyNow, tkey: templates.key, tn: templates.saved, inc: [...res.included].sort((a, b) => a - b), stale: [...res.staleTargets], pm: res.present, dn: res.dn, sg: res.sg, retained: res.retained });
   }
 
   // A row can cover several source languages. Only call it semantic when this map actually
