@@ -12,13 +12,13 @@ import { provenDeletion } from '../../policy/proven.mjs';
 import { activeRun } from '../../state/runs.mjs';
 import { output, table } from '../util.mjs';
 import { readMappedScopes } from '../../graph/mapped-scopes.mjs';
-import { open } from './_shared.mjs';
+import { open, runOwnerWarning } from './_shared.mjs';
 
 /** One line on the identifier-like string constants in the graph: how many, of which sub-kinds, and what was cut. */
 export const constantsLine = (c) => `Constants: ${c.nodes} identifier-like string nodes (${Object.entries(c.by_subkind).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'}; sub-kinds inferred)${c.dropped_by_repo_cap ? `; ${c.dropped_by_repo_cap} more cut by the repository cap` : ''}${c.files_capped ? `; ${c.files_capped} file(s) cut by the per-file cap` : ''}`;
 
 export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
-  const { ctx, config, cfg } = open(flags, { readOnly: flags.read_only === true });
+  const { ctx, config, cfg, abandonedRun } = open(flags, { readOnly: flags.read_only === true });
   if (flags.estimate) {
     if (positional.length !== 1) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot status <campaign> --estimate');
     const [id] = positional;
@@ -37,6 +37,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   }
   const now = new Date().toISOString();
   const run = activeRun(ctx.store);
+  const runWarning = runOwnerWarning(run, abandonedRun);
   const mapped = ctx.store.meta('mapped_commit');
   const current = head(ctx.root);
   const slices = ctx.store.all('SELECT id, campaign_id, state, risk, updated_at FROM slices ORDER BY id');
@@ -74,7 +75,8 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
     ...(tempo && { tempo }),
     mode: config.mode,
     config_acceptance: cfg.acceptance,
-    active_run: run ? { id: run.id, command: run.command, started_at: run.started_at, slice: run.slice_id } : null,
+    active_run: run ? { id: run.id, command: run.command, started_at: run.started_at, slice: run.slice_id, ...(!abandonedRun && runWarning) } : null,
+    ...(abandonedRun && { abandoned_run: { id: abandonedRun.id, command: abandonedRun.command, outcome: abandonedRun.outcome, detail: runWarning.detail } }),
     graph: { generation: ctx.store.meta('generation'), mapped_commit: mapped || null, head: current, stale: Boolean(mapped && current && mapped !== current), checkout: mappedCheckout, ...(scopes && { scope: scopes }), ...(constants && { constants }) },
     findings: Object.fromEntries(findings.map((f) => [f.status, f.n])),
     campaigns,
@@ -90,6 +92,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   if (flags.json) return output(status, { json: true });
   const lines = [
     `Mode: ${status.mode}${run ? ` · active run ${run.id} (${run.command})` : ''}${cfg.notice ? `\nConfig: ${cfg.notice}` : ''}`,
+    ...(runWarning ? [runWarning.detail] : []),
     `Graph: generation ${status.graph.generation ?? '—'} at ${mapped?.slice(0, 12) || '—'}${status.graph.stale ? ` (STALE: HEAD is ${current?.slice(0, 12)}; run unknot map)` : ''}`,
     ...(scopes ? [`Covers: ${scopes.whole ? 'the whole repository' : scopes.scopes.join(', ')}`] : []),
     ...(constants ? [constantsLine(constants)] : []),

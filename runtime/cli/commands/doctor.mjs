@@ -12,7 +12,9 @@ import { findProjectRoot, isInitialized, unknotHome } from '../../core/project.m
 import { VERSION } from '../../core/version.mjs';
 import { hooksSeen } from '../../state/hooks-seen.mjs';
 import { verifyLedger } from '../../state/ledger.mjs';
+import { abandonStaleRun, activeRun } from '../../state/runs.mjs';
 import { cliPath, humanCommand, output, stableUnknot } from '../util.mjs';
+import { runOwnerWarning } from './_shared.mjs';
 import { SHIM_MARK } from './cli.mjs';
 import { onPath as exeOnPath } from './init.mjs';
 
@@ -57,6 +59,9 @@ export async function run({ flags }) {
       const { openProject } = await import('../../context.mjs');
       const { loadConfig, waitingProposal } = await import('../../policy/config.mjs');
       const ctx = openProject(root);
+      const abandonedRun = abandonStaleRun(ctx);
+      const warning = runOwnerWarning(activeRun(ctx.store), abandonedRun);
+      if (warning) add('active run', false, warning.detail, 'warn');
       const cfg = loadConfig(ctx);
       if (cfg.acceptance !== 'none') add('config acceptance', cfg.acceptance === 'accepted', cfg.notice ?? `accepted (${cfg.acceptance})`, cfg.acceptance === 'accepted' ? 'ok' : 'warn');
       else if (existsSync(ctx.paths.proposedConfig)) add('config acceptance', false, `no configuration is accepted, so built-in defaults apply; a proposal waits (.unknot/config.proposed.yaml): a person reviews it (${humanCommand('config diff').split('\n')[0]}) and accepts it (${humanCommand('config accept').split('\n')[0]})`, 'warn');

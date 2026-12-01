@@ -412,7 +412,9 @@ For a slice in `PATCHING`, `VERIFICATION_FAILED` or `REVIEW_READY`: marks it `RO
 
 ### `unknot run start <command> | end [id] | show [id]`
 
-Run lifecycle. Hooks enforce policy only while a run is active, and only in the session that started it. Normally `/unknot:` commands start and end runs for you; a read-only command's run left open by an interrupted turn ends with your next message. `end` is human-only because ending a run lifts enforcement; `start` and `show` are blocked from an agent's shell too. Flags: `--slice <id>`, `--supersede`, `--outcome <text>`, `--json`.
+Hooks enforce policy only while a run is active and only in the session that started it. `/unknot:` commands normally manage this lifecycle for you. A read-only `/unknot:` run left open by an interrupted turn ends with the next message in that session. `unknot run start` keeps a run open across commands and shares its budget across them. Ending or superseding a live run from the CLI requires a human in an interactive terminal. Flags include `--slice <id>`, `--supersede`, `--outcome <text>`, and `--json`.
+
+A standalone `unknot map` has its own budget. If another standalone command is still running, a second map reports the active run and can be retried after it finishes. If the owner process exits without closing its run, the next CLI command that opens the project for writing ends it as `abandoned` and records `run.ended` in the audit ledger. `status` and `doctor` report this recovery. `status --read-only` reports a stale active run and gives the command to end it. For interrupted runs whose owner could not be verified, including runs created before ownership was recorded, run `unknot run end <id>` in a project terminal.
 
 ## Learning
 
