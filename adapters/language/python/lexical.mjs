@@ -265,6 +265,41 @@ function parseValue(s, i, depth = 0) {
   return [value, i];
 }
 
+/** Read the literal keys and value offsets of a Python dictionary. */
+function dictEntries(text, start) {
+  const entries = new Map();
+  for (let i = skipWs(text, start + 1); i < text.length && text[i] !== '}'; i = skipWs(text, i + 1)) {
+    const [key, keyEnd] = parseValue(text, i);
+    const colon = skipWs(text, keyEnd);
+    if (text[colon] !== ':') break;
+    const value = skipWs(text, colon + 1);
+    const [, valueEnd] = parseValue(text, value);
+    const end = skipWs(text, valueEnd);
+    if (typeof key === 'string') entries.set(key, value);
+    if (text[end] !== ',') break;
+    i = end;
+  }
+  return entries;
+}
+
+/** Literal Celery beat entries in Django settings and app.conf assignments. */
+export function beatSchedules(text) {
+  if (!/beat_schedule/i.test(text)) return [];
+  const schedules = [];
+  for (const { code, raw, line } of scan(text).lines) {
+    const assignment = /^\s*(?:CELERY_BEAT_SCHEDULE|[\w.]+\.conf\.beat_schedule)\s*=\s*\{/.exec(code);
+    if (!assignment) continue;
+    for (const [name, offset] of dictEntries(raw, assignment[0].length - 1)) {
+      if (raw[offset] !== '{') continue;
+      const fields = dictEntries(raw, offset);
+      if (!fields.has('task') || !fields.has('schedule')) continue;
+      const [task] = parseValue(raw, fields.get('task'));
+      if (typeof task === 'string') schedules.push({ name, task, line });
+    }
+  }
+  return schedules;
+}
+
 /** Parse call arguments starting just after the opening paren. */
 export function parseArgs(s, i, depth = 0) {
   const args = [];

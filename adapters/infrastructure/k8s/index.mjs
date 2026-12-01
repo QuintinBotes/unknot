@@ -8,7 +8,7 @@
 
 import { posix } from 'node:path';
 import { nodeFact, edgeFact } from '../../../runtime/graph/facts.mjs';
-import { ID, VERSION, capFacts, provMaker, parseImage, imageBase, parseDocs, isObj } from './util.mjs';
+import { ID, VERSION, capFacts, provMaker, parseImage, imageBase, parseDocs, isObj, resolveRel } from './util.mjs';
 import { extractManifests, resolveManifests } from './manifests.mjs';
 import { extractChart, extractValues } from './helm.mjs';
 import { extractKustomization } from './kustomize.mjs';
@@ -115,6 +115,23 @@ export function link(ctx) {
   // A locally built image (Compose build + image tag) that a workload runs: medium
   // confidence because the match is by image name only.
   const workloads = resolved.filter((n) => n.type === 'workload');
+  const imageContexts = new Map();
+  for (const n of nodes) {
+    for (const { image, context } of n.attrs.published_images ?? []) {
+      if (typeof context !== 'string' || /[$`{}]/.test(context)) continue;
+      const root = resolveRel('.', context);
+      if (root !== null) imageContexts.set(image, root);
+    }
+    if (n.attrs.runtime === 'compose' && n.attrs.build_context != null && n.attrs.image && !n.attrs.image.includes('$')) {
+      imageContexts.set(n.attrs.image, n.attrs.build_context);
+    }
+  }
+  for (const svc of nodes.filter((n) => n.attrs.runtime === 'compose' && n.attrs.build_context == null)) {
+    const root = imageContexts.get(svc.attrs.image);
+    if (root !== undefined) out.push(nodeFact('service', nodeKey(svc), {
+      name: svc.name, path: svc.path, attrs: { deployable: true, repository_image_root: root },
+    }, mkFor(svc)));
+  }
   for (const svc of nodes.filter((n) => n.type === 'service' && n.attrs.deployable && n.attrs.built_image && n.attrs.image)) {
     if (!byId.has(svc.attrs.built_image)) continue;
     const local = parseImage(svc.attrs.image);
@@ -236,6 +253,6 @@ export default {
   extract,
   link,
   // What link reads (#145 M4): the node types it resolves, and namespaces a kustomization may fill in.
-  linkInput: { copy: true, reads: (f) => f.kind === 'node' && (LINKED.has(f.type) || f.attrs?.ns_explicit === false) },
+  linkInput: { copy: true, reads: (f) => f.kind === 'node' && (LINKED.has(f.type) || f.attrs?.ns_explicit === false || f.attrs?.published_images?.length > 0) },
   discover,
 };

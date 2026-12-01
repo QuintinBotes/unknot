@@ -1,0 +1,17 @@
+services:
+  saleor:
+    build:
+      context: .
+    image: ghcr.io/example/saleor
+    depends_on:
+      - db
+      - cache
+      - mailpit
+  db:
+    image: postgres:15-alpine
+  cache:
+    image: redis:7-alpine
+  mailpit:
+    image: axllent/mailpit:v1
+  dashboard:
+    image: ghcr.io/example/dashboard:latest

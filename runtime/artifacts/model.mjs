@@ -4,7 +4,8 @@
 
 import { posix } from 'node:path';
 import { Graph } from '../graph/graph.mjs';
-import { distinctNames } from '../core/paths.mjs';
+import { distinctNames, isStaticToolingPath, underRoot } from '../core/paths.mjs';
+import { isDotnetTestProjectPath } from '../graph/census.mjs';
 
 export const DEPLOY_TYPES = ['service', 'deployable', 'workload'];
 export const LABELS = ['observed', 'corroborated', 'inferred', 'unknown', 'contradicted'];
@@ -14,13 +15,17 @@ export const DATA_EDGES = [...READ_EDGES, ...WRITE_EDGES];
 
 // Directory names that group several containers, so the container is the child directory.
 const CONTAINER_ROOTS = new Set(['apps', 'packages', 'services', 'libs', 'modules', 'crates', 'cmd', 'internal', 'pkg', 'src', 'lib', 'app']);
+// A project under tools/ or scripts/, or one named *.Cli / *.Tool(s): not a deployable of the system.
+const TOOL_PROJECT = /(?:^|\/)(?:tools?|scripts?)\/|[._-](?:cli|tools?)\.\w+proj$/i;
+const testProject = (p) => isTestNode(p) || isDotnetTestProjectPath(p.attrs?.manifest ?? p.path ?? '');
+export const systemDeployables = (set) => set.units.filter((u) => !u.external && !u.auxiliary);
 
 export const isTestNode = (n) => n.attrs?.is_test === true
   || /(^|\/)(tests?|__tests__|spec|specs)\//i.test(n.path ?? '')
   || /\.(test|spec)\.[a-z]+$/i.test(n.path ?? '');
 
 /** Non-test source modules. */
-export const appModules = (graph) => graph.nodes('module').filter((n) => !isTestNode(n) && !n.attrs?.placeholder);
+export const appModules = (graph) => graph.nodes('module').filter((n) => !isTestNode(n) && !n.attrs?.placeholder && !isStaticToolingPath(n.path));
 
 export const dirOf = (path) => (path && path.includes('/') ? posix.dirname(path) : '');
 
@@ -95,10 +100,11 @@ function deployUnits(graph) {
     if (n.type === 'service' && !n.attrs?.ports) { u.type = 'service'; u.node = n; }
     // Source roots come from the node that knows the source tree (a deployable's build
     // context or a declared root), not from a Kubernetes manifest's directory.
-    if (!u.root && (n.type === 'deployable' || n.attrs?.root)) u.root = rootOf(n);
+    if (n.attrs?.runtime === 'compose') u.root ??= n.attrs.build_context ?? n.attrs.repository_image_root ?? null;
+    else if (n.type === 'deployable' || n.attrs?.root) u.root ??= rootOf(n);
   }
   // Projects that run: a web or executable project, or one an app host orchestrates (#79).
-  const pkgs = graph.nodes('package').filter((p) => !p.attrs?.placeholder);
+  const pkgs = graph.nodes('package').filter((p) => !p.attrs?.placeholder && !testProject(p));
   const hosted = new Set(pkgs.filter((p) => p.attrs?.app_host).flatMap((p) => p.attrs.local_deps ?? []));
   for (const p of pkgs) {
     const manifest = p.attrs?.manifest ?? p.path;
@@ -109,6 +115,8 @@ function deployUnits(graph) {
     const u = add(p, key, { manifest });
     u.manifest ??= manifest;
     u.root ??= rootOf(p);
+    u.project ??= p;
+    u.auxiliary ||= p.attrs?.app_host || /simulator|sample/i.test(`${p.name} ${manifest}`) || TOOL_PROJECT.test(manifest ?? '');
   }
   for (const n of nodes.filter(inferred)) {
     const u = byName.get(String(n.name ?? n.id).toLowerCase());
@@ -129,18 +137,44 @@ function deployUnits(graph) {
     for (const id of c.nodeIds) unitOf.set(id, target.id);
     byName.delete(key);
   }
-  for (const u of byName.values()) {
-    const a = u.node?.attrs;
-    if (a?.runtime === 'compose' && a.image && !a.build_context && !u.manifest) u.external = true;
+  const units = [...byName.values()];
+  const hasHostedApp = units.some((u) => !u.auxiliary && ['web', 'worker'].includes(u.project?.attrs.runnable));
+  for (const u of units) {
+    const compose = u.nodeIds.map((id) => graph.node(id).attrs).filter((a) => a.runtime === 'compose');
+    u.external = !u.manifest && u.root === null && compose.length > 0 && !compose.some((a) => a.deployable);
+    // Alongside a web/worker host, a bare console project needs packaging evidence to count as an application deployment.
+    if (hasHostedApp && u.project?.attrs.runnable === 'exe' && !u.project.attrs.mvvm_framework && !u.dockerfile &&
+        u.nodeIds.every((id) => graph.node(id).type === 'package' || inferred(graph.node(id)))) u.auxiliary = true;
   }
-  return { units: [...byName.values()], unitOf, moduleUnit: new Map() };
+  return { units, unitOf, moduleUnit: new Map() };
 }
 
-function mapDeployModules(set, mods) {
-  const byRoot = set.units.filter((u) => u.root).sort((a, b) => b.root.length - a.root.length);
+function mapDeployModules(graph, set, mods) {
+  const byRoot = set.units.filter((u) => u.root !== null && !u.external).map((u) => ({ root: u.root, unit: u }));
+  const projects = new Map(graph.nodes('package').filter((p) => p.attrs?.ecosystem === 'dotnet' && !testProject(p))
+    .map((p) => [p.attrs.manifest ?? p.path, p]));
+  const owners = new Map();
+  for (const u of systemDeployables(set)) {
+    const seen = new Set([u.manifest]);
+    const todo = [...(projects.get(u.manifest)?.attrs.local_deps ?? [])];
+    for (const path of todo) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const p = projects.get(path);
+      if (!p) continue;
+      if (!owners.has(path)) owners.set(path, new Set());
+      owners.get(path).add(u);
+      todo.push(...(p.attrs.local_deps ?? []));
+    }
+  }
+  for (const [path, units] of owners) {
+    const root = rootOf(projects.get(path));
+    if (root && units.size === 1) byRoot.push({ root, unit: units.values().next().value });
+  }
+  byRoot.sort((a, b) => b.root.length - a.root.length);
   for (const m of mods) {
     const p = m.path ?? m.id.replace(/^module:/, '');
-    const hit = byRoot.find((u) => p === u.root || p.startsWith(`${u.root}/`));
+    const hit = byRoot.find((u) => underRoot(p, u.root))?.unit;
     if (hit) { set.moduleUnit.set(m.id, hit.id); hit.moduleCount++; }
   }
 }
@@ -160,7 +194,7 @@ function directoryUnits(mods) {
 }
 
 function packageUnits(graph, mods) {
-  const pkgs = graph.nodes('package').filter((x) => !x.attrs?.placeholder).map((p) => ({ p, root: rootOf(p) })).filter((x) => x.root && x.root !== '.');
+  const pkgs = graph.nodes('package').filter((x) => !x.attrs?.placeholder && !testProject(x)).map((p) => ({ p, root: rootOf(p) })).filter((x) => x.root && x.root !== '.');
   // Two packages may share a name (#109): each keeps its own unit, under its shortest distinguishing path.
   const names = distinctNames(pkgs.map(({ p, root }) => ({ id: p.id, name: p.name, dir: root, path: p.path })));
   const units = pkgs.map(({ p, root }) => ({ id: `unit:pkg/${names.get(p.id)}`, name: names.get(p.id), type: 'package', root, nodeIds: [p.id], moduleCount: 0, node: p }));
@@ -187,7 +221,7 @@ export function unitModel(graph) {
   if (memo.has(graph)) return memo.get(graph);
   const mods = appModules(graph);
   const deploy = deployUnits(graph);
-  mapDeployModules(deploy, mods);
+  mapDeployModules(graph, deploy, mods);
   const pkg = packageUnits(graph, mods);
   const dirs = directoryUnits(mods);
   let primary = dirs;

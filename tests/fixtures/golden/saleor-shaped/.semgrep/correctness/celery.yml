@@ -1,0 +1,9 @@
+rules:
+  - id: celery-task-queue
+    languages: [python]
+    severity: WARNING
+    message: Give this task a dedicated queue.
+    pattern: |
+      @app.task
+      def $TASK(...):
+          ...

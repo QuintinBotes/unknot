@@ -126,7 +126,7 @@ describe('delivery metrics and facts', () => {
     assert.deepEqual(orders.observed_window, { start: '2026-09-01T00:00:00.000Z', end: '2026-09-22T00:00:00.000Z' });
     assert.equal(orders.expires_at, '2026-10-06T00:00:00.000Z'); // window end + 14 days
     const fact = facts.find((f) => f.id === 'deployable:orders');
-    assert.deepEqual([fact.provenance.source_type, fact.provenance.confidence, fact.provenance.extractor], ['catalog', 'medium', 'delivery@0.1.4']);
+    assert.deepEqual([fact.provenance.source_type, fact.provenance.confidence, fact.provenance.extractor], ['catalog', 'medium', 'delivery@0.1.5']);
   });
 
   test('a unit with no usable lead time reports nulls, and a negative lead time is ignored', () => {

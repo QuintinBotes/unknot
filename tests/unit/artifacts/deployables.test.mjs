@@ -17,7 +17,7 @@ const { architectureViews } = await import('../../../runtime/artifacts/architect
 const { openProject } = await import('../../../runtime/context.mjs');
 const { project } = await import('../../../runtime/graph/builder.mjs');
 const architecture = await import('../../../runtime/cli/commands/architecture.mjs');
-const { mod, node } = await import('../../fixtures/artifacts/systems.mjs');
+const { imp, mod, node } = await import('../../fixtures/artifacts/systems.mjs');
 
 const csproj = (path, body = '', sdk = 'Microsoft.NET.Sdk') => generic.extract({ path, size: 0, language: null, kind: 'source', blob: path }, `<Project Sdk="${sdk}">\n<PropertyGroup>${body}</PropertyGroup>\n</Project>`, {});
 const ref = (...to) => `</PropertyGroup><ItemGroup>${to.map((t) => `<ProjectReference Include="${t}" />`).join('')}</ItemGroup><PropertyGroup>`;
@@ -153,4 +153,74 @@ test('#348: three web services with no cross-unit calls are inferred, not observ
   const s = styleOf(facts, 'microservices');
   assert.equal(s.label, 'inferred');
   assert.doesNotMatch(s.summary, /call each other/);
+});
+
+test('#402: ASP.NET MVC plus auxiliary executables is one monolith', () => {
+  const facts = [
+    ...csproj('src/Web/Web.csproj', ref('../Domain/Domain.csproj'), 'Microsoft.NET.Sdk.Web'),
+    ...csproj('src/Domain/Domain.csproj'),
+    ...csproj('src/Tools/OwnerReport/OwnerReport.csproj', '', 'Microsoft.NET.Sdk.Worker'),
+    ...csproj('src/Reports/PathsReport.csproj', '<OutputType>Exe</OutputType>'),
+    ...csproj('src/Smoke.TestRunner/Smoke.TestRunner.csproj', '<OutputType>Exe</OutputType>'),
+    ...csproj('src/Smoke/Smoke.csproj', `${ref('../Unit/Unit.csproj')}<OutputType>Exe</OutputType><IsAspireHost>true</IsAspireHost>`),
+    ...csproj('src/Unit/Unit.csproj', '<ItemGroup><PackageReference Include="NUnit" Version="4.0.0" /></ItemGroup><OutputType>Exe</OutputType>'),
+    ...['Controllers/C', 'Views/V', 'ViewModels/VM', 'Models/M'].map((p) => mod(`src/Web/${p}.cs`)),
+    ...['Order', 'Invoice', 'Contact', 'Address', 'Customer'].map((p) => mod(`src/Domain/${p}.cs`)),
+    mod('src/Tools/OwnerReport/Program.cs'),
+    mod('src/Reports/Program.cs'),
+    mod('src/Smoke/Program.cs'),
+    imp('src/Web/Controllers/C.cs', 'src/Web/Models/M.cs'),
+  ];
+  const report = architectureViews(Graph.fromFacts(facts));
+  assert.deepEqual(report.styles.map((s) => s.style), ['MVC', 'monolith']);
+  assert.match(report.styles.find((s) => s.style === 'monolith').evidence[0].summary, /Web contains 9 of 9/);
+  assert.deepEqual(names(report.views.containers.containers), ['OwnerReport', 'PathsReport', 'Smoke', 'Web']);
+  assert.match(report.views.landscape.notes[0], /^1 deployable unit,/);
+});
+
+test('#402: a WPF project with views and view models supports MVVM', () => {
+  const facts = [
+    ...csproj('src/Desktop/Desktop.csproj', '<UseWPF>true</UseWPF><OutputType>WinExe</OutputType>'),
+    mod('src/Desktop/Views/Main.cs'), mod('src/Desktop/ViewModels/Main.cs'),
+  ];
+  assert.ok(styleOf(facts, 'MVVM')?.evidence.some((e) => e.refs.includes('package:src/Desktop/Desktop.csproj')));
+});
+
+test('#402: a modular monolith can have a separate repository tool', () => {
+  const facts = [
+    ...csproj('src/Host/Host.csproj', ref('../Catalog/Catalog.csproj', '../Sales/Sales.csproj', '../Users/Users.csproj'), 'Microsoft.NET.Sdk.Web'),
+    ...csproj('tools/OwnerReport/OwnerReport.csproj', '<OutputType>Exe</OutputType>'),
+    mod('tools/OwnerReport/Program.cs'),
+  ];
+  for (const name of ['Catalog', 'Sales', 'Users']) {
+    const root = `src/${name}`;
+    facts.push(...csproj(`${root}/${name}.csproj`), mod(`${root}/A.cs`), mod(`${root}/B.cs`), mod(`${root}/C.cs`),
+      imp(`${root}/A.cs`, `${root}/B.cs`), imp(`${root}/B.cs`, `${root}/C.cs`));
+  }
+  assert.equal(styleOf(facts, 'modular monolith')?.label, 'corroborated');
+  assert.equal(styleOf(facts, 'service-based'), undefined);
+});
+
+test('#402: a web host that ships most code through its project references is a monolith, not microservices', async () => {
+  const { classifyStyles } = await import('../../../runtime/artifacts/styles.mjs');
+  const { extractCompose } = await import('../../../adapters/infrastructure/k8s/docker.mjs');
+  const libs = ['Billing', 'Orders', 'Stock'].flatMap((n) => [...csproj(`src/${n}/${n}.csproj`), ...Array.from({ length: 4 }, (_, i) => mod(`src/${n}/C${i}.cs`, { language: 'csharp' }))]);
+  const facts = [
+    ...csproj('src/Host/Host.Web.csproj', ref('../Billing/Billing.csproj', '../Orders/Orders.csproj', '../Stock/Stock.csproj'), 'Microsoft.NET.Sdk.Web'),
+    mod('src/Host/Program.cs', { language: 'csharp' }),
+    ...csproj('src/Devices/Devices.Web.csproj', '', 'Microsoft.NET.Sdk.Web'), mod('src/Devices/Program.cs', { language: 'csharp' }),
+    // A named tool is auxiliary; a project with Tools as a middle name segment is not.
+    ...csproj('src/Acme.Tools.Api/Acme.Tools.Api.csproj', '', 'Microsoft.NET.Sdk.Web'), mod('src/Acme.Tools.Api/Program.cs', { language: 'csharp' }),
+    ...libs,
+  ];
+  const styles = classifyStyles(Graph.fromFacts(facts));
+  const monolith = styles.find((s) => s.style === 'monolith');
+  assert.ok(monolith, styles.map((s) => s.style).join(', '));
+  assert.match(monolith.evidence[0].summary, /Host\.Web contains 13 of 15 application modules/);
+  assert.equal(styles.some((s) => s.style === 'microservices'), false);
+  assert.ok(names(containersOf(facts)).includes('Acme.Tools.Api'));
+  // A compose build with a variable context is still built here, so it is not an external dependency.
+  const compose = extractCompose('docker-compose.yml', 'services:\n  app:\n    build: ${APP_DIR:-.}\n  db:\n    image: postgres:16\n');
+  assert.equal(compose.find((f) => f.id === 'service:compose/app').attrs.deployable, true);
+  assert.equal(compose.find((f) => f.id === 'service:compose/db').attrs.deployable, false);
 });

@@ -28,6 +28,13 @@ export function underRoot(path, root) {
   return r === '.' || r === '' || path === r || path.startsWith(`${r}/`);
 }
 
+export const isDotDirectoryPath = (path) => /(?:^|\/)\.[^/]+\//.test(path);
+
+/** CI and lint tooling directories and static-analysis rule files. */
+export const isStaticToolingPath = (path) => isDotDirectoryPath(path)
+  || /(?:^|\/)(?:semgrep(?:-rules)?|codeql(?:-queries)?|eslint[-_]?rules|eslint\/rules)\//i.test(path)
+  || /(?:^|\/)\.?semgrep[^/]*\.ya?ml$/i.test(path);
+
 /** Index a fixed set of repository-relative directories for a link pass. Return
  * enclosing roots from outermost to innermost, including the empty repository root. */
 export function enclosingRoots(directories) {

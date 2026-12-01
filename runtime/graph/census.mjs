@@ -83,7 +83,8 @@ const TEST_DIR = /(^|\/)[^/]*(Tests|\.Test|\.Specs?)\//;
 // A project that references a test framework, says it is one, or is named like one is a test
 // project wherever it sits (the test SDK often arrives through shared build files instead).
 const TEST_SDK = /Microsoft\.NET\.Test\.Sdk|xunit|NUnit|MSTest|<IsTestProject>\s*true/i;
-const TEST_PROJECT_NAME = /(Tests?|Specs?)\.(cs|fs|vb)proj$/i;
+export const isDotnetTestProjectPath = (path) => /(?:Tests?|Specs?|Test[._-]?Runners?)\.(cs|fs|vb)proj$/i.test(path);
+export const hasDotnetTestSdk = (text) => TEST_SDK.test(text);
 const PROJECT = /\.(cs|fs|vb)proj$/i;
 const dirOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 
@@ -95,12 +96,12 @@ function testProjectDirs(root, paths) {
   const found = new Set();
   for (const p of paths) {
     if (!PROJECT.test(p)) continue;
-    if (TEST_PROJECT_NAME.test(p)) {
+    if (isDotnetTestProjectPath(p)) {
       found.add(dirOf(p));
       continue;
     }
     try {
-      if (TEST_SDK.test(readFileSync(join(root, p), 'utf8'))) found.add(dirOf(p));
+      if (hasDotnetTestSdk(readFileSync(join(root, p), 'utf8'))) found.add(dirOf(p));
     } catch {
       // unreadable project file: its directory is not known to be a test project
     }

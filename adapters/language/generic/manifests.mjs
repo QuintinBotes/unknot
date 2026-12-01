@@ -6,6 +6,7 @@
 
 import { posix } from 'node:path';
 import { edgeFact, nodeFact } from '../../../runtime/graph/facts.mjs';
+import { hasDotnetTestSdk, isDotnetTestProjectPath, isTestFile } from '../../../runtime/graph/census.mjs';
 import { LANGUAGE_IDS, language, languages } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
 import { dotnetProject } from './dotnet-project.mjs';
@@ -195,9 +196,9 @@ function readCsproj(path, text) {
   const file = basename(path).replace(/\.csproj$/, '');
   const assembly = tag(t, 'AssemblyName') ?? file;
   const friend = (s) => s.replace(/\$\(AssemblyName\)/g, assembly).replace(/\$\(MSBuildProjectName\)/g, file).split(',')[0].trim();
-  const sdk = /<Project\b[^>]*\bSdk="([^"]+)"/i.exec(t)?.[1] ?? '';
+  const sdk = /<Project\b[^>]*\bSdk=(["'])(.*?)\1/i.exec(t)?.[2] ?? '';
   const flag = (n) => new RegExp(`<${n}>\\s*true\\s*</${n}>`, 'i').test(t);
-  const isTest = flag('IsTestProject') || /Microsoft\.NET\.Test\.Sdk/.test(t);
+  const isTest = isDotnetTestProjectPath(path) || isTestFile(path) || hasDotnetTestSdk(t);
   const output = tag(t, 'OutputType');
   // A project that runs: a web or worker SDK, or an executable that is not a test host.
   const runnable = isTest ? undefined : /\.Web\b/i.test(sdk) ? 'web' : /\.Worker\b/i.test(sdk) ? 'worker' : /^(Win)?Exe$/i.test(output ?? '') ? 'exe' : undefined;
@@ -205,6 +206,8 @@ function readCsproj(path, text) {
     ecosystem: 'dotnet', type: 'package', name, deps, local, members: [],
     attrs: {
       runnable,
+      is_test: isTest || undefined,
+      mvvm_framework: flag('UseWPF') ? 'WPF' : flag('UseMaui') ? '.NET MAUI' : flag('UseWinUI') ? 'WinUI' : undefined,
       // An Aspire app host names the projects it orchestrates as references; its shared project is a library.
       app_host: /Aspire\.AppHost\.Sdk/i.test(sdk) || flag('IsAspireHost') || undefined,
       aspire_shared: flag('IsAspireSharedProject') || undefined,
