@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
+import { usesMapStaging } from '../../../runtime/state/map-staging.mjs';
 import * as K from '../../helpers/kernel.mjs';
 
 after(() => K.cleanup());
@@ -42,7 +43,7 @@ test('staged publication matches the ordinary graph across build units, cycles a
     'py/sample.py': 'def sample():\n    return 17\n',
     'py/consumer.py': 'from py.sample import sample\n\ndef consumer():\n    return sample()\n',
   } });
-  const ordinary = K.cfg({ mode: 'observe' });
+  const ordinary = K.cfg({ mode: 'observe', map: { staged: false } });
   const staged = { ...ordinary, map: { staged: true } };
   const extraStore = K.store.openStore(join(p.ctx.paths.base, 'staged.sqlite'));
   const candidate = { ...p.ctx, store: extraStore, paths: { ...p.ctx.paths, cas: join(p.ctx.paths.base, 'staged-cas') } };
@@ -52,6 +53,7 @@ test('staged publication matches the ordinary graph across build units, cycles a
     const reference = await map(p.ctx, ordinary, false);
     const result = await map(candidate, staged, false);
     assert.deepEqual(reference.failures, []);
+    assert.equal(reference.staging_bytes, undefined);
     assert.deepEqual(result.failures, []);
     assert.ok(result.staging_bytes > 0);
     const initial = await snapshot(candidate, staged);
@@ -63,6 +65,11 @@ test('staged publication matches the ordinary graph across build units, cycles a
     assert.ok(edges.has(edge('py/consumer.py', 'py/sample.py')));
     assert.ok(initial.findings.some((f) => f.kind === 'module.dependency-cycle'));
     assert.ok(initial.nodes.some((n) => JSON.parse(n.attrs).clones?.length));
+
+    const unchanged = await map(candidate, staged, false);
+    assert.equal(unchanged.unchanged, true);
+    assert.equal(unchanged.staging_bytes, undefined);
+    assert.deepEqual(unchanged.facts_read, { files: 0, facts: 0, pages: 0, all: { files: 0, facts: 0, pages: 0 } });
 
     writeFileSync(join(p.dir, 'A', 'Orders.cs'),
       'using Shop.B;\nnamespace Shop.A { public class Orders { public Invoices One; public Legacy Old; public string Metric() { return Invoices.InvoiceMetric; } } }');
@@ -80,6 +87,11 @@ test('staged publication matches the ordinary graph across build units, cycles a
     K.git(p.dir, 'rm', 'B/Legacy.cs');
     K.git(p.dir, 'commit', '-qm', 'delete cross-unit target');
     assert.deepEqual((await map(p.ctx, ordinary, true)).failures, []);
+    const incremental = await map(candidate, staged, false);
+    assert.deepEqual(incremental.failures, []);
+    assert.equal(incremental.staging_bytes, undefined);
+    assert.equal(incremental.derived, 'updated');
+    assert.deepEqual(await snapshot(candidate, staged), await snapshot(p.ctx, ordinary));
     assert.deepEqual((await map(candidate, staged, true)).failures, []);
     const changed = await snapshot(candidate, staged);
     assert.deepEqual(changed, await snapshot(p.ctx, ordinary));
@@ -88,6 +100,17 @@ test('staged publication matches the ordinary graph across build units, cycles a
   } finally {
     extraStore.close();
   }
+});
+
+test('default staging applies to large cold or full maps and preserves the explicit override', () => {
+  const { ctx: { store } } = K.makeProject();
+  assert.equal(usesMapStaging(store, { config: {} }, 999), false);
+  assert.equal(usesMapStaging(store, { config: {} }, 1000), true);
+  assert.equal(usesMapStaging(store, { config: { map: { staged: false } } }, 1000), false);
+  assert.equal(usesMapStaging(store, { config: { map: { staged: true } } }, 1), true);
+  store.meta('generation', 1);
+  assert.equal(usesMapStaging(store, { config: {} }, 1000), false);
+  assert.equal(usesMapStaging(store, { config: {}, full: true }, 1000), true);
 });
 
 test('a rejected staged publication leaves the previous graph readable and cleans up scratch data', async () => {

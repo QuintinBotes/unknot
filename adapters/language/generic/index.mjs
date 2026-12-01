@@ -10,6 +10,7 @@ import { ORM_KEYS } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { canonicalJSON, digest } from '../../../runtime/core/canonical.mjs';
+import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
 import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
@@ -373,7 +374,7 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 5;
+const STATE = 6;
 const NO_ITEMS = Object.freeze([]);
 const NO_ATTRS = Object.freeze({});
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
@@ -524,23 +525,33 @@ function finish(path, facts) {
   }
 }
 
-const sumsOf = (fbf) => {
+const sumsOf = (fbf, staging) => {
+  const raw = staging?.records('generic:summaries');
   const sums = {};
+  const names = new Set();
   for (const [path, facts] of fbf) {
     const s = summarize(path, facts);
-    if (s) sums[path] = s;
+    if (!s) continue;
+    if (raw) raw.set(path, s);
+    else sums[path] = s;
+    for (const ms of Object.values(s.m?.dp ?? {})) for (const m of ms) names.add(m);
   }
-  const names = new Set();
-  for (const s of Object.values(sums)) for (const ms of Object.values(s.m?.dp ?? {})) for (const m of ms) names.add(m);
-  for (const p of Object.keys(sums)) sums[p] = filterSum(sums[p], names);
-  return { sums, names };
+  if (!raw) {
+    for (const p of Object.keys(sums)) sums[p] = filterSum(sums[p], names);
+    return { sums, names };
+  }
+  const stagedSums = staging.records('generic:filtered-summaries');
+  // Point reads let the destination flush batches on the same connection.
+  for (const path of [...raw.keys()]) stagedSums.set(path, filterSum(raw.get(path), names));
+  raw.clear();
+  return { stagedSums, names };
 };
 
 /**
  * The ORM tables (orm-maps ormIndex) of the summaries: the ORM records of every file and the bases of
  * every type, the latter worked out for a name when it is looked up. Every file's ORM access resolves through them.
  */
-function ormOf(sums) {
+function ormOf(sums, stagedRows, types) {
   let declared;
   const declarations = () => {
     if (!declared) {
@@ -551,12 +562,18 @@ function ormOf(sums) {
   };
   const bases = new Map();
   const typeBases = {
-    has: (n) => declarations().has(n),
+    // The ORM lookup records its own key even when it shares the staged type index.
+    has: (n) => types ? Map.prototype.has.call(types, n) : declarations().has(n),
     get(n) {
-      if (!bases.has(n)) bases.set(n, declarations().get(n)?.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([, t]) => baseNames({ extends: t.ex, implements: t.im, bases: t.b })));
+      if (!bases.has(n)) {
+        const found = types ? Map.prototype.get.call(types, n)?.flatMap((t) => baseNames(t.attrs))
+          : declarations().get(n)?.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([, t]) => baseNames({ extends: t.ex, implements: t.im, bases: t.b }));
+        bases.set(n, found);
+      }
       return bases.get(n);
     },
   };
+  if (stagedRows) return ormIndex(stagedRows, typeBases);
   const paths = Object.keys(sums).filter((p) => sums[p].o).sort();
   return ormIndex(paths.map((p) => [p, { lang: sums[p].m.l, ...sums[p].o }]), typeBases);
 }
@@ -696,6 +713,7 @@ function link(ctx) {
   // read only when projection asks for it, and is not read at all.
   const semd = verdictDigests(ctx.semantic);
   let { sums, names, updates, dirty, verdicts, full, orm } = changedSums(ctx, semd);
+  let stagedSums;
   let kept = dirty && inc.kept?.();
   let again = null; // the files linked again; null: every file
   if (kept) {
@@ -706,7 +724,7 @@ function link(ctx) {
   full ??= again ? undefined : 'no kept results';
   if (!again) {
     inc?.resetFiles?.();
-    ({ sums, names } = sumsOf(fbf));
+    ({ sums, names, stagedSums } = sumsOf(fbf, ctx.staging));
     orm = null;
   }
 
@@ -717,9 +735,15 @@ function link(ctx) {
   const receivers = new Map(); // `${dir}|${type}` → method name → { params, dir }, for structural interfaces
   const methodsOf = new Map(); // type name → [{ name, path }], the methods of partial types
   const wiring = new Map(); // implementation → registrations that inject its properties (di-ops propertyWiring)
-  const summaryPaths = Object.keys(sums).sort();
+  const summaryPaths = (stagedSums ? [...stagedSums.keys()] : Object.keys(sums)).sort();
+  const httpSums = stagedSums ? Object.create(null) : sums;
+  const stagedOrmRows = stagedSums ? [] : null;
   for (const path of summaryPaths) {
-    const s = sums[path];
+    const s = stagedSums ? stagedSums.get(path) : sums[path];
+    if (stagedSums) {
+      if (s.http || s.m?.g) httpSums[path] = { http: s.http, m: { g: s.m?.g } };
+      if (s.o) stagedOrmRows.push([path, { lang: s.m.l, ...s.o }]);
+    }
     for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
     for (const f of s.x ?? []) {
       if (f.type === 'build_target') targets.set(f.name, f);
@@ -1018,10 +1042,10 @@ function link(ctx) {
   // ORM: a file's access resolves through tables of every file's ORM records, noting the keys it looks up;
   // a type that is an entity through its bases gets its table in its own file's share (`ormChanges`).
   const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
-  const linkHttp = httpLinker([...fbf.keys()], sums, source, build.visible);
+  const linkHttp = httpLinker([...fbf.keys()], httpSums, source, build.visible);
   const httpRows = again ? { ...inc.previous.http } : {};
   for (const path of again ?? []) delete httpRows[path];
-  orm ??= ormOf(sums);
+  orm ??= ormOf(sums, stagedOrmRows, stagedSums ? types : null);
   const inheritedIn = new Map(inheritedFacts(orm, source).map(({ path, facts }) => [path, facts]));
   for (const [k, tag] of [['entities', 'orm.e'], ['members', 'orm.m'], ['navs', 'orm.n'], ['holders', 'orm.h'], ['setMapped', 'orm.sm'], ['typeBases', 'orm.tb']]) noting(orm[k], tag);
   // A kept result, read only for the files a pass over every file needs it of.
@@ -1034,15 +1058,18 @@ function link(ctx) {
     }
     return keptRows.get(path);
   };
-  const qualifiedOf = (path) => {
-    if (!qualified.has(path) && again && !again.has(path) && kept.index.has(path)) {
-      const q = keptRow(path).qualified;
-      qualified.set(path, q ? new Map(q.map(([k, ps]) => [k, new Set(ps)])) : undefined);
-    }
-    return qualified.get(path);
-  };
   if (again) for (const p of sortedMods) if (!kept.index.has(p)) again.add(p);
   const linkedNow = ctx.staging?.records('generic:packed') ?? new Map();
+  const cachedQualifications = ctx.staging ? new BoundedMap(128) : qualified;
+  const qualifiedOf = (path) => {
+    if (!cachedQualifications.has(path)) {
+      const q = ctx.staging ? linkedNow.get(path)?.qualified
+        : again && !again.has(path) && kept.index.has(path) ? keptRow(path).qualified : null;
+      if (q) cachedQualifications.set(path, new Map(q.map(([k, ps]) => [k, new Set(ps)])));
+      else if (ctx.staging || again) cachedQualifications.set(path, undefined);
+    }
+    return cachedQualifications.get(path);
+  };
   const stagedPages = ctx.staging && !ctx.importsReadGraph;
   const counts = new Map();
   const readNow = ctx.staging?.records('generic:refs') ?? new Map();
@@ -1067,6 +1094,10 @@ function link(ctx) {
       qualified: qualified.has(path) ? [...qualified.get(path)].map(([q, ps]) => [q, [...ps]]) : null,
       rejected,
     });
+    if (ctx.staging) {
+      qualified.delete(path);
+      build.rejected.delete(path);
+    }
     counts.set(path, page.length);
     if (reads) readNow.set(path, [...reads]);
   }
@@ -1320,7 +1351,7 @@ function link(ctx) {
   if (fbf.finish) fbf.finish(finish);
   else for (const [path, facts] of fbf) finish(path, facts);
   if (inc) {
-    inc.saveSummaries(again ? updates : new Map(Object.entries(sums)), !again);
+    inc.saveSummaries(again ? updates : stagedSums ?? new Map(Object.entries(sums)), !again);
     inc.save({ v: STATE, summaryCount: summaryPaths.length, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);

@@ -2,6 +2,7 @@
 // Linkers in the same map share the snapshot, but can have different previous snapshots
 // after a partial map. A missing artifact means that linker must recompute its result.
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
+import { BoundedMap } from '../core/bounded-map.mjs';
 import { sha256 } from '../core/canonical.mjs';
 import { casDrop, casGet, casPut } from '../state/cas.mjs';
 import { readExtraction, storedExtractions } from '../state/extraction-cache.mjs';
@@ -18,7 +19,7 @@ const compress = { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } };
 // in this run. A null set requests a full link. previous and files() belong to the
 // same publication. A linker can stage data with save()/saveFiles(), and the mapper
 // commits it only after that linker succeeds.
-export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, staleRows }) {
+export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, staleRows, staged }) {
   const { store } = ctx;
   const diffs = new Map();
   let signatures, packed;
@@ -57,7 +58,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       stamp = store.meta(metaKey);
       try {
         stored = JSON.parse(stamp ?? 'null');
-        if (stored?.key !== key) return;
+        if (staged || stored?.key !== key) return;
         const bytes = casGet(ctx, stored.ref);
         const json = cacheJSONBytes(bytes);
         const state = JSON.parse(json.toString('utf8'));
@@ -145,7 +146,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
           if (nextFiles && single) fileCache.single.write(nextFiles, nextCounts, selective ? new Set([...changed, ...nextFiles.keys()]) : null);
           else if (nextFiles) fileCache.write(nextFiles, inputs());
           if (writeSummaries) summaries().write(nextSummaries, inputs(), replaceSummaries);
-          if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null);
+          if (nextRefs) writeRefs(store, id, nextRefs, selective ? new Set([...changed, ...nextRefs.keys()]) : null, staged);
           // Another map can retire a shared blob between two linker commits. Ensure it
           // exists under the writer lock each time we publish a reference to it.
           const inputRef = casPut(ctx, packed, { label: INPUTS_LABEL });
@@ -177,7 +178,7 @@ const KEY_ID = '(SELECT id FROM store_keys WHERE key=?)';
 
 // Replace the rows of `stale` paths (null: every row of the adapter) with `entries`. The ids the
 // replaced rows named are dropped afterwards when nothing names them any more.
-function writeRefs(store, id, entries, stale) {
+function writeRefs(store, id, entries, stale, staged) {
   const { db } = store;
   db.prepare('INSERT OR IGNORE INTO store_keys(key) VALUES (?)').run(id);
   const adapter = db.prepare('SELECT id FROM store_keys WHERE key=?').get(id).id;
@@ -196,7 +197,7 @@ function writeRefs(store, id, entries, stale) {
   }
   const add = db.prepare('INSERT OR IGNORE INTO store_paths(path) VALUES (?)');
   const get = db.prepare('SELECT id FROM store_paths WHERE path=?');
-  const ids = new Map();
+  const ids = staged ? new BoundedMap(8192) : new Map();
   const idOf = (p) => {
     let n = ids.get(p);
     if (n === undefined) {
