@@ -238,3 +238,11 @@ test('verification checks the edited project declares the planned target', async
     assert.equal(CHECKS['upgrade-target']({ slice, pair, changes: [] }).verdict, 'fail');
   }
 });
+
+test('a framework declared by a project and its Directory.Build.props is listed once (#446)', () => {
+  const project = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>\n';
+  const p = K.makeProject({ files: { 'Directory.Build.props': project.replace(' Sdk="Microsoft.NET.Sdk"', ''), 'App/App.csproj': project, 'App/A.cs': 'class A {}\n' } });
+  json(p, 'map');
+  const text = cli(p, 'upgrade', 'assess', '--target', 'net10.0').stdout;
+  assert.match(text, /App\/App\.csproj — sdk, net10\.0\n/);
+});
