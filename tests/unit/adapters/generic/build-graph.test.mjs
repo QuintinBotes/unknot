@@ -7,6 +7,9 @@ import { after, test } from 'node:test';
 import adapter from '../../../../adapters/language/generic/index.mjs';
 import { assertFact } from '../../../../runtime/graph/facts.mjs';
 import { mapRepository } from '../../../../runtime/graph/builder.mjs';
+import { Graph } from '../../../../runtime/graph/graph.mjs';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import * as K from '../../../helpers/kernel.mjs';
 
 after(() => K.cleanup());
@@ -153,6 +156,80 @@ test('a reference through an MSBuild property leaves the project unrestricted; a
   assert.deepEqual(g.imports('A/Use.cs'), ['B/Order.cs']);
   assert.deepEqual(g.imports('C/Use.cs'), ['B/Order.cs']);
   assert.ok(g.notes.some((n) => n.includes('A/A.csproj')), JSON.stringify(g.notes));
+});
+
+test('a nopCommerce-style plugin resolves SolutionDir references against the solution directory on map and remap', async () => {
+  const project = 'src/Plugins/Nop.Plugin.ExternalAuth.Facebook/Nop.Plugin.ExternalAuth.Facebook.csproj';
+  const plugin = 'src/Plugins/Nop.Plugin.ExternalAuth.Facebook/Auth.cs';
+  const web = 'src/Presentation/Nop.Web.Framework/Nop.Web.Framework.csproj';
+  const webSource = 'src/Presentation/Nop.Web.Framework/Widget.cs';
+  const solution = 'src/NopCommerce.sln';
+  const sln = 'Microsoft Visual Studio Solution File, Format Version 12.00\n';
+  const p = K.makeProject({ files: {
+    [solution]: sln,
+    [project]: proj('$(SolutionDir)\\Presentation\\Nop.Web.Framework\\Nop.Web.Framework.csproj'),
+    [plugin]: cls('Plugin', 'Auth', '        Widget widget;', 'using Nop.Web;\n'),
+    [web]: proj(),
+    [webSource]: cls('Nop.Web', 'Widget'),
+    'other/Other.csproj': proj(),
+    'other/Widget.cs': cls('Nop.Web', 'Widget'),
+  } });
+  const map = () => mapRepository(p.ctx, { config: K.cfg({ mode: 'plan', map: { staged: true } }), configDigest: 'd', history: false });
+  const references = (g) => g.out(`package:${project}`, 'DEPENDS_ON').map((e) => e.to);
+  const imports = (g) => g.out(`module:${plugin}`, 'IMPORTS').map((e) => e.to).sort();
+  const summary = await map();
+  let graph = Graph.fromStore(p.ctx.store);
+  assert.deepEqual(references(graph), [`package:${web}`]);
+  assert.deepEqual(imports(graph), [`module:${webSource}`]);
+  assert.deepEqual(graph.node(`package:${project}`).attrs.local_deps, [web]);
+  assert.equal(graph.node(`package:${project}`).attrs.references_unresolved, undefined);
+  assert.ok(!summary.notices?.some((n) => n.includes('project references')));
+
+  rmSync(join(p.dir, solution));
+  const removed = await map();
+  graph = Graph.fromStore(p.ctx.store);
+  assert.deepEqual(references(graph), []);
+  assert.deepEqual(imports(graph), ['module:other/Widget.cs', `module:${webSource}`].sort());
+  assert.equal(graph.node(`package:${project}`).attrs.references_unresolved, true);
+  assert.ok(removed.notices.some((n) => n.includes(project) && n.includes('$(SolutionDir)')));
+
+  writeFileSync(join(p.dir, solution), sln);
+  await map();
+  assert.deepEqual(references(Graph.fromStore(p.ctx.store)), [`package:${web}`]);
+});
+
+test('project directory properties resolve independently and report every blocked property', () => {
+  const g = build({
+    'A/A.csproj': proj(
+      '$(MSBuildThisFileDirectory)..\\b\\B.csproj',
+      '$(MSBuildProjectDirectory)\\..\\C\\C.csproj',
+      '$(SolutionDir)\\Missing.csproj',
+      '$(OtherRoot)/B/B.csproj',
+    ),
+    'B/B.csproj': proj(),
+    'C/C.csproj': proj(),
+    'App.sln': 'Microsoft Visual Studio Solution File, Format Version 12.00\n',
+  });
+  const a = g.all.find((f) => f.id === 'package:A/A.csproj');
+  assert.deepEqual(a.attrs.local_deps, ['B/B.csproj', 'C/C.csproj']);
+  assert.equal(a.attrs.references_unresolved, true);
+  assert.deepEqual(g.all.filter((f) => f.type === 'DEPENDS_ON' && f.from === a.id).map((f) => f.to), ['package:B/B.csproj', 'package:C/C.csproj']);
+  assert.match(g.notes.join('\n'), /Unresolved MSBuild properties include \$\(OtherRoot\), \$\(SolutionDir\)/);
+});
+
+test('SolutionDir follows listed membership across directories and avoids ambiguous targets', () => {
+  const sln = 'Project("{0}") = "App", "..\\App\\App.csproj", "{1}"\nEndProject\n';
+  const files = {
+    'App/App.csproj': proj('$(SolutionDir)Library\\Library.csproj'),
+    'one/App.sln': sln,
+    'one/Library/Library.csproj': proj(),
+    'two/Library/Library.csproj': proj(),
+  };
+  const references = (g) => g.all.filter((f) => f.type === 'DEPENDS_ON' && f.from === 'package:App/App.csproj').map((f) => f.to);
+  assert.deepEqual(references(build(files)), ['package:one/Library/Library.csproj']);
+  const ambiguous = build({ ...files, 'two/App.sln': sln });
+  assert.deepEqual(references(ambiguous), []);
+  assert.match(ambiguous.notes.join('\n'), /Unresolved MSBuild properties include \$\(SolutionDir\)/);
 });
 
 test('a linked source file belongs to every project that compiles it', () => {

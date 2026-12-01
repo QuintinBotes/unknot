@@ -8,6 +8,7 @@ import { clientPath, operations, parseArgs, readMarker, typeBase } from '../http
 import { LANGUAGE_IDS, language } from '../../../runtime/graph/languages.mjs';
 import { ASSIGN_SYNTAX, MARKER_SYNTAX, PARENT_SYNTAX, accessCandidates, mapEntities, ormAttrs, ormLanguages, pluralize, snake } from '../orm-maps.mjs';
 import { scanRouteGroups } from './route-groups.mjs';
+import { routeMetadata, teamReader } from './dotnet-ownership.mjs';
 
 const genericFramework = (lang) => language(lang)?.genericFramework ?? {};
 
@@ -62,9 +63,11 @@ function underGroup(g, route) {
   return { path: normPath(g?.prefix ? `${g.prefix}/${route}` : route), group: g };
 }
 
-function minimalApis(lx, endpoints, rg) {
+function minimalApis(lx, an, endpoints, rg, readTeams) {
   for (const m of codeMatches(lx, /\.Map(Get|Post|Put|Delete|Patch)\(\s*"([^"\n]*)"/g)) {
-    endpoints.push({ method: m[1].toUpperCase(), ...underGroup(rg.at(m.index), m[2]), line: lx.lineOf(m.index), handler: null, framework: 'router' });
+    const close = readTeams ? an.pm[lx.code.indexOf('(', m.index)] : -1;
+    const teams = close >= 0 ? readTeams(routeMetadata(lx, an.pm, close + 1)) : null;
+    endpoints.push({ method: m[1].toUpperCase(), ...underGroup(rg.at(m.index), m[2]), line: lx.lineOf(m.index), offset: m.index, handler: null, framework: 'router', teams });
   }
 }
 
@@ -306,14 +309,14 @@ function markersOf(lx, an, lang, style = genericFramework(lang).markers?.style) 
   };
   if (style === 'bracket' || style === 'hash') {
     const hash = style === 'hash';
-    for (const m of codeMatches(lx, hash ? /#\[\s*([A-Za-z_\\][\w.\\]*)/g : /\[\s*([A-Za-z_][\w.]*)/g)) {
+    for (const m of codeMatches(lx, hash ? /#\[\s*([A-Za-z_\\][\w.\\]*)/g : /\[\s*((?:global::)?[A-Za-z_][\w.]*)/g)) {
       let before = m.index - 1;
       while (before >= 0 && /\s/.test(lx.plain[before])) before--;
       if (!hash && before >= 0 && /[\w)]/.test(lx.plain[before])) continue; // an indexer, not an attribute list
       const first = out.length;
       let end = take(m[1], m.index + m[0].length, m.index);
       for (;;) { // `[A, B(x)]`
-        const more = /^\s*,\s*([A-Za-z_\\][\w.\\]*)/.exec(lx.plain.slice(end, end + 200));
+        const more = /^\s*,\s*((?:global::)?[A-Za-z_\\][\w.\\]*)/.exec(lx.plain.slice(end, end + 200));
         if (!more) break;
         end = take(more[1], end + more[0].length, end + more[0].indexOf(more[1]));
       }
@@ -361,7 +364,7 @@ function declarationAfter(lx, from, lang) {
  * interface, an abstract type or on a method without a body the operation is a client's;
  * anywhere else it is an endpoint of the handler that follows.
  */
-function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes) {
+function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes, controllerTeams, readTeams) {
   const markerSyntax = genericFramework(lang).markers;
   if (!markerSyntax) return;
   const kind = markerSyntax.kind;
@@ -389,6 +392,8 @@ function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes) 
         if (lang === LANGUAGE_IDS.CSHARP && t.typeKind === 'class') {
           const routes = run.map((m) => readMarker(lang, m.name.replace(/Attribute$/, ''), m.args)).filter((m) => m?.base);
           if (routes.length) controllerPrefixes.set(t, routes.find((m) => m.route)?.route ?? '');
+          const teams = readTeams?.(run);
+          if (teams?.size) controllerTeams.set(t, teams);
         }
       }
     } else methodRuns.push({ run, decl });
@@ -413,10 +418,12 @@ function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes) 
       for (const o of ops) byType.get(t).push({ ...o, path: clientPath(o.path, normPath), name: decl.name, line });
     } else {
       const handler = an.funcs.find((f) => f.nameOff === decl.nameOff) ?? null;
+      const actionTeams = readTeams?.(run);
+      const teams = actionTeams?.size ? actionTeams : controllerTeams.get(t);
       for (const o of ops) {
         const controller = inherit && !o.path.startsWith('/') ? t : null;
         endpoints.push({
-          method: o.method, path: inherit ? normPath(o.path) : o.path, line, handler, framework: kind,
+          method: o.method, path: inherit ? normPath(o.path) : o.path, line, handler, framework: kind, teams, actionTeams,
           ...(controller && { controller, action: names.action }),
         });
       }
@@ -429,14 +436,16 @@ function markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes) 
  * Collect framework facts for one analysed file.
  * @returns {{ endpoints: object[], clients: object[], tables: object[], sql: object[], signals: object[] }}
  */
-export function frameworkInfo(lx, an, lang, path) {
+export function frameworkInfo(lx, an, lang, path, ownershipRules) {
   const endpoints = [];
   const clients = [];
   const controllerPrefixes = new Map();
+  const controllerTeams = new Map();
+  const readTeams = lang === LANGUAGE_IDS.CSHARP && ownershipRules?.length ? teamReader(ownershipRules) : null;
   const framework = genericFramework(lang);
-  markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes);
+  markedOperations(lx, an, lang, endpoints, clients, controllerPrefixes, controllerTeams, readTeams);
   const rg = framework.routeGroups ? scanRouteGroups(lx, an, lang) : null;
-  if (framework.routes === 'minimal_api') minimalApis(lx, endpoints, rg);
+  if (framework.routes === 'minimal_api') minimalApis(lx, an, endpoints, rg, readTeams);
   else if (framework.routes === 'router') goRoutes(lx, an, endpoints, rg);
   else if (framework.routes === 'attributes') rustRoutes(lx, an, endpoints);
   else if (framework.routes === 'laravel') laravelRoutes(lx, endpoints);
@@ -445,5 +454,5 @@ export function frameworkInfo(lx, an, lang, path) {
     else sinatraRoutes(lx, endpoints);
   }
   const orm = ormTables(lx, an, lang, path);
-  return { endpoints, clients, controllerPrefixes, tables: orm.tables, ormLinks: orm.links, sql: sqlLiterals(lx), signals: securitySignals(lx, lang), routeLinks: rg?.moduleAttrs() ?? {} };
+  return { endpoints, clients, controllerPrefixes, controllerTeams, tables: orm.tables, ormLinks: orm.links, sql: sqlLiterals(lx), signals: securitySignals(lx, lang), routeLinks: rg?.moduleAttrs() ?? {} };
 }

@@ -15,6 +15,7 @@ import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } fr
 import { lex } from './lexer.mjs';
 import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
 import { dotnetProject } from './dotnet-project.mjs';
+import { teamFacts } from './dotnet-ownership.mjs';
 import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo } from './frameworks.mjs';
@@ -26,7 +27,7 @@ import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, withSemantic } from './members.mjs';
-import { basename, dirname, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
+import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
 const VERSION = '0.1.30';
@@ -120,7 +121,8 @@ function extract(file, text, ctx) {
   if (!lang) return [];
   const lx = lex(text, lang);
   const an = analyze(lx, lang);
-  const fw = frameworkInfo(lx, an, lang, path);
+  const ownershipRules = ctx?.options?.ownership_attributes;
+  const fw = frameworkInfo(lx, an, lang, path, ownershipRules);
   const syntax = genericSyntax(lang);
 
   const modId = `module:${path}`;
@@ -176,6 +178,8 @@ function extract(file, text, ctx) {
   const mod = nodeFact('module', path, { name: path, path, attrs }, prov_(path, 1));
 
   const body = [];
+  const moduleTeams = new Map();
+  const ownershipSource = (line) => prov_(path, line);
   const typeNodes = [];
   for (const t of an.types) {
     const k = key(t.kind, `${path}#${t.name}`, t.startLine);
@@ -201,6 +205,11 @@ function extract(file, text, ctx) {
       },
     }, prov_(path, t.startLine)));
     body.push(edgeFact('CONTAINS', modId, id, {}, prov_(path, t.startLine)));
+    const teams = fw.controllerTeams.get(t);
+    if (teams) {
+      body.push(...teamFacts(id, teams, ownershipSource));
+      for (const [team, marker] of teams) moduleTeams.set(team, marker);
+    }
   }
   const funcNodes = [];
   for (const f of an.funcs) {
@@ -252,16 +261,24 @@ function extract(file, text, ctx) {
   for (const e of fw.endpoints) {
     const name = `${e.method} ${e.path}`;
     const controller = e.controller && ids.get(e.controller);
-    // The final endpoint ID is shared by every handler of the same route. Until the
-    // base is linked, keep this handler's endpoint distinct from other routes.
-    const eid = controller ? `${controller}:${e.line}:${name}` : name;
+    // Keep ownership tied to its declaration until the final route prefix is linked.
+    const group = routeGroupAttrs(e.group);
+    let eid = name;
+    if (controller) eid = `${controller}:${e.line}:${name}`;
+    else if (group.route_group && ownershipRules?.length && e.offset !== undefined) eid = `${path}:${e.offset}:${name}`;
     if (!seenEndpoint.has(eid)) {
       seenEndpoint.add(eid);
-      const route = controller ? { route_controller: { id: controller, action: e.action } } : routeGroupAttrs(e.group);
+      const route = controller ? { route_controller: { id: controller, action: e.action } } : group;
       body.push(nodeFact('endpoint', eid, { name, attrs: { method: e.method, path: e.path, framework: e.framework, ...route } }, prov_(path, e.line, 'medium', 'inference')));
     }
     body.push(edgeFact('EXPOSES', (e.handler && ids.get(e.handler)) || modId, `endpoint:${eid}`, { framework: e.framework }, prov_(path, e.line, 'medium', 'inference')));
+    if (e.teams?.size) {
+      body.push(...teamFacts(`endpoint:${eid}`, e.teams, ownershipSource));
+      for (const [team, marker] of e.teams) moduleTeams.set(team, marker);
+    }
+    if (e.handler && e.actionTeams?.size) body.push(...teamFacts(ids.get(e.handler), e.actionTeams, ownershipSource));
   }
+  if (moduleTeams.size === 1) body.push(...teamFacts(modId, moduleTeams, ownershipSource));
   // A client interface is a contract the module declares: one `contract` per interface holding
   // its operations, one per distinct route, and the module consumes each route.
   for (const c of fw.clients) {
@@ -991,6 +1008,15 @@ function link(ctx) {
   };
 
   // --- build graph: which projects each project references (build-graph.mjs) -------------
+  const { resolved: projectPages, blocked: blockedProperties } = dotnetReferences(pkgs);
+  for (const [i, p] of pkgs.entries()) if (projectPages.has(p.path)) pkgs[i] = projectPages.get(p.path);
+  const projectSignatures = new Map([...projectPages].map(([path, p]) => [path, digest(p.attrs)]));
+  const projectReplay = (path, facts) => {
+    const project = projectPages.get(path);
+    return facts.map((f) => f.kind === 'node' && f.id === project.id && f.provenance.extractor === EXTRACTOR ? project : f);
+  };
+  if (fbf.rewritePages) fbf.rewritePages(projectSignatures, projectReplay);
+  else for (const path of projectPages.keys()) fbf.set(path, projectReplay(path, fbf.get(path)));
   const nameIndex = new Map();
   for (const p of pkgs) if (p.type === 'package') add(nameIndex, p.name, p);
   const gradleRoot = (p) => pkgs.filter((w) => w.type === 'workspace' && w.attrs.ecosystem === 'gradle' && (w.attrs.dir === '' || p.attrs.dir === w.attrs.dir || p.attrs.dir.startsWith(`${w.attrs.dir}/`)))
@@ -998,8 +1024,14 @@ function link(ctx) {
   /** The packages a package references: by name, by local path, or as a Gradle project. */
   const references = (p) => {
     const others = pkgs.filter((q) => q !== p && q.type === 'package');
-    // Project files written on Windows may spell a reference's case differently from the tree.
-    const local = (p.attrs.local_deps ?? []).flatMap((l) => others.filter((q) => q.attrs.dir === l || q.attrs.manifest?.toLowerCase() === l.toLowerCase()));
+    const local = (p.attrs.local_deps ?? []).flatMap((l) => {
+      if (p.attrs.ecosystem !== 'dotnet') return others.filter((q) => q.attrs.dir === l || q.attrs.manifest?.toLowerCase() === l.toLowerCase());
+      const exact = others.filter((q) => q.attrs.ecosystem === 'dotnet' && q.path === l);
+      if (exact.length) return exact;
+      // Project files written on Windows may spell a reference's case differently from the tree.
+      const folded = others.filter((q) => q.attrs.ecosystem === 'dotnet' && q.path.toLowerCase() === l.toLowerCase());
+      return folded.length === 1 ? folded : [];
+    });
     return [
       // A name two units share resolves to the one the manifest names by path, when it names one (#109).
       ...[...(p.attrs.deps ?? []), ...(p.attrs.dev_deps ?? [])].flatMap((name) => {
@@ -1381,7 +1413,8 @@ function link(ctx) {
     rejected += [...tos].filter((to) => !known.has(to)).length;
   }
   if (units.length && ctx.stats) ctx.stats.build_graph = { rejected };
-  if (build.unread.length) ctx.notes?.push(`the project references of ${build.unread.length} .NET project(s) could not be read (${build.unread.slice(0, 3).join(', ')}${build.unread.length > 3 ? ', ...' : ''}), so their files link by name as before`);
+  const propertyNote = blockedProperties.length ? `. Unresolved MSBuild properties include ${blockedProperties.join(', ')}` : '';
+  if (build.unread.length) ctx.notes?.push(`the project references of ${build.unread.length} .NET project(s) could not be read (${build.unread.slice(0, 3).join(', ')}${build.unread.length > 3 ? ', ...' : ''}), so their files link by name as before${propertyNote}`);
 
   for (const name of [...deps.keys()].sort()) out.push(deps.get(name));
   if (fbf.finish) fbf.finish(finish);
