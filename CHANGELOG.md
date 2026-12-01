@@ -164,6 +164,7 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- A map whose worker published successfully is no longer reported as `UK_TOOL_FAILED: map worker exited during cleanup`: the worker waits for its final message to be flushed before disconnecting (#422).
 - Initialization errors point to `unknot init` in the terminal and `/unknot:init` in Claude Code. They explain that read-only assessment needs no approval after init (#387).
 - `decompose` lists its driver IDs in help and rejects unknown `--driver` values before analysis, with a suggestion when the underscore form is valid (#382).
 - `map` reports the current run's mode and whether it staged in SQLite. An unchanged map following `--full` reports reuse (#397).

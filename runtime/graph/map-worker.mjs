@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { toErrorJSON } from '../core/errors.mjs';
+import { sendAll } from '../core/ipc.mjs';
 import { MAP_PHASES } from './map-memory.mjs';
 
 if (process.send) {
@@ -37,10 +38,10 @@ if (process.send) {
         beforeExec: budgeted ? () => (subprocessPermission ??= permit('exec')) : null,
       });
       store.close();
-      process.send({ result, rss: process.memoryUsage.rss(), osPeakRss: process.resourceUsage().maxRSS });
+      await sendAll({ result, rss: process.memoryUsage.rss(), osPeakRss: process.resourceUsage().maxRSS });
     } catch (err) {
       store?.close();
-      process.send({ error: toErrorJSON(err) });
+      await sendAll({ error: toErrorJSON(err) });
     } finally {
       await sampler.terminate();
       process.off('disconnect', disconnected);
