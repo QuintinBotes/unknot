@@ -52,12 +52,19 @@ function evidenceLocation(evidence) {
 function renderEvidence(evidence) {
   if (!evidence.length) return dash;
   const lines = [];
+  const sources = new Map();
   for (const item of evidence) {
     const detail = [item.label, item.summary].filter(Boolean).join(': ') || item.node_label;
-    lines.push(`- ${evidenceLocation(item)} — ${detail}`);
-    const provenance = (item.provenance ?? []).map((p) => `${p.source_type}, ${p.extractor}, ${p.confidence}`).join('; ');
-    if (provenance) lines.push(`  ${provenance}`);
+    const refs = new Set();
+    for (const p of item.provenance ?? []) {
+      const source = `${p.source_type}, ${p.extractor}, ${p.confidence}`;
+      if (!sources.has(source)) sources.set(source, sources.size + 1);
+      refs.add(sources.get(source));
+    }
+    const citations = refs.size ? ` [${[...refs].join(', ')}]` : '';
+    lines.push(`- ${evidenceLocation(item)} — ${detail}${citations}`);
   }
+  if (sources.size) lines.push('', 'Evidence provenance', ...[...sources].map(([source, number]) => `  [${number}] ${source}`));
   return lines.join('\n');
 }
 
@@ -94,10 +101,14 @@ export async function run({ positional, flags }) {
   const { ctx, config } = open(flags);
   const f = getFinding(ctx, positional[0]);
   const g = Graph.fromStore(ctx.store);
+  const sourceByRef = new Map();
   const evidence = f.evidence.map((e) => {
-    const node = ctx.store.get('SELECT id, type, label, fact_ids FROM nodes WHERE id = ?', e.ref);
-    const prov = node ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts WHERE id IN (SELECT value FROM json_each(?)) LIMIT 5', node.fact_ids) : [];
-    return { ...e, node_label: node?.label ?? 'unknown', provenance: prov };
+    if (!sourceByRef.has(e.ref)) {
+      const node = ctx.store.get('SELECT label, fact_ids FROM nodes WHERE id = ?', e.ref);
+      const provenance = node ? ctx.store.all('SELECT source_type, source_ref, extractor, confidence, observed_at, commit_sha FROM facts WHERE id IN (SELECT value FROM json_each(?)) LIMIT 5', node.fact_ids) : [];
+      sourceByRef.set(e.ref, { node_label: node?.label ?? 'unknown', provenance });
+    }
+    return { ...e, ...sourceByRef.get(e.ref) };
   });
   const signals = { ...globalSignals(g, config), ...scopeSignals(g, f.evidence.map((e) => e.ref)), ...f.measurements };
   const fit = f.patterns.map((p) => {

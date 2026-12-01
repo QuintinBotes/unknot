@@ -11,6 +11,7 @@ import { TOOLS } from '../mcp/tools.mjs';
 import { loadConfig } from '../policy/config.mjs';
 import { CHECKS } from '../verify/checks.mjs';
 import { computeLayers, configuredLayers, readDerived } from './derived.mjs';
+import { compareComponentSize } from './algorithms.mjs';
 import { Graph } from './graph.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/unknot', import.meta.url));
@@ -38,7 +39,7 @@ export async function checkConsistency(ctx, { config = loadConfig(ctx).config } 
   const keyOf = (members) => members.join('|');
   const stored = scc.map((c) => keyOf(c.members));
   const cliKeys = cli.map((c) => keyOf(c.members));
-  if (!same(cliKeys, stored)) bad('cycles', `graph cycles lists ${cli.length} components, the derived store ${scc.length}`);
+  if (!same(cliKeys, scc.toSorted(compareComponentSize).map((c) => keyOf(c.members)))) bad('cycles', `graph cycles lists ${cli.length} components, the derived store ${scc.length}`);
   // A result over the MCP byte cap is cut (`truncated`, #244): its total and the rows it kept must still agree.
   if (mcpResult.total !== scc.length || (!mcpResult.truncated && mcp.length !== Math.min(200, scc.length)) || mcp.some((c, i) => keyOf(c.members) !== stored[i])) bad('cycles', 'the MCP graph_query derived scc differs from the derived store');
 

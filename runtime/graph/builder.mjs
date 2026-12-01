@@ -250,7 +250,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     ? git(ctx.root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.']).stdout.split('\0').filter(Boolean) : []);
   const evidenceStamp = evidenceStampOf(ctx, config);
   const fastKey = cen.files.every((f) => f.blob || (!analysable(f) && !generatedInputs.has(f.path))) ? digest({
-    v: FAST_VERSION, linkVersion: LINK_STATE_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
+    v: FAST_VERSION, analysisCoverage: 2, linkVersion: LINK_STATE_VERSION, historyDay: history && nowISO().slice(0, 10), commit, history, scope: scopes.record, given: givenScope, configDigest,
     files: cen.files.map((f) => [f.path, f.blob, f.size, f.kind, f.is_test, f.context, f.too_large, f.language]),
     adapters: loaded.map((a) => [a.id, a.version, config.adapters?.[a.id] ?? {}, a.inputs?.(ctx, config.adapters?.[a.id] ?? {}) ?? null]), unavailable, evidenceStamp,
     ...(dependencies.entries.length && { dependencies: dependencies.entries.map(({ file, digest, modules }) => [file, digest, modules.filter((p) => dirtyDependencies.has(p))]) }),

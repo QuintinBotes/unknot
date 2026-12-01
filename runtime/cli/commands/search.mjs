@@ -17,7 +17,7 @@ export async function run({ positional, flags }) {
   const [text, ...scope] = positional;
   if (!text) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot search <text> [--regex] [--scan] [--limit N] [--budget-seconds N] [scope...]');
   const { ctx, config } = open(flags);
-  const graph = ctx.store.meta('generation') ? Graph.fromStore(ctx.store) : null;
+  const graph = ctx.store.meta('generation') ? Graph.fromStore(ctx.store, { edgeTypes: ['OWNED_BY'] }) : null;
   const limit = Math.min(Number(flags.limit ?? 100) || 100, 1000);
   const budgetSeconds = flags.budget_seconds === undefined ? undefined : Number(flags.budget_seconds);
   if (budgetSeconds !== undefined && !(budgetSeconds > 0)) throw new UnknotError('UK_CONFIG_INVALID', '--budget-seconds must be a positive number');
@@ -27,12 +27,12 @@ export async function run({ positional, flags }) {
   if (flags.json) return output(r, { json: true });
   const c = r.counts;
   const out = [r.answered_by === 'graph'
-    ? `"${text}": ${c.hits} site(s) of ${r.constants_matched} constant(s) from the graph index`
+    ? `"${text}": ${c.hits} site(s) of ${r.types_matched ? `${r.types_matched} type declaration(s), ` : ''}${r.constants_matched} constant(s) from the graph index`
     : r.searched === false ? `"${text}": not searched (${r.files_not_scanned} file(s) not reached)`
     : `"${text}": ${c.hits} occurrence(s) in ${r.files_searched} files searched (${Object.entries(c.by_kind).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'})${graph ? '' : '; map first for modules and owners'}`,
   `Answered by: ${r.answered_by} (${r.answered_by_note})`];
-  for (const k of r.constants ?? []) out.push(`  constant ${k.value}: ${k.subkind} (inferred: ${k.subkind_evidence}); ${k.definitions} definition(s), ${k.uses} use(s)`);
   if (r.definitions.length) out.push('', 'Defined (a type of that name, or a constant or key holding it):', ...r.definitions.map((h) => `${line(h)}\n      -> ${h.definition.kind === 'key' ? 'key' : `${h.definition.kind} ${h.definition.name}`}`));
+  if (r.constants?.length) out.push('', ...r.constants.map((k) => `  constant ${k.value}: ${k.subkind} (inferred: ${k.subkind_evidence}); ${k.definitions} definition(s), ${k.uses} use(s)`));
   if (r.uses.length) out.push('', 'Used:', ...r.uses.map(line));
   if (r.via_constants.length) out.push('', 'Used through its constant:', ...r.via_constants.map((h) => `${line(h)}\n      -> via ${h.constant}`));
   if (!c.hits && !r.partial && r.searched !== false) out.push('', 'Not found in the files the map covers (generated and vendored files and credential files are excluded).');
