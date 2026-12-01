@@ -60,7 +60,8 @@ test('database inventory: a missing down script and an unknown forecast are coun
     node('migration', 'prisma/a.sql', { path: 'prisma/a.sql', attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: false, statements: [
       { kind: 'create_table', table: 'public.users', forecast: { lock_mode: 'NONE', rewrite: 'none' } }, { kind: 'create_index', table: 'public.users', forecast: { lock_mode: 'SHARE', rewrite: 'index' } },
       { kind: 'alter_table.add_column', table: 'public.orders', forecast: unknown }] } }),
-    node('migration', 'prisma/z.sql', { path: 'prisma/z.sql', attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: true, statements: [{ kind: 'alter_table.drop_column', table: 'public.orders', forecast: unknown }] } }),
+    node('migration', 'prisma/z.sql', { path: 'prisma/z.sql', // No engine, so no forecast: the statement itself says it drops a column.
+      attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: false, statements: [{ kind: 'alter_table.add_column+drop_column', table: 'public.orders', forecast: unknown }] } }),
   ]);
   const inv = databaseInventory(graph);
   assert.ok(!inv.hazardous_migrations.some((m) => m.path === 'prisma/a.sql'));

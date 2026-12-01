@@ -36,12 +36,19 @@ export const DB_INVARIANTS = [
 
 const HAZARD_LOCK = /ACCESS EXCLUSIVE|^EXCLUSIVE$/i;
 
+/** Whether a migration drops or empties data, whatever its engine: read from its statements, as a forecast needs the engine. */
+function losesData(m) {
+  const statements = m.attrs?.statements ?? [];
+  if (!statements.length) return Boolean(m.attrs?.destructive);
+  return statements.some((s) => !s.recreated && /^(?:drop_table|truncate)$|\bdrop_column\b/.test(s.kind)) || Boolean(m.attrs.destructive && statements.some((s) => s.kind === 'delete'));
+}
+
 function hazards(m) {
   const reasons = [];
   const statements = m.attrs?.statements ?? [];
   // Nothing uses a table before the migration that creates it commits.
   const created = new Set(statements.filter((s) => s.kind === 'create_table').map((s) => s.table));
-  if (m.attrs?.destructive) reasons.push('destructive');
+  if (losesData(m)) reasons.push('destructive');
   for (const s of statements) {
     if (s.table && created.has(s.table)) continue;
     if (s.forecast?.rewrite === 'table') reasons.push(`${s.kind} rewrites ${s.table ?? 'a table'}`);
@@ -84,7 +91,7 @@ export function databaseInventory(graph, { config = {}, catalog = null } = {}) {
   }
   const sharedWriterTables = [...writers].filter(([, s]) => s.size >= 2).map(([id, s]) => ({ table: graph.node(id).name, id, writers: [...s].sort() })).sort((a, b) => b.writers.length - a.writers.length || a.table.localeCompare(b.table));
 
-  const hazardous = migrations.map((m) => ({ m, why: hazards(m) })).filter((x) => x.why.length).sort((a, b) => Number(Boolean(b.m.attrs?.destructive)) - Number(Boolean(a.m.attrs?.destructive))).map(({ m, why }) => ({
+  const hazardous = migrations.map((m) => ({ m, why: hazards(m) })).filter((x) => x.why.length).sort((a, b) => Number(losesData(b.m)) - Number(losesData(a.m))).map(({ m, why }) => ({
     id: m.id, path: m.path, framework: m.attrs?.framework ?? null, hazards: why,
     forecasts: (m.attrs?.statements ?? []).filter((s) => s.forecast).map((s) => ({
       statement: s.kind, table: s.table ?? null, lock_mode: s.forecast.lock_mode ?? null, rewrite: s.forecast.rewrite ?? null,
@@ -207,7 +214,7 @@ export function threatChecklist(graph, { staleFacts = 0 } = {}) {
   const deps = graph.nodes('dependency').filter((d) => d.attrs?.pinned === false || d.attrs?.unpinned || d.attrs?.integrity === false || ['git', 'url', 'path'].includes(d.attrs?.source_kind));
   const mcp = graph.nodes().filter((n) => ['dependency', 'package', 'file', 'command'].includes(n.type) && /\bmcp\b|language[-_]?server|\blsp\b/i.test(`${n.name} ${n.path ?? ''}`));
   const tenantCols = graph.nodes('column').filter((c) => TENANT_NAME.test(c.name ?? ''));
-  const destructive = [...graph.nodes('migration').filter((m) => m.attrs?.destructive), ...graph.nodes('plan_action').filter((p) => ['delete', 'replace', 'destroy'].includes(p.attrs?.action) || p.attrs?.destroys)];
+  const destructive = [...graph.nodes('migration').filter(losesData), ...graph.nodes('plan_action').filter((p) => ['delete', 'replace', 'destroy'].includes(p.attrs?.action) || p.attrs?.destroys)];
   const secrets = [...bad(SECRET_KIND).map((s) => s.node), ...graph.nodes('secret_ref'), ...graph.edges('READS_SECRET')];
   const entries = (id, threat, list, summary, note = null) => ({ id, threat, evidenced: list.length > 0, evidence: list.length ? [ev(summary(list.length), list)] : [], ...(note ? { note } : {}) });
   return [
