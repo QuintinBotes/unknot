@@ -281,6 +281,38 @@ function headerFunc(code, pm, b, lang) {
   return null;
 }
 
+/** C# member declarations, including signatures without bodies and expression-bodied members. */
+export function csharpMemberDeclarations(code, { pm, bm, brackets }, type) {
+  const found = [];
+  const { body } = scanHeader(code, pm, type.nameOff + type.name.length);
+  if (body < 0 || bm[body] < 0) return found;
+  let start = body + 1;
+  let assigned = false;
+  for (let i = start; i < bm[body]; i++) {
+    const c = code[i];
+    if (c === '(' && pm[i] > i) { i = pm[i]; continue; }
+    if (c === '[' && brackets[i] > i) { i = brackets[i]; continue; }
+    if (c !== ';' && c !== '{' && c !== '=') continue;
+    if (!assigned) {
+      const method = headerFunc(code, pm, i, LANGUAGE_IDS.CSHARP);
+      if (method && method.nameOff >= start) {
+        found.push([method.name === type.name ? '<ctor>' : method.name, 'method']);
+      } else {
+        const head = code.slice(skipAnnotations(code, pm, start, LANGUAGE_IDS.CSHARP), i).trim();
+        const term = /^(?!.*\b(?:class|struct|interface|record|enum|delegate)\b)[\w@.,<>\[\]?*:\s]+\s+@?([A-Za-z_]\w*)$/s.exec(head);
+        if (term) found.push([term[1], 'term']);
+      }
+    }
+    if (c === '=') assigned = true;
+    else {
+      if (c === '{' && bm[i] > i) i = bm[i];
+      start = i + 1;
+      assigned = false;
+    }
+  }
+  return found;
+}
+
 /** Number of top-level comma-separated parameters; `self`/`this` receivers are not counted. */
 export function countParams(text, lang) {
   const t = text.trim();

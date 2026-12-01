@@ -12,19 +12,20 @@ import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { sha256 } from '../../../runtime/core/canonical.mjs';
 import { fullAnalysis, incrementalAnalysis } from './analyze.mjs';
+import { declarationMatcher } from './declarations.mjs';
 import { indexContents, indexLanguages, indexStamp, indexTrustProblem, lastCommitTouching, locateIndexes, staleCoveredFiles, workingChanges } from './locate.mjs';
 import { INDEXERS, executableOnPath, indexerArgv, indexersForPaths, presentLanguages, runBudgets } from './indexers.mjs';
 import { matcher } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
 
 // Bump when what a kept state or row holds changes.
-const STATE = 2;
+const STATE = 3;
 // The document directory and blocks of dependency lookups. Neither key can be a repository path.
 const ID_ROW = '';
 const BLOCK_SIZE = 64;
@@ -422,6 +423,7 @@ async function link(ctx) {
     return moduleAt.get(path);
   };
   const hasFile = (path) => present(path) && !stale.has(path);
+  const matches = (path) => declarationMatcher(ctx.root, path, fbf.get(path));
   const place = (prefix, rel) => {
     const withPrefix = prefix ? `${prefix}/${rel}` : rel;
     if (hasFile(withPrefix)) return withPrefix;
@@ -497,6 +499,7 @@ async function link(ctx) {
     // Which documents are mapped now: a file's module comes or goes only when the file changed.
     const wasPresent = new Set(prev.pm);
     const included = new Set();
+    const staleTargets = new Set();
     const presentNow = [];
     const changed = new Set();
     for (let i = 0; i < identity.docs.length; i++) {
@@ -509,12 +512,13 @@ async function link(ctx) {
       if (here && !stale.has(path)) included.add(i);
       // A prefixed path not mapped can resolve to the bare relative one: only a full analysis follows that.
       else if (cut && ctx.files?.has(path.slice(cut + 1)) && hasFile(path.slice(cut + 1))) reason ??= `${path} resolves to ${path.slice(cut + 1)}`;
+      else if (here && stale.has(path)) staleTargets.add(i);
     }
     if (!reason) {
       try {
         const row = (path) => kept.get(path);
         const templateChanged = templates.key && prev.tkey === templates.key ? new Set() : changedTemplateDocuments(prev.tn, templates.names, included, row);
-        res = incrementalAnalysis(indexPaths, { root: ctx.root, docs: identity.docs, dependencies, included, was: new Set(prev.inc), changed, templateChanged, row, sites: sitesOf, templateNames: templates.names });
+        res = incrementalAnalysis(indexPaths, { root: ctx.root, docs: identity.docs, dependencies, included, was: new Set(prev.inc), staleTargets, wereStale: new Set(prev.stale), matches, changed, templateChanged, row, sites: sitesOf, templateNames: templates.names });
       } catch (err) {
         res = { full: String(err?.message ?? err) };
       }
@@ -524,16 +528,17 @@ async function link(ctx) {
     else {
       const dn = [...prev.dn];
       for (const [i, n] of res.dn) dn[i] = n;
-      Object.assign(res, { included, present: presentNow, dn, sg: [...prev.sg] });
+      Object.assign(res, { included, staleTargets, present: presentNow, dn, sg: [...prev.sg], retained: [...prev.retained] });
     }
   } else identity = null;
   if (!res) {
-    res = fullAnalysis(indexPaths, { root: ctx.root, place, sites: sitesOf, templateNames: templates.names, templateLanguages });
+    res = fullAnalysis(indexPaths, { root: ctx.root, place, stale: (path) => stale.has(path) && present(path), matches, sites: sitesOf, templateNames: templates.names, templateLanguages });
     identity = { ...res.identity, entries: entries.map((e, f) => [e.rel, e.stamp, res.languages[f]]) };
     res.included = new Set(res.included);
     res.present = identity.docs.flatMap(([, , , path, , duplicate], i) => (path && !duplicate && present(path) ? [i] : []));
     res.dn = identity.docs.map((d, i) => res.results.get(i)?.definitions ?? 0);
     res.sg = new Array(identity.docs.length).fill('');
+    res.retained = new Array(identity.docs.length).fill(0);
   }
   for (const entry of entries) {
     if (indexStamp(statSync(entry.abs, { bigint: true })) !== entry.stamp) throw new Error(`${entry.rel} changed while reading the SCIP index`);
@@ -557,6 +562,7 @@ async function link(ctx) {
     const facts = pageFacts(r, tool);
     const s = { d: r.deps, l: r.links.map((l) => l.to), t: [...r.sites] };
     res.sg[i] = digestOf(s);
+    res.retained[i] = r.retained;
     rows.set(path, { ...(res.rows.get(path) ?? {}), f: facts.map((f) => packFact(f, path, EXTRACTOR)), s });
     counts.set(path, facts.length);
     for (const f of facts) out.push(f);
@@ -573,6 +579,7 @@ async function link(ctx) {
       delete r.s;
       res.dn[i] = 0;
       res.sg[i] = '';
+      res.retained[i] = 0;
     }
     rows.set(path, r);
     counts.set(path, r.f?.length ?? 0);
@@ -606,7 +613,7 @@ async function link(ctx) {
   else for (const [path, facts] of fbf) markSemantic(path, facts);
   if (inc) {
     inc.saveFiles(rows, counts);
-    inc.save({ v: STATE, id: keyNow, tkey: templates.key, tn: templates.saved, inc: [...res.included].sort((a, b) => a - b), pm: res.present, dn: res.dn, sg: res.sg, trust: trustNext });
+    inc.save({ v: STATE, id: keyNow, tkey: templates.key, tn: templates.saved, inc: [...res.included].sort((a, b) => a - b), stale: [...res.staleTargets], pm: res.present, dn: res.dn, sg: res.sg, retained: res.retained, trust: trustNext });
   }
 
   // A row can cover several source languages. Only call it semantic when this map actually
@@ -632,7 +639,8 @@ async function link(ctx) {
     ...(!res.identity && { analysed_again: res.again.size, documents_read: res.stats.parsed, dependency_blocks_read: blocks.size }),
     ...(reason && { full_analysis: reason }),
   };
-  if (stale.size) note(ctx, `scip: ${stale.size} of ${coveredCount} files changed since the index was written are read lexically; run the indexer again`);
+  const retained = res.retained.reduce((n, count) => n + count, 0);
+  if (stale.size) note(ctx, `scip: ${stale.size} of ${coveredCount} files changed since the index was written are read lexically; run the indexer again. Kept ${retained} inbound references and calls to matching declarations`);
   const unmatched = documents - res.included.size - stale.size;
   if (unmatched > 0) note(ctx, `scip: ${unmatched} of ${documents} index documents matched no mapped file (generated, ignored, outside the scope or the index is for another checkout)`);
   return out;
