@@ -164,6 +164,60 @@ function dump(ctx) {
   };
 }
 
+test('fresh SCIP documents retain references to declarations that survive edits (#432)', async () => {
+  const files = {
+    'A.cs': 'namespace Shop;\npublic interface IFoo { void Run(); int Count { get; } }\n',
+    'B.cs': 'namespace Shop;\npublic class B { public int Read(IFoo foo) { foo.Run(); return foo.Count; } }\n',
+  };
+  const run = sym('IFoo', 'Run().');
+  const count = sym('IFoo', 'Count.');
+  const occurrences = (path, tokens, roles = 0) => {
+    const line = files[path].split('\n')[1];
+    return tokens.map(([name, symbol]) => {
+      const start = line.indexOf(name);
+      return { range: [1, start, start + name.length], symbol, roles };
+    });
+  };
+  const tokens = [['IFoo', sym('IFoo')], ['Run', run], ['Count', count]];
+  const index = { documents: [
+    S.document({ path: 'A.cs', occurrences: occurrences('A.cs', tokens, D) }),
+    S.document({ path: 'B.cs', occurrences: occurrences('B.cs', tokens) }),
+  ] };
+  const edges = (p) => p.ctx.store.all(
+    "SELECT type, attrs FROM edges WHERE src = ? AND dst = ? AND type IN ('REFERENCES', 'CALLS') ORDER BY type",
+    'module:B.cs', 'module:A.cs',
+  ).map(({ type, attrs }) => [type, JSON.parse(attrs).count]);
+  const p = K.makeProject({ files });
+  S.writeIndex(join(p.dir, 'index.scip'), index);
+  await map(p);
+  assert.deepEqual(edges(p), [['CALLS', 1], ['REFERENCES', 2]]);
+
+  for (const [source, retained, expected] of [
+    [`// comment only\n${files['A.cs']}`, 3, [['CALLS', 1], ['REFERENCES', 2]]],
+    [files['A.cs'].replace('void Run(); int Count { get; }', '/* void Run(); int Count { get; } */'), 1, [['REFERENCES', 1]]],
+    [`// ${files['A.cs'].trim().replaceAll('\n', '\n// ')}\nnamespace Other;\npublic interface IFoo { void Run(); int Count { get; } }\n`, 0, []],
+  ]) {
+    writeFileSync(join(p.dir, 'A.cs'), source);
+    const result = await map(p);
+    assert.equal(result.scip.analysed_again, 1);
+    assert.ok(result.notices.some((note) => note.includes(`Kept ${retained} inbound references and calls`)));
+    assert.deepEqual(edges(p), expected);
+    const quality = (path) => JSON.parse(p.ctx.store.get('SELECT attrs FROM nodes WHERE id = ?', `module:${path}`).attrs).parse_quality;
+    assert.equal(quality('A.cs'), 'lexical');
+    assert.equal(quality('B.cs'), 'semantic');
+
+    const cold = K.makeProject({ files });
+    writeFileSync(join(cold.dir, 'A.cs'), source);
+    S.writeIndex(join(cold.dir, 'index.scip'), index);
+    await map(cold);
+    assert.deepEqual(dump(p.ctx), dump(cold.ctx));
+  }
+  K.git(p.dir, 'checkout', '--', 'A.cs');
+  const result = await map(p);
+  assert.ok(!result.notices?.some((note) => note.includes('inbound references and calls')));
+  assert.deepEqual(edges(p), [['CALLS', 1], ['REFERENCES', 2]]);
+});
+
 /** Writes `files` as the working tree of `dir`, removing the files of `before` it no longer has. */
 function writeTree(dir, files, before = {}) {
   for (const path of Object.keys(before)) if (!(path in files)) rmSync(join(dir, path), { force: true });
@@ -267,4 +321,30 @@ test('a re-map with an unchanged SCIP index stores what a cold map of the same c
   assert.ok(incremental >= 50, `most re-maps analyse only what changed (${incremental})`);
   assert.ok(full >= 4, `an index written again is analysed in full (${full})`);
   assert.ok(fallbacks >= 1, `a document defining a member another one defines falls back on a full analysis (${fallbacks})`);
+});
+
+test('a reference to a constructor of an edited file survives a comment-only edit (#432)', async () => {
+  const files = {
+    'A.cs': 'namespace Shop;\npublic class Foo { public Foo() {} }\n',
+    'B.cs': 'namespace Shop;\npublic class B { public object Make() { return new Foo(); } }\n',
+  };
+  const ctor = sym('Foo', '`.ctor`().');
+  const at = (path, name, symbol, roles = 0) => {
+    const line = files[path].split('\n')[1];
+    const start = path === 'A.cs' ? line.lastIndexOf(name) : line.indexOf(name);
+    return { range: [1, start, start + name.length], symbol, roles };
+  };
+  const index = { documents: [
+    S.document({ path: 'A.cs', occurrences: [at('A.cs', 'Foo', ctor, D)] }),
+    S.document({ path: 'B.cs', occurrences: [at('B.cs', 'Foo', ctor)] }),
+  ] };
+  const linked = (p) => p.ctx.store.all("SELECT type FROM edges WHERE src = 'module:B.cs' AND dst = 'module:A.cs'").length;
+  const p = K.makeProject({ files });
+  S.writeIndex(join(p.dir, 'index.scip'), index);
+  await map(p);
+  assert.ok(linked(p) > 0);
+  writeFileSync(join(p.dir, 'A.cs'), `// comment only\n${files['A.cs']}`);
+  const result = await map(p);
+  assert.ok(result.notices.some((note) => note.includes('Kept 1 inbound references and calls')), JSON.stringify(result.notices));
+  assert.ok(linked(p) > 0, 'the constructor reference is kept');
 });

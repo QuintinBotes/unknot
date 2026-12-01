@@ -281,6 +281,59 @@ function headerFunc(code, pm, b, lang) {
   return null;
 }
 
+/** C# member declarations, including signatures without bodies and expression-bodied members. */
+export function csharpMemberDeclarations(code, { pm, bm, brackets }, type) {
+  const found = [];
+  const { body } = scanHeader(code, pm, type.nameOff + type.name.length);
+  if (body < 0 || bm[body] < 0) return found;
+  let start = body + 1;
+  let assigned = false;
+  for (let i = start; i < bm[body]; i++) {
+    const c = code[i];
+    if (c === '(' && pm[i] > i) { i = pm[i]; continue; }
+    if (c === '[' && brackets[i] > i) { i = brackets[i]; continue; }
+    if (c !== ';' && c !== '{' && c !== '=') continue;
+    if (!assigned) {
+      const method = headerFunc(code, pm, i, LANGUAGE_IDS.CSHARP);
+      if (method && method.nameOff >= start) {
+        found.push([method.name === type.name ? '<ctor>' : method.name, 'method']);
+      } else {
+        const head = code.slice(skipAnnotations(code, pm, start, LANGUAGE_IDS.CSHARP), i).trim();
+        // Read from the end: a regex over the whole header would backtrack quadratically on hostile input.
+        let at = head.length;
+        while (at > 0 && /\w/.test(head[at - 1])) at--;
+        const before = head[at - 1] === '@' ? head.slice(0, at - 1) : head.slice(0, at);
+        if (/^[A-Za-z_]/.test(head.slice(at)) && /^[\w@.,<>\[\]?*:\s]+\s$/.test(before) && !/\b(?:class|struct|interface|record|enum|delegate)\b/.test(head)) found.push([head.slice(at), 'term']);
+      }
+    }
+    if (c === '=') assigned = true;
+    else {
+      if (c === '{' && bm[i] > i) i = bm[i];
+      start = i + 1;
+      assigned = false;
+    }
+  }
+  return found;
+}
+
+/** The members of a C# enum. */
+export function csharpEnumMembers(code, { bm, brackets }, type) {
+  const found = [];
+  const open = code.indexOf('{', type.nameOff);
+  if (open < 0 || open > type.end || bm[open] < 0) return found;
+  let named = false;
+  for (let i = open + 1; i < bm[open]; i++) {
+    if (code[i] === '[' && brackets[i] > i) i = brackets[i];
+    else if (code[i] === ',') named = false;
+    else if (!named && /[A-Za-z_@]/.test(code[i])) {
+      const name = /^@?(\w+)/.exec(code.slice(i, bm[open]))?.[1];
+      if (name) found.push([name, 'term']);
+      named = true;
+    }
+  }
+  return found;
+}
+
 /** Number of top-level comma-separated parameters; `self`/`this` receivers are not counted. */
 export function countParams(text, lang) {
   const t = text.trim();

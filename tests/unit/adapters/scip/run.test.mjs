@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -69,6 +69,21 @@ test('a person-supplied index for the same language wins over an enabled runner'
   assert.equal(existsSync(marker), false, 'the runner was not spawned');
   assert.equal(existsSync(cache(project)), false, 'the supplied index did not create a competing cache');
   assert.match(result.scip.coverage.typescript.reason, /person-supplied/);
+});
+
+test('an enabled runner replaces a supplied index that commits have outdated', async () => {
+  const project = K.makeProject({ files: { ...source, 'src/b.ts': 'export const b = 1;\n' } });
+  const supplied = join(project.dir, 'semantic.scip');
+  S.writeIndex(supplied, { documents: ['src/a.ts', 'src/b.ts'].map((path) => S.document({ path, language: 'typescript' })) });
+  const at = Number(K.git(project.dir, 'log', '-1', '--format=%ct'));
+  utimesSync(supplied, at, at);
+  writeFileSync(join(project.dir, 'src/b.ts'), 'export const b = 2;\n');
+  K.git(project.dir, 'commit', '-qam', 'change', '--date', `${at}`);
+  if (Number(K.git(project.dir, 'log', '-1', '--format=%ct')) === at) utimesSync(supplied, at - 1, at - 1);
+  const bin = fakeIndexer(indexBytes());
+  const result = await withPath(bin, () => mapRepository(project.ctx, { config: config({ run: true, languages: ['typescript'], index: 'semantic.scip' }), configDigest: 'd', history: false }));
+  assert.ok(!result.scip.indexes.includes('semantic.scip'));
+  assert.ok(existsSync(cache(project)), 'the runner ran');
 });
 
 test('a missing selected indexer reports a lexical fallback reason', async () => {

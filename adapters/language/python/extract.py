@@ -119,6 +119,17 @@ JUMPS = ((ast.Return, 'return'), (ast.Raise, 'raise'), (ast.Continue, 'continue'
 MAX_UNREACHABLE = 20
 
 
+def statement_lists(node):
+    for field in ('body', 'orelse', 'finalbody'):
+        val = getattr(node, field, None)
+        if isinstance(val, list) and val and isinstance(val[0], ast.stmt):
+            yield val
+    for h in getattr(node, 'handlers', None) or []:
+        yield h.body
+    for c in getattr(node, 'cases', None) or []:
+        yield c.body
+
+
 def unreachable_in(fn):
     """Statements that follow return/raise/continue/break in the same body list.
 
@@ -127,16 +138,6 @@ def unreachable_in(fn):
     different lists, so a raise in one never makes another dead.
     """
     out = []
-
-    def lists(node):
-        for field in ('body', 'orelse', 'finalbody'):
-            val = getattr(node, field, None)
-            if isinstance(val, list) and val and isinstance(val[0], ast.stmt):
-                yield val
-        for h in getattr(node, 'handlers', None) or []:
-            yield h.body
-        for c in getattr(node, 'cases', None) or []:
-            yield c.body
 
     def walk(stmts):
         for i, st in enumerate(stmts):
@@ -149,7 +150,7 @@ def unreachable_in(fn):
                     break
             else:
                 if not isinstance(st, FUNC_TYPES + (ast.ClassDef,)):
-                    for sub in lists(st):
+                    for sub in statement_lists(st):
                         walk(sub)
                 continue
             return
@@ -671,6 +672,78 @@ class Analyzer(object):
 DOTTED_RE = re.compile(r'^[A-Za-z_]\w*(\.[A-Za-z_]\w*){1,8}$')
 
 
+def module_statements(body):
+    for st in body:
+        yield st
+        if not isinstance(st, (ast.ClassDef,) + FUNC_TYPES):
+            for sub in statement_lists(st):
+                yield from module_statements(sub)
+
+
+def target_names(target):
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.List, ast.Tuple)):
+        for item in target.elts:
+            yield from target_names(item)
+    elif isinstance(target, ast.Starred):
+        yield from target_names(target.value)
+
+
+def module_exports(body):
+    """Identify forwarding-only modules and names available to a star import."""
+    names = set()
+    explicit = None
+    has_star = False
+    forwards = False
+    pure = True
+    for i, st in enumerate(module_statements(body)):
+        if i == 0 and isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+            continue
+        if isinstance(st, ast.ImportFrom):
+            if not st.level and st.module == '__future__':
+                continue
+            forwards = True
+            has_star |= any(a.name == '*' for a in st.names)
+            names.update(a.asname or a.name for a in st.names if a.name != '*')
+            continue
+        targets = []
+        if isinstance(st, ast.Assign):
+            targets = st.targets
+        elif isinstance(st, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            targets = [st.target]
+        elif isinstance(st, (ast.With, ast.AsyncWith)):
+            targets = [item.optional_vars for item in st.items]
+        value = getattr(st, 'value', None)
+        if len(targets) == 1 and isinstance(targets[0], ast.Name) and targets[0].id == '__all__' \
+                and isinstance(value, (ast.List, ast.Tuple)) \
+                and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in value.elts):
+            if not isinstance(st, ast.AugAssign):
+                explicit = {e.value for e in value.elts}
+                continue
+            if explicit is not None and isinstance(st.op, ast.Add):
+                explicit.update(e.value for e in value.elts)
+        pure = False
+        if isinstance(st, (ast.ClassDef,) + FUNC_TYPES):
+            names.add(st.name)
+        elif isinstance(st, ast.Import):
+            names.update(a.asname or a.name.split('.')[0] for a in st.names)
+        else:
+            for target in targets:
+                names.update(target_names(target))
+
+    public = {name for name in names if not name.startswith('_')}
+    reexports = (has_star or public) if explicit is None else explicit and (has_star or explicit & names)
+    barrel = pure and forwards and reexports
+    # A pure star barrel can be traced through its routes. For terminal suppliers,
+    # retain the known public names even when the star import adds unknown ones.
+    star_exports = explicit if explicit is not None else None if barrel and has_star else public or None
+    return {
+        **({'barrel': True} if barrel else {}),
+        **({'star_exports': sorted(star_exports)} if star_exports is not None else {}),
+    }
+
+
 def analyze(path, text):
     tree = ast.parse(text, filename='<unknot>')
     an = Analyzer(path, text, tree)
@@ -680,7 +753,7 @@ def analyze(path, text):
     return {'path': path, 'loc': len(lines), 'sloc': sloc, 'functions': an.functions, 'classes': an.classes,
             'imports': an.imports, 'calls': an.module_calls, 'calls_detail': an.detail, 'sql': an.sql,
             'env': an.env, 'security': an.security, 'entry_script': is_entry_script(text, tree),
-            'dotted_strings': sorted(an.dotted_strings)}
+            'dotted_strings': sorted(an.dotted_strings), **module_exports(tree.body)}
 
 
 def process(item):
