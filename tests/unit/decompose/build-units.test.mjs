@@ -166,10 +166,10 @@ test('census test projects do not count as table writers for findings or T2/T3 (
   const tests = 'verification/Fixtures';
   const productionFile = `module:${orders}/Writer.cs`;
   const testFile = `module:${tests}/Seeder.cs`;
-  const sql = (name) => `public class ${name} { string Sql = "INSERT INTO writer_probe (id) VALUES (1)"; }\n`;
+  const sql = (name, field = '') => `public class ${name} {${field} string Sql = "INSERT INTO writer_probe (id) VALUES (1)"; }\n`;
   const kinds = ['decomposition.shared-table-writers', 'database.multiple-writers'];
   const r = await analyse('dotnet-projects', { only: kinds, extra: {
-    [`${orders}/Writer.cs`]: `namespace Shop.Orders { ${sql('Writer').replace('{', '{ Order0 order;')} }\n`,
+    [`${orders}/Writer.cs`]: `namespace Shop.Orders { ${sql('Writer', ' Order0 order;')} }\n`,
     [`${tests}/Fixtures.UnitTests.csproj`]: '<Project Sdk="Microsoft.NET.Sdk"></Project>\n',
     [`${tests}/Seeder.cs`]: sql('Seeder'),
   } });
