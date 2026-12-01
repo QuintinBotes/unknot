@@ -148,7 +148,7 @@ const cyclic = {
   '.github/CODEOWNERS': 'web/ @example/web\n',
 };
 
-test('derived facts are brought forward where the import graph did not change, and match a cold map (#145)', async () => {
+test('derived facts are brought forward across import changes and match a cold map (#145)', async () => {
   const files = { ...cyclic };
   const p = K.makeProject({ files });
   await map(p);
@@ -167,8 +167,8 @@ test('derived facts are brought forward where the import graph did not change, a
   assert.equal((await step('an import closes a new cycle', (f) => {
     f['web/plain.js'] = "import { a } from './a.js';\nexport const p = () => a();\n";
     f['web/c.js'] = "import { a } from './a.js';\nimport { p } from './plain.js';\nexport const c = () => a() + p();\n";
-  })).derived, 'recomputed');
-  assert.equal((await step('a cycle is broken', (f) => { f['app/y.py'] = '\n\ndef y():\n    return 1\n'; })).derived, 'recomputed');
+  })).derived, 'updated');
+  assert.equal((await step('a cycle is broken', (f) => { f['app/y.py'] = '\n\ndef y():\n    return 1\n'; })).derived, 'updated');
   assert.equal(sccs().length, 2);
 });
 

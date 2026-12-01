@@ -8,7 +8,8 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
 import { mapRepository } from '../../../runtime/graph/builder.mjs';
-import { computeDerived, DERIVED_EDGE_TYPES, DERIVED_KINDS, layerSpec, loadDerived, rowsGeneration, updateDerived } from '../../../runtime/graph/derived.mjs';
+import { rng } from '../../helpers/incremental-link.mjs';
+import { computeDerived, DERIVED_EDGE_TYPES, DERIVED_KINDS, layerSpec, readDerived, updateDerived } from '../../../runtime/graph/derived.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
 
 after(() => K.cleanup());
@@ -28,12 +29,10 @@ const files = {
   'web/api/c.js': 'export const c = 1;\n',
 };
 
-/** Every stored row of the current generation, kind by kind, in the order readers get them. */
+/** Every stored row of the current generation, kind by kind, in the published order. */
 function stored(ctx) {
-  const at = rowsGeneration(ctx, Number(ctx.store.meta('generation')));
-  const out = Object.fromEntries(DERIVED_KINDS.map((k) => [k, []]));
-  for (const r of ctx.store.all("SELECT kind, key, body FROM derived WHERE generation = ? AND kind != '_done' ORDER BY rowid", at)) out[r.kind].push({ key: r.key, body: loadDerived(r.kind, r.body) });
-  return out;
+  const graph = Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES });
+  return Object.fromEntries(DERIVED_KINDS.map((kind) => [kind, readDerived(ctx, kind, { graph })]));
 }
 
 test('updated derived facts equal a full recompute of the changed graph, rows in the same order', async () => {
@@ -79,7 +78,7 @@ test('updated derived facts equal a full recompute of the changed graph, rows in
   assert.deepEqual(stored(ctx).ownership.find((r) => r.key === 'module:web/b.js')?.body, { owners: ['team:@example/web'] });
 });
 
-test('a change to the import graph, a package or package containment is not brought forward', async () => {
+test('an incomplete projection delta or a different layer configuration requires a full calculation', async () => {
   const p = K.makeProject({ files });
   await mapRepository(p.ctx, { config: K.cfg({ mode: 'plan' }), configDigest: 'd', history: false });
   const g = Number(p.ctx.store.meta('generation'));
@@ -91,6 +90,77 @@ test('a change to the import graph, a package or package containment is not brou
     { nodes: new Map([[pkg.id, [pkg, pkg]]]), edges: [] },
   ]) assert.equal(updateDerived(p.ctx, delta, g, g + 1), false, JSON.stringify(delta.edges));
   assert.equal(updateDerived(p.ctx, { nodes: new Map(), edges: [] }, g, g + 1, layerSpec(['web/**', 'A/**'])), false, 'other layers than the stored ones');
+});
+
+test('import changes update only affected components and declarations, in cold-reader order', async () => {
+  const path = (i) => `web/m${i}.js`;
+  const id = (i) => `module:${path(i)}`;
+  const p = K.makeProject({ files: {
+    ...files,
+    ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [path(i), `export const m${i} = ${i};\n`])),
+  } });
+  await mapRepository(p.ctx, { config: K.cfg({ mode: 'plan' }), configDigest: 'd', history: false });
+  const { ctx } = p;
+  const key = 'module:web/a.js';
+  const kept = () => ctx.store.all("SELECT rowid, kind, key, body FROM derived WHERE kind IN ('scc', 'scc_strict') AND key=?", key);
+  const untouched = kept();
+  assert.equal(untouched.length, 2);
+  // Fail if a local change attempts to replace either of the independent cycle's rows.
+  ctx.store.run(`CREATE TEMP TRIGGER protect_cycle BEFORE DELETE ON derived
+    WHEN old.kind IN ('scc', 'scc_strict') AND old.key = 'module:web/a.js'
+    BEGIN SELECT RAISE(FAIL, 'untouched cycle rewritten'); END`);
+
+  const change = (edits, other = [], packages = []) => {
+    const generation = Number(ctx.store.meta('generation'));
+    const edges = [];
+    const nodes = new Map();
+    const imports = new Map(edits.map(([a, b, attrs]) => [`${a}>${b}`, ['IMPORTS', id(a), id(b), attrs]]));
+    for (const [type, from, to, attrs] of [...imports.values(), ...other]) {
+      const current = ctx.store.get('SELECT attrs FROM edges WHERE type=? AND src=? AND dst=?', type, from, to)?.attrs ?? null;
+      const value = attrs && JSON.stringify(attrs);
+      if (current === value) continue;
+      if (current !== null) ctx.store.run('DELETE FROM edges WHERE type=? AND src=? AND dst=?', type, from, to);
+      if (value !== null) ctx.store.run("INSERT INTO edges(type, src, dst, attrs, label, fact_ids) VALUES (?, ?, ?, ?, 'observed', '[]')", type, from, to, value);
+      edges.push([type, from, to, current, value]);
+    }
+    for (const [id, edit] of packages) {
+      const before = ctx.store.get('SELECT * FROM nodes WHERE id=?', id);
+      const attrs = JSON.parse(before.attrs);
+      edit(attrs);
+      const after = { ...before, attrs: JSON.stringify(attrs) };
+      ctx.store.run('UPDATE nodes SET attrs=? WHERE id=?', after.attrs, id);
+      nodes.set(id, [before, after]);
+    }
+    assert.equal(updateDerived(ctx, { nodes, edges }, generation, generation + 1), true);
+    ctx.store.meta('generation', generation + 1);
+    assert.deepEqual(stored(ctx), computeDerived(Graph.fromStore(ctx.store)), JSON.stringify([...edits, ...other]));
+    assert.deepEqual(kept(), untouched);
+  };
+  const declared = { declared_only: true, unused_member: 'peer', line: 7 };
+  change([[0, 1, declared], [1, 2, {}], [2, 3, {}]]);
+  change([[3, 0, {}]]); // The new cycle includes two modules untouched by the change.
+  assert.equal(stored(ctx).declared_only.find((r) => r.key === `${id(0)}>${id(1)}`).body.component, id(0));
+  change([[2, 3, { lazy: true }], [7, 7, {}]]);
+  assert.equal(stored(ctx).scc.find((r) => r.key === id(0)).body.finding, false);
+  change([[1, 2, null], [3, 1, {}], [0, 1, { ...declared, type_only: true }]]);
+  assert.equal(stored(ctx).declared_only.find((r) => r.key === `${id(0)}>${id(1)}`).body.component, null);
+
+  const a = ctx.store.get("SELECT id FROM nodes WHERE type='package' AND path='A/A.csproj'")?.id;
+  const b = ctx.store.get("SELECT id FROM nodes WHERE type='package' AND path='B/B.csproj'")?.id;
+  assert.ok(a && b);
+  change([], [['DEPENDS_ON', a, b, {}]], [[a, (attrs) => { delete attrs.references_unresolved; }]]);
+  assert.equal(stored(ctx).scc.find((r) => r.key === 'module:A/Ledger.cs').body.impossible_by_build, undefined);
+  change([], [['DEPENDS_ON', a, b, null]]);
+  assert.equal(stored(ctx).scc.find((r) => r.key === 'module:A/Ledger.cs').body.impossible_by_build, true);
+  change([], [['CONTAINS', b, 'module:B/Invoice.cs', null]]);
+  assert.equal(stored(ctx).scc.find((r) => r.key === 'module:A/Ledger.cs').body.impossible_by_build, undefined);
+
+  const random = rng(145);
+  const attrs = [null, {}, declared, { type_only: true }, { intra_package: true }, { lazy: true }];
+  for (let step = 0; step < 35; step++) {
+    const pick = (n) => Math.floor(random() * n);
+    change(Array.from({ length: 3 }, () => [pick(10), pick(10), attrs[pick(attrs.length)]]));
+  }
 });
 
 test('a change to the configured layers rewrites the layers rows on the next map (#245)', async () => {

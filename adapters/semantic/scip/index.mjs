@@ -11,10 +11,10 @@ import { git, isRepo } from '../../../runtime/apply/git.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
 import { sha256 } from '../../../runtime/core/canonical.mjs';
-import { fullAnalysis, incrementalAnalysis, loadIdentity } from './analyze.mjs';
-import { coveredPaths, indexLanguages, indexTrustProblem, lastCommitTouching, locateIndexes, staleCoveredFiles } from './locate.mjs';
+import { fullAnalysis, incrementalAnalysis } from './analyze.mjs';
+import { indexContents, indexLanguages, indexStamp, indexTrustProblem, lastCommitTouching, locateIndexes, staleCoveredFiles, workingChanges } from './locate.mjs';
 import { INDEXERS, executableOnPath, indexerArgv, indexersForPaths, presentLanguages, runBudgets } from './indexers.mjs';
-import { matchAny } from '../../../runtime/core/glob.mjs';
+import { matcher } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
@@ -24,12 +24,14 @@ const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
 
 // Bump when what a kept state or row holds changes.
-const STATE = 1;
-// The row holding the index's own tables (analyze.mjs `identity`); no file has an empty path.
+const STATE = 2;
+// The document directory and blocks of dependency lookups. Neither key can be a repository path.
 const ID_ROW = '';
+const BLOCK_SIZE = 64;
+const blockRow = (block) => `/scip/${block}`;
+const templateBlock = (key) => `/scip/templates/${sha256(key).slice(0, 2)}`;
 
-/** Which index files, at which size and time: an index written again is analysed in full. */
-const indexKey = (root, entries) => sha256(JSON.stringify([VERSION, root, entries.map((e) => [e.rel, e.size, e.mtimeMs])])).slice(0, 24);
+const indexKey = (root, entries) => sha256(JSON.stringify([root, entries.map((e) => [e.rel, e.stamp])])).slice(0, 24);
 const digestOf = (s) => sha256(JSON.stringify(s)).slice(0, 16);
 /** A file's verdict as the language adapters read it (`ctx.semantic`), from its kept row's `s`. */
 const semanticOf = (s, digest) => ({ digest, declared: new Map(s.d.map((dependency) => [dependency.to, dependency])), linked: new Set(s.l), types: new Map(s.t) });
@@ -39,12 +41,13 @@ function lazySemantic(digest, rowS) {
   const get = () => (s ??= semanticOf(rowS(), digest));
   return { digest, get declared() { return get().declared; }, get linked() { return get().linked; }, get types() { return get().types; } };
 }
-// `need` lists are ascending: kept as gaps, which compress well.
-const packIdentity = (identity) => ({ ...identity, rev: undefined, need: identity.need.map((list) => list.map((j, n) => (n ? j - list[n - 1] : j))) });
-const unpackIdentity = (raw) => ({ ...raw, need: raw.need.map((gaps) => {
-  let at = 0;
-  return gaps.map((g) => (at += g));
-}) });
+const templateRows = INDEXERS.filter((r) => r.templates).map((row) => [row, matcher(row.templates)]);
+const templateLanguages = new Set(templateRows.flatMap(([row]) => row.languages));
+
+const readTemplate = (root, path) => {
+  try { return readFileSync(resolveInside(root, path).real, 'utf8'); }
+  catch { return null; }
+};
 
 /**
  * The names a language's templates mention: the index does not cover them, so a member named there
@@ -53,28 +56,45 @@ const unpackIdentity = (raw) => ({ ...raw, need: raw.need.map((gaps) => {
  */
 function templateNamesFor(ctx, prev) {
   const listed = [];
-  for (const row of INDEXERS.filter((r) => r.templates)) {
+  for (const [row, matches] of templateRows) {
     for (const [path, file] of ctx.files ?? []) {
-      if (!matchAny(path, row.templates) || (file?.size ?? 0) > MAX_TEMPLATE_BYTES) continue;
-      listed.push({ row, path, blob: file?.blob ?? null });
+      if (!matches(path) || (file?.size ?? 0) > MAX_TEMPLATE_BYTES) continue;
+      const text = file?.blob ? undefined : readTemplate(ctx.root, path);
+      listed.push({ row, path, text, blob: file?.blob ?? (text === null ? null : `text:${sha256(text)}`) });
     }
   }
   const key = sha256(JSON.stringify(listed.map((t) => [t.row.languages, t.path, t.blob]))).slice(0, 16);
-  if (prev?.tkey === key && prev.tn && listed.every((t) => t.blob)) return { key, saved: prev.tn, names: new Map(Object.entries(prev.tn).map(([language, names]) => [language, new Set(names)])) };
+  if (prev?.tkey === key) return { key, saved: prev.tn, names: new Map(Object.entries(prev.tn).map(([language, names]) => [language, new Set(names)])) };
   const names = new Map();
-  for (const row of INDEXERS.filter((r) => r.templates)) {
+  let readable = true;
+  for (const [row] of templateRows) {
     const found = new Set();
     for (const t of listed) {
       if (t.row !== row) continue;
-      let text;
-      try { text = readFileSync(resolveInside(ctx.root, t.path).real, 'utf8'); } catch { continue; }
+      const text = t.text === undefined ? readTemplate(ctx.root, t.path) : t.text;
+      if (text === null) { readable = false; continue; }
       for (const m of text.matchAll(/[A-Za-z_]\w*/g)) found.add(m[0]);
     }
     if (found.size) for (const language of row.languages) names.set(language, found);
   }
-  // A template without a blob (changed in the working tree, not read by an extractor) is read on every map.
-  const sure = listed.every((t) => t.blob);
-  return { key: sure ? key : null, saved: Object.fromEntries([...names].map(([language, found]) => [language, [...found].sort()])), names };
+  return { key: readable ? key : null, saved: Object.fromEntries([...names].map(([language, found]) => [language, [...found].sort()])), names };
+}
+
+function changedTemplateDocuments(previous, current, included, get) {
+  const blocks = new Map();
+  const changed = new Set();
+  for (const language of templateLanguages) {
+    const before = new Set(previous[language] ?? []);
+    const after = current.get(language) ?? new Set();
+    for (const name of new Set([...before, ...after])) {
+      if (before.has(name) === after.has(name)) continue;
+      const key = JSON.stringify([language, name]);
+      const block = templateBlock(key);
+      if (!blocks.has(block)) blocks.set(block, get(block));
+      for (const i of blocks.get(block)?.[key] ?? []) if (included.has(i)) changed.add(i);
+    }
+  }
+  return changed;
 }
 
 const pv = (path, line) => prov({ source_type: 'lsp', source_ref: `${path}:${line}`, extractor: EXTRACTOR, confidence: 'high' });
@@ -93,16 +113,16 @@ function regularEntry(root, rel) {
   const target = resolveInside(root, rel);
   if (target.abs !== target.real || target.isSymlink) return null;
   try {
-    const stat = lstatSync(target.abs);
+    const stat = lstatSync(target.abs, { bigint: true });
     if (!stat.isFile()) return null;
-    return { rel: target.rel, abs: target.abs, size: stat.size, mtimeMs: stat.mtimeMs };
+    return { rel: target.rel, abs: target.abs, size: Number(stat.size), mtimeMs: Number(stat.mtimeNs) / 1e6, stamp: indexStamp(stat) };
   } catch {
     return null;
   }
 }
 
-function trackedCachePaths(root) {
-  if (!isRepo(root)) return [];
+function trackedCachePaths(root, repo) {
+  if (!repo) return [];
   const result = git(root, ['ls-files', '--', '.unknot/state/adapter-cache/scip'], { check: false });
   return result.status === 0 ? result.stdout.split('\n').filter(Boolean).sort() : [];
 }
@@ -165,18 +185,13 @@ function note(ctx, text) {
   if (ctx.notes) ctx.notes.push(text);
 }
 
-function sourceLanguages(entries) {
-  const languages = new Set();
-  for (const entry of entries) for (const language of indexLanguages(entry)) languages.add(language);
-  return languages;
-}
-
 /**
  * The existing importer, extended with opt-in cache generation. `ctx.exec` is supplied only by
  * the mapping runtime; verification can still import a supplied or existing local cache but
  * never starts an indexer.
  */
 async function link(ctx) {
+  const started = Date.now();
   const options = ctx.options ?? {};
   const found = locateIndexes(ctx.root, options);
   if (found.missing.length) throw new UnknotError('UK_NOT_FOUND', `adapters.scip.index names ${found.missing.join(', ')}, which does not exist; produce it with an indexer (see \`unknot doctor\`) or remove the setting`);
@@ -196,38 +211,48 @@ async function link(ctx) {
       keptId = null;
       if (prev && inc.changed) {
         kept = inc.kept?.() ?? null;
-        const raw = kept?.get(ID_ROW);
-        if (raw) keptId = loadIdentity(unpackIdentity(raw));
+        try { keptId = kept?.get(ID_ROW) ?? null; }
+        catch { /* An unreadable directory requires a full analysis. */ }
       }
     }
     return keptId;
   };
   const keptFile = (entry) => {
-    const f = keptIdentity()?.entries.findIndex(([rel, size, mtimeMs]) => rel === entry.rel && size === entry.size && mtimeMs === entry.mtimeMs) ?? -1;
-    return f < 0 ? null : { f, languages: keptId.entries[f][3] };
+    const f = keptIdentity()?.entries.findIndex(([rel, stamp]) => rel === entry.rel && stamp === entry.stamp) ?? -1;
+    return f < 0 ? null : { f, languages: keptId.entries[f][2] };
+  };
+  const scanned = new Map();
+  const contents = (entry) => {
+    if (!scanned.has(entry)) scanned.set(entry, indexContents(ctx.root, entry));
+    return scanned.get(entry);
   };
   const coveredOf = (entry) => {
     const known = keptFile(entry);
-    return known ? keptId.docs.filter((d) => d[0] === known.f && d[3]).map((d) => d[3]) : coveredPaths(ctx.root, entry);
+    return known ? keptId.docs.filter((d) => d[0] === known.f && d[3]).map((d) => d[3]) : contents(entry).paths;
   };
-  const head = isRepo(ctx.root) ? git(ctx.root, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() : '';
+  const repo = ctx.checkout?.repo ?? isRepo(ctx.root);
+  const head = ctx.checkout ? ctx.checkout.commit : repo ? git(ctx.root, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() : '';
   const trustNext = {};
   const lastFor = (entry, covered) => () => {
     const was = prev?.trust?.[entry.rel];
-    const last = head && was?.[0] === entry.size && was[1] === entry.mtimeMs && was[2] === head ? was[3] : lastCommitTouching(ctx.root, covered);
-    if (head) trustNext[entry.rel] = [entry.size, entry.mtimeMs, head, last];
+    const last = head && was?.[0] === entry.stamp && was[1] === head ? was[2] : lastCommitTouching(ctx.root, covered, repo);
+    if (head) trustNext[entry.rel] = [entry.stamp, head, last];
     return last;
   };
 
   // Covered files a working-tree change made stale: read lexically, the rest of the index stands (#355).
   const stale = new Set();
+  let changes;
   let coveredCount = 0;
   const trustProblem = (entry) => {
     const covered = coveredOf(entry);
-    const problem = indexTrustProblem(ctx.root, entry, covered, lastFor(entry, covered));
+    const problem = indexTrustProblem(ctx.root, entry, covered, lastFor(entry, covered), repo);
     if (!problem) {
       coveredCount += covered.length;
-      for (const path of staleCoveredFiles(ctx.root, entry, covered)) if (ctx.files.has(path)) stale.add(path);
+      if (repo) {
+        if (changes === undefined) changes = workingChanges(ctx.root);
+        for (const path of staleCoveredFiles(ctx.root, entry, covered, changes)) if (ctx.files.has(path)) stale.add(path);
+      }
     }
     return problem;
   };
@@ -243,14 +268,14 @@ async function link(ctx) {
     }
     supplied.push(entry);
   }
-  const suppliedLanguages = new Set(supplied.flatMap((entry) => keptFile(entry)?.languages ?? [...sourceLanguages([entry])]));
+  const suppliedLanguages = new Set(supplied.flatMap((entry) => keptFile(entry)?.languages ?? [...contents(entry).languages]));
 
   const marked = indexersForPaths([...ctx.files.keys()], options);
   const coverage = new Map();
   const setCoverage = (entry, quality, reason) => {
     for (const language of presentLanguages(entry, ctx.files)) coverage.set(language, { quality, reason });
   };
-  const cachePoison = trackedCachePaths(ctx.root);
+  const cachePoison = trackedCachePaths(ctx.root, repo);
   if (cachePoison.length) note(ctx, `SCIP cache not used: git tracks ${cachePoison.join(', ')}`);
 
   const cacheEntries = [];
@@ -460,15 +485,23 @@ async function link(ctx) {
   let identity = keptIdentity();
   let res = null;
   let reason = null;
-  if (identity && prev.id === keyNow && templates.key && prev.tkey === templates.key && !identity.always) {
+  const blocks = new Map();
+  const dependencies = (i) => {
+    const block = Math.floor(i / BLOCK_SIZE);
+    if (!blocks.has(block)) blocks.set(block, kept.get(blockRow(block)));
+    const row = blocks.get(block)?.[i % BLOCK_SIZE];
+    if (!row) throw new Error(`no kept SCIP dependencies for document ${i}`);
+    return row;
+  };
+  if (identity && prev.id === keyNow && !identity.always) {
     // Which documents are mapped now: a file's module comes or goes only when the file changed.
     const wasPresent = new Set(prev.pm);
     const included = new Set();
     const presentNow = [];
     const changed = new Set();
     for (let i = 0; i < identity.docs.length; i++) {
-      const [, , , path, cut] = identity.docs[i];
-      if (!path) continue;
+      const [, , , path, cut, duplicate] = identity.docs[i];
+      if (!path || duplicate) continue;
       const touched = inc.changed.has(path);
       if (touched) changed.add(i);
       const here = touched ? present(path) : wasPresent.has(i);
@@ -479,7 +512,9 @@ async function link(ctx) {
     }
     if (!reason) {
       try {
-        res = incrementalAnalysis(indexPaths, { root: ctx.root, identity, included, was: new Set(prev.inc), changed, row: (path) => kept.get(path), sites: sitesOf, templateNames: templates.names });
+        const row = (path) => kept.get(path);
+        const templateChanged = templates.key && prev.tkey === templates.key ? new Set() : changedTemplateDocuments(prev.tn, templates.names, included, row);
+        res = incrementalAnalysis(indexPaths, { root: ctx.root, docs: identity.docs, dependencies, included, was: new Set(prev.inc), changed, templateChanged, row, sites: sitesOf, templateNames: templates.names });
       } catch (err) {
         res = { full: String(err?.message ?? err) };
       }
@@ -493,16 +528,20 @@ async function link(ctx) {
     }
   } else identity = null;
   if (!res) {
-    res = fullAnalysis(indexPaths, { root: ctx.root, place, sites: sitesOf, templateNames: templates.names });
-    identity = { ...res.identity, entries: entries.map((e, f) => [e.rel, e.size, e.mtimeMs, res.languages[f]]) };
+    res = fullAnalysis(indexPaths, { root: ctx.root, place, sites: sitesOf, templateNames: templates.names, templateLanguages });
+    identity = { ...res.identity, entries: entries.map((e, f) => [e.rel, e.stamp, res.languages[f]]) };
     res.included = new Set(res.included);
-    res.present = identity.docs.flatMap(([, , , path], i) => (path && present(path) ? [i] : []));
+    res.present = identity.docs.flatMap(([, , , path, , duplicate], i) => (path && !duplicate && present(path) ? [i] : []));
     res.dn = identity.docs.map((d, i) => res.results.get(i)?.definitions ?? 0);
     res.sg = new Array(identity.docs.length).fill('');
   }
+  for (const entry of entries) {
+    if (indexStamp(statSync(entry.abs, { bigint: true })) !== entry.stamp) throw new Error(`${entry.rel} changed while reading the SCIP index`);
+  }
   const tool = identity.tools.join(', ');
   const pathOf = (i) => identity.docs[i][3];
-  const indexOf = new Map(identity.docs.map((d, i) => [d[3], i]));
+  const indexOf = new Map();
+  if (res.rows.size) for (const [i, d] of identity.docs.entries()) if (!d[5] && res.rows.has(d[3])) indexOf.set(d[3], i);
   const out = [];
   out.pages = new Map();
   const rows = new Map();
@@ -533,11 +572,21 @@ async function link(ctx) {
     rows.set(path, r);
     counts.set(path, r.f?.length ?? 0);
   }
-  if (res.identity) rows.set(ID_ROW, packIdentity(identity));
+  if (res.identity) {
+    inc?.resetFiles?.();
+    rows.set(ID_ROW, identity);
+    for (let i = 0; i < res.dependencies.length; i += BLOCK_SIZE) rows.set(blockRow(i / BLOCK_SIZE), res.dependencies.slice(i, i + BLOCK_SIZE));
+    for (const [key, docs] of res.templateDocuments) {
+      const block = templateBlock(key);
+      (rows.get(block) ?? rows.set(block, Object.create(null)).get(block))[key] = docs;
+    }
+  }
   const semanticPaths = new Set();
+  const resolvedLanguages = new Set();
   for (const i of res.included) {
     const path = pathOf(i);
     semanticPaths.add(path);
+    resolvedLanguages.add(String(ctx.files.get(path)?.language ?? '').toLowerCase());
     const row = () => rows.get(path) ?? kept.get(path);
     ctx.semantic?.set(path, fresh.get(path) ?? lazySemantic(res.sg[i], () => row().s));
     if (!out.pages.has(path)) out.pages.set(path, rows.has(path) ? rows.get(path).f.map((e) => unpackFact(e, path, EXTRACTOR)) : () => row().f.map((e) => unpackFact(e, path, EXTRACTOR)));
@@ -557,7 +606,6 @@ async function link(ctx) {
 
   // A row can cover several source languages. Only call it semantic when this map actually
   // matched a file of that language; otherwise the lexical fallback and its reason stay visible.
-  const resolvedLanguages = new Set([...semanticPaths].map((path) => String(ctx.files.get(path)?.language ?? '').toLowerCase()));
   for (const entry of marked) {
     const source = state.get(entry.language);
     if (!source || !['supplied', 'cache', 'generated'].includes(source.kind)) continue;
@@ -572,10 +620,11 @@ async function link(ctx) {
     documents,
     covered: res.included.size,
     symbols_defined: res.dn.reduce((n, x) => n + x, 0),
-    ms: res.stats?.ms ?? 0,
+    ms: Date.now() - started,
+    analysis_ms: res.stats.ms,
     ...(marked.length && { coverage: Object.fromEntries([...coverage].sort(([a], [b]) => (a < b ? -1 : 1))) }),
     ...(tool && { indexer: tool }),
-    ...(!res.identity && { analysed_again: res.again?.size ?? 0 }),
+    ...(!res.identity && { analysed_again: res.again.size, documents_read: res.stats.parsed, dependency_blocks_read: blocks.size }),
     ...(reason && { full_analysis: reason }),
   };
   if (stale.size) note(ctx, `scip: ${stale.size} of ${coveredCount} files changed since the index was written are read lexically; run the indexer again`);
@@ -595,13 +644,13 @@ export default {
   inputs(ctx, options = {}) {
     let listed = [];
     try {
-      listed = locateIndexes(ctx.root, options).entries.map((e) => [e.rel, e.size, e.mtimeMs]);
+      listed = locateIndexes(ctx.root, options).entries.map((e) => [e.rel, e.stamp]);
     } catch {
       listed = ['unreadable'];
     }
     const dir = join(ctx.paths.state, 'adapter-cache', 'scip');
     try {
-      for (const name of readdirSync(dir).sort()) listed.push([name, statSync(join(dir, name)).size, statSync(join(dir, name)).mtimeMs]);
+      for (const name of readdirSync(dir).sort()) listed.push([name, indexStamp(statSync(join(dir, name), { bigint: true }))]);
     } catch {
       // No cache directory: nothing to stamp.
     }

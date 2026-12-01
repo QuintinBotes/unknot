@@ -74,6 +74,8 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
         return selective ? fileCache.read(metaKey, stamp) : new Map();
       },
       saveFiles(entries, counts) { nextFiles = entries; nextCounts = counts; },
+      // A full replacement also drops old adapter-owned rows that are not source paths.
+      resetFiles() { selective = false; },
       // One-row-per-file results (`single`, #145 M4): `index` maps each kept file to its page's fact count,
       // `get(path)` reads one. Null when they cannot be reused; asking for them links selectively.
       kept() {
