@@ -1,5 +1,6 @@
 // Linkers keep one result per source path. Compress nearby paths together to amortize
 // SQLite and inflate overhead. A changed map rewrites only pages containing edits.
+import { storePathId } from '../state/dictionary-keys.mjs';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { pageReader } from '../state/extraction-pages.mjs';
 import { linkPageWriter } from '../state/link-pages.mjs';
@@ -10,6 +11,10 @@ const MAX_BYTES = 256 * 1024;
 
 export function linkFileCache(store, id, key) {
   const adapter = id + ':link';
+  // The cache reader also opens historical stores during store verification.
+  const keyed = Number(store.meta('schema_version')) >= 23;
+  const index = keyed ? 'file_index_by_path' : 'file_index';
+  const pathFilter = keyed ? `path_id=${storePathId}` : 'path=?';
   let pages = null;
   let postingStamp, dictionary, readSingle;
   let lastPage = null;
@@ -51,8 +56,8 @@ export function linkFileCache(store, id, key) {
         // Skipping the already decoded page avoids copying it per file. The
         // row and any new page still come from the same publication snapshot.
         readSingle ??= store.db.prepare(`SELECT f.facts,f.adapter_version,f.extraction_page,p.payload
-          FROM file_index f LEFT JOIN extraction_pages p ON p.id=f.extraction_page AND f.extraction_page IS NOT ?
-          WHERE f.adapter=? AND f.config_digest=? AND f.path=?
+          FROM ${index} f LEFT JOIN extraction_pages p ON p.id=f.extraction_page AND f.extraction_page IS NOT ?
+          WHERE f.adapter=? AND f.config_digest=? AND f.${pathFilter}
             AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
         const row = readSingle.get(lastPage, adapter, key, path, metaKey, stamp);
         if (!row) return undefined;
@@ -71,7 +76,7 @@ export function linkFileCache(store, id, key) {
       write(updates, counts, stale) {
         if (!stale) store.run('DELETE FROM file_index WHERE adapter=?', adapter);
         else {
-          const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
+          const drop = store.db.prepare(`DELETE FROM ${index} WHERE adapter=? AND ${pathFilter}`);
           for (const p of stale) drop.run(adapter, p);
         }
         const put = store.db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
@@ -100,7 +105,7 @@ export function linkFileCache(store, id, key) {
     write(updates, signatures, replace = false) {
       if (replace) pages = null;
       const changed = pages ? new Map(updates) : updates;
-      const drop = store.db.prepare('DELETE FROM file_index WHERE adapter=? AND path=?');
+      const drop = store.db.prepare(`DELETE FROM ${index} WHERE adapter=? AND ${pathFilter}`);
       if (!pages) {
         // The linker elected to recompute everything, including on a format or options change.
         store.run('DELETE FROM file_index WHERE adapter=?', adapter);

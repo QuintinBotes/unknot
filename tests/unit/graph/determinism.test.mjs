@@ -28,7 +28,7 @@ test('parallel extraction returns results in file order however the batches fini
   assert.deepEqual(out.map((r) => r.path), files.map((f) => f.path));
 });
 
-/** Facts in insertion order (without observation time), nodes, edges and finding fingerprints of one cold map and diagnose. */
+/** Facts in page and slot order (without observation time), nodes, edges and finding fingerprints of one cold map and diagnose. */
 async function snapshot(files, workers) {
   const p = K.makeProject({ files });
   const config = K.cfg({ mode: 'plan', limits: { workers } });
@@ -38,8 +38,7 @@ async function snapshot(files, workers) {
   const rows = (sql) => p.ctx.store.all(sql).map((r) => JSON.stringify(r));
   return {
     map,
-    // Compare insertion order in the backing table. A SQLite view has no rowid.
-    facts: rows('SELECT f.id, f.kind, s.name AS subject, f.predicate, f.object, f.attrs, f.path FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key ORDER BY f.rowid'),
+    facts: rows('SELECT f.id, f.kind, f.subject, f.predicate, f.object, f.attrs, f.path FROM facts_by_key f JOIN fact_lookup r ON r.id_key=f.id_key ORDER BY r.block,r.slot'),
     nodes: rows('SELECT * FROM nodes ORDER BY id'),
     edges: rows('SELECT * FROM edges ORDER BY id'),
     findings: diag.findings.map((f) => f.fingerprint).sort(),

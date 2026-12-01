@@ -14,9 +14,12 @@ import { NODE_ATTRS_SQL, packNodeFactAttributes } from '../../../runtime/state/n
 import { factsView, packInlineObservations } from '../../../runtime/state/fact-observations.mjs';
 import { DDL_V1, Store } from '../../../runtime/state/store.mjs';
 import { SCHEMA_18, Schema18Store } from '../../helpers/schema-18-store.mjs';
+import { Graph } from '../../../runtime/graph/graph.mjs';
+import { searchText } from '../../../runtime/graph/search.mjs';
 import { linkFileCache } from '../../../runtime/graph/link-file-cache.mjs';
 import { storedExtractions } from '../../../runtime/state/extraction-cache.mjs';
 import { qualityPayloads } from '../../../runtime/state/link-payloads.mjs';
+import { PAGE_BYTES } from '../../../runtime/state/extraction-pages.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const SCHEMA_19 = MIGRATIONS.filter(({ id }) => id <= 19);
@@ -30,6 +33,13 @@ const SCHEMA_20 = MIGRATIONS.filter(({ id }) => id <= 20);
 class Schema20Store extends Store {
   migrate() {
     return runMigrations(this.db, { ddl: DDL_V1, migrations: SCHEMA_20 });
+  }
+}
+
+const SCHEMA_22 = MIGRATIONS.filter(({ id }) => id <= 22);
+class Schema22Store extends Store {
+  migrate() {
+    return runMigrations(this.db, { ddl: DDL_V1, migrations: SCHEMA_22 });
   }
 }
 
@@ -84,7 +94,7 @@ function restoreInlineFacts(db) {
 test('a fresh store records the schema version and applied names', () => {
   const dir = tmp();
   const s = new Store(join(dir, 's.db'));
-  assert.equal(s.meta('schema_version'), '22', 'compact graph fields and references require schema 22');
+  assert.equal(s.meta('schema_version'), '23', 'paged facts require schema 23');
   assert.equal(s.meta('schema_applied'), String(LATEST_SCHEMA_VERSION));
   assert.deepEqual(JSON.parse(s.meta('migrations')), MIGRATIONS.map((m) => m.name));
   s.close();
@@ -107,7 +117,7 @@ test('adding run ownership leaves earlier active runs and their budgets intact',
   assert.equal(run.ended_at, null);
   assert.deepEqual(JSON.parse(run.budget), { max_files_read: 5 });
   assert.deepEqual(s.counters('run-old'), { files_read: 4 });
-  assert.equal(s.meta('schema_version'), '22');
+  assert.equal(s.meta('schema_version'), '23');
   s.close();
   rmSync(dir, { recursive: true });
 });
@@ -115,11 +125,11 @@ test('adding run ownership leaves earlier active runs and their budgets intact',
 test('a store from before names were recorded (version 1, no list) is named, not rebuilt', () => {
   const dir = tmp();
   const file = join(dir, 's.db');
-  const s = new Store(file);
-  s.run("INSERT INTO sequences(name, value) VALUES ('keep', 7)");
-  s.run("DELETE FROM meta WHERE key = 'migrations'");
-  s.run("UPDATE meta SET value = '1' WHERE key = 'schema_version'");
-  s.close();
+  const old = new DatabaseSync(file);
+  runMigrations(old, { ddl: DDL_V1, migrations: MIGRATIONS.slice(0, 1) });
+  old.exec("INSERT INTO sequences(name, value) VALUES ('keep', 7)");
+  old.exec("DELETE FROM meta WHERE key = 'migrations'");
+  old.close();
   const again = new Store(file);
   assert.equal(again.get("SELECT value FROM sequences WHERE name = 'keep'").value, 7);
   assert.deepEqual(JSON.parse(again.meta('migrations')), MIGRATIONS.map((m) => m.name));
@@ -171,17 +181,17 @@ test('every migration states whether releases without it can still use the store
 test('additive migrations keep schema_version where older releases accept it; a store raised by 0.2.0 is lowered again', () => {
   const dir = tmp();
   const file = join(dir, 's.db');
-  new Store(file).close();
   // 0.2.0 recorded the highest applied id, which 0.1.15 (it accepts schema_version <= 1) refused.
   const db = new DatabaseSync(file);
   const previous = MIGRATIONS.filter((m) => m.id <= 2);
+  runMigrations(db, { ddl: DDL_V1, migrations: previous });
   db.prepare("UPDATE meta SET value = ? WHERE key = 'migrations'").run(JSON.stringify(previous.map((m) => m.name)));
   db.prepare("UPDATE meta SET value = '2' WHERE key = 'schema_version'").run();
   runMigrations(db, { ddl: '', migrations: previous });
   assert.equal(meta(db, 'schema_version'), '1', 'facts-digest is additive');
   db.close();
   const s = new Store(file);
-  assert.equal(s.meta('schema_version'), '22', 'raised by migrations that change the stored representation');
+  assert.equal(s.meta('schema_version'), '23', 'raised by migrations that change the stored representation');
   assert.ok(s.all('PRAGMA table_info(facts)').some((c) => c.name === 'digest'));
   s.close();
   rmSync(dir, { recursive: true });
@@ -682,6 +692,7 @@ test('opening a schema 18 store reclaims its freelist and shrinks the database f
   const upgraded = new Store(file);
   t.after(() => upgraded.close());
   assert.equal(upgraded.get('PRAGMA freelist_count').freelist_count, 0);
+  assert.equal(upgraded.get('PRAGMA auto_vacuum').auto_vacuum, 2);
   assert.ok(statSync(file).size < before / 2);
   assert.equal(upgraded.get("SELECT value FROM sequences WHERE name='keep'").value, 42);
   assert.deepEqual(upgraded.migrate(), []);
@@ -699,7 +710,7 @@ test('a reader holding the old WAL snapshot can finish before the vacuum checkpo
     assert.equal(old.meta('schema_version'), '18');
     const store = new Store(file);
     t.after(() => store.close());
-    assert.equal(store.meta('schema_version'), '22');
+    assert.equal(store.meta('schema_version'), '23');
     assert.equal(store.meta(PENDING_VACUUM), '1');
     assert.equal(old.meta('schema_version'), '18');
     return store;
@@ -708,6 +719,7 @@ test('a reader holding the old WAL snapshot can finish before the vacuum checkpo
   assert.deepEqual(upgraded.migrate(), []);
   assert.equal(upgraded.meta(PENDING_VACUUM), null);
   assert.equal(upgraded.get('PRAGMA freelist_count').freelist_count, 0);
+  assert.equal(upgraded.get('PRAGMA auto_vacuum').auto_vacuum, 2);
   assert.ok(statSync(file).size < before / 2);
 });
 
@@ -836,7 +848,7 @@ test('schema 22 preserves schema 20 graph, findings, extraction and linker rows 
   assert.deepEqual(beforeExtraction, [[path, extraction]]);
   old.close();
 
-  const upgraded = new Store(file);
+  const upgraded = new Schema22Store(file);
   assert.equal(upgraded.meta('schema_version'), '22');
   assert.deepEqual(read(upgraded), before);
   const nodeStorage = upgraded.db.prepare(`SELECT n.path,n.label,hex(n.fact_ids) AS evidence FROM node_rows n
@@ -905,9 +917,13 @@ test('schema 22 upgrades a generated store within fixed heap and RSS limits', (t
   // applies throughout the synchronous upgrade, and maxRSS includes SQLite
   // and the codecs even when JavaScript cannot sample between statements.
   const metrics = JSON.parse(execFileSync(process.execPath, ['--max-old-space-size=256', '--input-type=module', '-e', `
-    import { Store } from ${JSON.stringify(new URL('../../../runtime/state/store.mjs', import.meta.url).href)};
+    import { DDL_V1, Store } from ${JSON.stringify(new URL('../../../runtime/state/store.mjs', import.meta.url).href)};
+    import { MIGRATIONS, runMigrations } from ${JSON.stringify(new URL('../../../runtime/state/migrations.mjs', import.meta.url).href)};
     const start = process.resourceUsage().maxRSS;
-    const s = new Store(process.argv[1]);
+    class Schema22Store extends Store {
+      migrate() { return runMigrations(this.db, { ddl: DDL_V1, migrations: MIGRATIONS.filter(({id}) => id <= 22) }); }
+    }
+    const s = new Schema22Store(process.argv[1]);
     const peak = process.resourceUsage().maxRSS;
     const stats = {
       version: s.meta('schema_version'),
@@ -925,4 +941,178 @@ test('schema 22 upgrades a generated store within fixed heap and RSS limits', (t
   assert.equal(metrics.reverse, expectedRefs);
   t.diagnostic(`migration peak RSS grew by ${metrics.growthMiB.toFixed(1)} MiB`);
   assert.ok(metrics.growthMiB < 256, `migration peak RSS grew by ${metrics.growthMiB.toFixed(1)} MiB`);
+});
+
+test('schema 23 preserves fact queries and reuses the extraction page on the next projection', async (t) => {
+  const { mapRepository } = await import('../../../runtime/graph/builder.mjs');
+  const { factId, factSignature, nodeFact, edgeFact, prov } = await import('../../../runtime/graph/facts.mjs');
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const old = new Schema22Store(file);
+  const path = 'src/a.cs';
+  const K = await import('../../helpers/kernel.mjs');
+  const fixture = K.makeProject({ files: { [path]: 'class A {}\n' } });
+  t.after(() => K.cleanup());
+  const blob = 'git:' + K.git(fixture.dir, 'rev-parse', 'HEAD:' + path);
+  const configDigest = K.canonical.digest({ v: '1', options: {} }) + '|source';
+  const p = prov({ source_type: 'ast', source_ref: path + ':1', extractor: 'fixture' });
+  const extracted = [
+    nodeFact('module', path, { path, attrs: { language: 'C#' } }, p),
+    edgeFact('IMPORTS', 'module:' + path, 'module:src/b.cs', { name: '名' }, p),
+    edgeFact('CALLS', 'module:' + path, 'missing', { count: 2 }, p),
+  ];
+  const byKind = 'SELECT kind,predicate,count(*) AS n FROM facts GROUP BY kind,predicate ORDER BY kind,predicate';
+  const allFacts = 'SELECT * FROM facts ORDER BY id';
+  old.run("INSERT INTO fact_observations VALUES (1,'before','commit')");
+  old.run("INSERT INTO edge_names VALUES (1,?),(2,'module:src/b.cs')", 'module:' + path);
+  for (const f of extracted) {
+    old.run(`INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,predicate,object_key,object,attrs,
+      source_inline,source_ref,observation_id,digest) VALUES(unhex(substr(?,3)),1,?,1,?,?,?,?,?,?,1,?)`,
+    factId(f), f.kind === 'node' ? 0 : 1, f.kind === 'edge' ? f.type : null, f.type === 'IMPORTS' ? 2 : null,
+    f.type === 'CALLS' ? f.to : null, JSON.stringify(f.attrs), JSON.stringify(['ast', 'fixture', 'high']),
+    p.source_ref, factSignature(f));
+  }
+  old.run("INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,'fixture','1',?,?,?)", path, configDigest, blob, JSON.stringify(extracted));
+  // Projection run and page stamps are unchanged by schema 23. Copy a
+  // published stamp to the schema-22 fixture to exercise the cached rebind.
+  const options = { config: K.cfg({ mode: 'plan' }), configDigest: 'rules', history: false };
+  const capabilities = { files: ['**/*.cs'] };
+  const adapter = { id: 'fixture', version: '1', capabilities, extract: () => extracted };
+  await mapRepository(fixture.ctx, { ...options, adapters: [adapter] });
+  for (const row of fixture.ctx.store.iterate("SELECT path,adapter,adapter_version,config_digest,blob,facts FROM file_index WHERE adapter LIKE 'projection:%'")) {
+    old.run('INSERT INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES (?,?,?,?,?,?)',
+      row.path, row.adapter, row.adapter_version, row.config_digest, row.blob, row.facts);
+  }
+  for (const key of ['projection:keys', 'map:last']) old.meta(key, fixture.ctx.store.meta(key));
+  old.meta('generation', '1');
+  const counts = old.all(byKind);
+  const rows = old.all(allFacts);
+  old.close();
+
+  const upgraded = new Store(file);
+  t.after(() => upgraded.close());
+  assert.equal(upgraded.meta('schema_version'), '23');
+  assert.equal(upgraded.get("SELECT name FROM sqlite_schema WHERE type='table' AND name='fact_rows'"), null);
+  assert.deepEqual(upgraded.all(byKind), counts);
+  assert.deepEqual(upgraded.all(allFacts), rows);
+  assert.throws(() => runMigrations(upgraded.db, { ddl: DDL_V1, migrations: SCHEMA_22 }), /schema 23 is newer/);
+
+  const run = await mapRepository({ ...fixture.ctx, store: upgraded }, {
+    ...options,
+    adapters: [{ ...adapter, extract: () => { throw new Error('an upgrade must reuse this extraction'); } }],
+  });
+  assert.equal(run.cache.extracted, 0);
+  assert.equal(run.projection.matched, 'runs');
+  assert.equal(run.failure_count, 0);
+  assert.deepEqual(upgraded.all(byKind), counts);
+  assert.deepEqual(upgraded.all(allFacts), rows);
+  assert.deepEqual(upgraded.all(`SELECT DISTINCT b.page FROM fact_block_sources b
+    JOIN fact_lookup f ON f.block=b.block`), upgraded.all("SELECT extraction_page AS page FROM file_index WHERE adapter='fixture'"));
+  assert.equal(upgraded.get('SELECT count(*) AS n FROM fact_blocks').n, 1);
+  assert.deepEqual(upgraded.all('PRAGMA foreign_key_check'), []);
+});
+
+test('schema 23 streams row batches and page flushes within fixed heap and RSS limits', (t) => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const old = new Schema22Store(file);
+  const count = 18_432;
+  const detail = 'generated attribute payload '.repeat(350);
+  assert.ok(detail.length * count > 160 * 1024 ** 2);
+  assert.ok(detail.length * 256 > PAGE_BYTES);
+  old.tx(() => {
+    old.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+    old.run("INSERT INTO edge_names(name) VALUES('module:src/large.cs')");
+    const add = old.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(?) UNION ALL SELECT i+1 FROM n WHERE i<?)
+      INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,attrs,observation_id,source_inline,source_tail,digest)
+      SELECT printf('legacy-%d',i),2,0,1,json_object('sequence',i,'detail',?),1,'["ast","test","high"]',':4','digest' FROM n`);
+    for (let start = 1; start <= count; start += 512) add.run(start, start + 511, detail);
+  });
+  old.close();
+  const before = statSync(file).size;
+  const metrics = JSON.parse(execFileSync(process.execPath, ['--max-old-space-size=96', '--input-type=module', '-e', `
+    import { Store } from ${JSON.stringify(new URL('../../../runtime/state/store.mjs', import.meta.url).href)};
+    const rss = process.resourceUsage().maxRSS;
+    const start = performance.now();
+    const store = new Store(process.argv[1]);
+    const elapsed_ms = performance.now() - start;
+    const growth_mib = (process.resourceUsage().maxRSS - rss) / 1024;
+    const byKind = store.all('SELECT kind,predicate,count(*) AS n FROM facts GROUP BY kind,predicate');
+    const end = store.get("SELECT json_extract(attrs,'$.sequence') AS n FROM facts_by_key WHERE id_key='legacy-${count}'");
+    const countBlocks = store.get('SELECT count(*) AS n,max(uses) AS widest FROM fact_block_refs');
+    const free = store.get('PRAGMA freelist_count').freelist_count;
+    store.close();
+    console.log(JSON.stringify({ elapsed_ms, growth_mib, byKind, end, countBlocks, free }));
+  `, file], { encoding: 'utf8' }));
+  assert.deepEqual(metrics.byKind, [{ kind: 'node', predicate: null, n: count }]);
+  assert.equal(metrics.end.n, count);
+  assert.ok(metrics.countBlocks.n > count / 256, 'the byte limit flushes multiple blocks per row batch');
+  assert.ok(metrics.countBlocks.widest * detail.length <= PAGE_BYTES);
+  assert.equal(metrics.free, 0);
+  const mib = (bytes) => (bytes / 1024 ** 2).toFixed(1);
+  t.diagnostic(`migration and compaction ${Math.round(metrics.elapsed_ms)} ms, peak RSS growth ${metrics.growth_mib.toFixed(1)} MiB, database ${mib(before)} to ${mib(statSync(file).size)} MiB`);
+  assert.ok(metrics.growth_mib < 256, `migration peak RSS grew by ${metrics.growth_mib.toFixed(1)} MiB`);
+  assert.ok(statSync(file).size < before / 2);
+});
+
+test('an interrupted schema 23 migration rolls back and the schema 22 store migrates on retry', (t) => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const old = new Schema22Store(file);
+  old.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+  old.run("INSERT INTO edge_names VALUES(1,'module:src/a.cs')");
+  old.run(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<768)
+    INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,attrs,observation_id,digest)
+    SELECT printf('legacy-%d',i),1,0,1,'{}',1,'digest' FROM seq`);
+  const facts = 'SELECT * FROM facts ORDER BY id';
+  const before = old.all(facts);
+  const v23 = MIGRATIONS.at(-1);
+  assert.throws(() => runMigrations(old.db, { ddl: DDL_V1, migrations: [...SCHEMA_22, {
+    ...v23,
+    up(db, ctx) {
+      v23.up(db, ctx);
+      assert.ok(old.get('SELECT count(*) AS n FROM fact_blocks').n >= 3);
+      throw new Error('interrupted schema 23 publication');
+    },
+  }] }), /interrupted schema 23 publication/);
+  old.close();
+
+  const reopened = new Schema22Store(file);
+  assert.equal(reopened.meta('schema_version'), '22');
+  assert.equal(reopened.get("SELECT 1 FROM sqlite_schema WHERE name='fact_lookup'"), null);
+  assert.deepEqual(reopened.all(facts), before);
+  reopened.close();
+  const retried = new Store(file);
+  t.after(() => retried.close());
+  assert.equal(retried.meta('schema_version'), '23');
+  assert.equal(retried.get("SELECT 1 FROM sqlite_schema WHERE name='fact_rows'"), null);
+  assert.deepEqual(retried.all(facts), before);
+  assert.deepEqual(retried.all('PRAGMA foreign_key_check'), []);
+});
+
+test('indexed text evidence is readable from schema 22 before a writer upgrades the store', (t) => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 's.db');
+  const old = new Schema22Store(file);
+  old.run(`INSERT INTO nodes(id,type,name,path,attrs,label,fact_ids) VALUES
+    ('module:src/a.cs','module','a.cs','src/a.cs','{}','observed','[]'),
+    ('constant:counter.name','constant','counter.name',NULL,'{}','observed','[]')`);
+  old.run("INSERT INTO fact_observations VALUES(1,'then','revision')");
+  old.run(`INSERT INTO fact_rows(id_key,generation,kind_key,subject_key,predicate,object_key,attrs,source_ref,observation_id)
+    VALUES ('legacy-def',1,1,(SELECT n FROM edge_names WHERE name='module:src/a.cs'),'DEFINES',
+      (SELECT n FROM edge_names WHERE name='constant:counter.name'),'{"form":"constant","name":"Counter","line":2}','src/a.cs:2',1)`);
+  old.close();
+
+  const reader = new Store(file, { readOnly: true });
+  t.after(() => reader.close());
+  const run = () => searchText(dir, { text: 'counter.name', graph: Graph.fromStore(reader), store: reader, config: {} });
+  assert.equal(reader.meta('schema_version'), '22');
+  const result = run();
+  assert.equal(result.answered_by, 'graph');
+  assert.equal(result.definitions[0].path, 'src/a.cs');
+  assert.equal(result.definitions[0].line, 2);
 });

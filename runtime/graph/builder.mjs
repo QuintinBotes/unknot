@@ -5,10 +5,11 @@
 // Failure is explicit (spec §22.2): a file an adapter could not process is listed, and the
 // map reports `partial` rather than pretending to be complete.
 
+import { edgeNameId, storePathId, textBind } from '../state/dictionary-keys.mjs';
 import { dropHistoryCache, publishHistoryChanges, readHistoryCache, readHistoryChangesCache, saveHistoryCache } from './history-cache.mjs';
 import { projectCold } from './cold-projection.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
-import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
+import { compactPriorRuns, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -32,13 +33,9 @@ import { git } from '../apply/git.mjs';
 import { adapterExec } from '../broker/broker.mjs';
 import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { graphAttributeKeys } from '../state/graph-attributes.mjs';
-import { sourceTail } from '../state/fact-source-refs.mjs';
-import { unpackGraphAttrs } from '../state/cache-payloads.mjs';
 import { factIdKey } from '../state/compact-graph.mjs';
-import { edgeWriter, unusedGraphName } from '../state/edge-endpoints.mjs';
-import { factProfileWriter } from '../state/fact-source-profiles.mjs';
-import { MIN_NODE_ATTR_BYTES } from '../state/node-fact-attributes.mjs';
-import { observationId } from '../state/fact-observations.mjs';
+import { edgeWriter } from '../state/edge-endpoints.mjs';
+import { factPageWriter, pagedGraphName } from '../state/fact-pages.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
 import { mapStaging, usesMapStaging } from '../state/map-staging.mjs';
@@ -46,7 +43,7 @@ import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
 import { language, templateLanguageIds } from './languages.mjs';
-import { assertFact, edgeFact, edgeId, NODE_TYPES, nodeFact, prov } from './facts.mjs';
+import { assertFact, edgeFact, edgeId, ID_LEN, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived, writeStagedDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
@@ -97,7 +94,7 @@ const EMPTY_DISCOVERY = Object.freeze([]);
  */
 function fileCache(ctx, adapter, version, bounded) {
   const read = ctx.store.db.prepare('SELECT path, blob, facts FROM file_index WHERE adapter = ? AND config_digest = ? AND adapter_version = ?');
-  const readOne = bounded && ctx.store.db.prepare('SELECT blob, facts FROM file_index WHERE path = ? AND adapter = ? AND config_digest = ? AND adapter_version = ?');
+  const readOne = bounded && ctx.store.db.prepare(`SELECT blob, facts FROM file_index_by_path WHERE path_id=${storePathId} AND adapter = ? AND config_digest = ? AND adapter_version = ?`);
   const put = ctx.store.db.prepare('INSERT OR REPLACE INTO file_index(path, adapter, adapter_version, config_digest, blob, facts) VALUES (?, ?, ?, ?, ?, ?)');
   let loadedKey, rows;
   const pending = [];
@@ -564,7 +561,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       if (linked?.pages) {
         // A page given as a function is read when projection asks for it; its facts are not in `linked` (#145 M4).
         if (!output) for (const facts of linked.pages.values()) if (Array.isArray(facts)) for (const f of facts) inPage.add(f);
-        segments.push({ id: adapter.id, start, end: outputSize(), pages: linked.pages, relinked: incremental.relinked, stamp: incremental.stamps });
+        segments.push({ id: adapter.id, start, end: outputSize(), pages: linked.pages, source: adapter.linkFactSource, relinked: incremental.relinked, stamp: incremental.stamps });
       }
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
@@ -823,7 +820,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     };
     const filePage = (path) => {
       const sig = sigOf(path);
-      return { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) };
+      return { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path), sources: () => byFile.adaptersOf(path).map((adapter) => ({ adapter })) };
     };
     // The staged writer consumes one page at a time.
     const files = staged ? {
@@ -844,7 +841,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const pages = new Map();
       for (const path of [...g.pages.keys()].sort(cmp)) {
         const facts = g.pages.get(path);
-        if (typeof facts === 'function' || facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite) });
+        if (typeof facts === 'function' || facts.length) pages.set(path, { sig: 'k', dirty: !g.relinked || g.relinked.has(path), facts: () => (typeof facts === 'function' ? facts() : facts).map(rewrite), sources: g.source && (() => [{ adapter: g.id + ':link', ...g.source }]) });
       }
       const rest = output ? restRange(g.start, g.end) : [];
       if (!output) for (let i = g.start; i < g.end; i++) if (!pageAt[i]) rest.push(global[i]);
@@ -1042,7 +1039,16 @@ function coverageFiles(ctx, key, files, byFile, fresh) {
 
 /** Write sparse extraction pages' members to fresh pages, so the sparse pages are released. */
 function repack(store, members) {
-  const by = Map.groupBy(members, (m) => m.adapter);
+  if (!members.length) return;
+  // A published fact still reads its original slot. Copying active members
+  // out of such a page would pin both copies until each fact was rewritten.
+  const pinned = store.db.prepare('SELECT 1 FROM fact_block_sources WHERE page=? LIMIT 1');
+  const pages = new Map();
+  const movable = members.filter(({ page }) => {
+    if (!pages.has(page)) pages.set(page, !pinned.get(page));
+    return pages.get(page);
+  });
+  const by = Map.groupBy(movable, (m) => m.adapter);
   for (const [adapter, rows] of by) {
     const batch = extractionBatch(store, adapter);
     for (const r of rows) batch.add(r);
@@ -1241,12 +1247,12 @@ const labelOf = (sources) => {
 export function project(ctx, input, options) {
   const { store } = ctx;
   if (options.staged && store.meta('generation') === null
-      && !store.get('SELECT 1 FROM fact_rows UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1')) {
+      && !store.get('SELECT 1 FROM fact_lookup UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1')) {
     const generation = 1;
     options.commitEvidence?.();
     const projected = projectCold(store, input, {
       generation, labelOf, placeholderType: PLACEHOLDER_TYPE,
-      writeFact: (writer, keys) => factWriter(store.db, generation, options.observedAt, options.commit, writer, keys),
+      payloads: factPageWriter(store, { ...options, generation }),
     });
     const counts = { generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n };
     store.meta('generation', generation);
@@ -1283,10 +1289,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
   };
   for (const { f } of fresh) touch(f.kind, f.kind === 'node' ? f.id : f.from, f.type, f.to);
-  const getStale = store.db.prepare(`SELECT f.kind, s.name AS subject, f.predicate,
-    CASE WHEN f.object_key IS NULL THEN f.object ELSE o.name END AS object
-    FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key
-    LEFT JOIN edge_names o ON o.n=f.object_key WHERE f.id_key=?`);
+  const getStale = store.db.prepare('SELECT kind, subject, predicate, object FROM facts_by_key WHERE id_key=?');
   for (const id of [...staleIds, ...recount]) {
     const r = getStale.get(factIdKey(id));
     if (r) touch(r.kind, r.subject, r.predicate, r.object);
@@ -1300,7 +1303,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   if (!changed) {
     return { gen0, stamp, publish() {
       commitEvidence?.();
-      runs.save(generation0);
+      runs.save(generation0, factPageWriter(store, { generation: generation0, observedAt, commit }));
       if (!counts) store.meta(COUNTS, JSON.stringify((counts = count(generation0))));
       store.meta('mapped_commit', commit ?? '');
       store.meta('mapped_at', observedAt);
@@ -1312,14 +1315,14 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const invalidEnd = (id) => !PLACEHOLDER_TYPE(id); // an edge to one exists only while a real node does
   const stale = new Set(staleIds);
   // An edge into a touched node of that kind comes and goes with it: its evidence on unread pages is found by target.
-  const into = store.db.prepare("SELECT id, subject, predicate FROM facts WHERE object = ? AND kind = 'edge'");
+  const into = store.db.prepare(`SELECT id, subject, predicate FROM facts_by_key WHERE object_key=${edgeNameId} AND kind = 'edge'`);
   // The narrowing below (#145) spares a small change reading every page of a project; a large one (a release that
   // changes every page) merges as before, without its lookups per node and edge or what they hold in memory.
   const small = !runs.full && fresh.length + staleIds.length + recount.length <= SMALL_CHANGE;
   // A node that was real and stays so (a fresh fact states it) keeps the edges into it: reading them again would read
   // every page holding such an edge's source, every file of a project for its CONTAINS edge.
   const stated = new Set(small ? fresh.filter(({ f }) => f.kind === 'node').map(({ f }) => f.id) : []);
-  const real = store.db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
+  const real = store.db.prepare(`SELECT 1 AS ok FROM nodes WHERE ${textBind('id')}`);
   if (!runs.full) for (const id of [...touchedNodes]) if (invalidEnd(id) && !(stated.has(id) && real.get(id))) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
   // Pass 2: merge the facts of every touched node and edge, in fact order (the merge depends on it).
   const nodes = new Map();
@@ -1328,11 +1331,11 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   // Nodes to rebuild and compare: the touched ones, and the ends of touched edges whose placeholder may come or go.
   // A real node no fact of which changed keeps its row whatever its edges do.
   const PLACEHOLDER = canonicalJSON({ placeholder: true });
-  const rowAttrs = store.db.prepare('SELECT attrs FROM nodes WHERE id = ?');
+  const rowAttrs = store.db.prepare(`SELECT attrs FROM nodes WHERE ${textBind('id')}`);
   const recheck = new Set([...touchedNodes, ...(small ? [...ends].filter((id) => touchedNodes.has(id) || (rowAttrs.get(id)?.attrs ?? PLACEHOLDER) === PLACEHOLDER) : ends)]);
   const touchedFrom = new Set([...touchedEdges.values()].map(([, from]) => from));
   // A source whose few touched edges have all their facts on pages read anyway needs no page listing it (projection-runs `each`).
-  const edgeFacts = store.db.prepare("SELECT id FROM facts WHERE object = ? AND subject = ? AND predicate = ? AND kind = 'edge'");
+  const edgeFacts = store.db.prepare(`SELECT id FROM facts_by_key WHERE object_key=${edgeNameId} AND subject_key=${edgeNameId} AND predicate = ? AND kind = 'edge'`);
   const near = new Set();
   if (small) {
     for (const [from, list] of Map.groupBy([...touchedEdges.values()], ([, f]) => f)) {
@@ -1370,17 +1373,16 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
   }
   const db = store.db;
-  const getNode = db.prepare('SELECT * FROM nodes WHERE id = ?');
+  const getNode = db.prepare(`SELECT * FROM nodes WHERE ${textBind('id')}`);
   const putNode = db.prepare('INSERT OR REPLACE INTO nodes(id, type, name, path, attrs, label, fact_ids) VALUES (?, ?, ?, ?, ?, ?, ?)');
-  const shareKeptFact = db.prepare(`UPDATE fact_rows SET attrs=NULL,node_attrs=1 WHERE id_key=? AND kind_key=0 AND subject_key=(SELECT n FROM edge_names WHERE name=?) AND ${unpackGraphAttrs('attrs')}=?`);
-  const exists = db.prepare('SELECT 1 AS ok FROM nodes WHERE id = ?');
+  const exists = db.prepare(`SELECT 1 AS ok FROM nodes WHERE ${textBind('id')}`);
   let dn = 0; // nodes and edges added less those deleted
   let de = 0;
   const delta = { nodes: new Map(), edges: [] }; // rows written or deleted, with before and after values for derived facts
   return { gen0, stamp, publish() {
     commitEvidence?.();
     const removed = [];
-    const delFact = db.prepare('DELETE FROM fact_rows WHERE id_key = ? RETURNING subject_key,object_key');
+    const delFact = db.prepare('DELETE FROM fact_lookup WHERE id_key = ? RETURNING subject_key,object_key');
     for (const id of staleIds) {
       const row = delFact.get(factIdKey(id));
       if (row) removed.push(row.subject_key, row.object_key);
@@ -1396,21 +1398,16 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       const want = ofNode(id);
       const have = getNode.get(id);
       if (!want) {
-        if (have) { store.run('DELETE FROM nodes WHERE id = ?', id); delta.nodes.set(id, [have, null]); dn--; }
+        if (have) { store.run(`DELETE FROM nodes WHERE ${textBind('id')}`, id); delta.nodes.set(id, [have, null]); dn--; }
       } else if (!have || have.type !== want.type || have.name !== want.name || have.path !== want.path || have.attrs !== want.attrs || have.label !== want.label || have.fact_ids !== want.fact_ids) {
         putNode.run(id, want.type, want.name, want.path, want.attrs, want.label, want.fact_ids);
-        // Losing another source may make a previously inline, surviving fact shareable.
-        const sources = nodes.get(id)?.fact_ids;
-        if (have && sources?.length === 1 && Buffer.byteLength(want.attrs) >= MIN_NODE_ATTR_BYTES) {
-          shareKeptFact.run(factIdKey(sources[0]), id, want.attrs);
-        }
         delta.nodes.set(id, [have ?? null, want]);
         if (!have) dn++;
       }
     }
     // Edges: those a changed fact touched, and those to a real node with an unprefixed id that came or went.
     const attributeKeys = graphAttributeKeys(db, fresh, edges, nodes);
-    const writer = edgeWriter(db, attributeKeys, unusedGraphName);
+    const writer = edgeWriter(db, attributeKeys, pagedGraphName);
     for (const n of removed) writer.forgetName(n);
     for (const eid of new Set([...touchedEdges.keys(), ...edges.keys()])) {
       const e = edges.get(eid);
@@ -1427,51 +1424,15 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
         if (!have) de++;
       }
     }
-    const insertFact = fresh.length ? factWriter(db, generation, observedAt, commit, writer, attributeKeys) : null;
-    for (const { f, key } of fresh) {
-      const id = key.slice(0, ID_LEN);
-      const sig = key.slice(ID_LEN);
-      const attrs = canonicalJSON(f.attrs ?? {});
-      const sources = f.kind === 'node' ? nodes.get(f.id)?.fact_ids : null;
-      const shared = sources?.length === 1 && sources[0] === id && Buffer.byteLength(attrs) >= MIN_NODE_ATTR_BYTES
-        && (delta.nodes.get(f.id)?.[1] ?? getNode.get(f.id))?.attrs === attrs;
-      insertFact(f, id, sig, attrs, shared);
-    }
-    if (staleIds.length || fresh.length) db.exec('DELETE FROM fact_observations WHERE NOT EXISTS (SELECT 1 FROM fact_rows WHERE observation_id=fact_observations.id)');
+    runs.save(generation, factPageWriter(store, { generation, observedAt, commit }));
     writer.prune();
     store.meta('generation', generation);
-    runs.save(generation);
     counts = counts ? { generation, nodes: counts.nodes + dn, edges: counts.edges + de } : count(generation);
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
     return { generation, from: gen0 == null ? null : generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
   } };
-}
-
-function factWriter(db, generation, observedAt, commit, writer, attributeKeys) {
-  const observation = observationId(db, observedAt, commit);
-  const profile = factProfileWriter(db);
-  const insert = db.prepare(
-    `INSERT OR REPLACE INTO fact_rows(id_key, generation, kind_key, subject_key, predicate, object, object_key,
-      attrs, node_attrs, attr_key, source_ref, source_tail, observation_id, source_profile, source_inline, scope, contradicts, expires_at, digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, unknot_pack_graph_text(?), ?, ?, ?, ?, ?, ?, ?, nullif(?, '[]'), nullif(?, '[]'), ?, ?)`,
-  );
-  return (f, id, sig, attrs, shared) => {
-    // An edge with a missing endpoint can still have evidence.
-    const object = f.kind === 'edge' ? f.to : null;
-    const objectKey = object == null ? null : writer.findName(object) ?? null;
-    const subject = f.kind === 'node' ? f.id : f.from;
-    const attrKey = shared ? null : attributeKeys.get(attrs) ?? null;
-    const p = f.provenance;
-    const ref = p.source_ref ?? null;
-    const tail = sourceTail(subject, ref);
-    insert.run(factIdKey(id), generation, f.kind === 'node' ? 0 : 1, writer.internName(subject),
-      f.kind === 'edge' ? f.type : null, objectKey == null ? object : null, objectKey,
-      shared || attrKey !== null ? null : attrs, shared ? 1 : 0, attrKey,
-      tail === null ? ref : null, tail, observation, ...profile(p),
-      canonicalJSON(p.scope ?? []), canonicalJSON(p.contradicts ?? []), f.attrs?.expires_at ?? null, sig);
-  };
 }
 
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */

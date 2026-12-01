@@ -18,7 +18,7 @@ async function snapshot(ctx, config) {
   return {
     facts: store.all(`SELECT f.id,f.kind,f.subject,f.predicate,f.object,f.attrs,f.source_type,
       f.source_ref,f.extractor,f.confidence,f.scope,f.contradicts,f.path,f.expires_at,f.digest
-      FROM facts f JOIN fact_rows r ON r.id=f.id ORDER BY r.rowid`),
+      FROM facts f ORDER BY f.id`),
     nodes: store.all('SELECT * FROM nodes ORDER BY id'),
     edges: store.all('SELECT * FROM edges ORDER BY id'),
     // What readers see: the rows `_done` points at (a carried-forward generation or the new one), in key order.

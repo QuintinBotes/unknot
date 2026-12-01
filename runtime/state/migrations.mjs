@@ -25,6 +25,7 @@ import { compactGraphFields, migrateCompactGraph, migrateFactKeysAndAttrs } from
 import { migrateLinkPayloads, migrateSharedPostings } from './link-payloads.mjs';
 import { migrateSingleLinkPages } from './link-pages.mjs';
 import { migrateLinkRefs } from './link-refs.mjs';
+import { forgetFactPages, migrateFactPages } from './fact-pages.mjs';
 import { compactFindings } from './finding-payloads.mjs';
 import { migrateFileRows, migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -160,6 +161,7 @@ export const MIGRATIONS = [
       compactGraphFields(db);
     },
   },
+  { id: 23, name: 'paged-facts', breaks: true, up: migrateFactPages },
 ];
 
 export const PENDING_VACUUM = 'store:pending-vacuum';
@@ -196,8 +198,9 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
   };
   const before = readMeta(db);
   if (before.version > latest) refuse(before.version);
-  const references = migrations.find((m) => m.name === 'compact-store-references');
-  const useTempFile = references && before.version < references.id && !before.applied.includes(references.name)
+  if (!before.version && latest >= 23) db.exec('PRAGMA auto_vacuum=INCREMENTAL');
+  const useTempFile = migrations.some((m) =>
+    (m.name === 'compact-store-references' || m.name === 'paged-facts') && before.version < m.id && !before.applied.includes(m.name))
     && db.prepare('PRAGMA temp_store').get().temp_store === 2;
   if (useTempFile) db.exec('PRAGMA temp_store=FILE');
   const done = [];
@@ -235,6 +238,7 @@ export function runMigrations(db, { ddl, migrations = MIGRATIONS, olderHooks = [
     db.exec('COMMIT');
   } catch (err) {
     if (began) db.exec('ROLLBACK');
+    forgetFactPages(db);
     throw err;
   } finally {
     if (useTempFile) db.exec('PRAGMA temp_store=MEMORY');

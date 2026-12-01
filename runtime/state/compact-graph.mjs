@@ -1,3 +1,4 @@
+import { textMatch } from './dictionary-keys.mjs';
 import { packEdgeEndpoints, edgeWriteTriggers, unusedGraphName } from './edge-endpoints.mjs';
 import { compactEdgeFields, packEdgeEvidence } from './edge-evidence.mjs';
 import { MAX_PROFILES, MAX_SOURCE_BYTES } from './fact-source-profiles.mjs';
@@ -48,12 +49,12 @@ const factIndexes = `
   END;
 `;
 
-function factsView(packed = false, compact = false) {
+function factsView(packed = false, compact = false, migrating = false) {
   const attrs = (value) => compact ? unpackGraphAttrs(value) : packed ? unpackCacheFacts(value) : value;
   const sourceRef = SOURCE_REF_SQL.replaceAll('f.subject', 's.name');
   const source = (field, index) => `coalesce((SELECT ${field} FROM fact_source_profiles WHERE id=f.source_profile),
     json_extract(f.source_inline,'$[${index}]')) AS ${field}`;
-  const select = (object, join) => `SELECT f.id, f.generation, f.kind, s.name AS subject, f.predicate, ${object} AS object,
+  const select = (object, join) => `SELECT ${migrating ? 'f.rowid, f.id_key, f.observation_id, f.subject_key, f.object_key, ' : ''}f.id, f.generation, f.kind, s.name AS subject, f.predicate, ${object} AS object,
     CASE WHEN f.attr_key IS NOT NULL THEN (SELECT attrs FROM graph_attr_values WHERE id=f.attr_key)
       WHEN f.node_attrs=1 THEN (SELECT ${attrs('attrs')} FROM node_rows WHERE name_key=f.subject_key) ELSE ${attrs('f.attrs')} END AS attrs,
     ${source('source_type', 0)},
@@ -66,6 +67,7 @@ function factsView(packed = false, compact = false) {
     CASE typeof(f.contradicts) WHEN 'null' THEN '[]' WHEN 'blob' THEN NULL ELSE f.contradicts END AS contradicts,
     f.path, f.expires_at, f.digest
     FROM fact_rows f JOIN edge_names s ON s.n=f.subject_key ${join}`;
+  if (migrating) return select('coalesce(o.name, f.object)', 'LEFT JOIN edge_names o ON o.n=f.object_key WHERE f.rowid>? AND f.rowid<=? ORDER BY f.rowid');
   const direct = select('f.object', 'WHERE f.object_key IS NULL');
   const interned = select('o.name', 'JOIN edge_names o ON o.n=f.object_key');
   // Schema 19's ID lookups returned each arm in text ID order. Keep that
@@ -84,7 +86,7 @@ const nodeRows = `
 
 const legacyEvidence = (value) => `CASE WHEN typeof(${value})='blob' THEN ${idList(value)} ELSE ${value} END`;
 
-function nodeViews(packed = false, compact = false) {
+function nodeViews(packed = false, compact = false, pagedNames = null) {
   const writeAttrs = compact ? packGraphAttrs('NEW.attrs') : packed ? packCacheFacts('NEW.attrs') : 'NEW.attrs';
   const readAttrs = compact ? unpackGraphAttrs('n.attrs') : packed ? unpackCacheFacts('n.attrs') : 'n.attrs';
   const nodeFacts = (row) => (compact ? readEvidence : legacyEvidence)(row + '.fact_ids');
@@ -93,9 +95,10 @@ function nodeViews(packed = false, compact = false) {
   const writeLabel = compact ? packLabel('NEW.label') : 'NEW.label';
   const shownLabel = compact ? readLabel('n.label') : 'n.label';
   const writeEvidence = compact ? packEvidence(legacyEvidence('NEW.fact_ids')) : compactList('NEW.fact_ids');
-  const nameKey = (name) => `(SELECT n FROM edge_names WHERE name=${name})`;
-  const ensureName = `INSERT INTO edge_names(name) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE name=NEW.id);`;
-  const pruneName = (id) => `DELETE FROM edge_names WHERE name=${id} AND ${unusedGraphName};`;
+  const match = (name) => pagedNames ? textMatch('name', name) : `name=${name}`;
+  const nameKey = (name) => `(SELECT n FROM edge_names WHERE ${match(name)})`;
+  const ensureName = `INSERT INTO edge_names(name) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE ${match('NEW.id')});`;
+  const pruneName = (id) => `DELETE FROM edge_names WHERE ${match(id)} AND ${pagedNames ?? unusedGraphName};`;
   // Preserve shared attributes before a node changes or is replaced. Looking at
   // the previous node also works on connections with recursive triggers off.
   const firstFact = `json_extract(CASE WHEN json_valid(${nodeFacts('n')}) THEN ${nodeFacts('n')} END,'$[0]')`;
@@ -128,7 +131,7 @@ function nodeViews(packed = false, compact = false) {
       DELETE FROM node_rows WHERE name_key=${nameKey('OLD.id')};
       ${pruneName('OLD.id')}
     END;
-    CREATE TRIGGER node_attrs_replace BEFORE INSERT ON node_rows BEGIN
+    ${pagedNames ? '' : `CREATE TRIGGER node_attrs_replace BEFORE INSERT ON node_rows BEGIN
       ${detach('NEW.name_key')}
     END;
     CREATE TRIGGER node_attrs_update BEFORE UPDATE ON node_rows
@@ -137,7 +140,7 @@ function nodeViews(packed = false, compact = false) {
     END;
     CREATE TRIGGER node_attrs_delete BEFORE DELETE ON node_rows BEGIN
       ${detach('OLD.name_key')}
-    END;
+    END;`}
   `;
 }
 
@@ -275,3 +278,23 @@ export function compactGraphFields(db) {
   db.exec(`${factsView(true, true)} ${nodeViews(true, true)}`);
   compactEdgeFields(db, edgeWriteTriggers(unusedGraphName));
 }
+
+export function detachFactRows(db, pagedNames) {
+  db.exec(`
+    DROP VIEW facts;
+    DROP VIEW nodes;
+    DROP INDEX nodes_type;
+    DROP TRIGGER node_attrs_replace;
+    DROP TRIGGER node_attrs_update;
+    DROP TRIGGER node_attrs_delete;
+    DROP TRIGGER edges_insert;
+    DROP TRIGGER edges_update;
+    DROP TRIGGER edges_delete;
+    DROP TABLE fact_rows;
+    DROP TABLE fact_source_profiles;
+    ${nodeViews(true, true, pagedNames)}
+    ${edgeWriteTriggers(pagedNames, true)}
+  `);
+}
+
+export const legacyFactBatch = (db) => db.prepare(factsView(true, true, true));

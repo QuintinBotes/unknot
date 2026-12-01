@@ -1,6 +1,7 @@
 // Each incremental linker publishes its own result and the exact input snapshot it used.
 // Linkers in the same map share the snapshot, but can have different previous snapshots
 // after a partial map. A missing artifact means that linker must recompute its result.
+import { storePathId, textBind } from '../state/dictionary-keys.mjs';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
 import { BoundedMap } from '../core/bounded-map.mjs';
 import { sha256 } from '../core/canonical.mjs';
@@ -129,10 +130,10 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       refsTo(keys) {
         load();
         try {
-          if (!store.get(`SELECT 1 AS x FROM link_ref_groups WHERE path=${PATH_ID} AND adapter=${KEY_ID}`, '', id)) return null;
+          if (!store.get(`SELECT 1 AS x FROM link_ref_groups WHERE path=${storePathId} AND adapter=${KEY_ID}`, '', id)) return null;
           refReaders ??= store.db.prepare(`SELECT f.path AS from_p FROM link_ref_dependents r
             CROSS JOIN json_each(unknot_ref_ids(r.refs)) ids CROSS JOIN store_paths f ON f.id=ids.value
-            WHERE r.path=${PATH_ID} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
+            WHERE r.path=${storePathId} AND r.adapter=${KEY_ID} AND EXISTS (SELECT 1 FROM meta WHERE key=? AND value=?)`);
           const from = new Set();
           for (const k of keys) for (const r of refReaders.iterate(k, id, metaKey, stamp)) from.add(r.from_p);
           return store.meta(metaKey) === stamp ? from : null;
@@ -199,7 +200,6 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
 }
 
 // link_refs holds interned ids (store-keys.mjs, #145 M5).
-const PATH_ID = '(SELECT id FROM store_paths WHERE path=?)';
 const KEY_ID = '(SELECT id FROM store_keys WHERE key=?)';
 
 // Replace the rows of `stale` paths (null: every row of the adapter) with `entries`. The ids the
@@ -209,14 +209,14 @@ function writeRefs(store, id, entries, stale, staged) {
   db.prepare('INSERT OR IGNORE INTO store_keys(key) VALUES (?)').run(id);
   const adapter = db.prepare('SELECT id FROM store_keys WHERE key=?').get(id).id;
   const dropped = new Set();
-  const add = db.prepare('INSERT OR IGNORE INTO store_paths(path) VALUES (?)');
-  const get = db.prepare('SELECT id FROM store_paths WHERE path=?');
+  const add = db.prepare('INSERT INTO store_paths(path) VALUES (?)');
+  const get = db.prepare(`SELECT id FROM store_paths WHERE ${textBind('path')}`);
   const ids = staged ? new BoundedMap(8192) : new Map();
   const idOf = (p, create = true) => {
     let n = ids.get(p);
     if (n === undefined) {
-      if (create) add.run(p);
       n = get.get(p)?.id;
+      if (n === undefined && create) n = add.run(p).lastInsertRowid;
       if (n !== undefined) ids.set(p, n);
     }
     return n;
@@ -321,12 +321,4 @@ export function directories(paths) {
   return out;
 }
 
-// A kept edge as a row: what prov() and edgeFact always set (the extractor, empty scope and
-// contradictions, the file's own module as source, the file's own path in `path:line`) is left out.
-const lineOf = (ref, path) => (ref?.startsWith(`${path}:`) && /^\d+$/.test(ref.slice(path.length + 1)) ? Number(ref.slice(path.length + 1)) : ref);
-export const packFact = (f, path, extractor) => (f.kind === 'edge' && f.provenance.extractor === extractor && !f.provenance.scope.length && !f.provenance.contradicts.length
-  ? [f.type, f.from === `module:${path}` ? 0 : f.from, f.to, f.attrs, f.provenance.source_type, lineOf(f.provenance.source_ref, path), f.provenance.confidence]
-  : f);
-export const unpackFact = (e, path, extractor) => (Array.isArray(e)
-  ? { kind: 'edge', type: e[0], from: e[1] === 0 ? `module:${path}` : e[1], to: e[2], attrs: e[3], provenance: { source_type: e[4], source_ref: typeof e[5] === 'number' ? `${path}:${e[5]}` : e[5], extractor, confidence: e[6], scope: [], contradicts: [] } }
-  : e);
+export { packFact, unpackFact } from './packed-link-facts.mjs';

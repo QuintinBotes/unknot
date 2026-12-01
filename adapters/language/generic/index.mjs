@@ -1442,5 +1442,6 @@ export default {
   link,
   // Link reads the files this adapter extracted, and registrations that inject a type's properties,
   // and keeps one result per file (#145 M4).
+  linkFactSource: { extractor: EXTRACTOR, layout: 'facts' },
   linkInput: { own: true, single: true, reads: (f) => f.kind === 'node' && Boolean(f.attrs?.di_candidates?.some((c) => c.properties)) },
 };

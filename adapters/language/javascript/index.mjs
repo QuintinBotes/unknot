@@ -1,3 +1,4 @@
+import { EXTRACTOR } from './config.mjs';
 // JavaScript / TypeScript discovery adapter (spec §9, §11.1, §15A.10, §22).
 //
 // Reads text only: it never executes repository code and never touches the network. The
@@ -27,6 +28,7 @@ export default {
   },
 
   // Link reads only the files this adapter extracted, each when needed (#145 M4).
+  linkFactSource: { extractor: EXTRACTOR },
   linkInput: { own: true, single: true },
 
   /** Cross-file linking over the cached per-file facts. */

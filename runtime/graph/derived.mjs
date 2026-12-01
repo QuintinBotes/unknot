@@ -16,6 +16,7 @@
 //                first) and the `source` of the assignment: the layers configured for `module.layer-bypass`
 //                (`configured`), else the directory names the layered style knows (`directory`)
 
+import { textBind } from '../state/dictionary-keys.mjs';
 import { packText, unpackText } from '../core/packed-text.mjs';
 import { BoundedMap } from '../core/bounded-map.mjs';
 import { cycleBreakdown, stronglyConnected, stronglyConnectedIds } from './algorithms.mjs';
@@ -322,12 +323,12 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
 /** The stored graph read one node and one adjacency list at a time, in the order `Graph.fromStore` gives them. */
 export function storeGraph(store) {
   const nodes = new BoundedMap(4096);
-  const getNode = store.db.prepare('SELECT * FROM nodes WHERE id = ?');
+  const getNode = store.db.prepare(`SELECT * FROM nodes WHERE ${textBind('id')}`);
   const edge = (r) => ({ id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
-  const out = store.db.prepare('SELECT * FROM edges WHERE src = ? ORDER BY id');
-  const inn = store.db.prepare('SELECT * FROM edges WHERE dst = ? ORDER BY id');
-  const outType = store.db.prepare('SELECT * FROM edges WHERE src = ? AND type = ? ORDER BY id');
-  const inType = store.db.prepare('SELECT * FROM edges WHERE dst = ? AND type = ? ORDER BY id');
+  const out = store.db.prepare(`SELECT * FROM edges WHERE ${textBind('src')} ORDER BY id`);
+  const inn = store.db.prepare(`SELECT * FROM edges WHERE ${textBind('dst')} ORDER BY id`);
+  const outType = store.db.prepare(`SELECT * FROM edges WHERE ${textBind('src')} AND type = ? ORDER BY id`);
+  const inType = store.db.prepare(`SELECT * FROM edges WHERE ${textBind('dst')} AND type = ? ORDER BY id`);
   const pick = (rows, type) => (type ? rows.filter((r) => (Array.isArray(type) ? type.includes(r.type) : r.type === type)) : rows).map(edge);
   const singleType = (type) => Array.isArray(type) && type.length === 1 ? type[0] : type;
   const g = {
@@ -354,7 +355,7 @@ export function storeGraph(store) {
 /** Derive inside the candidate publication, keeping only component IDs across passes. */
 export function writeStagedDerived(store, generation, spec) {
   const graph = storeGraph(store);
-  const imports = store.db.prepare("SELECT dst,attrs FROM edges WHERE src=? AND type='IMPORTS' ORDER BY dst");
+  const imports = store.db.prepare(`SELECT dst,attrs FROM edges WHERE ${textBind('src')} AND type='IMPORTS' ORDER BY dst`);
   const out = graph.out;
   graph.out = (id, type) => type === IMPORT || type === 'IMPORTS'
     ? imports.all(id).map((r) => ({ from: id, to: r.dst, attrs: JSON.parse(r.attrs) }))

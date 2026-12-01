@@ -8,13 +8,15 @@
 // inner conflict policy, and replacing a name would give it a new id under the rows that use it.
 
 import { packBlob, packCacheFacts, registerCachePayloads, unpackBlob, unpackCacheFacts } from './cache-payloads.mjs';
+import { textMatch } from './dictionary-keys.mjs';
 
 const id = (table, column, value) => `(SELECT id FROM ${table} WHERE ${column}=${value})`;
-const path = (value) => id('store_paths', 'path', value);
+const pathMatch = (value, compact) => compact ? textMatch('path', value) : `path=${value}`;
+const path = (value, compact) => `(SELECT id FROM store_paths WHERE ${pathMatch(value, compact)})`;
 const key = (value) => id('store_keys', 'key', value);
-const addPath = (value) => `INSERT INTO store_paths(path) SELECT ${value} WHERE NOT EXISTS (SELECT 1 FROM store_paths WHERE path=${value});`;
+const addPath = (value, compact) => `INSERT INTO store_paths(path) SELECT ${value} WHERE ${path(value, compact)} IS NULL;`;
 const addKey = (value) => `INSERT INTO store_keys(key) SELECT ${value} WHERE NOT EXISTS (SELECT 1 FROM store_keys WHERE key=${value});`;
-const addNames = (row) => `${addPath(`${row}.path`)} ${addKey(`${row}.adapter`)} ${addKey(`${row}.config_digest`)}`;
+const addNames = (row, compact) => `${addPath(`${row}.path`, compact)} ${addKey(`${row}.adapter`)} ${addKey(`${row}.config_digest`)}`;
 
 // A path no row names any more is dropped; link-state drops link keys the same way.
 const unusedLegacyPath = `NOT EXISTS (SELECT 1 FROM file_rows WHERE path=store_paths.id)
@@ -49,29 +51,32 @@ CREATE TABLE store_keys(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE);
 ${fileRows()}
 `;
 
-export const fileIndex = (packed = false, grouped = false) => `
-CREATE VIEW file_index AS SELECT p.path AS path, a.key AS adapter, f.adapter_version, c.key AS config_digest,
-  ${packed ? unpackBlob('f.blob') : 'f.blob'} AS blob, ${packed ? unpackCacheFacts('f.facts') : 'f.facts'} AS facts, f.extraction_page
+export const fileIndex = (packed = false, grouped = false, { compact = false, byPath = false } = {}) => {
+  const view = byPath ? 'file_index_by_path' : 'file_index';
+  return `
+CREATE VIEW ${view} AS SELECT p.path AS path, a.key AS adapter, f.adapter_version, c.key AS config_digest,
+  ${packed ? unpackBlob('f.blob') : 'f.blob'} AS blob, ${packed ? unpackCacheFacts('f.facts') : 'f.facts'} AS facts, f.extraction_page${byPath ? ', f.path AS path_id' : ''}
   FROM file_rows f JOIN store_keys a ON a.id=f.adapter JOIN store_paths p ON p.id=f.path JOIN store_keys c ON c.id=f.config;
-CREATE TRIGGER file_index_insert INSTEAD OF INSERT ON file_index BEGIN
-  ${addNames('NEW')}
+CREATE TRIGGER ${view}_insert INSTEAD OF INSERT ON ${view} BEGIN
+  ${addNames('NEW', compact)}
   INSERT INTO file_rows(adapter, path, adapter_version, config, blob, facts, extraction_page)
-    VALUES (${key('NEW.adapter')}, ${path('NEW.path')}, NEW.adapter_version, ${key('NEW.config_digest')}, ${packed ? packBlob('NEW.blob') : 'NEW.blob'},
+    VALUES (${key('NEW.adapter')}, ${path('NEW.path', compact)}, NEW.adapter_version, ${key('NEW.config_digest')}, ${packed ? packBlob('NEW.blob') : 'NEW.blob'},
       ${packed ? packCacheFacts('NEW.facts') : 'NEW.facts'}, NEW.extraction_page);
 END;
-CREATE TRIGGER file_index_update INSTEAD OF UPDATE ON file_index BEGIN
-  ${addNames('NEW')}
-  UPDATE file_rows SET adapter=${key('NEW.adapter')}, path=${path('NEW.path')}, adapter_version=NEW.adapter_version,
+CREATE TRIGGER ${view}_update INSTEAD OF UPDATE ON ${view} BEGIN
+  ${addNames('NEW', compact)}
+  UPDATE file_rows SET adapter=${key('NEW.adapter')}, path=${path('NEW.path', compact)}, adapter_version=NEW.adapter_version,
     config=${key('NEW.config_digest')}, blob=${packed ? packBlob('NEW.blob') : 'NEW.blob'},
     facts=${packed ? packCacheFacts('NEW.facts') : 'NEW.facts'}, extraction_page=NEW.extraction_page
-    WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path')};
-  DELETE FROM store_paths WHERE path=OLD.path AND OLD.path IS NOT NEW.path AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
+    WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path', compact)};
+  DELETE FROM store_paths WHERE ${pathMatch('OLD.path', compact)} AND OLD.path IS NOT NEW.path AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
 END;
-CREATE TRIGGER file_index_delete INSTEAD OF DELETE ON file_index BEGIN
-  DELETE FROM file_rows WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path')};
-  DELETE FROM store_paths WHERE path=OLD.path AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
+CREATE TRIGGER ${view}_delete INSTEAD OF DELETE ON ${view} BEGIN
+  DELETE FROM file_rows WHERE adapter=${key('OLD.adapter')} AND path=${path('OLD.path', compact)};
+  DELETE FROM store_paths WHERE ${pathMatch('OLD.path', compact)} AND ${grouped ? UNUSED_PATH : unusedLegacyPath};
 END;
 `;
+};
 
 /**
  * Migration 18: cache rows and link_refs by interned ids. The rows are copied, so nothing is mapped
