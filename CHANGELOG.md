@@ -174,6 +174,9 @@ All notable changes are documented here. The format follows
 
 - Migration 23 no longer fails with `graph names are immutable` on stores that went through the schema-20 compaction: it looks a name up before inserting it (#429).
 - An incremental map no longer fails the JavaScript link after a package loses its last importer and another file imports it: emptied reverse references are dropped. The first map after the upgrade links in full once (#441).
+- `upgrade assess` lists a framework declared in both a project and its `Directory.Build.props` once (#446).
+- An unknown `--flag` is a usage error (exit 2) that suggests the closest known flag; it used to be ignored, so a misspelled `--fail-on` passed (#444).
+- `diagnose`, `security`, `database`, `infrastructure`, `architecture` and `map` warn about a scope that selects nothing; `graph node`, `status` and `next` report a missing node or campaign (exit 1), `explain` without an id prints its usage, and `--limit` must be a number (#445).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).

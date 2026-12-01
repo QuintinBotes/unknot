@@ -33,7 +33,7 @@ Codes: `UK_USAGE`, `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK
 |---|---|
 | 0 | Success. |
 | 1 | Error, or a command whose job is to report a verdict found a bad one: `verify` not reaching `REVIEW_READY`, `exec` not passing, `diagnose --fail-on` with a new finding at that severity, `doctor` with a failed check, `policy verify` on an invalid policy. |
-| 2 | Usage error (`UK_USAGE`), unknown command, or missing or unknown subcommand for `audit`, `backup`, `graph`, `learn`, `pattern`, `policy`, `workspace`. |
+| 2 | Usage error (`UK_USAGE`), unknown command or flag, or missing or unknown subcommand for `audit`, `backup`, `graph`, `learn`, `pattern`, `policy`, `workspace`. |
 | 3 | `UK_POLICY_DENIED`, `UK_APPROVAL_REQUIRED`, `UK_INSUFFICIENT_EVIDENCE`, `UK_SANDBOX_REQUIRED` or `UK_KIND_NOT_ALLOWED`: policy refused the operation, approvals are missing, the slice rests on lexical-only evidence, a write mode would run a command with no OS sandbox, or `apply.allowed_kinds` does not accept the slice's kind of change. |
 | 4 | Integrity failure: `audit verify` found a broken ledger or one that fails its `--anchor`, or `backup verify` found an invalid archive. |
 | 5 | `diagnose --baseline`: the base could not be mapped. |

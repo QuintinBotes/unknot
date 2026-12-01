@@ -22,7 +22,7 @@ export async function run({ positional, flags }) {
   if (flags.format !== undefined && !sarif) throw new UnknotError('UK_SCHEMA_INVALID', '--format takes sarif');
   const limit = Number(flags.limit ?? (sarif ? SARIF_MAX_RESULTS : 25));
   if (sarif && flags.hotspots) throw new UnknotError('UK_SCHEMA_INVALID', '--hotspots supports text and JSON output');
-  if ((sarif || flags.hotspots) && (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '')) {
+  if (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '') {
     throw new UnknotError('UK_SCHEMA_INVALID', '--limit needs a non-negative integer');
   }
   const { ctx, cfg, config, actor } = open(flags);
@@ -52,6 +52,7 @@ export async function run({ positional, flags }) {
     // A gate judges every new finding, including those a named objective folds out of view.
     return diagnose(ctx, { config, run: r, scope: positional, objective: flags.objective ?? null, only, hotspots: Boolean(flags.hotspots), all: Boolean(flags.all || ref) });
   });
+  if (res.warning) process.stderr.write(`unknot: ${res.warning}\n`);
   let base = null;
   try {
     base = ref && (await baselineFindings(ctx, { ref, commit, config, configDigest: cfg.digest, only }));
@@ -82,7 +83,7 @@ export async function run({ positional, flags }) {
   if (flags.json) {
     const failures = base && { tree: tree.failure_count ?? 0, base: base.failures };
     const compared = base && { baseline: { ref, commit, findings: base.findings, new: found.length, extraction_failures: failures } };
-    output({ schema_version: DIAGNOSE_JSON_VERSION, ...compared, ...(failOn !== null && { fail_on: failOn, failed }), stats: res.stats, errors: res.errors, analysis: res.analysis, ...named, ...(hotspots && { hotspots }), findings: found.slice(0, limit) }, { json: true });
+    output({ schema_version: DIAGNOSE_JSON_VERSION, ...compared, ...(failOn !== null && { fail_on: failOn, failed }), stats: res.stats, errors: res.errors, analysis: res.analysis, ...(res.warning && { warning: res.warning }), ...named, ...(hotspots && { hotspots }), findings: found.slice(0, limit) }, { json: true });
     return code;
   }
   const rows = found.slice(0, limit).map((f) => ({ id: f.id, priority: f.priority.score.toFixed(3), impact: f.impact ?? '', severity: f.severity, risk: f.risk, kind: f.kind, title: f.baselined ? '[baselined] ' + f.title : f.title }));

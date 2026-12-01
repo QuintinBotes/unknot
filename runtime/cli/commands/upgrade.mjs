@@ -75,7 +75,7 @@ function render(report) {
   if (report.scope && !report.scope.whole) lines.push('Mapped scope: ' + report.scope.scopes.join(', '));
   if (!report.projects.length) lines.push('No C# projects in the map.');
   for (const p of report.projects) {
-    lines.push('', p.manifest + ' — ' + p.style + ', ' + (p.frameworks.map((f) => f.value).join(', ') || 'unknown framework'));
+    lines.push('', p.manifest + ' — ' + p.style + ', ' + ([...new Set(p.frameworks.map((f) => f.value))].join(', ') || 'unknown framework'));
     lines.push('  Mapped C# files: ' + p.mapped_csharp_files);
     lines.push('  Blockers: ' + p.blocker_counts.api + ' API, ' + p.blocker_counts.package + ' package, ' + p.blocker_counts['project-format'] + ' project format');
     for (const dep of p.packages) lines.push('  Package ' + dep.name + (dep.version ? ' ' + dep.version : '') + ' — ' + dep.compatibility + (dep.asset_framework ? ' (' + dep.asset_framework + ')' : '') + ' (' + (dep.path ?? p.manifest) + ':' + dep.line + ')');

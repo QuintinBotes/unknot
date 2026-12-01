@@ -32,6 +32,27 @@ const VALUED = new Map(Object.entries({
   package_metadata: '<file>', context_map: '<file>', from_ci: '<pull request url or number>', in_ci: '<evidence file>',
 }));
 
+// Every other flag a command reads: bare or with a value.
+const FLAGS = new Set([...SWITCHES, ...VALUED.keys(), 'anchor', 'baseline', 'branch_ok', 'commit', 'depth', 'dir', 'driver', 'driver_quote', 'driver_source', 'environment',
+  'format', 'key', 'name', 'out', 'shred', 'source', 'type', 'window', 'within', 'workspace']);
+
+/** Edit distance, for suggesting the command or flag a mistyped one was meant to be. */
+export function distance(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+/** The known word closest to a mistyped one, or null when none is close (ties go to the first). */
+export function nearest(word, known) {
+  const [best, d] = [...known].map((k) => [k, distance(word, k)]).sort((x, y) => x[1] - y[1])[0];
+  return d <= Math.max(2, Math.floor(best.length / 3)) && d < word.length ? best : null;
+}
+
 export function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -44,6 +65,10 @@ export function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const key = (eq === -1 ? a.slice(2) : a.slice(2, eq)).replace(/-/g, '_');
+      if (!FLAGS.has(key)) {
+        const near = nearest(key, FLAGS);
+        throw new UnknotError('UK_USAGE', `unknown flag ${eq === -1 ? a : a.slice(0, eq)}${near ? `. Did you mean --${near.replace(/_/g, '-')}?` : ''}`);
+      }
       if (eq !== -1) flags[key] = a.slice(eq + 1);
       else if (!SWITCHES.has(key) && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) flags[key] = argv[++i];
       else flags[key] = true;

@@ -4,6 +4,7 @@
 
 import { diagnose } from '../diagnose/engine.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { UnknotError } from '../core/errors.mjs';
 import { open } from '../cli/commands/_shared.mjs';
 import { output, withRun } from '../cli/util.mjs';
 import { scopedGraph } from './model.mjs';
@@ -22,6 +23,8 @@ export async function runDomainReport({ command, domain, args: { positional, fla
     const graph = scopedGraph(Graph.fromStore(ctx.store), positional);
     const inventory = build({ graph, ctx, config, positional, flags });
     const limit = Number(flags.limit ?? 25);
+    if (!Number.isSafeInteger(limit) || limit < 0 || flags.limit === '') throw new UnknotError('UK_SCHEMA_INVALID', '--limit needs a non-negative integer');
+    if (diagnosis.warning) process.stderr.write(`unknot: ${diagnosis.warning}\n`);
     return {
       command,
       scope: positional,
@@ -29,6 +32,7 @@ export async function runDomainReport({ command, domain, args: { positional, fla
       findings: diagnosis.findings.filter((f) => f.status === 'open').slice(0, limit).map(brief),
       stats: diagnosis.stats,
       problems: diagnosis.errors,
+      ...(diagnosis.warning && { warning: diagnosis.warning }),
     };
   });
   if (flags.json) return output(result, { json: true });

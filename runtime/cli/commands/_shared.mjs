@@ -1,5 +1,6 @@
 // Opening a project and its effective config, the same way for every command.
 
+import { UnknotError } from '../../core/errors.mjs';
 import { openProject } from '../../context.mjs';
 import { loadConfig } from '../../policy/config.mjs';
 import { runOwnerState } from '../../state/run-owner.mjs';
@@ -30,6 +31,10 @@ export function runOwnerWarning(run, abandonedRun) {
     detail: `Active run ${run.id} (${run.command}) has ${state === 'unrecorded' ? 'no recorded owner' : 'an owner that could not be verified'}. If it was interrupted, run \`${end}\` in a project terminal.`,
   };
   return null;
+}
+
+export function requireCampaign(ctx, id) {
+  if (!ctx.store.get('SELECT id FROM campaigns WHERE id = ?', id)) throw new UnknotError('UK_NOT_FOUND', `unknown campaign ${id}`);
 }
 
 export function sliceRow(ctx, id) {

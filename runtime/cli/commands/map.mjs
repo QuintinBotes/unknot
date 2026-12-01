@@ -1,6 +1,9 @@
 import { ADAPTERS } from '../../../adapters/registry.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { superviseMap } from '../../graph/map-supervisor.mjs';
+import { isRepo, listFiles } from '../../apply/git.mjs';
+import { matchAny } from '../../core/glob.mjs';
+import { parseScope } from '../../core/scope.mjs';
 import { impossibleWarning, loadDerived, rowsGeneration } from '../../graph/derived.mjs';
 import { historyNotice, output, withRun } from '../util.mjs';
 import { progressFor } from '../progress.mjs';
@@ -24,6 +27,8 @@ export async function run({ positional, flags }) {
   const summary = await withRun(ctx, cfg, 'map', { actor, scope }, (r) =>
     superviseMap(ctx, { config, configDigest: cfg.digest, run: r, scope, replace, only, history: !flags.no_history, full: !!flags.full, branchOk: typeof flags.branch_ok === 'string' ? flags.branch_ok : null, onProgress: progressFor(flags) }),
   );
+  const { paths } = parseScope(scope);
+  if (paths.length && isRepo(ctx.root) && !listFiles(ctx.root).some((p) => matchAny(p, paths))) process.stderr.write(`unknot: scope "${scope.join(' ')}" matched no file\n`);
   // A cycle the build forbids is an analysis artifact: say so where it is seen first (#72).
   // Read straight from the stored components: mapRepository has written them for this generation.
   for (const r of ctx.store.all("SELECT body FROM derived WHERE kind = 'scc' AND generation = ?", rowsGeneration(ctx, summary.generation))) {
