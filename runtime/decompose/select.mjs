@@ -53,7 +53,7 @@ export const SEAM_REASON = 'no routable seam (HTTP route or queue entry) visible
 const EVIDENCE_FOR = {
   'traces.available': 'import runtime traces (evidence.traces)',
   'boundary.calls_per_request_p95': 'import runtime traces with per-request call counts (evidence.traces)',
-  'ownership.alignment': 'CODEOWNERS or a service catalog (evidence.catalogs)',
+  'ownership.alignment': 'CODEOWNERS, a service catalog (evidence.catalogs), or configured C# ownership attributes',
   'boundary.cross_transactions': 'transaction-boundary facts (SQL or ORM adapters)',
   'boundary.shared_table_writers': 'table access facts (SQL, ORM or endpoint-to-table runtime imports)',
   'boundary.cross_joins': 'table access facts (SQL or ORM adapters)',

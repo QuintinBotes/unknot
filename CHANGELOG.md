@@ -14,6 +14,7 @@ All notable changes are documented here. The format follows
 
 - `unknot import runtime` accepts JSON and CSV table usage exports. Matched table hits and endpoint accesses are recorded with provenance and feed decomposition's data coupling and shared-writer evidence (#408).
 - C# domain-event mapping recognizes MediatR dispatches, common handler interfaces, custom event bus conventions and outbox adds. `unknot architecture` writes an events catalogue with publishing and handling modules (#410).
+- Configure C# team attributes for controllers, actions, and Minimal API endpoint metadata. Decomposition alignment uses the declared team when a file identifies one team (#403).
 
 - Cold and full maps with at least 1,000 census files now stage extraction and link data in SQLite. Set `map.staged: true` to stage smaller cold or full maps, or `map.staged: false` to use the ordinary mapper. Incremental maps retain lazy cache reads (#249).
 
@@ -171,6 +172,7 @@ All notable changes are documented here. The format follows
 - Graph and scan search rank exact type declarations above string and config definitions. Markdown matches appear as uses (#400).
 - Diagnose reports analysis gaps by file and explains the impact-weighted ranking (#398).
 - Cycle explanations for C#, Java and Kotlin use language-specific advice and prefer examples that cross areas. Terminal evidence cites a shared provenance list (#401).
+- Resolve .NET project references with `$(SolutionDir)`, `$(MSBuildThisFileDirectory)`, or `$(MSBuildProjectDirectory)` when the target project is mapped. Map notices name the properties that blocked resolution (#383).
 
 - Standalone maps use a fresh run budget on each invocation. The CLI ends runs whose owner process is confirmed dead as `abandoned` and records the recovery in the audit ledger. Explicitly opened runs still share their budgets across commands (#378).
 - Incremental maps of at least 100,000 files keep decoded link inputs, generic language summaries and clone summaries in SQLite scratch space (#377). Linkers reuse their existing per-file results, and discovery reads cached scans one file at a time.

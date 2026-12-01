@@ -422,6 +422,24 @@ Each is a map from an id to an options object. `adapters.<id>.enabled: false` st
 
 `adapters.scip` can import a supplied `index.scip` (`index`, one relative path or a list; `max_index_bytes`, default 2 GiB), or run a maintained SCIP indexer through the broker. `run` defaults to `false`. `languages` is an optional list that narrows rows selected by their project markers. Each selected run is bounded by `timeout_ms` (default 300000, clamped to 1000–1800000) and `memory_mb` (default 2048, clamped to 128–16384). Network remains disabled, and a failed or missing indexer leaves that language lexical with the reason in the map's `scip.coverage`. See [adapters.md](adapters.md#opt-in-brokered-indexers) for cache and repository-build safety rules.
 
+`adapters.generic.ownership_attributes` is an optional list of C# attribute rules. It defaults to an empty list. A rule has a `name` (simple or namespace-qualified, with an optional `Attribute` suffix), an `argument` (zero-based positional index, default `0`, or a named argument), and an optional `teams` map. Without `teams`, a string literal is the team, and an enum member such as `PlatformTeam.Billing` names the team by its member (`Billing`). A qualified `name` also matches the short attribute written under a `using`.
+
+```yaml
+adapters:
+  generic:
+    ownership_attributes:
+      - name: Team
+        teams:
+          Teams.Orders: "@acme/orders"
+          billing: "@acme/billing"
+      - name: Acme.OwnedByAttribute
+        argument: team
+```
+
+In this example, `[Team(Teams.Orders)]` and `[Team("billing")]` use the configured team IDs. When `teams` is set, only listed arguments produce ownership. Without a map, a simple string literal supplies the team slug, such as `[Acme.OwnedBy(team: "support")]`. Slugs can be bare (`support`), namespaced (`default/support`), or CODEOWNERS-style (`@acme/support`). Arguments are read lexically from the source. A map can match the spelling of a constant or enum member.
+
+The rules apply to C# classes, recognized HTTP actions, and attribute objects constructed directly in a Minimal API route's chained `WithMetadata(new TeamAttribute(...))` call. Action ownership takes precedence over the controller for that route. A file with one declared team gets module ownership for decomposition alignment. If the file declares several teams, each endpoint keeps its own team evidence and the module uses any existing path-based ownership. When both module sources apply, candidate alignment uses the C# declaration.
+
 | Detector | Option (default) |
 |---|---|
 | `local.long-function` | `lines` (80), `component_lines` (150), `component_min_cyclomatic` (0) |

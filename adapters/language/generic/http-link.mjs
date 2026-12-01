@@ -229,6 +229,7 @@ export function rewriteHttp(path, facts, { routes, controllers, dropped }) {
       if (grouped(f)) return routes.nodes[endpoint++];
       if (controllerEndpoint(f)) return [nodes.get(f.id)];
       if (f.kind === 'edge' && own(f) && targets.has(f.to)) return targets.get(f.to).map((to) => ({ ...f, to }));
+      if (f.kind === 'edge' && f.type === 'OWNED_BY' && own(f) && targets.has(f.from)) return targets.get(f.from).map((from) => ({ ...f, from }));
       return [f];
     });
   }

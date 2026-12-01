@@ -440,10 +440,13 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
   else gaps.push('no co-change history in the window: co_change_leak unknown');
   // OA: largest single-owner share.
   const owners = new Map();
+  const ownerOf = new Map();
   let owned = 0;
   for (const id of members) {
-    const o = graph.out(id, 'OWNED_BY')[0]?.to;
+    const edges = graph.out(id, 'OWNED_BY');
+    const o = (edges.find((e) => e.attrs.source === 'attribute') ?? edges[0])?.to;
     if (o) {
+      ownerOf.set(id, o);
       owners.set(o, (owners.get(o) ?? 0) + 1);
       owned++;
     }
@@ -454,10 +457,10 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
     // Who the owners are and what share each holds, so owners.count reads with alignment.
     details.owners = ranked.slice(0, 10).map(([o, n]) => ({ owner: graph.node(o)?.name ?? o, modules: n, share: +(n / members.size).toFixed(3) }));
     if (owned < members.size) details.unowned = members.size - owned;
-    details.evidence['ownership.alignment'] = [...members].filter((id) => graph.out(id, 'OWNED_BY')[0]?.to === top).sort();
+    details.evidence['ownership.alignment'] = [...ownerOf].filter(([, owner]) => owner === top).map(([id]) => id).sort();
     m['ownership.alignment'] = +(maxOf(owners.values()) / members.size).toFixed(3);
     m['owners.count'] = owners.size;
-  } else gaps.push('no ownership facts (CODEOWNERS/catalog): ownership alignment unknown');
+  } else gaps.push('no ownership facts (CODEOWNERS, catalog or configured C# attributes): ownership alignment unknown');
   // Requests interceptable: the candidate exposes routable entry points.
   // The seam may also be inbound runtime evidence: a traced service or endpoint whose code
   // root maps into the candidate shows that requests reach it.

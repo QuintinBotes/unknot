@@ -4,6 +4,7 @@
 // descriptor; `manifestFacts` turns descriptors into package/workspace/build_target/
 // dependency nodes and DEPENDS_ON/CONTAINS edges.
 
+import { posix } from 'node:path';
 import { edgeFact, nodeFact } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, language, languages } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
@@ -181,6 +182,8 @@ function readGradleSettings(path, text) {
   return { ecosystem: 'gradle', type: 'workspace', name, deps: [], local: [], members: uniq(members), attrs: {} };
 }
 
+const unevaluatedReference = (path) => /[$@%*?]|^([a-z]:|[/\\])/i.test(path);
+
 function readCsproj(path, text) {
   const t = xmlStrip(text);
   const dir = dirname(path);
@@ -188,8 +191,7 @@ function readCsproj(path, text) {
   const upgrade = dotnetProject(text);
   const deps = upgrade.packages.map(({ name }) => ({ name }));
   const refs = upgrade.project_references;
-  const unresolved = (path) => /[$@%*?]|^([a-z]:|[/\\])/i.test(path);
-  const local = refs.filter((r) => !unresolved(r)).map((r) => resolvePath(dir, r));
+  const local = refs.filter((r) => !unevaluatedReference(r)).map((r) => resolvePath(dir, r));
   const file = basename(path).replace(/\.csproj$/, '');
   const assembly = tag(t, 'AssemblyName') ?? file;
   const friend = (s) => s.replace(/\$\(AssemblyName\)/g, assembly).replace(/\$\(MSBuildProjectName\)/g, file).split(',')[0].trim();
@@ -216,8 +218,8 @@ function readCsproj(path, text) {
       // Source files outside the project directory that it compiles too (linked files).
       compile_includes: uniq([...t.matchAll(/<Compile\s+Include=(["'])([^"'*?;$]+)\1/gi)].map((m) => resolvePath(dir, m[2])).filter((p) => dir && !p.startsWith(`${dir}/`))),
       parse_error: !/<Project\b/.test(t) || undefined,
-      // A reference through an MSBuild property (`$(SolutionDir)…`) names a project this reader cannot resolve.
-      references_unresolved: refs.some(unresolved) || undefined,
+      // Link can resolve well-known directory properties from the other manifests.
+      references_unresolved: refs.some(unevaluatedReference) || undefined,
     },
   };
 }
@@ -226,6 +228,60 @@ function readSln(path, text) {
   const dir = dirname(path);
   const files = [...text.matchAll(/Project\("\{[^}]+\}"\)\s*=\s*"[^"]+"\s*,\s*"([^"]+)"/g)].map((m) => resolvePath(dir, m[1])).filter((p) => /proj$/.test(p));
   return { ecosystem: 'dotnet', type: 'workspace', name: basename(path).replace(/\.sln$/, ''), deps: [], local: [], members: [], attrs: { member_files: uniq(files) } };
+}
+
+/** Resolve directory properties against the mapped manifests without evaluating MSBuild. */
+export function dotnetReferences(packages) {
+  const projects = packages.filter((p) => p.type === 'package' && p.attrs.ecosystem === 'dotnet');
+  const withProperties = projects.filter((p) => p.attrs.references_unresolved);
+  if (!withProperties.length) return { resolved: new Map(), blocked: [] };
+  const solutions = packages.filter((p) => p.type === 'workspace' && p.attrs.ecosystem === 'dotnet');
+  const paths = new Set(projects.map((p) => p.path));
+  const folded = new Map();
+  for (const path of paths) {
+    const key = path.toLowerCase();
+    folded.set(key, folded.has(key) ? null : path);
+  }
+  const memberDirs = new Map();
+  for (const solution of solutions) for (const file of solution.attrs.member_files) {
+    const key = file.toLowerCase();
+    if (!memberDirs.has(key)) memberDirs.set(key, new Set());
+    memberDirs.get(key).add(solution.attrs.dir);
+  }
+  const solutionDirs = uniq(solutions.map((s) => s.attrs.dir)).sort((a, b) => b.length - a.length);
+  const resolved = new Map(), blocked = new Set();
+  for (const p of withProperties) {
+    const { dir, local_deps } = p.attrs;
+    const ancestor = solutionDirs.find((d) => !d || dir === d || dir.startsWith(`${d}/`));
+    const roots = memberDirs.get(p.path.toLowerCase()) ?? (ancestor === undefined ? [] : [ancestor]);
+    const extra = [];
+    let unresolved = false;
+    for (const ref of p.attrs.dotnet_project.project_references.filter(unevaluatedReference)) {
+      const property = /^\$\((SolutionDir|MSBuildThisFileDirectory|MSBuildProjectDirectory)\)(.*)$/i.exec(ref);
+      const hits = new Set();
+      if (property && !/[$@%*?]/.test(property[2])) {
+        const key = property[1].toLowerCase();
+        const suffix = property[2].replaceAll('\\', '/');
+        for (const root of key === 'solutiondir' ? roots : [dir]) {
+          if (key === 'msbuildprojectdirectory' && !suffix.startsWith('/')) continue;
+          const rel = posix.normalize(`${root || '.'}/${suffix}`);
+          const hit = paths.has(rel) ? rel : folded.get(rel.toLowerCase());
+          if (hit) hits.add(hit);
+        }
+      }
+      if (hits.size === 1) extra.push(...hits);
+      else {
+        unresolved = true;
+        for (const [, name] of ref.matchAll(/\$\(([\w.-]+)\)/g)) blocked.add(`$(${name})`);
+      }
+    }
+    if (extra.length) {
+      const attrs = { ...p.attrs, local_deps: uniq([...local_deps, ...extra]) };
+      if (!unresolved) delete attrs.references_unresolved;
+      resolved.set(p.path, { ...p, attrs });
+    }
+  }
+  return { resolved, blocked: [...blocked].sort() };
 }
 
 function readGemfile(path, text) {
