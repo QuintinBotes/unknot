@@ -3,7 +3,8 @@
 // row with a cold map of the tree as it then is, by linkers that read every file. The edits move a
 // type between files, split a partial class across files, implement an interface of another project,
 // rename a namespace, add and remove project references and friend assemblies, delete files, change
-// Directory.Build.props, read a member from another file and start injecting properties.
+// Directory.Build.props, read a member from another file, start injecting properties,
+// and change cross-file route and HTTP-client evidence.
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -34,8 +35,62 @@ const money = '    public class Money\n    {\n        public int Cents() { retur
 const dbContext = (sets, name = 'ShopContext', more = '') => ns('Shop.Svc', `    public class ${name} : DbContext\n    {\n${sets.map(([e, m]) => `        public DbSet<${e}> ${m} { get; set; }`).join('\n')}${more}\n    }`, 'using Shop.Core;\n');
 const line = (attr) => ns('Shop.Core', `${attr ? `    [Table("${attr}")]\n` : ''}    public class Line\n    {\n        public int Id { get; set; }\n    }`);
 const rails = (body) => `${body}\n`;
+const baseController = (prefix) => ns('Shop.Web', `    ${prefix ? `[Route("${prefix}")]` : ''}
+    public class BaseController : ControllerBase { }`);
+const itemsController = ns('Shop.Web', `    public class ItemsController : BaseController
+    {
+        [HttpGet("items")]
+        public int Items() { return 1; }
+    }`);
+const routePrefix = (prefix, register = true) => `var app = builder.Build();
+var versions = app.MapGroup("${prefix}").MapGroup("/catalog");
+${register ? 'versions.MapCatalog();' : ''}
+`;
+const routeForwarder = `public static class CatalogRoutes
+{
+    public static void MapCatalog(this IEndpointRouteBuilder app)
+    {
+        app.MapGroup("/inventory").MapStock();
+    }
+}
+`;
+const routeConsumer = `public static class StockRoutes
+{
+    public static void MapStock(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/stock", () => 1);
+    }
+}
+`;
+const httpInterface = (name, verb = 'Get', path = '/remote') => `    public interface ${name}
+    {
+        [${verb}("${path}")]
+        int Fetch();
+    }`;
+const httpClient = (...args) => ns('Shop.Core', httpInterface(...args), 'using Refit;\n');
+const httpServer = (attrs = '') => ns('Shop.Web', `    public class Remote : IRemote
+    {
+        ${attrs}
+        public int Fetch() { return 1; }
+    }`, 'using Shop.Core;\n');
+const httpConsumer = ns('Shop.Web', `    public class RemoteCaller
+    {
+        public int Read(IRemote client) { return client.Fetch(); }
+    }`, 'using Shop.Core;\n');
+
 // Every file's variants; null is no file. Variant 0 is the first map's tree.
 const SLOTS = {
+  'Web/BaseController.cs': [baseController(null), baseController('api'), baseController('next')],
+  'Web/ItemsController.cs': [null, itemsController],
+  'Web/Moved/ItemsController.cs': [null, itemsController],
+  'Web/Program.cs': [routePrefix('/v1'), routePrefix('/v2'), routePrefix('/v2', false), null],
+  'Web/Routing/CatalogRoutes.cs': [routeForwarder, null],
+  'Web/StockRoutes.cs': [routeConsumer, null],
+  'Web/Other/StockRoutes.cs': [null, routeConsumer.replace('class StockRoutes', 'class OtherStockRoutes')],
+  'Core/IRemote.cs': [null, httpClient('IRemote'), httpClient('IRenamed'), httpClient('IRemote', 'Post', '/remote-v2')],
+  'Web/DuplicateRemote.cs': [null, ns('Shop.Other', '    public class IRemote { }')],
+  'Web/Remote.cs': [null, httpServer(), httpServer('[HttpGet("/local")]')],
+  'Web/RemoteCaller.cs': [null, httpConsumer],
   // EF Core: entities, DbSet members, a fluent table, access through a context and a collection navigation (#145).
   'Core/Line.cs': [null, line('lines'), line(null), line('order_lines')],
   'Core/LineMoved.cs': [null, line('lines')],
@@ -106,6 +161,20 @@ const SLOTS = {
 // set must be linked again for what the second changed, and a re-map that missed that differs from a
 // cold map. `set` names variants; `change` names the variants to draw from, one file drawn when `pick`.
 const SCENARIOS = [
+  { http: true, name: 'a base controller route attribute added', set: { 'Web/BaseController.cs': 0, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/BaseController.cs': [1] } },
+  { http: true, name: 'a base controller route attribute edited', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1 }, change: { 'Web/BaseController.cs': [2] } },
+  { http: true, name: 'a base controller route attribute removed', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1 }, change: { 'Web/BaseController.cs': [0] } },
+  { http: true, name: 'a derived controller added', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 0, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/ItemsController.cs': [1] } },
+  { http: true, name: 'a derived controller moved', set: { 'Web/BaseController.cs': 1, 'Web/ItemsController.cs': 1, 'Web/Moved/ItemsController.cs': 0 }, change: { 'Web/ItemsController.cs': [0], 'Web/Moved/ItemsController.cs': [1] } },
+  { http: true, name: 'a MapGroup prefix edited through a forwarded parameter', set: { 'Web/Program.cs': 0, 'Web/Routing/CatalogRoutes.cs': 0, 'Web/StockRoutes.cs': 0, 'Web/Other/StockRoutes.cs': 0 }, change: { 'Web/Program.cs': [1] } },
+  { http: true, name: 'a MapGroup caller added or removed', set: { 'Web/Routing/CatalogRoutes.cs': 0, 'Web/StockRoutes.cs': 0 }, change: { 'Web/Program.cs': [0, 2, 3] } },
+  { http: true, name: 'a second registration function changes cross-directory lookup', set: { 'Web/Program.cs': 0, 'Web/Routing/CatalogRoutes.cs': 0, 'Web/StockRoutes.cs': 0, 'Web/Other/StockRoutes.cs': 0 }, change: { 'Web/Other/StockRoutes.cs': [1] } },
+  { http: true, name: 'an HTTP client interface added', set: { 'Core/IRemote.cs': 0, 'Web/Remote.cs': 1, 'Web/RemoteCaller.cs': 1, 'Web/DuplicateRemote.cs': 0 }, change: { 'Core/IRemote.cs': [1] } },
+  { http: true, name: 'an HTTP client interface renamed', set: { 'Core/IRemote.cs': 1, 'Web/Remote.cs': 1, 'Web/RemoteCaller.cs': 1, 'Web/DuplicateRemote.cs': 0 }, change: { 'Core/IRemote.cs': [2] } },
+  { http: true, name: 'an HTTP client method changes verb and path', set: { 'Core/IRemote.cs': 1, 'Web/Remote.cs': 1, 'Web/DuplicateRemote.cs': 0 }, change: { 'Core/IRemote.cs': [3] } },
+  { http: true, name: 'an HTTP client implementer added or removed or gains its own route', set: { 'Core/IRemote.cs': 1, 'Web/DuplicateRemote.cs': 0 }, change: { 'Web/Remote.cs': [0, 1, 2] } },
+  { http: true, name: 'an HTTP client name becomes ambiguous', set: { 'Core/IRemote.cs': 1, 'Web/Remote.cs': 1, 'Web/DuplicateRemote.cs': 0 }, change: { 'Web/DuplicateRemote.cs': [1] } },
+  { http: true, name: 'an HTTP client consumer added or removed', set: { 'Core/IRemote.cs': 1, 'Web/Remote.cs': 0 }, change: { 'Web/RemoteCaller.cs': [0, 1] } },
   { name: 'a type moved to another file', set: { 'Core/Money.cs': 0, 'Svc/Checkout.cs': 1 }, change: { 'Core/Order.cs': [1], 'Core/Money.cs': [1] } },
   { name: 'a partial class split across files', set: { 'Core/Order.cs': 2, 'Core/Money.cs': 0, 'Svc/Checkout.cs': 0 }, change: { 'Core/Money.cs': [2] } },
   { name: 'an interface of another project implemented', set: { 'Core/IStore.cs': 0, 'Web/Store.cs': 1, 'Web/Web.csproj': 1 }, change: { 'Web/Store.cs': [0] } },
@@ -198,11 +267,67 @@ test('a re-map that links again only what a change reaches stores what a cold ma
       // A context's new public member is a name no kept summary narrowed its member reads to, which links every file (#353).
       if (s.orm) orm.steps.push(Boolean(part));
       if (s.orm && !part) assert.equal(fullWhy,'unused-member name', `seed ${seed}, ${s.name}: links only part of the files again`);
+      if (s.http) assert.ok(part, `seed ${seed}, ${s.name}: links only part of the files again (${fullWhy})`);
     }
   }
   assert.ok(selective >= SCENARIOS.length, `most re-maps link only part of the files again (${selective})`);
   assert.ok(orm.steps.filter(Boolean).length * 4 >= orm.steps.length * 3, `most ORM edits link only part of the files again (${orm.steps})`);
   assert.ok(orm.access.size >= 4 && orm.inherited > 0 && orm.wired > 0, `the fixture makes ORM edges (${[...orm.access].join(', ')}), inherited tables (${orm.inherited}) and container wiring (${orm.wired})`);
+});
+
+test('one-file edits reach only affected files in an ASP.NET repo with routes and HTTP clients (#145)', async () => {
+  const interfaces = (verb, path) => ns('Shop.Core', `${httpInterface('IRemote', verb, path)}\n${httpInterface('IProxy', 'Get', '/proxy')}`, 'using Refit;\n');
+  const fixedRoute = (route) => ns('Shop.Web', `    public class FixedRoutes
+    {
+        [HttpGet("${route}")]
+        public int Fetch() { return 1; }
+    }`);
+  const tree = {
+    ...Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`Web/Other${i}.cs`, ns('Shop.Web', `    public class Other${i} { public int Value() { return ${i}; } }`)])),
+    'Web/Web.csproj': '<Project Sdk="Microsoft.NET.Sdk.Web" />\n',
+    'Web/BaseController.cs': baseController('api'),
+    'Web/ItemsController.cs': itemsController,
+    'Web/Program.cs': routePrefix('/v1'),
+    'Web/Routing/CatalogRoutes.cs': routeForwarder,
+    'Web/StockRoutes.cs': routeConsumer,
+    'Web/Remote.cs': httpServer(),
+    'Web/RemoteCaller.cs': httpConsumer,
+    'Web/IRemote.cs': interfaces('Get', '/remote'),
+    'Web/FixedRoutes.cs': fixedRoute('/v1/catalog/inventory/stock'),
+  };
+  const p = K.makeProject({ files: tree });
+  const cold = await map(p);
+  assert.equal(cold.failure_count, 0, JSON.stringify(cold.failures));
+  const endpoints = (project) => project.ctx.store.all("SELECT id FROM nodes WHERE type='endpoint' ORDER BY id").map((n) => n.id);
+  assert.deepEqual(endpoints(p), ['endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+  const proxy = (project) => project.ctx.store.get("SELECT id FROM nodes WHERE id='contract:Web/IRemote.cs#IProxy'");
+  assert.ok(proxy(p));
+  const edit = async (path, body, relinked) => {
+    tree[path] = body;
+    writeFileSync(join(p.dir, path), body);
+    const got = await map(p);
+    assert.equal(got.failure_count, 0, JSON.stringify(got.failures));
+    assert.deepEqual(got.link.generic, { relinked, modules: cold.link.generic.modules });
+    assert.equal(got.facts_read.all.files, 0, JSON.stringify(got.facts_read));
+    assert.ok(got.facts_read.files <= relinked + 2, JSON.stringify(got.facts_read));
+    const fresh = K.makeProject({ files: tree });
+    const freshResult = await map(fresh);
+    assert.equal(freshResult.failure_count, 0, JSON.stringify(freshResult.failures));
+    assert.deepEqual(dump(p.ctx), dump(fresh.ctx));
+    return endpoints(fresh);
+  };
+  assert.deepEqual(await edit('Web/BaseController.cs', baseController('next'), 1),
+    ['endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+  // The old fixed route shared its node with the kept grouped route.
+  assert.deepEqual(await edit('Web/FixedRoutes.cs', fixedRoute('/fixed'), 1),
+    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v1/catalog/inventory/stock']);
+  assert.deepEqual(await edit('Web/Program.cs', routePrefix('/v2'), 2),
+    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /remote', 'endpoint:GET /v2/catalog/inventory/stock']);
+  assert.deepEqual(await edit('Web/IRemote.cs', interfaces('Post', '/remote-v2'), 2),
+    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /v2/catalog/inventory/stock', 'endpoint:POST /remote-v2']);
+  assert.deepEqual(await edit('Web/Remote.cs', httpServer('[HttpGet("/local")]'), 2),
+    ['endpoint:GET /fixed', 'endpoint:GET /items', 'endpoint:GET /local', 'endpoint:GET /v2/catalog/inventory/stock']);
+  assert.ok(proxy(p));
 });
 
 test('a ten-file C# edit decodes and links again only the edited files (#145 M4)', async () => {

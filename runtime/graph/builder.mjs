@@ -675,7 +675,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const files = new Map();
     for (const path of perFile.keys()) {
       const sig = sigOf(path);
-      files.set(path, { sig: mutated.has(path) ? `${sig}!` : sig, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) });
+      files.set(path, { sig: sig && `${sig}${perFile.pageSignature(path)}${mutated.has(path) ? '!' : ''}`, dirty: !sig || mutated.has(path) || extractedPaths.has(path) || failed.has(path), facts: () => pageFacts(path) });
     }
     const sections = [{ id: '', pages: files, rest: [] }];
     let at = 0;

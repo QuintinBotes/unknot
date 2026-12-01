@@ -258,7 +258,7 @@ export function linkInputs(state, perFile, adapters) {
     const sorted = [...paths].sort(cmp);
     if (!spec.copy) return perFile.subset(sorted, spec.part && id);
     // A kept copy is the facts as extracted: the drops of the linkers that ran already apply to it too.
-    return new Map(sorted.map((p) => [p, mutated.has(p) || now.has(p) ? perFile.get(p).filter(spec.reads) : perFile.finishing(p, entries.get(p)[id])]));
+    return new Map(sorted.map((p) => [p, mutated.has(p) || now.has(p) || perFile.pageSignature(p) ? perFile.get(p).filter(spec.reads) : perFile.finishing(p, entries.get(p)[id])]));
   };
 }
 
