@@ -103,6 +103,12 @@ test('an incremental JavaScript link stores what a cold map stores, linking agai
   assert.deepEqual(edges('function:web/ring.js#ring'), ['CALLS function:web/two.js#spun']);
   await step('the cycle loses the name', (f) => { f['web/two.js'] = "export * from './one.js';\n"; });
 
+  await step('a package gains its first importer', (f) => { f['web/a.js'] = "import lib from 'lib';\n" + f['web/a.js']; });
+  await step('it loses its last importer', (f) => { f['web/a.js'] = f['web/a.js'].replace("import lib from 'lib';\n", ''); });
+  const refs = "SELECT count(*) AS n FROM link_ref_dependents d JOIN store_paths s ON s.id = d.path WHERE s.path = 'dep:lib'";
+  assert.equal(p.ctx.store.get(refs).n, 0, 'no reverse reference outlives its sources (#441)');
+  await step('another file imports it', (f) => { f['web/b.js'] = "import lib from 'lib';\n" + f['web/b.js']; });
+
   const configured = await step('a tsconfig links every file again', (f) => { f['tsconfig.json'] = '{ "compilerOptions": { "baseUrl": "." } }\n'; });
   assert.equal(configured.relinked, configured.files);
   assert.equal(p.ctx.store.get(`SELECT count(*) AS n FROM store_paths WHERE ${UNUSED_PATH}`).n, 0, 'no path or link key outlives the rows naming it');
