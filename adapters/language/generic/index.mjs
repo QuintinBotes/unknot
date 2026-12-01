@@ -17,7 +17,7 @@ import { dotnetProject } from './dotnet-project.mjs';
 import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
 import { frameworkInfo, normPath } from './frameworks.mjs';
-import { tableFacts } from '../orm-maps.mjs';
+import { baseNames, inheritedFacts, ormIndex, resolveAccess, tableFacts } from '../orm-maps.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
@@ -360,10 +360,7 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 1;
-// ORM evidence that can link anything (orm-maps ormAccess): without an entity, a mapped member or a
-// mapped superclass, ORM linking only drops the attributes, which `finish` does too.
-const ormLinks = (a) => Boolean(a.orm_entities?.length || a.orm_members?.length || a.orm_classes?.some((c) => c.ab?.length));
+const STATE = 2;
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
 // The namespaces C# files declare, with their prefixes: a `using` of one links nothing outside the repository (csharp.mjs).
 const namespacesOf = (sums) => new Set(Object.values(sums).flatMap((s) => (s.m && genericSyntax(s.m.l).memberLinker === 'namespace' ? (s.m.n ?? []).flatMap(prefixes) : [])));
@@ -376,7 +373,8 @@ const stemOf = (p) => basename(p).replace(/\.[^.]+$/, '');
  * namespaces, types, global usings, friend assemblies, and the member facts of other files that
  * member reach reads (`acc` and `w` narrowed by `filterSum`); `t` its types; `me` the methods
  * structural interfaces and partial types read; `x` manifest facts, whole; `di` property
- * injections; `fw` framework evidence, which links every file. Null when the link reads nothing of it.
+ * injections; `o` ORM records (entities, mapped members, classes), which any file's ORM access may read;
+ * `fw` route group and HTTP client evidence, which links every file. Null when the link reads nothing of it.
  */
 function summarize(path, facts) {
   let s = null;
@@ -387,7 +385,7 @@ function summarize(path, facts) {
     // A registration that injects a class's properties (the di adapter's facts): read by the C# member link.
     if (f.type === 'module') for (const c of a.di_candidates ?? []) if (c.properties) ((s ??= {}).di ??= []).push([c.implementation, c.properties, c.line]);
     if (!String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
-    if ((f.type === 'endpoint' && a.route_group) || (f.type === 'contract' && a.kind === 'http_client') || (f.type === 'module' && ormLinks(a))) (s ??= {}).fw = 1;
+    if ((f.type === 'endpoint' && a.route_group) || (f.type === 'contract' && a.kind === 'http_client')) (s ??= {}).fw = 1;
     if (f.provenance.extractor !== EXTRACTOR) continue;
     if (f.type === 'package' || f.type === 'workspace' || f.type === 'build_target') ((s ??= {}).x ??= []).push(f);
     else if (f.type === 'module') {
@@ -407,6 +405,7 @@ function summarize(path, facts) {
       if (a.ef_tables) m.ef = a.ef_tables;
       if (a.impls) m.im = a.impls;
       (s ??= {}).m = m;
+      if (a.orm_entities?.length || a.orm_members?.length || a.orm_classes?.length) s.o = { e: a.orm_entities, m: a.orm_members, c: a.orm_classes };
     } else if (f.type === 'class' || f.type === 'interface') {
       const t = { k: f.type, n: f.name, s: a.start_line, e: a.end_line };
       if (f.id !== `${f.type}:${path}#${f.name}`) t.id = f.id;
@@ -516,14 +515,79 @@ const sumsOf = (fbf) => {
 };
 
 /**
+ * The ORM tables (orm-maps ormIndex) of the summaries: the ORM records of every file and the bases of
+ * every type, the latter worked out for a name when it is looked up. Every file's ORM access resolves through them.
+ */
+function ormOf(sums) {
+  const declared = new Map(); // type name → [path, type summary], in no order
+  for (const [p, s] of Object.entries(sums)) for (const t of s.t ?? []) (declared.get(t.n) ?? declared.set(t.n, []).get(t.n)).push([p, t]);
+  const bases = new Map();
+  const typeBases = {
+    has: (n) => declared.has(n),
+    get(n) {
+      if (!bases.has(n)) bases.set(n, declared.get(n)?.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).flatMap(([, t]) => baseNames({ extends: t.ex, implements: t.im, bases: t.b })));
+      return bases.get(n);
+    },
+  };
+  const paths = Object.keys(sums).filter((p) => sums[p].o).sort();
+  return ormIndex(paths.map((p) => [p, { lang: sums[p].m.l, ...sums[p].o }]), typeBases);
+}
+
+/**
+ * What the changed files change in the ORM tables: the `orm.*` keys a file's ORM access looks up whose
+ * value differs, and the files whose inherited table facts differ. Only a changed file's records and
+ * types change a key directly; a type that is an entity through its bases changes with any file of its chain.
+ */
+function ormChanges(changed, prevSums, sums) {
+  const entities = new Set();
+  const members = new Set();
+  const mapped = new Set();
+  const types = new Set();
+  for (const p of changed) {
+    for (const s of [prevSums[p], sums[p]]) {
+      for (const e of s?.o?.e ?? []) entities.add(e.n);
+      for (const m of s?.o?.m ?? []) {
+        members.add(m.n);
+        if (!m.nav) mapped.add(m.e);
+      }
+      for (const t of s?.t ?? []) types.add(t.n);
+    }
+  }
+  const was = ormOf(prevSums);
+  const is = ormOf(sums);
+  const inherited = (idx) => {
+    const by = new Map();
+    for (const i of idx.inherited) {
+      entities.add(i.name);
+      by.set(i.r.path, [...(by.get(i.r.path) ?? []), [i.name, i.row.orm, i.table, i.basis, i.r.l]]);
+    }
+    return by;
+  };
+  const a = inherited(was);
+  const b = inherited(is);
+  const forced = new Set([...a.keys(), ...b.keys()].filter((p) => canonicalJSON(a.get(p) ?? null) !== canonicalJSON(b.get(p) ?? null)));
+  const dirty = new Set();
+  const differ = (tag, names, get) => {
+    for (const n of names) if (canonicalJSON(get(was, n) ?? null) !== canonicalJSON(get(is, n) ?? null)) dirty.add(`${tag}:${n}`);
+  };
+  differ('orm.e', entities, (x, n) => x.entities.get(n));
+  differ('orm.m', members, (x, n) => x.members.get(n));
+  differ('orm.n', members, (x, n) => x.navs.get(n));
+  differ('orm.h', members, (x, n) => (x.holders.has(n) ? [...x.holders.get(n)].sort() : null));
+  differ('orm.sm', mapped, (x, n) => x.setMapped.has(n) || null);
+  differ('orm.tb', types, (x, n) => x.typeBases.get(n));
+  return { dirty, forced, is };
+}
+
+/**
  * The summaries a re-map reads instead of every file, and the keys its changed files changed; null to
  * link every file: no kept state of this version, no SCIP verdict digests to compare, a manifest or friend assembly that
- * changed, framework evidence, or unused-member evidence naming a member the kept summaries dropped.
+ * changed, route group or HTTP client evidence, or unused-member evidence naming a member the kept summaries dropped.
  */
 function changedSums(ctx, semd) {
   const inc = ctx.incremental;
   const prev = inc?.previous;
-  if (!inc?.changed || prev?.v !== STATE || !semd || !prev.semd) return null;
+  if (!inc?.changed || prev?.v !== STATE || !semd || !prev.semd) return { full: 'no kept state' };
   const fbf = ctx.factsByFile;
   const names = new Set(prev.names);
   const sums = { ...prev.sums };
@@ -534,7 +598,8 @@ function changedSums(ctx, semd) {
     const now = fbf.has(path) ? filterSum(summarize(path, fbf.get(path)), names) : null;
     if (now) sums[path] = now;
     else delete sums[path];
-    if (old?.x || now?.x || canonicalJSON(old?.m?.iv ?? null) !== canonicalJSON(now?.m?.iv ?? null)) return null;
+    if (old?.x || now?.x) return { full: 'manifest' };
+    if (canonicalJSON(old?.m?.iv ?? null) !== canonicalJSON(now?.m?.iv ?? null)) return { full: 'friend assembly' };
     const ko = keysOf(path, old);
     const kn = keysOf(path, now);
     for (const k of new Set([...ko.keys(), ...kn.keys()])) if (ko.get(k) !== kn.get(k)) dirty.add(k);
@@ -548,8 +613,8 @@ function changedSums(ctx, semd) {
     for (const n of [...yo, ...yn]) if (ns || yo.has(n) !== yn.has(n)) delta.add(n);
   }
   for (const s of Object.values(sums)) {
-    if (s.fw) return null;
-    for (const ms of Object.values(s.m?.dp ?? {})) if (ms.some((m) => !names.has(m))) return null;
+    if (s.fw) return { full: 'route groups or HTTP clients' };
+    for (const ms of Object.values(s.m?.dp ?? {})) if (ms.some((m) => !names.has(m))) return { full: 'unused-member name' };
   }
   // A namespace's files read only whether it is declared at all: a file declaring it now or before is no change otherwise.
   const spaces = [...dirty].filter((k) => k.startsWith('cs.ns:')).map((k) => k.slice(6));
@@ -564,7 +629,10 @@ function changedSums(ctx, semd) {
   }
   // A file whose SCIP verdict changed links again: the verdict reaches no other file's link (#145).
   const verdicts = new Set([...Object.keys(semd), ...Object.keys(prev.semd)].filter((p) => semd[p] !== prev.semd[p]));
-  return { sums, names, dirty, verdicts };
+  // So does a file whose inherited ORM tables changed; a file whose ORM access looked up a changed key is reached (link_refs).
+  const orm = ormChanges(inc.changed, prev.sums, sums);
+  for (const k of orm.dirty) dirty.add(k);
+  return { sums, names, dirty, verdicts: new Set([...verdicts, ...orm.forced]), orm: orm.is };
 }
 
 /** Each file's SCIP verdict digest (scip/index.mjs `digest`); null when one has none to compare. */
@@ -585,7 +653,7 @@ function link(ctx) {
   // a key a changed file declares, now or before (link_refs). Every other file keeps its result,
   // read only when projection asks for it, and is not read at all.
   const semd = verdictDigests(ctx.semantic);
-  let { sums, names, dirty, verdicts } = changedSums(ctx, semd) ?? {};
+  let { sums, names, dirty, verdicts, full, orm } = changedSums(ctx, semd);
   let kept = dirty && inc.kept?.();
   let again = null; // the files linked again; null: every file
   if (kept) {
@@ -593,7 +661,11 @@ function link(ctx) {
     if (reached) again = new Set([...inc.changed, ...reached, ...verdicts]);
     else kept = null;
   }
-  if (!again) ({ sums, names } = sumsOf(fbf));
+  full ??= again ? undefined : 'no kept results';
+  if (!again) {
+    ({ sums, names } = sumsOf(fbf));
+    orm = null;
+  }
 
   const mods = new Map();
   const types = new Map();
@@ -888,6 +960,12 @@ function link(ctx) {
   // path → qualifier → files of the package it names there: the alias, else the package clause; '' for a dot import.
   const qualified = new Map();
   const csLink = csharpLinker(mods, sortedMods, ctx.semantic, build.allowed, rec, wiring);
+  // ORM: a file's access resolves through tables of every file's ORM records, noting the keys it looks up;
+  // a type that is an entity through its bases gets its table in its own file's share (`ormChanges`).
+  const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
+  orm ??= ormOf(sums);
+  const inheritedIn = new Map(inheritedFacts(orm, source).map(({ path, facts }) => [path, facts]));
+  for (const [k, tag] of [['entities', 'orm.e'], ['members', 'orm.m'], ['navs', 'orm.n'], ['holders', 'orm.h'], ['setMapped', 'orm.sm'], ['typeBases', 'orm.tb']]) noting(orm[k], tag);
   // A kept result, read only for the files a pass over every file needs it of.
   const keptRows = new Map();
   const keptRow = (path) => {
@@ -1017,6 +1095,8 @@ function link(ctx) {
     }
     const owner = build.ownerOf(path);
     if (owner) push(edgeFact('CONTAINS', owner.id, mod.id, {}, prov_(owner.path, 1)));
+    if (a.orm_access?.length) out.push(...resolveAccess(orm, path, a.orm_access, source));
+    out.push(...(inheritedIn.get(path) ?? []));
   }
 
   // --- passes over every file, from the summaries ------------------------------------
@@ -1087,9 +1167,8 @@ function link(ctx) {
     push(nodeFact(parts[0].type, key, { name, attrs: { language: parts[0].attrs.language, partial: true, files, members } }, prov_(files[0], parts[0].attrs.start_line ?? 1)));
   }
 
-  // Routes, ORM and HTTP clients read every file: a map with such evidence links every file (`changedSums`).
-  const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
-  if (fw) for (const f of linkFrameworks(fbf, 'generic@', normPath, source, source)) push(f);
+  // Route groups and HTTP clients read every file: a map with such evidence links every file (`changedSums`). ORM is linked per file above.
+  if (fw) for (const f of linkFrameworks(fbf, 'generic@', normPath, source, source, { orm: false })) push(f);
 
   // --- packages ---------------------------------------------------------------------
   // Each dependency node from the first file that names it (in path order), else the first manifest.
@@ -1170,7 +1249,7 @@ function link(ctx) {
     inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
-    if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length };
+    if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length, ...(full && { full }) };
   }
   return out;
 }
