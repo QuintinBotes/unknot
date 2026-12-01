@@ -19,6 +19,7 @@ import { coChangeBoundaries, groupedCoChange } from '../graph/history.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { workspaceLinks } from '../enterprise/workspace.mjs';
 import { disambiguate, findCandidates, sizeBandFor, topFiles } from './candidates.mjs';
+import { declaredContext, readContextMap } from './context-map.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
 import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuotes, loadRecords, predecessorOf } from './records.mjs';
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
@@ -232,6 +233,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     }
     return outsideGroups.get(path);
   };
+  const contextMap = d.context_map ? readContextMap(ctx, d.context_map) : null;
   const gen = currentGeneration(ctx);
   const heuristics = [`weights structural=${d.weights.structural} data=${d.weights.data} evolutionary=${d.weights.evolutionary} semantic=${d.weights.semantic}`, `ownership_alignment>=${d.thresholds.ownership_alignment}`, `co_change_leak<=${d.thresholds.co_change_leak}`, `chatty_calls_p95<=${d.thresholds.chatty_calls_p95}`, `robustness>=${d.thresholds.robustness}`];
   const bandUsed = {};
@@ -337,12 +339,14 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     const chain = [...(own ? [own] : []), ...supersedesChain(prior, prior.find((r) => r.id === (pred?.id ?? own?.supersedes)))].filter((r, i, a) => a.findIndex((x) => x.id === r.id) === i);
     const recProvenance = provenance.length ? carryProvenance(provenance, chain, existing) : [];
     const card0 = card(sel.card);
+    const declared = contextMap ? declaredContext(contextMap, cand.modules.map((id) => graph.node(id)?.path)) : undefined;
     const rejectedTreatments = sel.rejected_treatments.map(({ treatment, reason, failed_predicates, evidence_needed }) => ({ treatment, reason, ...(failed_predicates ? { failed_predicates } : {}), ...(evidence_needed?.length ? { evidence_needed } : {}) }));
     const rec = {
       schema_version: '1.0',
       id: id === 'new' ? 'DEC-0000' : id,
       fingerprint,
       ...(cand.drill_down_of ? { drill_down_of: cand.drill_down_of } : {}),
+      ...(declared ? { declared_context: declared } : {}),
       ...(pred ? { supersedes: pred.id, supersedes_overlap: pred.overlap } : {}),
       graph_generation: gen,
       // The run that wrote it, so an agent explaining the record can cite a real run.
@@ -414,6 +418,6 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || (p.quote && !p.quote_unspecific)));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
   const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
-  if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: summary });
+  if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: { ...summary, graph_generation: gen } });
   return { ...summary, details: recommendations };
 }

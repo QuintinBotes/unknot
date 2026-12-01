@@ -16,6 +16,7 @@ All notable changes are documented here. The format follows
 - C# domain-event mapping recognizes MediatR dispatches, common handler interfaces, custom event bus conventions and outbox adds. `unknot architecture` writes an events catalogue with publishing and handling modules (#410).
 - Configure C# team attributes for controllers, actions, and Minimal API endpoint metadata. Decomposition alignment uses the declared team when a file identifies one team (#403).
 - Decomposition reports shared commits and coupling degree for candidate and build-unit pairs. It counts commits across each group before applying `min_shared_commits`, and uses those counts for evolutionary affinity and co-change leak. `graph edges CO_CHANGES --json` includes the shared count and degree for each file pair (#391).
+- Compare the latest decomposition with declared contexts using `unknot decompose compare --context-map <file> [--json]`. The report scores top-level and drill-down candidates separately and identifies unmatched contexts and candidates spanning several contexts. Set `decomposition.context_map` to annotate recommendations with their declared majority context (#409).
 
 - Cold and full maps with at least 1,000 census files now stage extraction and link data in SQLite. Set `map.staged: true` to stage smaller cold or full maps, or `map.staged: false` to use the ordinary mapper. Incremental maps retain lazy cache reads (#249).
 

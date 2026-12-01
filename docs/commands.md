@@ -253,6 +253,10 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 
 Preview a move between two saved groups from one decomposition run. Each group gets before, after and delta values for incoming imports, outgoing imports, shared table writers and cohesion. [Scenario format and evidence](decomposition.md#compare-a-proposed-move)
 
+### `unknot decompose compare --context-map <file> [--json]`
+
+Score saved candidates from the latest decomposition against declared contexts by file overlap. The report shows the best matches, unmatched contexts and candidates spanning several contexts. [Context map format and scoring](decomposition.md#compare-with-a-declared-context-map)
+
 ### `unknot decompose workflows <manifest.json> [--json]`
 
 Show the observed crossings between saved decomposition groups for each workflow sample. The report includes the source, observation window, graph generation, and the position of each crossing or gap. [Workflow manifest and example](runtime-evidence.md#workflow-samples)

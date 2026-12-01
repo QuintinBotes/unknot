@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { analyse, git } from '../../golden/_harness.mjs';
@@ -12,6 +12,7 @@ const { decompose } = await import('../../../runtime/decompose/index.mjs');
 const { sizeBandFor } = await import('../../../runtime/decompose/candidates.mjs');
 const { unitAffinity } = await import('../../../runtime/decompose/affinity.mjs');
 const { groupedCoChange } = await import('../../../runtime/graph/history.mjs');
+const { compareContextMap, readContextMap } = await import('../../../runtime/decompose/context-map.mjs');
 const { run: graphCli } = await import('../../../runtime/cli/commands/graph.mjs');
 const { run: decomposeCli } = await import('../../../runtime/cli/commands/decompose.mjs');
 const { parseArgs } = await import('../../../runtime/cli/util.mjs');
@@ -166,6 +167,15 @@ test('drill-downs match a scoped partition and survive list and prune with corre
   assert.ok(shown.includes(`Scope: everything (${webRecord.scope.matched} of ${webRecord.scope.total} files)`));
   assert.ok(shown.includes(`Candidate name represents ${Math.round(webRecord.candidate.name_share * 100)}% of its files.`));
   assert.ok(cli('--summary', '--dry-run').includes(`  ${modules.length} files  `));
+  const name = 'Admin';
+  writeFileSync(join(big.dir, 'contexts.json'), JSON.stringify({ contexts: { [name]: ['src/Shop.Web/Admin/**'] } }));
+  const saved = await decompose(big.ctx, { config: big.config });
+  const report = compareContextMap(big.ctx, readContextMap(big.ctx, 'contexts.json'));
+  const topRecord = saved.details.find((r) => !r.drill_down_of && r.candidate.units.some((u) => u.id === web));
+  const innerAdmin = saved.details.find((r) => r.drill_down_of && r.candidate.modules.every((m) => m.startsWith('module:src/Shop.Web/Admin/')));
+  const topShare = 4 / topRecord.candidate.modules.length;
+  assert.deepEqual(report.top_level.contexts, [{ name, files: 4, best_match: topRecord.id, jaccard: topShare, purity: topShare, coverage: 1 }]);
+  assert.deepEqual(report.drill_down.contexts, [{ name, files: 4, best_match: innerAdmin.id, jaccard: 1, purity: 1, coverage: 1 }]);
 });
 
 test('census test projects do not count as table writers for findings or T2/T3 (#389)', async () => {
