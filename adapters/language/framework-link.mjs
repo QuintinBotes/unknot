@@ -42,7 +42,6 @@ export function* linkFrameworks(files, prefix, normalize, ormSource, interfaceSo
       delete attrs.route_mounts;
     }
   }
-  // `opts.orm === false`: the adapter links ORM access itself, file by file.
-  if (orm && opts?.orm !== false) yield* ormAccess(files, prefix, ormSource, opts);
+  if (orm) yield* ormAccess(files, prefix, ormSource, opts);
   if (clients) yield* serverInterfaces(files, prefix, interfaceSource);
 }
