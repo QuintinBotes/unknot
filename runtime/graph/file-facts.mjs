@@ -4,6 +4,7 @@
 // file read later too, so a file no linker read projects as a full link leaves it.
 export class FileFacts extends Map {
   #src; #paths; #finishers = []; #handed = new Map();
+  #pageRewrites = new Map();
   /** `src` is lazyExtractions' reader; `paths` the mapped paths, sorted. */
   constructor(src, paths) {
     super();
@@ -15,8 +16,11 @@ export class FileFacts extends Map {
   get(path) {
     if (super.has(path)) return super.get(path);
     if (!this.#src.has(path)) return undefined;
-    const facts = this.#src.of(path);
-    for (const fn of this.#finishers) fn(path, facts);
+    let facts = this.#src.of(path);
+    for (const { fn, rewrite } of this.#finishers) {
+      if (rewrite) facts = rewrite.has(path) ? fn(path, facts) : facts;
+      else fn(path, facts);
+    }
     super.set(path, facts);
     this.#handed.set(path, [facts, facts.length]);
     return facts;
@@ -31,12 +35,28 @@ export class FileFacts extends Map {
   forEach(fn, self) { for (const [k, v] of this.entries()) fn.call(self, v, k, this); }
   /** Runs `fn(path, facts)` on every file read so far and every file read from now on. */
   finish(fn) {
-    this.#finishers.push(fn);
+    this.#finishers.push({ fn });
     for (const [path, facts] of super.entries()) fn(path, facts);
   }
+  /** Replay a linker's page replacements on demand, with their own projection signatures. */
+  rewritePages(signatures, fn) {
+    if (!signatures.size) return;
+    this.#finishers.push({ fn, rewrite: signatures });
+    for (const [path, sig] of signatures) {
+      this.#pageRewrites.set(path, `${this.pageSignature(path)}@${sig}`);
+      if (!super.has(path)) continue;
+      const facts = super.get(path);
+      const replacement = fn(path, facts);
+      const handed = this.#handed.get(path);
+      // Other linkers' edits still need the ordinary mutation tracking.
+      if (handed?.[0] === facts && handed[1] === facts.length) this.#handed.set(path, [replacement, replacement.length]);
+      super.set(path, replacement);
+    }
+  }
+  pageSignature(path) { return this.#pageRewrites.get(path) ?? ''; }
   /** Runs the registered finishers on `facts`, a copy of some of `path`'s. */
   finishing(path, facts) {
-    for (const fn of this.#finishers) fn(path, facts);
+    for (const { fn, rewrite } of this.#finishers) if (!rewrite) fn(path, facts);
     return facts;
   }
   /** Files read whose fact list a linker replaced or extended. */
@@ -85,4 +105,5 @@ class FactsView extends Map {
   [Symbol.iterator]() { return this.entries(); }
   forEach(fn, self) { for (const [k, v] of this.entries()) fn.call(self, v, k, this); }
   finish(fn) { this.#all.finish(fn); }
+  rewritePages(signatures, fn) { this.#all.rewritePages(signatures, fn); }
 }

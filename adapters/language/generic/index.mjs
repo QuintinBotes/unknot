@@ -6,17 +6,18 @@
 // imports are medium confidence, per-function metrics and ORM guesses are low, and every
 // module says `parse_quality: 'lexical'`. Nothing here opens files or runs code.
 
-import { ORM_KEYS, linkFrameworks } from '../framework-link.mjs';
+import { ORM_KEYS } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
-import { canonicalJSON } from '../../../runtime/core/canonical.mjs';
+import { canonicalJSON, digest } from '../../../runtime/core/canonical.mjs';
 import { LANGUAGE_IDS, analysesFor, genericGlobs, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { lex } from './lexer.mjs';
 import { DIRECTORY_FILES } from '../../../runtime/graph/dotnet-declarations.mjs';
 import { dotnetProject } from './dotnet-project.mjs';
 import { dotnetApiUses } from '../../../runtime/graph/dotnet-upgrade-rules.mjs';
 import { analyze } from './structure.mjs';
-import { frameworkInfo, normPath } from './frameworks.mjs';
+import { frameworkInfo } from './frameworks.mjs';
+import { httpKeys, httpLinker, httpSummary, rewriteHttp } from './http-link.mjs';
 import { baseNames, inheritedFacts, ormIndex, resolveAccess, tableFacts } from '../orm-maps.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
@@ -360,7 +361,7 @@ const notedReach = (rec, reach) => (path, member, ...rest) => {
 };
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 2;
+const STATE = 3;
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
 // The namespaces C# files declare, with their prefixes: a `using` of one links nothing outside the repository (csharp.mjs).
 const namespacesOf = (sums) => new Set(Object.values(sums).flatMap((s) => (s.m && genericSyntax(s.m.l).memberLinker === 'namespace' ? (s.m.n ?? []).flatMap(prefixes) : [])));
@@ -374,7 +375,7 @@ const stemOf = (p) => basename(p).replace(/\.[^.]+$/, '');
  * member reach reads (`acc` and `w` narrowed by `filterSum`); `t` its types; `me` the methods
  * structural interfaces and partial types read; `x` manifest facts, whole; `di` property
  * injections; `o` ORM records (entities, mapped members, classes), which any file's ORM access may read;
- * `fw` route group and HTTP client evidence, which links every file. Null when the link reads nothing of it.
+ * `http` the inputs to route groups and HTTP clients. Null when the link reads nothing of it.
  */
 function summarize(path, facts) {
   let s = null;
@@ -385,7 +386,6 @@ function summarize(path, facts) {
     // A registration that injects a class's properties (the di adapter's facts): read by the C# member link.
     if (f.type === 'module') for (const c of a.di_candidates ?? []) if (c.properties) ((s ??= {}).di ??= []).push([c.implementation, c.properties, c.line]);
     if (!String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
-    if ((f.type === 'endpoint' && a.route_group) || (f.type === 'contract' && a.kind === 'http_client')) (s ??= {}).fw = 1;
     if (f.provenance.extractor !== EXTRACTOR) continue;
     if (f.type === 'package' || f.type === 'workspace' || f.type === 'build_target') ((s ??= {}).x ??= []).push(f);
     else if (f.type === 'module') {
@@ -419,6 +419,8 @@ function summarize(path, facts) {
       ((s ??= {}).t ??= []).push(t);
     } else if (f.type === 'method' && a.owner) me.push([a.owner, f.name, a.params]);
   }
+  const http = httpSummary(facts);
+  if (http) (s ??= {}).http = http;
   if (!s) return null;
   // A type nested in an interface is public without saying so (build-graph.mjs): part of what a lookup of it gets.
   for (const t of s.t ?? []) if (s.t.some((o) => o !== t && o.k === 'interface' && o.s <= t.s && o.e >= t.e)) t.ni = 1;
@@ -460,7 +462,8 @@ const typeOf = (path, t, language) => ({
  */
 function keysOf(path, s) {
   const keys = new Map();
-  const put = (k, v = 1) => keys.set(k, [...(keys.get(k) ?? []), v]);
+  const put = (k, v = 1) => (keys.get(k) ?? keys.set(k, []).get(k)).push(v);
+  httpKeys(s?.http, put);
   for (const [impl, properties, line] of s?.di ?? []) put(`di.wired:${impl}`, [properties, line]);
   for (const t of s?.t ?? []) put(`types:${t.n}`, t);
   const m = s?.m;
@@ -582,7 +585,7 @@ function ormChanges(changed, prevSums, sums) {
 /**
  * The summaries a re-map reads instead of every file, and the keys its changed files changed; null to
  * link every file: no kept state of this version, no SCIP verdict digests to compare, a manifest or friend assembly that
- * changed, route group or HTTP client evidence, or unused-member evidence naming a member the kept summaries dropped.
+ * changed, or unused-member evidence naming a member the kept summaries dropped.
  */
 function changedSums(ctx, semd) {
   const inc = ctx.incremental;
@@ -613,7 +616,6 @@ function changedSums(ctx, semd) {
     for (const n of [...yo, ...yn]) if (ns || yo.has(n) !== yn.has(n)) delta.add(n);
   }
   for (const s of Object.values(sums)) {
-    if (s.fw) return { full: 'route groups or HTTP clients' };
     for (const ms of Object.values(s.m?.dp ?? {})) if (ms.some((m) => !names.has(m))) return { full: 'unused-member name' };
   }
   // A namespace's files read only whether it is declared at all: a file declaring it now or before is no change otherwise.
@@ -674,10 +676,8 @@ function link(ctx) {
   const receivers = new Map(); // `${dir}|${type}` → method name → { params, dir }, for structural interfaces
   const methodsOf = new Map(); // type name → [{ name, path }], the methods of partial types
   const wiring = new Map(); // implementation → registrations that inject its properties (di-ops propertyWiring)
-  let fw = false;
   for (const path of Object.keys(sums).sort()) {
     const s = sums[path];
-    if (s.fw) fw = true;
     for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
     for (const f of s.x ?? []) {
       if (f.type === 'build_target') targets.set(f.name, f);
@@ -963,6 +963,9 @@ function link(ctx) {
   // ORM: a file's access resolves through tables of every file's ORM records, noting the keys it looks up;
   // a type that is an entity through its bases gets its table in its own file's share (`ormChanges`).
   const source = (p, line, confidence = 'medium') => prov_(p, line, confidence, 'inference');
+  const linkHttp = httpLinker([...fbf.keys()], sums, source);
+  const httpRows = again ? { ...inc.previous.http } : {};
+  for (const path of again ?? []) delete httpRows[path];
   orm ??= ormOf(sums);
   const inheritedIn = new Map(inheritedFacts(orm, source).map(({ path, facts }) => [path, facts]));
   for (const [k, tag] of [['entities', 'orm.e'], ['members', 'orm.m'], ['navs', 'orm.n'], ['holders', 'orm.h'], ['setMapped', 'orm.sm'], ['typeBases', 'orm.tb']]) noting(orm[k], tag);
@@ -1016,8 +1019,10 @@ function link(ctx) {
   reads = null;
   depCalls = null;
   function linkOne(path) {
+    delete httpRows[path];
+    const facts = fbf.get(path);
     let mod = null;
-    for (const f of fbf.get(path)) if (f.kind === 'node' && f.type === 'module' && f.provenance.extractor === EXTRACTOR) mod = f;
+    for (const f of facts) if (f.kind === 'node' && f.type === 'module' && f.provenance.extractor === EXTRACTOR) mod = f;
     const a = mod.attrs;
     const resolved = new Set();
     const sem = ctx.semantic?.get(path) ?? null;
@@ -1097,6 +1102,12 @@ function link(ctx) {
     if (owner) push(edgeFact('CONTAINS', owner.id, mod.id, {}, prov_(owner.path, 1)));
     if (a.orm_access?.length) out.push(...resolveAccess(orm, path, a.orm_access, source));
     out.push(...(inheritedIn.get(path) ?? []));
+    const http = linkHttp(path, facts, rec);
+    if (http) {
+      // Include the rewrite in the extraction page's signature. The linker and
+      // projection publish separately and may see different previous maps on retry.
+      httpRows[path] = { ...http, sig: digest([http.routes, http.dropped]) };
+    }
   }
 
   // --- passes over every file, from the summaries ------------------------------------
@@ -1167,8 +1178,12 @@ function link(ctx) {
     push(nodeFact(parts[0].type, key, { name, attrs: { language: parts[0].attrs.language, partial: true, files, members } }, prov_(files[0], parts[0].attrs.start_line ?? 1)));
   }
 
-  // Route groups and HTTP clients read every file: a map with such evidence links every file (`changedSums`). ORM is linked per file above.
-  if (fw) for (const f of linkFrameworks(fbf, 'generic@', normPath, source, source, { orm: false })) push(f);
+  // Keep the first interface observation in path order, as in the repository-wide pass.
+  for (const path of fbf.keys()) for (const f of httpRows[path]?.linked ?? []) push(f);
+  const httpPages = new Map(Object.entries(httpRows).map(([path, row]) => [path, row.sig]));
+  const replay = (path, facts) => rewriteHttp(path, facts, httpRows[path]);
+  if (fbf.rewritePages) fbf.rewritePages(httpPages, replay);
+  else for (const path of httpPages.keys()) fbf.set(path, replay(path, fbf.get(path)));
 
   // --- packages ---------------------------------------------------------------------
   // Each dependency node from the first file that names it (in path order), else the first manifest.
@@ -1246,7 +1261,7 @@ function link(ctx) {
   if (fbf.finish) fbf.finish(finish);
   else for (const [path, facts] of fbf) finish(path, facts);
   if (inc) {
-    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj, ...(semd && { semd }) });
+    inc.save({ v: STATE, sums, names: [...names].sort(), deps: firstDep, rj, http: httpRows, ...(semd && { semd }) });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
     if (ctx.stats) (ctx.stats.link ??= {}).generic = { relinked: linkedNow.size, modules: sortedMods.length, ...(full && { full }) };

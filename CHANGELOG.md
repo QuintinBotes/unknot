@@ -75,6 +75,8 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Generic linking tracks the files that supply and use cross-file route-group prefixes and HTTP client interfaces. An edit relinks affected files and reuses the other files' HTTP results (#145).
+
 - Store schema 20 indexes packed fact IDs, compresses large graph attributes and reduces wasted SQLite space in file caches (#145). The quality linker shares matching extraction fingerprints and packs its reverse lookup buckets. Existing stores migrate in place without re-extraction. Runtimes that support only earlier schemas refuse to write the upgraded store.
 
 - Store schema 19 shares graph names across facts, nodes and edges, packs canonical fact IDs and cache digests, and compresses large inline cache payloads (#145). Existing stores migrate in place without re-extraction. SQLite reclaims free pages after an upgrade and after maps where more than a quarter of the pages are free. Runtime versions that support only earlier schemas refuse to open the store for writes.
