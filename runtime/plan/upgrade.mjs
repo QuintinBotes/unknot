@@ -19,7 +19,10 @@ export function recordUpgradeAssessment(ctx, graph, report) {
     const unresolved = (node.attrs.local_deps ?? []).filter((path) => !resolved.has(path.toLowerCase()));
     if (!Array.isArray(node.attrs.dotnet_project?.project_references)) unresolved.push('the map predates upgrade planning; run map again');
     if (node.attrs.references_unresolved) unresolved.push('an unevaluated ProjectReference');
-    return { manifest: p.manifest, references, unresolved, truncated: p.truncated_files,
+    // `$(TargetFrameworks)` extends the list the same project declares.
+    const declared = p.frameworks.map((f) => f.value).filter((f) => f !== '$(TargetFrameworks)');
+    const onTarget = declared.length > 0 && declared.every((f) => f === report.target || f.startsWith(report.target + '-'));
+    return { manifest: p.manifest, references, unresolved, truncated: p.truncated_files, on_target: onTarget,
       api: p.blockers.filter((b) => b.kind === 'api').map((b) => b.symbol) };
   });
   const store = ctx.store;
@@ -47,13 +50,15 @@ export function upgradeDrafts(ctx, target = ctx.store.meta(selection)) {
   if (!target) throw inconclusive('Run upgrade assess --target <tfm> before planning an upgrade.');
   const gap = assessmentGap(ctx, read(ctx, headerKey(target)));
   if (gap) throw inconclusive(gap);
-  const projects = ctx.store.all('SELECT value FROM meta WHERE key GLOB ?', prefix(target) + '*').map((r) => JSON.parse(r.value));
-  if (!projects.length) throw inconclusive('The assessment contains no projects to upgrade.');
+  const assessed = ctx.store.all('SELECT value FROM meta WHERE key GLOB ?', prefix(target) + '*').map((r) => JSON.parse(r.value));
+  if (!assessed.length) throw inconclusive('The assessment contains no projects to upgrade.');
+  const projects = assessed.filter((p) => !p.on_target);
+  if (!projects.length) throw inconclusive('Every assessed project already targets ' + target + '.');
   const deps = new Map(projects.map((p) => [p.manifest, p.references]));
   const edges = [];
   for (const p of projects) {
     if (p.unresolved.length) throw inconclusive(p.manifest + ' has unresolved project references: ' + p.unresolved.join(', '));
-    for (const ref of p.references) edges.push([ref, p.manifest]);
+    for (const ref of p.references) if (deps.has(ref)) edges.push([ref, p.manifest]);
   }
   let order;
   try { order = topoOrder([...deps.keys()], edges); }

@@ -100,6 +100,9 @@ describe('names', () => {
   test('an even split between two directories keeps the common directory prefix', () => {
     const none = Graph.fromFacts([mod('src/a/x/1.ts'), mod('src/a/y/2.ts')]);
     assert.equal(describeName(ids('src/a/x/1.ts', 'src/a/y/2.ts'), none).name, 'src/a');
+    // Nothing shared: named by the directories, never `.` (#454).
+    assert.equal(describeName(ids('a/1.ts', 'b/2.ts', 'c/3.ts'), none).name, 'a + b (+1 more)');
+    assert.equal(describeName(ids('1.ts', '2.ts'), none).name, 'repository root');
   });
 
   test('two candidates that share a name get their hub file appended', () => {

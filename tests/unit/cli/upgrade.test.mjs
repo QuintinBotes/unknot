@@ -246,3 +246,18 @@ test('a framework declared by a project and its Directory.Build.props is listed 
   const text = cli(p, 'upgrade', 'assess', '--target', 'net10.0').stdout;
   assert.match(text, /App\/App\.csproj — sdk, net10\.0\n/);
 });
+
+test('plan --from-upgrade leaves out projects already on the target (#455)', () => {
+  const project = (tfm, ref = '') => `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>${tfm}</PropertyGroup><ItemGroup>${ref}</ItemGroup></Project>\n`;
+  const p = K.makeProject({ files: {
+    'Core/Core.csproj': project('<TargetFrameworks>net10.0-android;net10.0</TargetFrameworks><TargetFrameworks>$(TargetFrameworks);net10.0-windows</TargetFrameworks>'), 'Core/A.cs': 'class A {}\n',
+    'App/App.csproj': project('<TargetFramework>net8.0</TargetFramework>', '<ProjectReference Include="../Core/Core.csproj" />'), 'App/B.cs': 'class B {}\n',
+  } });
+  const plan = (target) => { json(p, 'map'); json(p, 'upgrade', 'assess', '--target', target); return cli(p, 'plan', '--from-upgrade', '--json'); };
+  const { slices } = JSON.parse(plan('net10.0').stdout);
+  assert.deepEqual(slices.map((s) => [s.upgrade.manifest, s.preconditions]), [['App/App.csproj', []]]);
+  writeFileSync(join(p.dir, 'App/App.csproj'), project('<TargetFramework>net10.0</TargetFramework>'));
+  const none = plan('net10.0');
+  assert.notEqual(none.status, 0);
+  assert.match(JSON.parse(none.stdout).error.message, /Every assessed project already targets net10\.0/);
+});
