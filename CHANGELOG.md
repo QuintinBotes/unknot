@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `unknot map` reports per-phase memory in its JSON summary. Accept `limits.max_map_rss_mb` to stop a map that exceeds the sampled RSS limit and keep the previous graph readable (#249).
+
 - A whole-repository `decompose` also partitions the files of a build unit over `decomposition.drill_down_files` (default 1000), as a scoped run on its directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
 
 - Collect runtime evidence with `unknot import tempo`. The connector uses an accepted HTTPS origin and an environment-referenced bearer credential. Status reports the collection time, expiry and partial coverage (#241).

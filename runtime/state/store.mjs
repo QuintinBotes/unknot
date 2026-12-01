@@ -247,6 +247,24 @@ export class Store {
     }
   }
 
+  /** Stage a synchronous publication and wait for its supervisor before making it visible. */
+  async checkedPublication(fn, check) {
+    if (this.depth) throw new Error('a checked publication requires its own transaction');
+    this.db.exec('BEGIN IMMEDIATE');
+    this.depth++;
+    try {
+      const result = fn();
+      await check();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    } finally {
+      this.depth--;
+    }
+  }
+
   meta(key, value) {
     if (value === undefined) return this.get('SELECT value FROM meta WHERE key = ?', key)?.value ?? null;
     this.run('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', key, String(value));

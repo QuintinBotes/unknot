@@ -148,21 +148,29 @@ function evidenceReader(ctx, config) {
  * @param {object} ctx project context
  * @param {{config: object, configDigest: string, run?: object, scope?: string[], only?: string[], history?: boolean}} opts
  */
-async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, dependencyImport = null, tempoImport = null }) {
+async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope: givenScope = [], replace = false, only = null, history = true, full = false, adapters = null, branchOk = null, onProgress = null, onPhase = null, beforePublish = null, beforeExec = null, dependencyImport = null, tempoImport = null }) {
   const t0 = Date.now();
+  onPhase?.('census');
+  const publish = (fn) => beforePublish ? ctx.store.checkedPublication(fn, beforePublish) : fn();
   const scopes = resolveScopes(ctx, { scope: givenScope, replace });
   const scope = scopes.effective;
+  const execute = adapterExec(ctx, { run, config });
+  const exec = beforeExec ? async (...args) => {
+    await beforeExec();
+    return execute(...args);
+  } : execute;
   // Wall time per phase, so a slow map says where the time went (docs/benchmarks.md).
   const phases = {};
   let mark = t0;
-  const lap = (name) => {
+  const lap = (name, next) => {
     const now = Date.now();
     phases[name] = now - mark;
     mark = now;
+    onPhase?.(next);
   };
   const observedAt = nowISO();
   const cen = census(ctx.root, { config, scope, cache: censusCache(ctx) });
-  lap('census_ms');
+  lap('census_ms', 'extraction');
   const commit = cen.commit;
   // `adapters` replaces the registry; tests use it to stand in a failing extractor.
   const { loaded, unavailable } = adapters ? { loaded: adapters, unavailable: [] } : await loadAdapters(config, only);
@@ -230,34 +238,36 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   if (last && !full && !dependencyImport && !tempoImport) {
     const { key, summary: saved } = JSON.parse(last);
     if (key === fastKey && saved.generation === Number(ctx.store.meta('generation')) && derivedDone(ctx, saved.generation, configuredLayers(config))) {
-      const checkout = checkoutState(ctx.root);
-      const stale = checkoutNotice(checkout, { expected: branchOk });
-      if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-      ctx.store.tx(() => {
-        dependencies.commit();
-        tempo.commit();
-        ctx.store.meta('mapped_commit', commit ?? '');
-        ctx.store.meta('mapped_at', observedAt);
+      return publish(() => {
+        const checkout = checkoutState(ctx.root);
+        const stale = checkoutNotice(checkout, { expected: branchOk });
+        if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
+        ctx.store.tx(() => {
+          dependencies.commit();
+          tempo.commit();
+          ctx.store.meta('mapped_commit', commit ?? '');
+          ctx.store.meta('mapped_at', observedAt);
+        });
+        const ps = parseScope(givenScope);
+        const notices = [...new Set([...scopes.notes, ...(ps.namespaces.length || ps.seeds.length ? [NS_SEED_NOTE] : []), ...(saved.notices ?? []), ...(stale ? [stale] : [])])];
+        const summary = {
+          ...saved,
+          ...(checkout && { checkout }),
+          notices: notices.length ? notices : undefined,
+          cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1, looked_up: 0 },
+          census: { files: cen.files.length, cached: cen.cached },
+          // Counts of this run: nothing was extracted, linked or scanned (#182).
+          adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
+          link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
+          projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
+          discover_files: undefined,
+          unchanged: true,
+          duration_ms: Date.now() - t0,
+          phases,
+        };
+        appendEvent(ctx, { type: 'map.generation', run_id: run?.id, actor: 'runtime:mapper', payload: { ...summary, failures: undefined } });
+        return summary;
       });
-      const ps = parseScope(givenScope);
-      const notices = [...new Set([...scopes.notes, ...(ps.namespaces.length || ps.seeds.length ? [NS_SEED_NOTE] : []), ...(saved.notices ?? []), ...(stale ? [stale] : [])])];
-      const summary = {
-        ...saved,
-        ...(checkout && { checkout }),
-        notices: notices.length ? notices : undefined,
-        cache: { hits: saved.cache.hits + saved.cache.extracted, extracted: 0, hit_rate: 1, looked_up: 0 },
-        census: { files: cen.files.length, cached: cen.cached },
-        // Counts of this run: nothing was extracted, linked or scanned (#182).
-        adapters: Object.fromEntries(Object.entries(saved.adapters ?? {}).map(([id, a]) => [id, { ...a, extracted: 0, cached: a.files }])),
-        link: saved.link && Object.fromEntries(Object.entries(saved.link).map(([id, l]) => [id, { ...l, relinked: 0 }])),
-        projection: saved.projection && { ...saved.projection, hashed: 0, pages: { dirty: 0, read: 0 } },
-        discover_files: undefined,
-        unchanged: true,
-        duration_ms: Date.now() - t0,
-        phases,
-      };
-      appendEvent(ctx, { type: 'map.generation', run_id: run?.id, actor: 'runtime:mapper', payload: { ...summary, failures: undefined } });
-      return summary;
     }
   }
   // `full`: a key no earlier map used, so no cached reference or link state matches.
@@ -379,7 +389,6 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       let degraded = false;
       if (adapter.extractBatch) {
         const items = chunk.map((file) => ({ file, text: readEntry(ctx.root, file) }));
-        const exec = adapterExec(ctx, { run, config });
         const before = notes.length;
         const out = await adapter.extractBatch(items, { commit, options, exec, notes });
         degraded = notes.length > before;
@@ -432,13 +441,13 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     stats.adapters[adapter.id] = { files: files.length, extracted, cached: files.length - misses.length };
   }
 
-  lap('extraction_ms');
+  lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
   const covered = coverageFiles(ctx, linkKey, cen.files, byFile, new Set([...extractedPaths, ...failures.map((f) => f.path)]));
   // Every file's facts in path order, whatever order cache hits and extractions arrived in, so a
   // re-map links, dedupes and merges exactly as a cold map of the same tree does; each decoded when read (#145 M4).
   const perFile = byFile.facts();
-  lap('all_facts_ms');
+  lap('all_facts_ms', 'link');
   const global = [];
   // Files a semantic adapter (a SCIP index) covers, with what it decided about them; read by the language adapters' link.
   const semantic = new Map();
@@ -451,10 +460,12 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const inPage = new Set();
   for (const adapter of loaded) {
     if (!adapter.link) continue;
+    const quality = adapter.id === 'quality';
+    if (quality) onPhase?.('quality');
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single) });
     const start = global.length;
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec: adapterExec(ctx, { run, config }), incremental });
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental });
       pushAll(global, (linked ?? []).map(assertFact));
       incremental.commit();
       if (linked?.pages) {
@@ -465,6 +476,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     } catch (err) {
       failures.push({ path: '<link>', adapter: adapter.id, error: String(err?.message ?? err) });
     }
+    if (quality) onPhase?.('link');
   }
   inputState.commit();
   const linkedEnd = global.length;
@@ -472,7 +484,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
   // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
   const mutated = perFile.mutated();
-  lap('link_ms');
+  lap('link_ms', 'discovery');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
   // (adapter version and options, the blobs of the files it reads, the evidence files'
@@ -503,7 +515,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         root: ctx.root,
         census: cen.files,
         readText,
-        exec: adapterExec(ctx, { run, config }),
+        exec,
         options: config.adapters?.[adapter.id] ?? {},
         evidence: config.evidence,
         now: observedAt,
@@ -592,7 +604,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       failures.push({ path: '<delivery-import>', adapter: 'delivery', error: String(err?.message ?? err) });
     }
   }
-  lap('discovery_ms');
+  lap('discovery_ms', 'history');
   let historyStats = null;
   if (history && cen.repo) {
     try {
@@ -632,7 +644,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   } else if (history) historyStats = { commits: 0, co_change_pairs: null, ignored_large_commits: 0, unmeasured: 'there is no history: the directory is not a git repository' };
 
-  lap('history_ms');
+  lap('history_ms', 'coverage');
   notes.push(...scopes.notes);
   const ps = parseScope(givenScope);
   if (ps.namespaces.length || ps.seeds.length) notes.push(NS_SEED_NOTE);
@@ -682,84 +694,88 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     sections.push({ id: null, pages: null, rest: global.slice(at) });
     return sections;
   }
-  lap('coverage_ms');
-  // What was mapped, and whether it is behind what the team works on.
-  const checkout = checkoutState(ctx.root);
-  // What depends on the scopes asked for and kept is worked out again by a skipped map.
-  const baseNotes = [...new Set(notes)].filter((n) => n !== NS_SEED_NOTE && !scopes.notes.includes(n));
-  const stale = checkoutNotice(checkout, { expected: branchOk });
-  if (stale) notes.push(stale);
-  if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
-  // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
-  const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
-  const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
-  repack(ctx.store, byFile.repack);
-  refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
-  lap('projection_ms');
-  ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
-  // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
-  ctx.store.meta('mapped_history', JSON.stringify(historyStats ?? { unmeasured: history ? 'the history could not be read (see the <history> failure of this map)' : 'history was not read (map --no-history)' }));
-  ctx.store.meta('mapped_analysis_coverage', JSON.stringify(analysis));
-  ctx.store.meta('constants', JSON.stringify(stats.constants ?? null));
-  // Derived facts are a function of the graph: an unchanged graph keeps the stored ones, and a changed
-  // one works out again only what the rows projection changed reach, when it can (#145).
-  // A change to the configured layers recomputes them (#245).
-  let derived = 'kept';
-  const layers = configuredLayers(config);
-  if (projection.changed || !derivedDone(ctx, projection.generation, layers)) {
-    derived = projection.delta && projection.from !== null && updateDerived(ctx, projection.delta, projection.from, projection.generation, layers) ? 'updated' : 'recomputed';
-    if (derived === 'recomputed') writeDerived(ctx, Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
-  }
-  lap('derived_ms');
-  const summary = {
-    ...(full && { full: true }),
-    commit,
-    generation: projection.generation,
-    status: failures.length || unavailable.some((u) => !String(u.id ?? u.adapter).startsWith('language:')) || stats.dependencies?.length ? 'partial' : 'complete',
-    scope: { whole: scopes.record.whole, covered: scopes.record.scopes, kept: scopes.kept, dropped: scopes.dropped, missing: scopes.missing },
-    files: stats.files,
-    by_kind: stats.by_kind,
-    // `looked_up`: cache rows read to check them; a file unchanged since the last map is not (#145 M4).
-    cache: { hits: stats.cached, extracted: stats.extracted, hit_rate: stats.cached + stats.extracted ? +(stats.cached / (stats.cached + stats.extracted)).toFixed(3) : null, looked_up: stats.looked_up },
-    // Files whose census entry was reused: neither stat'ed nor opened.
-    census: { files: cen.files.length, cached: cen.cached },
-    adapters: stats.adapters,
-    unavailable,
-    coverage,
-    analysis,
-    ...(checkout && { checkout }),
-    ...(stats.dependencies && { dependencies: stats.dependencies }),
-    ...(stats.scip && { scip: stats.scip }),
-    ...(stats.build_graph && { build_graph: stats.build_graph }),
-    // Linkers that re-linked incrementally: how much of their input they linked again (#88).
-    ...(stats.link && { link: stats.link }),
-    ...(stats.discover_files && { discover_files: stats.discover_files }),
-    ...(notes.length && { notices: [...new Set(notes)] }),
-    failures: failures.slice(0, 200),
-    failure_count: failures.length,
-    facts: projection.facts,
-    // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
-    facts_read: byFile.counts,
-    // How many facts' keys were worked out again rather than kept from the last map, and whether the facts
-    // were matched with the store from the runs a change reached (`runs`) or one by one (`store`) (#145).
-    // and how many pages (one file's facts, or one linker's share for a file) changed and were read (#145 M4).
-    projection: { hashed: projection.hashed, matched: projection.matched, pages: projection.pages },
-    nodes: projection.nodes,
-    edges: projection.edges,
-    ...(stats.constants && { constants: stats.constants }),
-    history: historyStats,
-    derived,
-    duration_ms: Date.now() - t0,
-    phases,
-    config_digest: configDigest,
-  };
-  if (fastKey && !degradedAny && !failures.length && !stats.scip_blocked) {
-    ctx.store.meta('map:last', JSON.stringify({ key: fastKey, summary: { ...summary, generated_at: observedAt, checkout: undefined, notices: baseNotes.length ? baseNotes : undefined, phases: undefined, derived: undefined, duration_ms: undefined } }));
-  } else ctx.store.meta('map:last', '');
-  appendEvent(ctx, { type: 'map.generation', run_id: run?.id, actor: 'runtime:mapper', payload: { ...summary, failures: undefined } });
+  lap('coverage_ms', 'projection');
+  const result = await publish(() => {
+    // What was mapped, and whether it is behind what the team works on.
+    const checkout = checkoutState(ctx.root);
+    // What depends on the scopes asked for and kept is worked out again by a skipped map.
+    const baseNotes = [...new Set(notes)].filter((n) => n !== NS_SEED_NOTE && !scopes.notes.includes(n));
+    const stale = checkoutNotice(checkout, { expected: branchOk });
+    if (stale) notes.push(stale);
+    if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
+    // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
+    const epoch = [linkKey, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
+    const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, commitEvidence() { dependencies.commit(); tempo.commit(); } });
+    repack(ctx.store, byFile.repack);
+    refs.save(new Set([...failures.map((f) => f.path), ...byFile.repack.map((r) => r.path)]));
+    lap('projection_ms', 'derived');
+    ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
+    // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
+    ctx.store.meta('mapped_history', JSON.stringify(historyStats ?? { unmeasured: history ? 'the history could not be read (see the <history> failure of this map)' : 'history was not read (map --no-history)' }));
+    ctx.store.meta('mapped_analysis_coverage', JSON.stringify(analysis));
+    ctx.store.meta('constants', JSON.stringify(stats.constants ?? null));
+    // Derived facts are a function of the graph: an unchanged graph keeps the stored ones, and a changed
+    // one works out again only what the rows projection changed reach, when it can (#145).
+    // A change to the configured layers recomputes them (#245).
+    let derived = 'kept';
+    const layers = configuredLayers(config);
+    if (projection.changed || !derivedDone(ctx, projection.generation, layers)) {
+      derived = projection.delta && projection.from !== null && updateDerived(ctx, projection.delta, projection.from, projection.generation, layers) ? 'updated' : 'recomputed';
+      if (derived === 'recomputed') writeDerived(ctx, Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
+    }
+    lap('derived_ms', 'publish');
+    const summary = {
+      ...(full && { full: true }),
+      commit,
+      generation: projection.generation,
+      status: failures.length || unavailable.some((u) => !String(u.id ?? u.adapter).startsWith('language:')) || stats.dependencies?.length ? 'partial' : 'complete',
+      scope: { whole: scopes.record.whole, covered: scopes.record.scopes, kept: scopes.kept, dropped: scopes.dropped, missing: scopes.missing },
+      files: stats.files,
+      by_kind: stats.by_kind,
+      // `looked_up`: cache rows read to check them; a file unchanged since the last map is not (#145 M4).
+      cache: { hits: stats.cached, extracted: stats.extracted, hit_rate: stats.cached + stats.extracted ? +(stats.cached / (stats.cached + stats.extracted)).toFixed(3) : null, looked_up: stats.looked_up },
+      // Files whose census entry was reused: neither stat'ed nor opened.
+      census: { files: cen.files.length, cached: cen.cached },
+      adapters: stats.adapters,
+      unavailable,
+      coverage,
+      analysis,
+      ...(checkout && { checkout }),
+      ...(stats.dependencies && { dependencies: stats.dependencies }),
+      ...(stats.scip && { scip: stats.scip }),
+      ...(stats.build_graph && { build_graph: stats.build_graph }),
+      // Linkers that re-linked incrementally: how much of their input they linked again (#88).
+      ...(stats.link && { link: stats.link }),
+      ...(stats.discover_files && { discover_files: stats.discover_files }),
+      ...(notes.length && { notices: [...new Set(notes)] }),
+      failures: failures.slice(0, 200),
+      failure_count: failures.length,
+      facts: projection.facts,
+      // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
+      facts_read: byFile.counts,
+      // How many facts' keys were worked out again rather than kept from the last map, and whether the facts
+      // were matched with the store from the runs a change reached (`runs`) or one by one (`store`) (#145).
+      // and how many pages (one file's facts, or one linker's share for a file) changed and were read (#145 M4).
+      projection: { hashed: projection.hashed, matched: projection.matched, pages: projection.pages },
+      nodes: projection.nodes,
+      edges: projection.edges,
+      ...(stats.constants && { constants: stats.constants }),
+      history: historyStats,
+      derived,
+      duration_ms: Date.now() - t0,
+      phases,
+      config_digest: configDigest,
+    };
+    if (fastKey && !degradedAny && !failures.length && !stats.scip_blocked) {
+      ctx.store.meta('map:last', JSON.stringify({ key: fastKey, summary: { ...summary, generated_at: observedAt, checkout: undefined, notices: baseNotes.length ? baseNotes : undefined, phases: undefined, derived: undefined, duration_ms: undefined } }));
+    } else ctx.store.meta('map:last', '');
+    appendEvent(ctx, { type: 'map.generation', run_id: run?.id, actor: 'runtime:mapper', payload: { ...summary, failures: undefined } });
+    return summary;
+  });
+  onPhase?.('cleanup');
   // Fold the write-ahead log into the database, so the store on disk is its size and not its size plus a log.
   try { ctx.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* another process reads the store: the log is folded in later */ }
-  return summary;
+  return result;
 }
 
 /**
@@ -1237,6 +1253,7 @@ export async function mapRepository(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
   return withSpan('map', {}, async () => {
     const result = await mapRepositoryInner(ctx, opts);
+    if (result.unchanged) opts.onPhase?.('cleanup');
     ctx.store.compact();
     return result;
   });

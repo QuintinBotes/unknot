@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--vacuum] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -18,23 +18,30 @@ adapters, history length) will move them.
   `go.mod` and `package.json` sit at the root. The tree is written under `--work` (default: the
   system temp directory, never this repository), committed to a throwaway git repository, and
   removed afterwards unless `--keep` is given.
-- **Cold map**: `mapRepository` is called in-process with a temporary `UNKNOT_HOME` and an empty
-  index, including census, extraction, linking, discovery, git history and projection.
-- **Re-map, no change**: the same call again on the unchanged commit.
-- **Re-map, 10 files changed**: 10 files spread across the repository get an appended function,
-  the change is committed, and `mapRepository` runs against the warm index. Unchanged files are
+- **Cold map** runs through the same supervisor as `unknot map`, with a temporary
+  `UNKNOT_HOME` and an empty index.
+- **Re-map, no change** starts a fresh mapper against the unchanged commit and warm store.
+- **Re-map, 10 files changed** appends a function to 10 files spread across the repository,
+  commits the change, and starts a fresh mapper against the warm store. Unchanged files are
   served from the file-level cache.
-- **Phases** are wall time inside one map (`phases` in the builder's summary): census, extraction
-  (cache lookup, extraction, and the per-file cache commits), link (cross-file linking), discovery,
-  history, coverage, projection (writing the graph to the store). There is no separate
-  derived-facts phase; derived facts are produced by linking and projection.
+- **Phase timings** in `phases` cover census, extraction and cache writes, preparation of the
+  facts for linking, cross-file linking, discovery, history, coverage, projection and derived
+  facts. The quality adapter runs during linking and gets a separate RSS phase.
 - **Store size** is the size of the project's `.unknot` directory after the last map.
 - **Compaction** is measured with `--vacuum`. After recording the store size and map times, the
   harness frees pages by writing and dropping a scratch table. It reports the time for SQLite
   to compact and checkpoint the database, and the file size and freelist before and after.
-- **Peak RSS** is `process.resourceUsage().maxRSS`, a process-lifetime high-water mark. Each size
-  runs in its own child process (with a 16 GB heap limit, `--heap-mb`) so sizes do not contaminate
-  each other. The column is the high-water mark after all three maps.
+- **Peak RSS** is reported in MiB. `memory.phases.<phase>.peak_rss_mb` combines samples from
+  the supervisor and mapper phase boundaries. The supervisor samples every 100 ms independently
+  of the mapper's event loop. Process-tree samples sum the mapper and its subprocesses, with all
+  extraction threads already included in the mapper's RSS. When the OS blocks process listing,
+  `process_tree_samples` is zero and RSS covers the mapper process. The optional
+  `--max-map-rss-mb` sets the fixture's `limits.max_map_rss_mb` for all three maps.
+- **OS high-water mark** is `process.resourceUsage().maxRSS` for that map process. The size
+  column uses the highest high-water mark across the three maps. Each mapper gets the configured
+  heap ceiling (16 GB by default, `--heap-mb`). The report also gives OS peak minus the highest
+  sampled RSS for each map. A short-lived peak can appear only in the OS figure. A subprocess can
+  bring the sampled total above the mapper's OS figure.
 - Wall time excludes fixture generation and `git` setup. `--large` adds the 100,000-file fixture
   (slow, and not run in CI); `--quick` is a 300-file smoke used by CI. The 1,000,000-file tier
   (`--sizes 1m`) runs only when named.
