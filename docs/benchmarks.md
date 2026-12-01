@@ -1092,6 +1092,84 @@ Upgrading the retained 50k SCIP baseline store after the ten-file re-map took
 matched the baseline's 206,313 nodes, 398,762 edges and SCIP coverage at that
 checkout. It reported zero extraction failures.
 
+### Fact evidence in extraction and linker pages (schema 23, #145)
+
+The SQL `facts` relation reads evidence from immutable extraction and linker pages.
+Projection stores a reference and any edits made to the extracted values. Repository-wide
+observations have their own compressed blocks. A lookup keyed directly by the packed fact
+ID retains endpoints, observation metadata, source type, expiry and digest. Projection
+matching and catalog age queries read the lookup without decoding evidence. Common edge
+signatures share a digest key. The endpoint and path dictionaries keep the complete text
+once and compare it after each lookup in their short hash indexes.
+
+Migration 23 streams existing evidence in batches so `facts` is readable immediately.
+The next map reuses the extraction, linker and projection caches and moves references off
+the temporary legacy payloads. A surviving fact retains its generation, observation time
+and commit. Rebinding checks the lookup and visits each remaining legacy block once to
+discard slots that now refer to source pages. Block reference counts live apart from the
+compressed bodies.
+
+New databases use incremental auto-vacuum. An older database gets one in-place SQLite
+rebuild after the WAL is checkpointed. SQLite can require up to twice the database size
+in additional space for that conversion. Later reclamation checkpoints between batches
+of at most 4,096 pages and limits each call to 65,536 pages. A pending marker preserves
+remaining work when a reader holds a WAL snapshot or when the call hits the page limit.
+
+In a 1,200-file mixed fixture on an Apple M5 Max with Node 26.13.1, the schema 22 cold
+map took 22.2 s. Opening and migrating took 2.8 s. The first schema 23 map took 5.0 s,
+reused the projection runs and performed zero extractions. The following map took
+1.2 s. A fresh schema 23 map of the same tree took 33.3 s. Migration and rebind used
+1.8 s of process CPU time, compared with 7.2 s for the schema 22 cold run. The migrated
+database shrank from 8.3 MiB to 7.1 MiB and had zero free pages after rebind.
+
+The bounded migration test upgrades 18,432 facts with 181 MiB of schema-22 storage
+under a 96 MiB V8 heap limit. Migration and reclamation took 2.0 s, grew peak RSS by
+56.3 MiB, and left a 1.5 MiB database with zero free pages. The fixture deliberately
+uses highly compressible attributes to exercise the decoded byte limit across several
+row batches and page flushes.
+
+The mixed synthetic fixtures ran on an Apple M5 Max with Node 26.13.1. Store
+size includes the SQLite database and other `.unknot` files. Wall-clock ratios
+varied as other checks ran on the same machine.
+
+| Fixture | Schema 22 store_mb (MiB) | Schema 23 store_mb (MiB) | Schema 22 changed / unchanged | Schema 23 changed / unchanged |
+| --- | ---: | ---: | ---: | ---: |
+| 300 files | 2–3 (2.50–2.51) | 2 (2.26–2.28) | 1.207, 2.235 | 1.443, 1.558 |
+| 10,000 files | 71 (71.04–71.15) | 62 (61.96–62.12) | 2.251, 4.134 | 1.920, 2.496, 4.782 |
+
+The observed 10k median fell from 3.193 to 2.496. One schema 23 sample exceeded the
+earlier runs. The quick fixture also passed the cold-versus-incremental row digest check.
+
+SQLite page allocation from `dbstat`, in KiB
+
+| Data | Schema 22 object | Schema 23 object | Quick before | Quick after | 10k before | 10k after |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Extraction and linker pages | `extraction_pages` | `extraction_pages` | 124 | 136 | 3,804 | 4,060 |
+| Cache rows | `file_rows` | `file_rows` | 308 | 308 | 6,872 | 6,872 |
+| Node rows | `node_rows` | `node_rows` | 244 | 248 | 9,132 | 9,644 |
+| Edge records | `edge_records` | `edge_records` | 124 | 124 | 7,976 | 7,816 |
+| Node and edge names | `edge_names` | `edge_names` | 64 | 64 | 1,796 | 1,800 |
+| Name lookup | `sqlite_autoindex_edge_names_1` | `edge_names_key` | 68 | 20 | 2,012 | 516 |
+| Cache paths | `store_paths` | `store_paths` | 56 | 56 | 1,060 | 1,060 |
+| Path lookup | `sqlite_autoindex_store_paths_1` | `store_paths_key` | 60 | 32 | 1,180 | 420 |
+| Fact rows | `fact_rows` | — | 472 | 0 | 16,008 | 0 |
+| Separate fact-ID index | `facts_id_key` | — | 120 | 0 | 3,928 | 0 |
+| Fact lookup | — | `fact_lookup` | 0 | 216 | 0 | 7,300 |
+| Subject index | `facts_subject_key` | `fact_lookup_subject` | 60 | 112 | 2,120 | 3,740 |
+| Interned object index | `facts_object_key` | `fact_lookup_object` | 44 | 80 | 1,412 | 2,584 |
+| Inline object index | `facts_object` | — | 4 | 0 | 4 | 0 |
+| Observation index | `facts_observation` | — | 52 | 0 | 1,732 | 0 |
+| Expiry index | — | `fact_lookup_expiry` | 0 | 4 | 0 | 4 |
+| Catalog index | — | `fact_lookup_catalog` | 0 | 4 | 0 | 4 |
+| Common edge digests | — | `fact_digest_keys` | 0 | 4 | 0 | 4 |
+| Common digest index | — | `sqlite_autoindex_fact_digest_keys_1` | 0 | 4 | 0 | 4 |
+| Fact blocks | — | `fact_blocks` | 0 | 76 | 0 | 2,296 |
+| Block origin and reference counts | — | `fact_block_refs` | 0 | 32 | 0 | 728 |
+| Block origin index | — | `fact_blocks_origin` | 0 | 12 | 0 | 264 |
+| Block page references | — | `fact_block_sources` | 0 | 16 | 0 | 344 |
+| Block reverse page index | — | `fact_block_sources_page` | 0 | 16 | 0 | 344 |
+| Other SQLite objects | — | — | 704 | 692 | 8,572 | 8,468 |
+
 ## Real C# monolith: map, cold and warm
 
 `scripts/bench-map.mjs` fetches a repository from `scripts/corpus.json` at its pinned commit

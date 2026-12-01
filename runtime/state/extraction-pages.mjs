@@ -25,10 +25,23 @@ export function migrateExtractionPages(db) {
 // ff starts with a reserved DEFLATE block type, so old payloads need no tag.
 const options = { maxOutputLength: PAGE_BYTES };
 const compression = { params: { [constants.BROTLI_PARAM_QUALITY]: 3 } };
+const SINGLETON = 0xfe; // Reserved DEFLATE block type, like the grouped Brotli tag.
+const RAW_SINGLETON = 0x07;
+const SINGLETON_BYTES = 16 * 1024 * 1024;
 export const packExtractionPage = (bytes) => Buffer.concat([Buffer.of(0xff), brotliCompressSync(bytes, compression)]);
+export function packExtractionMember(json) {
+  const bytes = Buffer.from(json);
+  if (bytes.length <= PAGE_BYTES && !json.includes('\n')) return packExtractionPage(bytes);
+  if (bytes.length <= SINGLETON_BYTES) return Buffer.concat([Buffer.of(SINGLETON), brotliCompressSync(bytes, compression)]);
+  return Buffer.concat([Buffer.of(RAW_SINGLETON), bytes]);
+}
 const unpack = (payload) => payload[0] === 0xff
   ? brotliDecompressSync(payload.subarray(1), options) : inflateRawSync(payload, options);
-const decode = (payload) => unpack(payload).toString('utf8').split('\n');
+function decode(payload) {
+  if (payload[0] === SINGLETON) return [brotliDecompressSync(payload.subarray(1), { maxOutputLength: SINGLETON_BYTES }).toString('utf8')];
+  if (payload[0] === RAW_SINGLETON) return [Buffer.from(payload.subarray(1)).toString('utf8')];
+  return unpack(payload).toString('utf8').split('\n');
+}
 
 export function compactExtractionPages(db) {
   const rows = db.prepare('SELECT id,payload FROM extraction_pages WHERE id>? AND length(payload)<=? ORDER BY id LIMIT 32');
@@ -44,6 +57,36 @@ export function compactExtractionPages(db) {
     }
   }
 }
+// A page larger than the budget is used by its caller and never retained.
+export function decodedCache(limit) {
+  const entries = new Map();
+  let total = 0;
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (entry) {
+        entries.delete(key);
+        entries.set(key, entry);
+      }
+      return entry?.value;
+    },
+    set(key, value, bytes) {
+      if (bytes > limit) return value;
+      total -= entries.get(key)?.bytes ?? 0;
+      entries.delete(key);
+      while (total + bytes > limit) {
+        const [old, entry] = entries.entries().next().value;
+        entries.delete(old);
+        total -= entry.bytes;
+      }
+      entries.set(key, { value, bytes });
+      total += bytes;
+      return value;
+    },
+    clear() { entries.clear(); total = 0; },
+  };
+}
+
 function member(page, slot) {
   const json = page.lines[slot];
   if (typeof json !== 'string') throw new Error('Invalid extraction cache page slot');
@@ -52,23 +95,25 @@ function member(page, slot) {
 
 // The quality linker can pin a page after extraction retires one of its members.
 // Count only extraction owners when deciding whether to repack a sparse page.
-export function pageReader(db, onRead = () => {}) {
-  const select = db.prepare(`SELECT payload, (SELECT COUNT(*) FROM file_index WHERE extraction_page=? AND adapter<>'quality:link') AS live
-    FROM extraction_pages WHERE id=?`);
-  // In census order neighbouring files usually read the same page. Keep at most
-  // 16 pages (4 MiB of uncompressed JSON). IDs are never reused after publication.
-  const pages = new Map();
-  return (id, slot, supplied) => {
+export function pageReader(db, onRead = () => {}, { sparse = true } = {}) {
+  const select = db.prepare(sparse
+    ? `SELECT payload, (SELECT COUNT(*) FROM file_index WHERE extraction_page=? AND adapter<>'quality:link') AS live
+      FROM extraction_pages WHERE id=?`
+    : 'SELECT payload FROM extraction_pages WHERE id=?');
+  // In census order neighbouring files usually read the same immutable page.
+  const pages = decodedCache(8 * 1024 ** 2);
+  const read = (id, slot, supplied) => {
     let page = pages.get(id);
     if (!page) {
-      const row = supplied ?? select.get(id, id);
+      const row = supplied ?? (sparse ? select.get(id, id) : select.get(id));
       if (!row) return undefined;
       const lines = decode(row.payload);
       onRead();
-      page = { lines, sparse: row.live * 2 < lines.length };
-      if (pages.size === 16) pages.delete(pages.keys().next().value);
-      pages.set(id, page);
+      const bytes = lines.reduce((sum, line) => sum + line.length * 2 + 32, 128);
+      page = pages.set(id, { lines, sparse: sparse && row.live * 2 < lines.length }, bytes);
     }
     return member(page, slot);
   };
+  read.clear = () => pages.clear();
+  return read;
 }

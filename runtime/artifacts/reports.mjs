@@ -5,6 +5,7 @@
 
 import { matchAny } from '../core/glob.mjs';
 import { dedupe, isTestNode, publicEntries, riskyRole, unitModel, unitOf, WRITE_EDGES } from './model.mjs';
+import { CATALOG_SOURCE } from '../state/fact-pages.mjs';
 
 const count = (arr, key) => {
   const out = {};
@@ -121,10 +122,12 @@ export function databaseInventory(graph, { config = {}, catalog = null } = {}) {
   };
 }
 
-/** Age of imported database-catalog evidence, from the facts table. */
+/** Age of imported database-catalog evidence, from the fact lookup. */
 export function catalogEvidenceAge(ctx, { prefixes = ['table:', 'engine:', 'query:', 'plan:', 'db_role:', 'grant:'], now = Date.now() } = {}) {
-  const where = prefixes.map(() => 'subject LIKE ?').join(' OR ');
-  const row = ctx.store.get(`SELECT COUNT(*) AS n, MAX(observed_at) AS newest, MIN(observed_at) AS oldest FROM facts WHERE source_type = 'catalog' AND (${where})`, ...prefixes.map((p) => `${p}%`));
+  const where = prefixes.map(() => 's.name LIKE ?').join(' OR ');
+  const row = prefixes.length && ctx.store.get(`SELECT COUNT(*) AS n, MAX(o.observed_at) AS newest, MIN(o.observed_at) AS oldest
+    FROM fact_lookup f JOIN edge_names s ON s.n=f.subject_key JOIN fact_observations o ON o.id=f.observation_id
+    WHERE f.source_type=${CATALOG_SOURCE} AND (${where})`, ...prefixes.map((p) => `${p}%`));
   const newest = row?.newest ?? null;
   return { facts: row?.n ?? 0, newest, oldest: row?.oldest ?? null, age_days: newest ? +((now - Date.parse(newest)) / msDay).toFixed(1) : null };
 }

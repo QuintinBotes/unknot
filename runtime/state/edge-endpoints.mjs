@@ -1,19 +1,21 @@
+import { textBind, textMatch } from './dictionary-keys.mjs';
 import { edgeEvidenceWriter } from './edge-evidence.mjs';
 
 // A populated store keeps serving its existing edges until projection first needs to write.
 // The rebuild and the switch to the text-facing view commit together.
 const PENDING = 'edges:pack-endpoints';
-const nameKey = (name) => `(SELECT n FROM edge_names WHERE name=${name})`;
-const ensureName = (name) => `INSERT INTO edge_names(name) SELECT ${name} WHERE NOT EXISTS (SELECT 1 FROM edge_names WHERE name=${name});`;
 const unused = 'NOT EXISTS (SELECT 1 FROM edge_rows WHERE src_key=edge_names.n) AND NOT EXISTS (SELECT 1 FROM edge_rows WHERE dst_key=edge_names.n)';
-const oldKey = `src_key=${nameKey('OLD.src')} AND type=OLD.type AND dst_key=${nameKey('OLD.dst')}`;
 export const unusedGraphName = `${unused}
   AND NOT EXISTS (SELECT 1 FROM node_rows WHERE name_key=edge_names.n)
   AND NOT EXISTS (SELECT 1 FROM fact_rows WHERE subject_key=edge_names.n)
   AND NOT EXISTS (SELECT 1 FROM fact_rows WHERE object_key=edge_names.n)`;
 
-export function edgeWriteTriggers(unusedName = unused) {
-  const pruneNames = (row) => `DELETE FROM edge_names WHERE name IN (${row}.src, ${row}.dst) AND ${unusedName};`;
+export function edgeWriteTriggers(unusedName = unused, compact = false) {
+  const match = (name) => compact ? textMatch('name', name) : `name=${name}`;
+  const nameKey = (name) => `(SELECT n FROM edge_names WHERE ${match(name)})`;
+  const ensureName = (name) => `INSERT INTO edge_names(name) SELECT ${name} WHERE ${nameKey(name)} IS NULL;`;
+  const oldKey = `src_key=${nameKey('OLD.src')} AND type=OLD.type AND dst_key=${nameKey('OLD.dst')}`;
+  const pruneNames = (row) => `DELETE FROM edge_names WHERE n IN (${nameKey(row + '.src')}, ${nameKey(row + '.dst')}) AND ${unusedName};`;
   return `
       CREATE TRIGGER edges_insert INSTEAD OF INSERT ON edges BEGIN
         SELECT CASE WHEN NEW.id IS NOT NULL THEN RAISE(ABORT,'edge id is generated') END;
@@ -72,7 +74,7 @@ export function packEdgeEndpoints(store) {
 export function edgeWriter(db, attributeKeys, unusedName = unused, cacheEntries = Infinity) {
   const known = new Map();
   const removed = new Set();
-  const lookup = db.prepare('SELECT n FROM edge_names WHERE name=?');
+  const lookup = db.prepare(`SELECT n FROM edge_names WHERE ${textBind('name')}`);
   const insert = db.prepare('INSERT INTO edge_names(name) VALUES(?)');
   const get = db.prepare('SELECT attrs,label,fact_ids FROM edge_rows WHERE src_key=? AND type=? AND dst_key=?');
   const put = edgeEvidenceWriter(db, attributeKeys);

@@ -250,7 +250,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const held = [];
   const drafts = [];
   const sourceRefs = (edge) => edge.provenance?.map((p) => p.source_ref) ?? ctx.store.all(
-    'SELECT source_ref FROM facts WHERE id IN (SELECT value FROM json_each(?)) AND source_ref IS NOT NULL ORDER BY source_ref',
+    'SELECT source_ref FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) AND source_ref IS NOT NULL ORDER BY source_ref',
     JSON.stringify(edge.fact_ids ?? []),
   ).map((row) => row.source_ref);
   for (const d of detectors) {

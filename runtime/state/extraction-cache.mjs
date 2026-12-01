@@ -1,5 +1,6 @@
 // Only per-file extractor results use this encoding. Discovery, linker state and
 // projection keys share file_index but have their own formats.
+import { storePathId, textMatch } from './dictionary-keys.mjs';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { packExtractionPage, PAGE_BYTES, pageReader } from './extraction-pages.mjs';
 import { FileFacts } from '../graph/file-facts.mjs';
@@ -41,10 +42,11 @@ export function* storedExtractions(store, path) {
 // (lazyExtractions). Unpaged payloads up to 64 KiB are prefetched; larger ones fetched alone.
 export function extractionRows(db) {
   const columns = 'blob, adapter_version, config_digest, extraction_page';
-  const single = db.prepare(`SELECT path, ${columns}, facts FROM file_index WHERE adapter=? AND path=?`);
+  const single = db.prepare(`SELECT path, ${columns}, facts FROM file_index_by_path WHERE adapter=? AND path_id=${storePathId}`);
   const batch = db.prepare(`SELECT path, ${columns},
     CASE WHEN extraction_page IS NOT NULL OR length(CAST(facts AS BLOB)) <= ? THEN facts END AS facts
-    FROM file_index WHERE adapter=? AND path IN (SELECT value FROM json_each(?))`);
+    FROM file_index_by_path WHERE adapter=? AND path_id IN (SELECT p.id FROM json_each(?) j
+      CROSS JOIN store_paths p ON ${textMatch('p.path', 'j.value')})`);
   function* read(adapter, files) {
     if (files.length === 1) {
       yield [files[0], single.get(adapter, files[0].path)];
@@ -81,8 +83,8 @@ export function extractionRows(db) {
 export function lazyExtractions(db, { prepare = () => {}, lost = () => {}, staged = null } = {}) {
   const member = pageReader(db, () => reads.pages++);
   const retry = db.prepare(`SELECT i.blob,i.adapter_version,i.config_digest,i.extraction_page,i.facts,p.payload,
-    (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id AND adapter<>'quality:link') AS live FROM file_index i
-    LEFT JOIN extraction_pages p ON p.id=i.extraction_page WHERE i.adapter=? AND i.path=?`);
+    (SELECT COUNT(*) FROM file_index WHERE extraction_page=p.id AND adapter<>'quality:link') AS live FROM file_index_by_path i
+    LEFT JOIN extraction_pages p ON p.id=i.extraction_page WHERE i.adapter=? AND i.path_id=${storePathId}`);
   const parts = new Map();
   const loaded = new Map();
   const owners = new Map(); // path → adapter of its first module fact
@@ -203,9 +205,9 @@ export function extractionBatch(store, adapter, placed = () => {}) {
   const db = store.db;
   const insertPage = db.prepare('INSERT INTO extraction_pages(payload) VALUES(?)');
   const put = db.prepare('INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts,extraction_page) VALUES(?,?,?,?,?,?,?)');
-  const promote = db.prepare('UPDATE file_index SET facts=?,extraction_page=? WHERE path=? AND adapter=?');
+  const promote = db.prepare(`UPDATE file_index_by_path SET facts=?,extraction_page=? WHERE path_id=${storePathId} AND adapter=?`);
   // A write through the file_index view reports no changes: the row is checked first, in the same transaction.
-  const unchanged = db.prepare('SELECT 1 AS ok FROM file_index WHERE path=? AND adapter=? AND adapter_version=? AND config_digest=? AND blob=? AND facts=? AND extraction_page IS ?');
+  const unchanged = db.prepare(`SELECT 1 AS ok FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND adapter_version=? AND config_digest=? AND blob=? AND facts=? AND extraction_page IS ?`);
   const discard = db.prepare('DELETE FROM extraction_pages WHERE id=?');
   let pending = [], bytes = 0;
   function write(rows, grouped) {

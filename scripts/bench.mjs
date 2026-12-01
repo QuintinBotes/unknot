@@ -315,7 +315,7 @@ async function graphDigests(ctx, config) {
   const { store } = ctx;
   return {
     ...graphRows(store),
-    fact_order: hashRows(store.iterate('SELECT id FROM fact_rows ORDER BY rowid')),
+    fact_order: hashRows(store.iterate('SELECT id FROM fact_lookup ORDER BY rowid')),
     derived: hashRows(store.iterate('SELECT kind,key,body FROM derived ORDER BY rowid')),
     findings: hashRows(findings.map(({ id, ...f }) => f).sort((a, b) => a.fingerprint.localeCompare(b.fingerprint))),
   };

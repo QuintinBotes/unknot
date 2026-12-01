@@ -14,6 +14,8 @@ import { hooksSeen } from './hooks-seen.mjs';
 import { registerCachePayloads } from './cache-payloads.mjs';
 import { registerLinkRefs } from './link-refs.mjs';
 import { registerGraphFields } from './graph-fields.mjs';
+import { forgetFactPages, registerFactPages } from './fact-pages.mjs';
+import { registerDictionaryKeys } from './dictionary-keys.mjs';
 import { EDGES_TABLE, LATEST_SCHEMA_VERSION, PENDING_VACUUM, runMigrations } from './migrations.mjs';
 
 // node:sqlite prints an ExperimentalWarning on load. Hooks and the MCP server share stderr
@@ -152,12 +154,18 @@ export class Store {
     registerCachePayloads(this.db);
     registerLinkRefs(this.db);
     registerGraphFields(this.db);
+    registerFactPages(this.db);
+    registerDictionaryKeys(this.db);
     // recursive_triggers makes REPLACE fire the delete trigger too.
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;');
     if (!readOnly) {
-      if (file !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
+      const fresh = file !== ':memory:' && this.get('PRAGMA page_count').page_count === 0;
+      if (file !== ':memory:' && !fresh) this.db.exec('PRAGMA journal_mode = WAL;');
       try {
         this.migrate();
+        // The page map for incremental vacuum must be configured before WAL
+        // initializes an empty database.
+        if (fresh) this.db.exec('PRAGMA journal_mode = WAL;');
       } catch (err) {
         this.db.close();
         throw err;
@@ -183,11 +191,24 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout=0');
     try {
       if (!pending) this.meta(PENDING_VACUUM, '1');
-      if (free) this.db.exec('VACUUM');
-      // A WAL reader can keep the old main file open even after VACUUM commits.
-      // Keep the marker until the new size is checkpointed.
-      const { busy } = this.get('PRAGMA wal_checkpoint(TRUNCATE)');
-      if (!busy) this.run('DELETE FROM meta WHERE key=?', PENDING_VACUUM);
+      const checkpoint = () => this.get('PRAGMA wal_checkpoint(TRUNCATE)').busy === 0;
+      if (!checkpoint()) return false;
+      if (this.get('PRAGMA auto_vacuum').auto_vacuum !== 2) {
+        // One conversion for stores created without a page map. Checkpoint
+        // first so the rebuild cannot pile its WAL on top of the upgrade's.
+        this.db.exec('PRAGMA auto_vacuum=INCREMENTAL; VACUUM');
+      } else {
+        const batch = 4096;
+        // Limit work per open/map. Each batch can leave at most a batch's
+        // relocated pages and their parents in the WAL before checkpointing.
+        for (let reclaimed = 0; reclaimed < Math.min(free, 16 * batch); reclaimed += batch) {
+          this.db.exec(`PRAGMA incremental_vacuum(${batch})`);
+          if (!checkpoint()) return false;
+        }
+      }
+      if (!this.get('PRAGMA freelist_count').freelist_count && checkpoint()) {
+        this.run('DELETE FROM meta WHERE key=?', PENDING_VACUUM);
+      }
       return free > 0;
     } catch (err) {
       // Read/write contention, interruption or disk pressure can leave this for
@@ -245,6 +266,7 @@ export class Store {
       return result;
     } catch (err) {
       this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
+      forgetFactPages(this.db);
       throw err;
     } finally {
       this.depth--;
@@ -263,6 +285,7 @@ export class Store {
       return result;
     } catch (err) {
       this.db.exec('ROLLBACK');
+      forgetFactPages(this.db);
       throw err;
     } finally {
       this.depth--;

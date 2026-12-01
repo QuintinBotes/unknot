@@ -84,6 +84,9 @@ test('an incremental map links again only what a change reaches, and stores what
   const p = K.makeProject({ files });
   const first = await map(p);
   assert.equal(first.link?.generic?.relinked, first.link?.generic?.modules, 'the first map links every file');
+  assert.ok(p.ctx.store.get(`SELECT 1 FROM fact_block_sources s
+    JOIN file_index i ON i.extraction_page=s.page
+    WHERE i.adapter='generic:link' LIMIT 1`), 'published facts reuse the linker pages');
 
   const step = stepper(p, files);
   const del = (path) => (f) => {

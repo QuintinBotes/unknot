@@ -1,14 +1,8 @@
+import { storePathId, textMatch } from '../state/dictionary-keys.mjs';
 import { createHash } from 'node:crypto';
 import { brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib';
-import { factId } from './facts.mjs';
-
-// Bump when how facts merge into nodes and edges changes: stored rows are only trusted while
-// the fact signatures (which include this) match.
-const PROJECTION_VERSION = 1;
-
-/** What a fact row holds beyond what its id (key, source, extractor, attrs) already pins down. */
-const sigOf = (f, p) => createHash('sha1').update(JSON.stringify([PROJECTION_VERSION, p.source_type, p.confidence, p.scope ?? [], p.contradicts ?? [], f.type, f.name ?? null, f.path ?? null])).digest('base64').slice(0, 16);
-export const ID_LEN = 26; // `f-` and 24 hex digits (facts.mjs factId)
+import { factDigestSQL } from '../state/fact-pages.mjs';
+import { factId, factSignature, ID_LEN, PROJECTION_VERSION } from './facts.mjs';
 
 // Runs keep six bytes of each ID to locate previous observations in the facts
 // primary key. A prefix with multiple matches requires a full comparison;
@@ -79,11 +73,11 @@ export function compactPriorRuns(store) {
       if (!(r.facts instanceof Uint8Array) || r.facts.length % 24 || !Number.isSafeInteger(copies) || copies < 1) return;
       occurrences += (r.facts.length / 24) * copies;
     }
-    const distinct = store.get('SELECT count(*) AS n FROM fact_rows').n;
+    const distinct = store.get('SELECT count(*) AS n FROM fact_lookup').n;
     if (occurrences < distinct) return;
     const first = occurrences > distinct ? new Map() : null;
     const duplicates = new Map();
-    const set = store.db.prepare('UPDATE file_index SET facts=?, config_digest=? WHERE path=? AND adapter=?');
+    const set = store.db.prepare(`UPDATE file_index_by_path SET facts=?, config_digest=? WHERE path_id=${storePathId} AND adapter=?`);
     for (const r of old) {
       const buf = Buffer.from(r.facts.buffer, r.facts.byteOffset, r.facts.length);
       const short = Buffer.allocUnsafe(buf.length / 24 * PREFIX_BYTES);
@@ -116,7 +110,7 @@ function factRuns(store, facts, keyOf) {
     before.set(r.path, { count, bytes: r.bytes });
     priorOccurrences += count * r.bytes / PREFIX_BYTES;
   }
-  const read = store.db.prepare('SELECT facts FROM file_index WHERE path=? AND adapter=? AND config_digest=?');
+  const read = store.db.prepare(`SELECT facts FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND config_digest=?`);
   const buffers = new Map();
   const prefixesOf = (hash) => {
     if (!buffers.has(hash)) {
@@ -168,7 +162,7 @@ function factRuns(store, facts, keyOf) {
     return orderDigest(old) === priorOrder.blob ? old : null;
   }
   const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)");
-  const drop = store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?');
+  const drop = store.db.prepare(`DELETE FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=?`);
   function rows(duplicates, full) {
     for (const [h, n] of copies) {
       const old = before.get(h);
@@ -197,7 +191,7 @@ function factRuns(store, facts, keyOf) {
 // or an ID or prefix is ambiguous. `all` is every fact with its key, in order.
 function matchStore(store, all, recoverCounts) {
   const stored = new Map();
-  for (const r of store.iterate('SELECT id, digest FROM fact_rows')) stored.set(r.id, r.digest);
+  for (const r of store.iterate(`SELECT id, ${factDigestSQL('f.digest')} AS digest FROM fact_lookup f`)) stored.set(r.id, r.digest);
   const last = new Map();
   const duplicates = new Map();
   for (let i = 0; i < all.length; i++) {
@@ -317,10 +311,10 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   const previous = new Map();
   const located = new Set();
   for (let i = 0; i < wanted.length; i += 512) {
-    // A six-byte prefix bounds a range of packed 12-byte IDs in facts_id_key.
-    const matches = store.all(`SELECT p.value AS prefix, f.id, f.digest, d.blob AS copies
-      FROM json_each(?) p CROSS JOIN fact_rows f
-      LEFT JOIN store_paths path ON path.path=f.id
+    // A six-byte prefix bounds a range of packed 12-byte IDs in the fact lookup.
+    const matches = store.all(`SELECT p.value AS prefix, f.id, ${factDigestSQL('f.digest')} AS digest, d.blob AS copies
+      FROM json_each(?) p CROSS JOIN fact_lookup f
+      LEFT JOIN store_paths path ON ${textMatch('path.path', 'f.id')}
       LEFT JOIN file_rows d ON d.path=path.id AND d.adapter=(SELECT id FROM store_keys WHERE key=?)
         AND d.config=(SELECT id FROM store_keys WHERE key=?)
       WHERE f.id_key >= unhex(substr(p.value,3)) AND f.id_key < unhex(substr(p.value,3)||'ffffffffffff00')`,
@@ -375,7 +369,7 @@ const packPages = (value) => brotliCompressSync(Buffer.from(JSON.stringify(value
 function pageStatements(store) {
   return {
     putPage: store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)"),
-    dropPage: store.db.prepare('DELETE FROM file_index WHERE path=? AND adapter=?'),
+    dropPage: store.db.prepare(`DELETE FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=?`),
     putAt: store.db.prepare('INSERT OR IGNORE INTO fact_pages(anchor, page) VALUES (?, ?)'),
   };
 }
@@ -389,13 +383,13 @@ function writePage(path, k, facts, keyOf, { putPage, dropPage, putAt }) {
 }
 
 /** Write the same incremental cache format as ordinary projection, one cold page at a time. */
-export function writeColdRuns(store, { sections, epoch }, generation, add, duplicates) {
+export function writeColdRuns(store, { sections, epoch }, generation, add, duplicates, payloads) {
   const cache = pageStatements(store);
   store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
   store.run('DELETE FROM fact_pages');
   store.db.exec('CREATE TEMP TABLE map_projection_pages(chunk INTEGER,key TEXT,value TEXT,PRIMARY KEY(chunk,key)) WITHOUT ROWID');
   const stage = store.db.prepare('INSERT INTO temp.map_projection_pages VALUES (?,?,?)');
-  const keyOf = (f) => factId(f) + sigOf(f, f.provenance);
+  const keyOf = (f) => factId(f) + factSignature(f);
   const hashes = [];
   const copies = new Map();
   const rest = [];
@@ -426,6 +420,8 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
       }
       const k = `${s.id}:${path}`;
       writePage(path, k, facts, (f) => keys.get(f), cache);
+      payloads.flush();
+      payloads.writePage(k, path, facts, (f) => keys.get(f), s.pages.get(path).sources, { cold: true });
       const hash = createHash('sha256').update(JSON.stringify(facts)).digest('base64').slice(0, 12);
       stage.run(chunkOf(k), k, JSON.stringify([sig, facts.length, hash]));
       pages++;
@@ -438,11 +434,13 @@ export function writeColdRuns(store, { sections, epoch }, generation, add, dupli
       prefixes.write(key.slice(2, 2 + PREFIX_BYTES * 2), rest.length * PREFIX_BYTES, 'hex');
       rest.push(f);
       add(f, key);
+      payloads.add(f, key);
       prev = anchor;
       restCount++;
     }
   }
   closeRun();
+  payloads.flush();
   count += restCount;
   const order = orderDigest(hashes);
   const positions = new Map([...copies.keys()].sort().map((h, i) => [h, i]));
@@ -508,7 +506,7 @@ export function projectionChanges(store, input, generation, stamp) {
   const keyOf = (f) => {
     let k = keys.get(f);
     if (!k) {
-      keys.set(f, (k = factId(f) + sigOf(f, f.provenance)));
+      keys.set(f, (k = factId(f) + factSignature(f)));
       hashed++;
     }
     return k;
@@ -563,7 +561,7 @@ export function projectionChanges(store, input, generation, stamp) {
   }
 
   let changes = null;
-  const readPage = store.db.prepare('SELECT facts FROM file_index WHERE path=? AND adapter=? AND config_digest=?');
+  const readPage = store.db.prepare(`SELECT facts FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND config_digest=?`);
   if (stamped) {
     const removedPages = new Map();
     let complete = true;
@@ -643,7 +641,7 @@ export function projectionChanges(store, input, generation, stamp) {
         for (let i = bounds[si][0]; i < bounds[si][1]; i++) fn(rest[i], () => runs.key(i));
       });
     },
-    save(nextGeneration) {
+    save(nextGeneration, payloads) {
       runs.rows(duplicates, full);
       const cache = pageStatements(store);
       const { putPage, dropPage } = cache;
@@ -673,6 +671,14 @@ export function projectionChanges(store, input, generation, stamp) {
         if (!full) dropAt.run(k);
         writePage(path, k, facts, keyOf, cache);
       }
+      for (const k of gone) payloads.retire(k);
+      payloads.locate(fresh);
+      for (const { path, p, k } of full || payloads.rebindAll ? listed : dirty) {
+        const facts = memo.get(k) ?? p.facts();
+        payloads.writePage(k, path, facts, keyOf, p.sources);
+      }
+      payloads.save(fresh);
+      if (fresh.length || staleIds.length || dirty.length || gone.length || payloads.rebindAll) payloads.prune();
       const stamps = Object.fromEntries(sections.filter((s) => s.stamp).map((s) => [s.id, s.stamp.now]));
       if (listed.length || snap) {
         // The one-row snapshot of an earlier release would describe pages this projection did not keep.

@@ -2,7 +2,19 @@
 // adapters create facts. Observed facts, inferences and recommendations stay separate:
 // a fact is only ever something an extractor saw, with where and how it saw it.
 
+import { createHash } from 'node:crypto';
 import { digest } from '../core/canonical.mjs';
+
+// Bump when how facts merge into nodes and edges changes. The signature
+// covers the values that the content-derived ID leaves out.
+export const PROJECTION_VERSION = 1;
+export const ID_LEN = 26; // "f-" and 24 hex digits
+
+export function factSignature(f) {
+  const p = f.provenance;
+  return createHash('sha1').update(JSON.stringify([PROJECTION_VERSION, p.source_type, p.confidence, p.scope ?? [],
+    p.contradicts ?? [], f.type, f.name ?? null, f.path ?? null])).digest('base64').slice(0, 16);
+}
 
 export const NODE_TYPES = Object.freeze(new Set([
   // code and build

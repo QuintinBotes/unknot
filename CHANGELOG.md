@@ -253,6 +253,8 @@ All notable changes are documented here. The format follows
 
 ### Migration notes
 
+- Store schema 23 stores fact evidence in extraction and linker pages and keeps the existing SQL `facts` relation (#145). The in-place upgrade copies existing evidence in batches so queries work immediately. The next map attaches that evidence to the cached pages and retains its observation timestamps. Older releases refuse writable access after the upgrade.
+
 - Store schema 18 keeps each cache path, adapter name and config digest once, and link references by integer ids (#145). The first open copies the existing cache rows and link references, so nothing is extracted or linked again. `file_index` becomes a view over the new rows. Large derived records are kept compressed. SQLite reuses the freed pages on subsequent writes; a new store is smaller at once. Older releases refuse writable access to the upgraded store.
 
 - Migration 11 shares repeated fact provenance across extractors and languages (#145). Existing stores convert in batches during projection. Releases supporting schema 9 can continue to read and write facts.

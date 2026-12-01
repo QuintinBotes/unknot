@@ -1,3 +1,4 @@
+import { storePathId } from './dictionary-keys.mjs';
 import { brotliCompressSync, constants, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { unpackTextBytes } from '../core/packed-text.mjs';
 import { packCacheFacts, unpackCacheFacts } from './cache-payloads.mjs';
@@ -16,8 +17,9 @@ const fingerprints = (json) => JSON.parse(json).find((f) =>
 // hash sequence also handles retries where extraction has advanced past link.
 function qualityHashPages(db) {
   const page = pageReader(db);
-  const source = db.prepare(`SELECT extraction_page, facts FROM file_index
-    WHERE adapter='quality' AND path=? AND extraction_page IS NOT NULL`);
+  const source = db.prepare(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='file_index_by_path'").get()
+    ? `SELECT extraction_page, facts FROM file_index_by_path WHERE adapter='quality' AND path_id=${storePathId} AND extraction_page IS NOT NULL`
+    : `SELECT extraction_page, facts FROM file_index WHERE adapter='quality' AND path=? AND extraction_page IS NOT NULL`);
   return (path, hashes) => {
     if (!Array.isArray(hashes)) return undefined;
     const row = source.get(path);

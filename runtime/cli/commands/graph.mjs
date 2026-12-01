@@ -1,3 +1,4 @@
+import { edgeNameId, textBind } from '../../state/dictionary-keys.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { matchAny } from '../../core/glob.mjs';
 import { emptyScopeWarning, resolveScope, scopePredicate } from '../../core/scope.mjs';
@@ -102,11 +103,11 @@ export async function run({ positional, flags }) {
     return output(`${table(rows, ['id', 'type', 'label'])}${total > rows.length ? `\n(${rows.length} of ${total} nodes; raise --limit or narrow with a type, --name or --path)` : ''}`);
   }
   if (sub === 'node') {
-    const n = ctx.store.get('SELECT * FROM nodes WHERE id = ?', arg);
+    const n = ctx.store.get(`SELECT * FROM nodes WHERE ${textBind('id')}`, arg);
     if (!n) return output(`no node ${arg}`);
-    const out = ctx.store.all('SELECT type, dst, label FROM edges WHERE src = ? LIMIT ?', arg, limit);
-    const inn = ctx.store.all('SELECT type, src, label FROM edges WHERE dst = ? LIMIT ?', arg, limit);
-    const facts = ctx.store.all(`SELECT source_type, source_ref, extractor, confidence FROM facts WHERE id IN (SELECT value FROM json_each(?))`, n.fact_ids);
+    const out = ctx.store.all(`SELECT type, dst, label FROM edges WHERE ${textBind('src')} LIMIT ?`, arg, limit);
+    const inn = ctx.store.all(`SELECT type, src, label FROM edges WHERE ${textBind('dst')} LIMIT ?`, arg, limit);
+    const facts = ctx.store.all(`SELECT source_type, source_ref, extractor, confidence FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) ORDER BY object IS NOT NULL, id`, n.fact_ids);
     return output({ ...n, attrs: JSON.parse(n.attrs), out, in: inn, provenance: facts }, { json: true });
   }
   if (sub === 'edges' && flags.workspace) {
@@ -162,7 +163,7 @@ export async function run({ positional, flags }) {
     const rows = found.slice(0, limit);
     if (flags.evidence) {
       const facts = ctx.store.db.prepare(`SELECT source_type, source_ref, extractor, confidence, attrs
-        FROM facts WHERE kind = 'edge' AND subject = ? AND predicate = ? AND object = ? ORDER BY extractor, source_ref, id`);
+        FROM facts_by_key WHERE kind = 'edge' AND subject_key=${edgeNameId} AND predicate = ? AND object_key=${edgeNameId} ORDER BY extractor, source_ref, id`);
       for (const r of rows) r.evidence = facts.all(r.src, r.type, r.dst).map(({ attrs, ...provenance }) => {
         if (r.type === 'RUNTIME_TABLE_ACCESS') return { ...provenance, ...JSON.parse(attrs) };
         if (!provenance.extractor.startsWith('dependencies/')) return provenance;
