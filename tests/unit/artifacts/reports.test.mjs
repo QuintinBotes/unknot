@@ -49,6 +49,27 @@ test('database inventory: shared writers, hazards by forecast, framework counts'
   assert.ok(v2.hazards.some((h) => /rewrites public\.orders/.test(h)));
   assert.equal(v2.forecasts[0].safer_alternative, 'add a new column and backfill');
   assert.ok(!ids.includes('db/V3__add.sql'));
+  assert.ok(!ids.includes('db/V1__init.sql'), 'a table the migration creates is used by nobody yet');
+  assert.equal(inv.migrations.without_down, 1);
+});
+
+test('database inventory: a missing down script and an unknown forecast are counted, not hazards; destructive ones come first (#451)', () => {
+  const unknown = { lock_mode: 'unknown', rewrite: 'unknown' };
+  const graph = Graph.fromFacts([
+    ...dbFacts(),
+    node('migration', 'prisma/a.sql', { path: 'prisma/a.sql', attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: false, statements: [
+      { kind: 'create_table', table: 'public.users', forecast: { lock_mode: 'NONE', rewrite: 'none' } }, { kind: 'create_index', table: 'public.users', forecast: { lock_mode: 'SHARE', rewrite: 'index' } },
+      { kind: 'alter_table.add_column', table: 'public.orders', forecast: unknown }] } }),
+    node('migration', 'prisma/z.sql', { path: 'prisma/z.sql', attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: true, statements: [{ kind: 'alter_table.drop_column', table: 'public.orders', forecast: unknown }] } }),
+  ]);
+  const inv = databaseInventory(graph);
+  assert.ok(!inv.hazardous_migrations.some((m) => m.path === 'prisma/a.sql'));
+  assert.equal(inv.hazardous_migrations[0].path, 'prisma/z.sql');
+  assert.deepEqual(inv.hazardous_migrations[0].hazards, ['destructive', 'no down migration']);
+  assert.equal(inv.migrations.without_down, 3);
+  assert.equal(inv.migrations.unforecast, 2);
+  const threat = threatChecklist(graph).find((t) => t.id === 'destructive-actions');
+  assert.match(JSON.stringify(threat.evidence), /1 destructive migration/);
 });
 
 test('database inventory: test files that write a table are counted apart, not as writer groups or owners', () => {

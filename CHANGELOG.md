@@ -177,6 +177,7 @@ All notable changes are documented here. The format follows
 - `upgrade assess` lists a framework declared in both a project and its `Directory.Build.props` once (#446).
 - An unknown `--flag` is a usage error (exit 2) that suggests the closest known flag; it used to be ignored, so a misspelled `--fail-on` passed (#444).
 - `diagnose`, `security`, `database`, `infrastructure`, `architecture` and `map` warn about a scope that selects nothing; `graph node`, `status` and `next` report a missing node or campaign (exit 1), `explain` without an id prints its usage, and `--limit` must be a number (#445).
+- `database` lists a migration as hazardous when it is destructive, rewrites a table or locks an existing table exclusively; migrations without a down script or a known forecast are counted instead. `security` counts only destructive ones (#451).
 - A file is a Liquibase changelog only when it declares `databaseChangeLog`; a workflow named `changelog-check.yml` is no longer a migration (#448).
 - `decompose list` says that the drivers changed, not the members, when a record was replaced by one with other drivers (#449).
 - `search` no longer nests parentheses in its scan note (#434).
