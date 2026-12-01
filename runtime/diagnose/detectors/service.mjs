@@ -57,7 +57,8 @@ function rootFor(path, services) {
 /** The group an actor (module, function, service) belongs to, or null when it is a test or migration. */
 function actorKey(g, id, services) {
   const n = g.node(id);
-  if (!n || isTestNode(n)) return null;
+  // A symbol inside a census test file (e.g. `X.UnitTests/`) is test code even without its own flag (#389).
+  if (!n || isTestNode(n) || (n.path && g.node(`module:${n.path}`)?.attrs?.is_test === true)) return null;
   if (n.type === 'service') return { key: rootOfService(n) ?? n.id, known: true, node: n };
   if (!n.path || MIGRATION_PATH.test(n.path)) return null;
   const r = rootFor(n.path, services);

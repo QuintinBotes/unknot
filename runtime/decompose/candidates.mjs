@@ -15,6 +15,17 @@ import { ageGaps, freshnessOf, runtimeBoundary, runtimeOwnersOf, runtimeTableEvi
 /** The size band a repository of `n` modules gets when the configuration sets none: [5, 20] at 100 modules, growing with its square root. */
 export const sizeBandFor = (n) => [Math.max(2, Math.round(Math.sqrt(n) / 2)), Math.max(3, Math.round(Math.sqrt(n) * 2))];
 
+const REMAINDER_FILES = 1000;
+const REMAINDER_SHARE = 0.2;
+const REMAINDER_REASON = 'retain the tangled core / remainder because no stable split was found';
+
+function hasStableSplit(input, nodes, countFiles, threshold, seed) {
+  const inside = new Set(nodes);
+  const edges = input.edges.filter(({ a, b }) => inside.has(a) && inside.has(b));
+  const split = robustness({ nodes, edges }, { seed });
+  return split.communities.filter((c) => countFiles(c.members) >= 2 && c.stability >= threshold).length >= 2;
+}
+
 /**
  * `units` (from buildUnits in affinity.mjs) means the affinity nodes are build units: each
  * candidate is measured on, and lists, the files of its units. `keep(id)` false leaves a node out of
@@ -32,11 +43,13 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
   const cache = new Map();
   const tableOwners = ownersOfTables(graph, cache);
   const sccs = sccsOf(graph).map((c) => c.members);
+  const countFiles = (members) => units ? members.reduce((n, u) => n + units.files.get(u).length, 0) : members.length;
   // A project alone in its community is still a candidate when it holds two files or more.
-  const clusters = cm.clusters.filter((cl) => (units ? cl.members.reduce((n, u) => n + units.files.get(u).length, 0) : cl.size) >= 2);
+  const clusters = cm.clusters.filter((cl) => countFiles(cl.members) >= 2);
   // A build unit already holds its files; folding siblings is a file-level repair.
   const { folds, absorbed } = units ? { folds: new Map(), absorbed: new Set() } : foldSiblings(graph, clusters.map((cl) => cl.members), eligible);
   const label = units ? unitLabels([...units.files.keys()], graph) : null;
+  const totalFiles = countFiles(input.nodes);
   const candidates = clusters
     .map((cl, i) => {
       if (absorbed.has(i)) return null;
@@ -47,7 +60,10 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
       const members = new Set(all);
       const stab = minOf(cl.members.map((m) => stability.get(m) ?? 0));
       const touching = cl.internal + cl.external;
-      const named = units ? unitName(parts, label) : describeName(cl.members, graph);
+      const remainder = stab < threshold && all.length >= REMAINDER_FILES && all.length >= totalFiles * REMAINDER_SHARE
+        && !hasStableSplit(input, parts, countFiles, threshold, seed);
+      const named = remainder ? { name: 'tangled core / remainder', basis: 'remainder' }
+        : units ? unitName(parts, label, units.files) : describeContent(all, graph);
       const partOf = units ? (m) => units.unitOf.get(m) : (m) => m;
       const metrics = boundaryMetrics(graph, members, { cache, tableOwners, sccs, candidateOf: (m) => (partition.has(partOf(m)) ? partition.get(partOf(m)) : null), self: partition.get(cl.members[0]), workspace, now });
       // Share of the affinity weight touching the candidate that stays inside, and that leaves it.
@@ -70,6 +86,8 @@ export function findCandidates(graph, affinity, { sizeBand = [5, 20], robustness
         details: metrics.details,
         name: named.name,
         name_basis: named.basis,
+        ...(named.share !== undefined ? { name_share: named.share } : {}),
+        ...(remainder ? { retain_because: REMAINDER_REASON } : {}),
       };
     })
     .filter(Boolean);
@@ -134,16 +152,16 @@ const startsWith = (seg, prefix) => prefix.every((p, i) => seg[i] === p);
  * treatment. When neither holds a majority (an even split) the name is the members' common
  * prefix: the dominant directory below the common directory prefix. `base` is the name
  * without the outlier note.
- * @returns {{name: string, base: string, basis: 'namespace'|'directory'}}
+ * @returns {{name: string, base: string, basis: 'namespace'|'directory', share: number}}
  */
-export function describeName(modules, graph = null) {
+function describeContent(modules, graph) {
   const spaces = modules.map((m) => namespaceOf(graph, m));
   const ns0 = majorityPrefix(spaces.filter(Boolean).map((s) => s.split('.')), modules.length);
   const ns = ns0 && unplumbed(ns0);
   if (ns) {
     const outliers = modules.map((m, i) => (spaces[i] && startsWith(spaces[i].split('.'), ns) ? null : spaces[i] ?? m.replace(/^module:/, '').split('/').slice(0, -1).join('/'))).filter((x) => x !== null);
     const base = ns.join('.');
-    return { name: withOutliers(base, outliers), base, basis: 'namespace' };
+    return { name: withOutliers(base, outliers), base, basis: 'namespace', share: 1 - outliers.length / modules.length };
   }
   const parts = modules.map((m) => m.replace(/^module:/, '').split('/').slice(0, -1));
   let prefix = parts[0] ?? [];
@@ -156,7 +174,8 @@ export function describeName(modules, graph = null) {
   const dir = dir0 && unplumbed(dir0);
   if (dir && dir.length > prefix.length) {
     const base = dir.join('/');
-    return { name: withOutliers(base, parts.filter((p) => !startsWith(p, dir)).map((p) => p.join('/') || '.')), base, basis: 'directory' };
+    const outliers = parts.filter((p) => !startsWith(p, dir)).map((p) => p.join('/') || '.');
+    return { name: withOutliers(base, outliers), base, basis: 'directory', share: 1 - outliers.length / modules.length };
   }
   const below = new Map();
   for (const p of parts) {
@@ -166,7 +185,12 @@ export function describeName(modules, graph = null) {
   const ranked = [...below].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const top = ranked.length < 2 || ranked[0][1] > ranked[1][1] ? ranked[0]?.[0] : undefined;
   const base = [...prefix, ...(top ? [top] : [])].join('/') || '.';
-  return { name: base, base, basis: 'directory' };
+  return { name: base, base, basis: 'directory', share: top ? below.get(top) / modules.length : 1 };
+}
+
+export function describeName(modules, graph = null) {
+  const { name, base, basis } = describeContent(modules, graph);
+  return { name, base, basis };
 }
 
 /** Unit display names: a file by its path, a build unit by its name, with the shortest distinguishing path when two share one (#109). */
@@ -175,11 +199,14 @@ function unitLabels(ids, graph) {
   return (id) => (id.startsWith('module:') ? id.slice(7) : names.get(id) ?? id.replace(/^\w+:/, ''));
 }
 
-/** A candidate of build units is named after them: up to three, then a count of the rest. */
-function unitName(ids, label) {
-  const names = ids.map(label).sort();
-  const base = names.slice(0, 3).join(' + ');
-  return { name: names.length > 3 ? `${base} (+${names.length - 3} more)` : base, base, basis: 'build_unit' };
+/** Name the largest contributors by file count, retaining ties up to three names. */
+function unitName(ids, label, files) {
+  const ranked = ids.map((id) => ({ name: label(id), files: files.get(id).length }))
+    .sort((a, b) => b.files - a.files || a.name.localeCompare(b.name));
+  const named = ranked.filter((u) => u.files === ranked[0].files).slice(0, 3);
+  const base = named.map((u) => u.name).join(' + ');
+  const other = ranked.length - named.length;
+  return { name: other ? `${base} (+${other} more)` : base, basis: 'build_unit', share: named.length * ranked[0].files / ranked.reduce((n, u) => n + u.files, 0) };
 }
 
 /** Kept for callers that name a module list without a graph. */
@@ -219,7 +246,10 @@ export function ownersOfTables(graph, cache) {
   for (const type of ['MUTATES', 'WRITES', 'OWNS_DATA', 'QUERIES', 'READS']) {
     for (const e of graph.edges(type)) {
       const m = moduleOf(graph, e.from, cache);
-      if (m) add(e.to, m, type !== 'QUERIES' && type !== 'READS');
+      if (!m) continue;
+      const write = type !== 'QUERIES' && type !== 'READS';
+      if (write && graph.node(m)?.attrs?.is_test === true) continue;
+      add(e.to, m, write);
     }
   }
   for (const e of graph.edges('RUNTIME_TABLE_ACCESS')) {

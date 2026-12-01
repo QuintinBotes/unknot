@@ -98,9 +98,16 @@
             "namespace",
             "directory",
             "route",
-            "build_unit"
+            "build_unit",
+            "remainder"
           ],
           "description": "How the name was chosen"
+        },
+        "name_share": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of member files represented by the candidate name"
         },
         "top_files": {
           "type": "array",
@@ -763,6 +770,10 @@
               "string",
               "null"
             ]
+          },
+          "quote_unspecific": {
+            "type": "boolean",
+            "description": "The quote is shared context across drivers and is not driver-specific evidence"
           },
           "carried_from": {
             "type": "string",

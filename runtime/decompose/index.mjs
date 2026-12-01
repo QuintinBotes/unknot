@@ -17,7 +17,7 @@ import { buildAffinity, buildUnits, unitAffinity } from './affinity.mjs';
 import { workspaceLinks } from '../enterprise/workspace.mjs';
 import { disambiguate, findCandidates, sizeBandFor, topFiles } from './candidates.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
-import { fingerprintIndex, fingerprintOf, currentGeneration, loadRecords, predecessorOf } from './records.mjs';
+import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuotes, loadRecords, predecessorOf } from './records.mjs';
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
 import { readinessFor, selectTreatment } from './select.mjs';
 
@@ -95,7 +95,7 @@ function provenanceFor(config, cliDrivers, allDrivers, given) {
   for (const [id, p] of Object.entries(given?.byDriver ?? {})) {
     if (p?.source || p?.quote) byId.set(id, { source: p.source ?? null, quote: p.quote ?? null });
   }
-  return allDrivers.map((driver) => ({ driver, source: byId.get(driver)?.source ?? null, quote: byId.get(driver)?.quote ?? null }));
+  return flagUnspecificQuotes(allDrivers.map((driver) => ({ driver, source: byId.get(driver)?.source ?? null, quote: byId.get(driver)?.quote ?? null })));
 }
 
 const CHAIN_DEPTH = 50;
@@ -122,16 +122,16 @@ function supersedesChain(records, start) {
  * carried, if any.
  */
 function carryProvenance(base, earlier, self) {
-  return base.map((p) => {
+  return flagUnspecificQuotes(base.map((p) => {
     if (p.source || p.quote) return p;
     for (const r of earlier) {
       const prev = (r.driver_provenance ?? []).find((x) => x.driver === p.driver && (x.source || x.quote));
       if (!prev) continue;
       const from = r.id === self ? prev.carried_from : r.id;
-      return { driver: p.driver, source: prev.source ?? null, quote: prev.quote ?? null, ...(from ? { carried_from: from } : {}) };
+      return { driver: p.driver, source: prev.source ?? null, quote: prev.quote ?? null, ...(prev.quote_unspecific ? { quote_unspecific: true } : from ? { carried_from: from } : {}) };
     }
     return p;
-  });
+  }));
 }
 
 /** Share of the import and call edges between modules, touching the members, that only name matching found (#77). */
@@ -220,6 +220,8 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     const candidates = t === 'frontend' && fe?.groups.length >= 2
       ? fe.groups.map((g, i) => ({ id: `R-${i + 1}`, name: `routes:/${g.name}`, name_basis: 'route', modules: g.modules, size: g.modules.length, robust: true, stability: 1, cohesion: null, metrics: { 'boundary.size': g.modules.length, gaps: [] }, teams: g.teams }))
       : found.candidates;
+    analyses[t].candidates = candidates.length;
+    analyses[t].robust_candidates = candidates.filter((c) => c.robust).length;
     for (const cand of candidates) {
       cand.top_files = topFiles(graph, cand.modules);
       work.push({ t, cand, fe });
@@ -258,7 +260,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     // Runtime and data signals measured on expired evidence: still reported, but marked stale (#239).
     const freshness = Object.fromEntries(Object.entries(cand.details?.freshness ?? {}).filter(([k]) => signals[k] !== undefined));
     const stale = Object.entries(freshness).filter(([, f]) => f.stale);
-    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, stale: new Set(stale.map(([k]) => k)) });
+    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, stale: new Set(stale.map(([k]) => k)), retainBecause: cand.retain_because });
     const cap = capConfidence(cand.robust ? sel.confidence : 'low', sel.treatment, cand.details?.runtime);
     // heuristic: a boundary resting mostly on name-matched edges is one step less sure.
     // heuristic: nothing crosses an isolated boundary, so perturbing its edges never tested it; its stability earns no confidence (#161).
@@ -305,6 +307,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
         id: cand.id,
         name: cand.name,
         name_basis: cand.name_basis,
+        ...(cand.name_share !== undefined ? { name_share: cand.name_share } : {}),
         top_files: cand.top_files,
         modules: cand.modules,
         ...(cand.units ? { units: cand.units } : {}),
@@ -360,7 +363,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   }
   // Drivers whose words are recorded nowhere: not given, not in the configuration, not carried from an earlier record.
   // Every driver whose saved provenance has neither: empty only when each record holds words for each driver.
-  const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || p.quote));
+  const hasWords = (list, id) => (list ?? []).some((p) => p.driver === id && (p.source || (p.quote && !p.quote_unspecific)));
   const unrecorded = allDrivers.filter((id) => (recommendations.length ? recommendations.some((r) => !hasWords(r.driver_provenance, id)) : !hasWords(provenance, id)));
   const summary = { targets, drivers: allDrivers, driver_provenance_missing: unrecorded, scope: scopeInfo, warning, dry_run: dryRun, analyses, ...(drillDown.length ? { drill_down: drillDown } : {}), recommendations: recommendations.map((r) => ({ id: r.id, target: r.target, name: r.candidate.name, candidate: r.candidate.name, size: r.candidate.modules.length, ...(r.drill_down_of ? { drill_down_of: r.drill_down_of } : {}), treatment: r.treatment, sequence: r.sequence, confidence: r.confidence, reused: r.reused })) };
   if (!dryRun) appendEvent(ctx, { type: 'decomposition.recommended', run_id: run?.id, actor: 'runtime:decompose', payload: summary });
