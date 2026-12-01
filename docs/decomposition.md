@@ -76,6 +76,8 @@ Pure re-export barrels remain in the affinity graph and keep their forwarding li
 
 Decomposition excludes private JavaScript workspace packages whose mapped files are entirely tooling, such as configuration, lint rules, test setup and build scripts. Workspace membership comes from npm workspaces, pnpm or Lerna declarations. A runtime dependency declaration or an import from another package’s production source keeps a package eligible, including imports through a path alias or relative path. Development dependencies and imports from tests or tooling files do not prevent exclusion. The summary names excluded packages by path. JSON includes those paths under `excluded_tooling` when exclusions apply.
 
+Schema migration files stay in the mapped graph and are excluded from candidate formation. This applies to files identified as migrations by the database adapter and to files under conventional directories such as Django `migrations/`, Alembic `alembic/versions/`, EF Core `Migrations/`, Rails `db/migrate/`, Flyway `db/migration/` and Liquibase `db/changelog/`.
+
 An unstable candidate with at least 1,000 files and at least 20% of the analysed files is checked again on its own. If the check yields fewer than two stable groups of at least two files each, the record names it **tangled core / remainder** and recommends retaining it (T0).
 
 Candidates are communities found by the Leiden algorithm on the affinity graph. They are then stress-tested:
@@ -113,7 +115,7 @@ A candidate is named after what most of it is: the deepest namespace (module att
 
 ### Extraction readiness
 
-`decompose`, `decompose list` and `decompose --summary` rank records by descending `readiness`, breaking ties by DEC id. The score is the mean of six terms, rounded to three decimal places. Each term lies between 0 and 1.
+`decompose`, `decompose list` and `decompose --summary` put actionable treatments before retain (T0). Within each group, top-level records precede drill-downs. Records then sort by descending `readiness`, with ties broken by larger file count, lower boundary coupling and DEC id, in that order. Unmeasured coupling sorts as 1, the maximum. The score is the mean of six terms, rounded to three decimal places. Each term lies between 0 and 1.
 
 | Signal | Term |
 |---|---|
