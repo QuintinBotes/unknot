@@ -2,15 +2,10 @@
 // coupling (distributed monoliths, chatty calls, nanoservices) belongs to the service
 // detectors; these look at package boundaries within one deployable.
 
-import { moduleOf, terms } from '../../decompose/affinity.mjs';
+import { moduleGroup as groupOf, moduleOf, terms } from '../../decompose/affinity.mjs';
 import { packageName } from '../../core/paths.mjs';
+import { coChangeBoundaries, groupedCoChange } from '../../graph/history.mjs';
 
-const groupOf = (graph, id) => {
-  const pkg = graph.in(id, 'CONTAINS').map((e) => graph.node(e.from)).find((n) => n?.type === 'package');
-  if (pkg) return pkg.id;
-  const p = (graph.node(id)?.path ?? id.replace(/^module:/, '')).split('/');
-  return p.length > 2 ? `dir:${p.slice(0, 2).join('/')}` : `dir:${p[0]}`;
-};
 // A build unit's id is its manifest path (#109): it is named, not shown as a path.
 const label = (graph, g) => (g.startsWith('package:') ? packageName(graph, g) : g.replace(/^dir:/, ''));
 const isMonolith = (graph) => graph.nodes('service').filter((s) => s.attrs.code_root || s.attrs.deployable).length < 2;
@@ -73,11 +68,20 @@ const coChangeLeak = {
   version: '1.0.0',
   category: 'decomposition',
   kinds: ['decomposition.co-change-leak'],
-  needs_history: true, // reads CO_CHANGES: with history unmeasured it cannot say a finding is gone (#124)
-  detect({ graph, options, config }) {
+  needs_history: true,
+  detect({ graph, options, config, historyChanges }) {
     const threshold = options.threshold ?? config?.decomposition?.thresholds?.co_change_leak ?? 0.2;
-    const groups = new Map();
-    for (const e of graph.edges('CO_CHANGES')) {
+    const changes = historyChanges?.();
+    const moduleGroups = new Map();
+    const groups = changes ? coChangeBoundaries(groupedCoChange(changes, (path) => {
+      if (!moduleGroups.has(path)) {
+        const id = `module:${path}`;
+        const node = graph.node(id);
+        moduleGroups.set(path, node && !node.attrs.placeholder ? [groupOf(graph, id)] : []);
+      }
+      return moduleGroups.get(path);
+    }, config?.decomposition?.min_shared_commits ?? 10)) : new Map();
+    for (const e of changes ? [] : graph.edges('CO_CHANGES')) {
       const ga = groupOf(graph, e.from);
       const gb = groupOf(graph, e.to);
       for (const [g, other] of [[ga, gb], [gb, ga]]) {
@@ -100,7 +104,7 @@ const coChangeLeak = {
       const partners = [...s.partners.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
       out.push(base({
         kind: 'decomposition.co-change-leak',
-        title: `${label(graph, g)} changes together with other packages ${(leak * 100).toFixed(0)}% of the time`,
+        title: `${label(graph, g)} has ${(leak * 100).toFixed(0)}% of its co-change weight across package boundaries`,
         scope: [label(graph, g)],
         key: `co-change:${g}`,
         evidence: [{ ref: g.startsWith('package:') ? g : `module:${label(graph, g)}`, label: 'observed', summary: `co-change partners: ${partners.map(([p, w]) => `${label(graph, p)} (${w.toFixed(1)})`).join(', ')}`, source_ref: 'git log' }],

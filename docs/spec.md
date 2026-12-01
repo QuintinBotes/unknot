@@ -1225,7 +1225,7 @@ w(a,b) = α·S(a,b) + β·D(a,b) + γ·E(a,b) + δ·M(a,b) [+ ρ·R(a,b) when tr
 
 - `S` structural: imports and calls, normalised per node.
 - `D` data affinity: shared tables, writes weighted above reads.
-- `E` evolutionary: git co-change degree after excluding commits that touch more than `max_changeset` files (default 50) and pairs with fewer than `min_shared_commits` (default 10).
+- `E` evolutionary: Git co-change degree between affinity modules. Exclude commits that touch more than `max_changeset` files (default 50). Count each eligible commit touching both modules once, then retain pairs with at least `min_shared_commits` (default 10).
 - `M` semantic: overlap of domain terms in paths and identifiers.
 - `R` runtime: call counts from imported traces.
 
@@ -1248,7 +1248,7 @@ For each candidate C:
 | CBT | transactions writing tables owned by more than one candidate | 0 required for service extraction |
 | CBJ | queries joining tables owned by different candidates | lower better |
 | SW | candidates writing the same table | 0 required before service extraction |
-| CCL | share of commits touching C and non-C | lower better |
+| CCL | retained shared-commit weight of C's external group pairs divided by that weight plus the retained count of commits touching multiple files inside C | lower better |
 | OA | max share of C owned by a single team | higher better |
 | CC | cross-boundary calls per request, p95 (traces only) | lower better |
 | Reverse deps | edges from C back into the remainder | lower better |

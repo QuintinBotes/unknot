@@ -239,6 +239,12 @@ export async function run({ positional, flags }) {
   for (const [t, a] of Object.entries(res.analyses)) {
     const size = a.units ? `${unitCounts(a.units)} (${counted(a.files, 'file')} total)` : counted(a.modules, 'file');
     lines.push(`${t}: ${size}, modularity Q=${a.modularity}, ${a.robust_candidates}/${a.candidates} top-level candidates robust (weights are heuristics)`);
+    const names = new Map(res.details.filter((r) => r.target === t && !r.drill_down_of).map((r) => [`candidate:${r.candidate.id}`, r.candidate.name]));
+    for (const [level, pairs] of Object.entries(a.co_change ?? {})) {
+      if (!pairs.length) continue;
+      lines.push(`  Co-change pairs for ${level} (showing ${Math.min(pairs.length, 10)} of ${pairs.length})`);
+      for (const { a, b, shared, degree } of pairs.slice(0, 10)) lines.push(`    ${names.get(a) ?? a} ↔ ${names.get(b) ?? b}  ${shared} shared commits, degree ${degree.toFixed(3)}`);
+    }
   }
   lines.push('', table(res.recommendations.map((r) => ({ ...r, files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'sequence', 'confidence']));
   lines.push('', res.dry_run ? 'Dry run: ids shown are the records a real run would overwrite; "new" gets an id when written.' : 'Details: unknot decompose show <DEC-id> · .unknot/decompositions/<DEC-id>.json · Next: /unknot:plan "<objective>" to turn a recommendation into a campaign.');

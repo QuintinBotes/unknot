@@ -13,6 +13,7 @@ import { head } from '../apply/git.mjs';
 import { committedBaseline } from '../graph/architecture-baseline.mjs';
 import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
 import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
@@ -255,7 +256,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
-      const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope }) ?? [];
+      const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope, historyChanges: () => mappedHistoryChanges(ctx, history) }) ?? [];
       for (const draft of out) drafts.push({ draft, detector: d });
     } catch (err) {
       errors.push({ detector: d.id, error: String(err?.message ?? err) });

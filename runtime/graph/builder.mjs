@@ -5,7 +5,7 @@
 // Failure is explicit (spec §22.2): a file an adapter could not process is listed, and the
 // map reports `partial` rather than pretending to be complete.
 
-import { readHistoryCache, saveHistoryCache } from './history-cache.mjs';
+import { dropHistoryCache, publishHistoryChanges, readHistoryCache, readHistoryChangesCache, saveHistoryCache } from './history-cache.mjs';
 import { projectCold } from './cold-projection.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, ID_LEN, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
@@ -64,7 +64,7 @@ const COMMIT_CHUNK = 5000;
 const EXTRACTION_BATCH = 64;
 const STAGED_BATCH_BYTES = 8 * 1024 * 1024;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
-const FAST_VERSION = 4; // Historical contributor coverage on quiet modules.
+const FAST_VERSION = 5; // Grouped co-change reads the mapped changesets.
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
 const COMMITS_VERSION = 2;
@@ -748,6 +748,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   if (staged) globalThis.gc?.();
   lap('discovery_ms', 'history');
   let historyStats = null;
+  let historyChanges;
+  const replacedHistory = [];
   if (history && cen.repo) {
     try {
       const sources = new Set(cen.files.filter((f) => f.kind === 'source' || f.kind === 'test').map((f) => f.path));
@@ -758,10 +760,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       const hc = ctx.store.meta('history:cache');
       let h = null;
       if (hc) {
-        const { key, ref, stats: st } = JSON.parse(hc);
+        const { key, ref, changesRef, stats: st } = JSON.parse(hc);
         if (key === hkey) {
           try {
-            h = { facts: readHistoryCache(ctx, ref), stats: { ...st, commits_read: 0, cached: true } };
+            h = { facts: readHistoryCache(ctx, ref), packedChanges: readHistoryChangesCache(ctx, changesRef), stats: { ...st, commits_read: 0, cached: true } };
           } catch {
             h = null;
           }
@@ -776,11 +778,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         if (prev?.v === COMMITS_VERSION) {
           try { known = new Map(readHistoryCache(ctx, prev.ref).map((c) => [c.sha, c])); } catch { /* read them again */ }
         }
-        h = historyFacts(ctx.root, config, sources, shallow, known);
-        saveHistoryCache(ctx, { key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc });
+        h = historyFacts(ctx.root, config, sources, shallow, known, commit);
+        if (!h.stats.commits_unreadable) h.packedChanges = saveHistoryCache(ctx, {
+          key: hkey, history: h, shallow, version: COMMITS_VERSION, priorFacts: hc, priorCommits: kc,
+        });
       }
       append(h.facts);
       historyStats = h.stats;
+      historyChanges = h.packedChanges;
     } catch (err) {
       failures.push({ path: '<history>', adapter: 'history', error: String(err?.message ?? err) });
     }
@@ -874,7 +879,9 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     lap('projection_ms', 'derived');
     ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
     // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
-    ctx.store.meta('mapped_history', JSON.stringify(historyStats ?? { unmeasured: history ? 'the history could not be read (see the <history> failure of this map)' : 'history was not read (map --no-history)' }));
+    ctx.store.tx(() => publishHistoryChanges(ctx, historyStats ?? {
+      unmeasured: history ? 'the history could not be read (see the <history> failure of this map)' : 'history was not read (map --no-history)',
+    }, historyChanges, replacedHistory));
     ctx.store.meta('mapped_analysis_coverage', JSON.stringify(analysis));
     ctx.store.meta('constants', JSON.stringify(stats.constants ?? null));
     // Derived facts are a function of the graph: an unchanged graph keeps the stored ones, and a changed
@@ -936,13 +943,14 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       ...(staged && { staging_bytes: staged.bytes() }),
       config_digest: configDigest,
     };
-    if (fastKey && !degradedAny && !failures.length && !stats.scip_blocked) {
+    if (fastKey && !degradedAny && !failures.length && !stats.scip_blocked && !historyStats?.commits_unreadable) {
       ctx.store.meta('map:last', JSON.stringify({ key: fastKey, summary: { ...summary, generated_at: observedAt, checkout: undefined, notices: baseNotes.length ? baseNotes : undefined, phases: undefined, derived: undefined, duration_ms: undefined } }));
     } else ctx.store.meta('map:last', '');
     appendEvent(ctx, { type: 'map.generation', run_id: run?.id, actor: 'runtime:mapper', payload: { ...summary, failures: undefined } });
     return summary;
   });
   onPhase?.('cleanup');
+  dropHistoryCache(ctx, replacedHistory);
   // Fold the write-ahead log into the database, so the store on disk is its size and not its size plus a log.
   try { ctx.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* another process reads the store: the log is folded in later */ }
   return result;
@@ -1080,36 +1088,45 @@ function shallowBoundary(root) {
   }
 }
 
-function historyFacts(root, config, sourcePaths, shallow = null, known = new Map()) {
+function historyFacts(root, config, sourcePaths, shallow, known, head) {
   const d = config.decomposition;
   const maxBuffer = 512 * 1024 * 1024;
   const collectAuthors = contributorAnalysisEnabled(config);
   const logArgs = collectAuthors ? GIT_LOG_ARGS : [...GIT_LOG_ARGS, '--format=%x1e%H%x1f%ct'];
-  let read = 0;
-  // The same commits, in the same order, as `git log` with these arguments prints; only those not in `known` are read.
-  const log = (args) => {
-    const shas = git(root, [...GIT_LIST_ARGS, ...args], { check: false, maxBuffer }).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-    const missing = shas.filter((s) => !known.has(s));
-    if (missing.length) {
-      for (const c of parseGitLog(git(root, [...logArgs, '--no-walk=unsorted', '--stdin'], { check: false, maxBuffer, input: `${missing.join('\n')}\n` }).stdout)) known.set(c.sha, c);
-      read += missing.length;
-    }
-    return shas.map((s) => known.get(s)).filter(Boolean);
-  };
-  const recent = log([`--since=${d.history_days} days ago`]);
-  let commits = recent;
+  const list = (args) => head ? git(root, [...GIT_LIST_ARGS, ...args, head], { check: false, maxBuffer }).stdout.trim().split('\n').filter(Boolean) : [];
+  const recentShas = list([`--since=${d.history_days} days ago`]);
+  let shas = recentShas;
   // A quiet repository has too few recent commits for co-change to say anything (an
   // unknown-repository test: 116 commits in a year, no pairs). Read the most recent
   // history_min_commits instead, and say so.
   const floor = d.history_min_commits ?? 0;
   let extended = false;
-  if (floor > commits.length) {
-    const more = log([`-n${floor}`]);
-    if (more.length > commits.length) {
-      commits = more;
+  if (floor > shas.length) {
+    const more = list([`-n${floor}`]);
+    if (more.length > shas.length) {
+      shas = more;
       extended = true;
     }
   }
+  const listed = extended ? [...new Set([...shas, ...recentShas])] : shas;
+  const missing = listed.filter((sha) => !known.has(sha));
+  let promisor = false;
+  let gitError = null;
+  if (missing.length) {
+    const result = git(root, [...logArgs, '--no-walk=unsorted', '--stdin'], { check: false, maxBuffer, input: `${missing.join('\n')}\n` });
+    if (result.status !== 0) {
+      // Missing history degrades co-change to unmeasured with the reason; it never fails the map.
+      if (/from promisor remote/.test(result.stderr)) promisor = true;
+      else gitError = result.stderr.trim().split('\n').pop() || `git exited with ${result.status}`;
+    }
+    const parsed = parseGitLog(result.stdout);
+    if (result.status !== 0) parsed.pop(); // The final record may be incomplete.
+    for (const c of parsed) known.set(c.sha, c);
+  }
+  const commitsOf = (ids) => ids.map((sha) => known.get(sha)).filter(Boolean);
+  const commits = commitsOf(shas);
+  const recent = extended ? commitsOf(recentShas) : commits;
+  const unreadable = listed.length - listed.filter((sha) => known.has(sha)).length;
   const pv = prov({ source_type: 'vcs', source_ref: 'git log', extractor: 'history@0.2.0', confidence: 'high' });
   const facts = [];
   // A shallow clone cut inside the window, or a history too short for any pair, measures nothing: its pairs would read as no coupling (#78).
@@ -1119,10 +1136,13 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
   const cut = commits.filter((c) => boundary.has(c.sha) && c.time * 1000 >= start);
   // A boundary within the last tenth of the window still covers it: co-change is measured over the commits present (#337).
   const partial = cut.length > 0 && Math.min(...cut.map((c) => c.time)) * 1000 <= start + 0.1 * d.history_days * 86_400_000;
-  const cc = coChange(commits.filter((c) => !boundary.has(c.sha)), { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits, pathFilter: (p) => sourcePaths.has(p) });
+  const eligible = commits.filter((c) => !boundary.has(c.sha));
+  const cc = coChange(eligible, { maxChangeset: d.max_changeset, minSharedCommits: d.min_shared_commits, pathFilter: (p) => sourcePaths.has(p), keepChanges: true });
   const need = d.min_shared_commits ?? 0;
   const since = new Date(start - 30 * 86_400_000).toISOString().slice(0, 10);
-  const unmeasured = cut.length && !partial ? `the history is shallow (${commits.length} commit(s) read, cut inside the ${d.history_days}-day window), so co-change is unmeasured; fetch it with \`git fetch --shallow-since=${since}\` or \`git fetch --unshallow\``
+  const unmeasured = unreadable && !promisor ? `git could not read the changes of ${unreadable} of ${listed.length} listed commits (${gitError ?? 'no output for them'}), so co-change is unmeasured`
+    : unreadable ? `the repository is a partial clone with missing Git objects: ${listed.length} commits listed, changes for ${unreadable} commits unreadable offline, so co-change is unmeasured. Remove the remote's partial clone filter and run \`git fetch --refetch\`, or clone again with full blobs`
+    : cut.length && !partial ? `the history is shallow (${commits.length} commit(s) read, cut inside the ${d.history_days}-day window), so co-change is unmeasured; fetch it with \`git fetch --shallow-since=${since}\` or \`git fetch --unshallow\``
     : cc.consideredCommits < need ? `the history is too short: ${cc.consideredCommits} commits touch mapped source files, fewer than the ${need} two files must share to co-change (decomposition.min_shared_commits), so co-change is unmeasured` : null;
   for (const p of unmeasured ? [] : cc.pairs) {
     facts.push(edgeFact('CO_CHANGES', `module:${p.a}`, `module:${p.b}`, { shared: p.shared, degree: +p.degree.toFixed(3) }, pv));
@@ -1162,7 +1182,7 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     if (!contributorGap) contributors = contributorCounts(window);
   }
   // A boundary commit lists every file as added: it is no change.
-  for (const [path, c] of churn(commits.filter((c) => !boundary.has(c.sha)))) {
+  for (const [path, c] of churn(unreadable ? [] : eligible)) {
     if (!sourcePaths.has(path)) continue;
     const w = activity.get(path);
     const attrs = {
@@ -1173,7 +1193,22 @@ function historyFacts(root, config, sourcePaths, shallow = null, known = new Map
     facts.push(nodeFact('module', path, { path, attrs }, pv));
   }
   const oldest = commits.reduce((m, c) => Math.min(m, c.time ?? Infinity), Infinity);
-  return { facts, commits, stats: { ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }), window_days: d.history_days, window_measured: windowGap ? false : partial ? 'partial' : true, ...(windowGap && { window_gap: windowGap }), commits: commits.length, commits_read: read, ignored_large_commits: cc.ignoredCommits ?? 0, co_change_pairs: unmeasured ? null : cc.pairs.length, ...(unmeasured && { unmeasured }), window: extended ? `extended to the latest ${commits.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`, ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }) } };
+  const stats = {
+    ...(collectAuthors && contributorGap && { contributor_gap: contributorGap }),
+    window_days: d.history_days,
+    window_measured: windowGap ? false : partial ? 'partial' : true,
+    ...(windowGap && { window_gap: windowGap }),
+    commits: commits.length,
+    commits_listed: listed.length,
+    commits_unreadable: unreadable,
+    commits_read: missing.length,
+    ignored_large_commits: cc.ignoredCommits,
+    co_change_pairs: unmeasured ? null : cc.pairs.length,
+    ...(unmeasured && { unmeasured }),
+    window: extended ? `extended to the latest ${shas.length} commits (fewer than ${floor} in ${d.history_days} days)` : `${d.history_days} days`,
+    ...(Number.isFinite(oldest) && { oldest_commit_at: new Date(oldest * 1000).toISOString() }),
+  };
+  return { facts, commits, changes: unmeasured ? null : cc.changes, stats };
 }
 
 // The most facts a projection's change adds, drops or recounts for it to narrow what it merges again (prepareProjection).

@@ -44,7 +44,11 @@ export async function run({ positional, flags }) {
   ];
   if (summary.coverage?.length) lines.push(`Language coverage: ${summary.coverage.map((c) => `${c.language} ${c.files} files, ${c.adapter}, ${c.qualities ? Object.entries(c.qualities).map(([q, n]) => `${q} ${n}`).join(' + ') : c.quality}`).join('; ')}.`);
   if (summary.constants) lines.push(`${constantsLine(summary.constants)}.`);
-  if (summary.history) lines.push(`History: ${summary.history.commits} commits, ${summary.history.unmeasured ? 'co-change unmeasured' : `${summary.history.co_change_pairs} co-change pairs`} (${summary.history.ignored_large_commits} oversized commits ignored)${summary.history.window_measured === 'partial' ? `; window measured partially, from ${summary.history.oldest_commit_at.slice(0, 10)}` : ''}.`);
+  if (summary.history) {
+    const h = summary.history;
+    const commits = h.commits_unreadable ? `${h.commits_listed} commits listed, ${h.commits_unreadable} with unreadable changes` : `${h.commits} commits`;
+    lines.push(`History: ${commits}, ${h.unmeasured ? 'co-change unmeasured' : `${h.co_change_pairs} co-change pairs`} (${h.ignored_large_commits} oversized commits ignored)${h.window_measured === 'partial' ? `; window measured partially, from ${h.oldest_commit_at.slice(0, 10)}` : ''}.`);
+  }
   if (summary.unavailable.length) lines.push(`Adapters unavailable: ${summary.unavailable.map((u) => `${u.id ?? u.adapter} (${u.reason})`).join(', ')}.`);
   if (summary.build_graph?.rejected) lines.push(`Build graph: ${summary.build_graph.rejected} name-matched edge(s) between files of projects that cannot see each other were not drawn.`);
   for (const n of summary.notices ?? []) lines.push(`Note: ${n}.`);

@@ -14,7 +14,9 @@ import { readDerived, testSet } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { card } from '../patterns/engine.mjs';
 import { appendEvent } from '../state/ledger.mjs';
-import { buildAffinity, buildUnits, unitAffinity } from './affinity.mjs';
+import { buildAffinity, buildUnits, moduleGroup, unitAffinity } from './affinity.mjs';
+import { coChangeBoundaries, groupedCoChange } from '../graph/history.mjs';
+import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { workspaceLinks } from '../enterprise/workspace.mjs';
 import { disambiguate, findCandidates, sizeBandFor, topFiles } from './candidates.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
@@ -167,6 +169,33 @@ function seamGaps(cand, signals) {
   return [`the candidate declares ${calls.length} client route${calls.length > 1 ? 's' : ''} (contracts.present, clients.count): a routable seam seen from the client side, ${where}`];
 }
 
+function candidateCoChange(changes, candidates, outsideOf, minShared) {
+  if (!candidates.length) return [];
+  const membership = new Map();
+  for (const cand of candidates) for (const id of cand.modules) {
+    if (!membership.has(id)) membership.set(id, []);
+    membership.get(id).push(`candidate:${cand.id}`);
+  }
+  const result = groupedCoChange(changes, (path) => membership.get(`module:${path}`) ?? outsideOf(path), minShared);
+  const boundaries = coChangeBoundaries(result);
+  for (const cand of candidates) {
+    const key = `candidate:${cand.id}`;
+    let stats = boundaries.get(key);
+    // A route group may share files with another candidate. For its leak, only
+    // files outside this boundary can contribute crossing weight.
+    if (cand.modules.some((id) => membership.get(id).length > 1)) {
+      const exclusive = groupedCoChange(changes, (path) => {
+        const groups = membership.get(`module:${path}`);
+        return groups?.includes(key) ? [key] : groups ?? outsideOf(path);
+      }, minShared);
+      stats = coChangeBoundaries(exclusive).get(key);
+    }
+    if (stats) cand.metrics['module.co_change_leak'] = +(stats.crossing / (stats.inside + stats.crossing)).toFixed(3);
+    else cand.metrics.gaps.push('no qualifying group co-change in the window: co_change_leak unknown');
+  }
+  return result.pairs.filter(({ a, b }) => a.startsWith('candidate:') || b.startsWith('candidate:'));
+}
+
 /**
  * @param {object} ctx
  * @param {{config: object, run?: object, scope?: string[], target?: 'auto'|'backend'|'frontend', drivers?: string[], driverProvenance?: {source?: string, quote?: string}, dryRun?: boolean, now?: string}} opts
@@ -175,7 +204,8 @@ function seamGaps(cand, signals) {
 export async function decompose(ctx, { config, run = null, scope = [], target = 'auto', drivers = [], driverProvenance = null, dryRun = false, onProgress = null, now = new Date().toISOString() }) {
   const graph = Graph.fromStore(ctx.store);
   // Co-change the map could not measure (shallow, too short or no history) is unmeasured, never 0 (#78).
-  const historyGap = ((h) => (h ? `co-change history unmeasured: ${h}` : null))(JSON.parse(ctx.store.meta('mapped_history') ?? 'null')?.unmeasured);
+  const history = JSON.parse(ctx.store.meta('mapped_history') ?? 'null');
+  const historyGap = history?.unmeasured ? `co-change history unmeasured: ${history.unmeasured}` : null;
   if (!graph.size.nodes) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
   readDerived(ctx, 'scc', { graph }); // seeds the stored facts candidates read
   const tests = testSet(graph);
@@ -192,6 +222,16 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const targets = target === 'auto' ? [source.length - front.length >= 2 ? 'backend' : null, front.length >= 2 ? 'frontend' : null].filter(Boolean) : [target];
   const global = globalSignals(graph, effective);
   const d = config.decomposition;
+  const changes = mappedHistoryChanges(ctx, history);
+  const outsideGroups = new Map();
+  const outsideOf = (path) => {
+    if (!outsideGroups.has(path)) {
+      const id = `module:${path}`;
+      const node = graph.node(id);
+      outsideGroups.set(path, node && !node.attrs.placeholder ? [moduleGroup(graph, id)] : []);
+    }
+    return outsideGroups.get(path);
+  };
   const gen = currentGeneration(ctx);
   const heuristics = [`weights structural=${d.weights.structural} data=${d.weights.data} evolutionary=${d.weights.evolutionary} semantic=${d.weights.semantic}`, `ownership_alignment>=${d.thresholds.ownership_alignment}`, `co_change_leak<=${d.thresholds.co_change_leak}`, `chatty_calls_p95<=${d.thresholds.chatty_calls_p95}`, `robustness>=${d.thresholds.robustness}`];
   const bandUsed = {};
@@ -204,15 +244,19 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   const partition = (t, modules) => {
     // A compiled language's build unit is the module; its files are the drill-down (#74).
     const units = t === 'frontend' ? null : buildUnits(graph, modules);
-    const fileAffinity = buildAffinity(graph, { modules, weights: d.weights });
-    const affinity = units ? unitAffinity(fileAffinity, units.unitOf) : fileAffinity;
+    const evolution = units && changes && groupedCoChange(changes, (path) => {
+      const unit = units.unitOf.get(`module:${path}`);
+      return unit ? [unit] : [];
+    }, d.min_shared_commits);
+    const fileAffinity = buildAffinity(graph, { modules, weights: evolution ? { ...d.weights, evolutionary: 0 } : d.weights });
+    const affinity = units ? unitAffinity(fileAffinity, units.unitOf, evolution, d.weights.evolutionary) : fileAffinity;
     const band = d.size_band ?? sizeBandFor(affinity.nodes.length);
     const bandText = `size_band=${band.join('-')}${d.size_band ? '' : ` (derived from ${affinity.nodes.length} modules)`}`;
-    return { units, affinity, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, now }) };
+    return { units, affinity, evolution, bandText, found: findCandidates(graph, affinity, { sizeBand: band, robustness: d.thresholds.robustness, eligible: modules, workspace, units, keep: partOfSystem, now, groupedHistory: !!changes }) };
   };
   for (const t of targets) {
     const modules = (t === 'frontend' ? front : source.filter((n) => !isFrontendModule(graph, n))).map((n) => n.id).filter(partOfSystem);
-    const { units, affinity, bandText, found } = partition(t, modules);
+    const { units, affinity, evolution, bandText, found } = partition(t, modules);
     bandUsed[t] = bandText;
     let fe = null;
     if (t === 'frontend') fe = analyzeFrontend(graph, { scopeFilter: inScope });
@@ -222,6 +266,10 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       : found.candidates;
     analyses[t].candidates = candidates.length;
     analyses[t].robust_candidates = candidates.filter((c) => c.robust).length;
+    if (changes) analyses[t].co_change = {
+      ...(evolution && { modules: evolution.pairs }),
+      candidates: candidateCoChange(changes, candidates, outsideOf, d.min_shared_commits),
+    };
     for (const cand of candidates) {
       cand.top_files = topFiles(graph, cand.modules);
       work.push({ t, cand, fe });
@@ -235,7 +283,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       const inner = partition(t, files);
       // A candidate holding the whole unit is the unit again.
       const cands = inner.found.candidates.filter((c) => c.modules.length < files.length);
-      drillDown.push({ unit: u, files: files.length, candidates: cands.length, command: `unknot decompose '${dir}/**'` });
+      drillDown.push({ unit: u, files: files.length, candidates: cands.length, command: `unknot decompose '${dir}/**'`, ...(changes && { co_change: candidateCoChange(changes, cands, outsideOf, d.min_shared_commits) }) });
       for (const cand of cands) {
         cand.top_files = topFiles(graph, cand.modules);
         cand.drill_down_of = u;

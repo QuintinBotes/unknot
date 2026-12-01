@@ -126,7 +126,8 @@ export async function run({ positional, flags }) {
     if (!['in', 'out', 'both'].includes(dir)) throw usage('--direction is in, out or both');
     const rows = g.edges()
       .filter((e) => (!types.length || types.includes(e.type)) && (!ids || (dir !== 'in' && ids.has(e.from)) || (dir !== 'out' && ids.has(e.to))))
-      .map((e) => ({ type: e.type, src: e.from, dst: e.to, label: e.attrs?.cross_repo ? `${e.attrs.via} ${e.attrs.from_repo}->${e.attrs.to_repo}${e.attrs.route ? ` ${e.attrs.route}` : ''}` : null }))
+      .map((e) => ({ type: e.type, src: e.from, dst: e.to, label: e.attrs?.cross_repo ? `${e.attrs.via} ${e.attrs.from_repo}->${e.attrs.to_repo}${e.attrs.route ? ` ${e.attrs.route}` : ''}` : null,
+        ...(flags.json && e.type === 'CO_CHANGES' && { shared: e.attrs.shared, degree: e.attrs.degree }) }))
       .sort((a, b) => `${a.src}${a.dst}${a.type}`.localeCompare(`${b.src}${b.dst}${b.type}`))
       .slice(0, limit);
     return output(flags.json ? rows : table(rows, ['type', 'src', 'dst', 'label']), { json: flags.json });
@@ -156,7 +157,8 @@ export async function run({ positional, flags }) {
         params.push(JSON.stringify(ids), ...(dir === 'both' ? [JSON.stringify(ids)] : []));
       }
     }
-    const found = ctx.store.all(`SELECT type, src, dst, label FROM edges ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY src, dst, type LIMIT ?`, ...params, limit + 1);
+    const attrs = flags.json && (!types.length || types.includes('CO_CHANGES')) ? ", CASE WHEN type = 'CO_CHANGES' THEN attrs END AS change_attrs" : '';
+    const found = ctx.store.all(`SELECT type, src, dst, label${attrs} FROM edges ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY src, dst, type LIMIT ?`, ...params, limit + 1);
     const rows = found.slice(0, limit);
     if (flags.evidence) {
       const facts = ctx.store.db.prepare(`SELECT source_type, source_ref, extractor, confidence, attrs
@@ -174,7 +176,12 @@ export async function run({ positional, flags }) {
         `  ${e.extractor} ${e.source_ref ?? ''}${e.producer ? ' (' + e.evidence + ', revision ' + e.revision + ', manifest ' + e.manifest + ', SHA-256 ' + e.input_digest + ')' : ''}`)]);
       return output([...lines, ...(capped ? [capped] : [])].join('\n'));
     }
-    return output(flags.json ? rows : `${table(rows, ['type', 'src', 'dst', 'label'])}${capped ? `\n${capped}` : ''}`, { json: flags.json });
+    if (flags.json) return output(rows.map(({ change_attrs, ...row }) => {
+      if (!change_attrs) return row;
+      const { shared, degree } = JSON.parse(change_attrs);
+      return { ...row, shared, degree };
+    }), { json: true });
+    return output(`${table(rows, ['type', 'src', 'dst', 'label'])}${capped ? `\n${capped}` : ''}`);
   }
   if (sub === 'cycles') return ctx.store.tx(() => {
     const edgeArg = positional[1] && EDGE_TYPES.has(positional[1]) ? positional[1] : null;
