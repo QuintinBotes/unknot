@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Configure `decomposition.shared_kernel` to exclude platform modules from affinity and graph hub rankings. Decomposition summaries suggest modules from open hub findings (#394).
+- Decomposition can drill into large shared build units at type level, check the resulting boundaries for robustness, and report how much of the unit each sub-candidate covers (#405).
 - Decomposition ranks candidates by extraction readiness and shows dependency-ordered treatment waves, including data and call-contract prerequisites. Opt in to relative T2/T3 thresholds with `decomposition.relative_thresholds` or declare value tiers and their provenance with `decomposition.value_tiers`. In record JSON, `readiness` is the score and `readiness_checks` holds the treatment predicate table (#390, #406, #407).
 - EF Core table mappings, foreign keys and navigation properties contribute to decomposition's data affinity and cross-boundary metrics. Cycle explanations name the implicated navigation properties (#392).
 - Backend recommendations can start with an expose-events slice using a transactional outbox. Cross-boundary EF foreign keys make database decomposition applicable and put T6 before service extraction (#396).
@@ -26,7 +28,7 @@ All notable changes are documented here. The format follows
 
 - `unknot map` reports per-phase memory in its JSON summary. Set `limits.max_map_rss_mb` to bound the mapper's heap and sampled RSS. A memory breach reports the phase and keeps the previous graph readable (#249).
 
-- A whole-repository `decompose` also partitions the files of a build unit over `decomposition.drill_down_files` (default 1000), as a scoped run on its directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
+- When type-level drilling yields no sub-candidates, a whole-repository `decompose` can partition the files of eligible non-root build units over `decomposition.drill_down_files` (default 1000) as a scoped run on the unit directory would. Inner candidates carry `drill_down_of`, and a notice names the unit and the scoped command (#338).
 
 - Collect runtime evidence with `unknot import tempo`. The connector uses an accepted HTTPS origin and an environment-referenced bearer credential. Status reports the collection time, expiry and partial coverage (#241).
 

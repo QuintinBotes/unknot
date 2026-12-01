@@ -28,6 +28,12 @@
         "share": { "type": "number", "exclusiveMinimum": 0.5, "maximum": 1 }
       }
     },
+    "shared_layer_share": {
+      "description": "Fraction of the build unit's source files in this type-level drill-down candidate.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
     "supersedes_overlap": {
       "description": "Share of members the two records have in common (of the larger).",
       "type": "number",

@@ -1,16 +1,17 @@
 import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
 import { rankHubs } from './algorithms.mjs';
 import { storeGraph } from './derived.mjs';
+import { sharedKernelModules } from './shared-kernel.mjs';
 
 const CACHE_VERSION = 2;
 const MAX_HUBS = 200;
 
 /** Rank module degrees without loading the graph's unrelated nodes, edges or provenance. */
-export function storedHubs(store, { edgeTypes, scope, limit, within, noTests }) {
+export function storedHubs(store, { edgeTypes, scope, limit, within, noTests, sharedKernel = [] }) {
+  const cacheable = !scope.length && !sharedKernel.length && edgeTypes.length === 1 && edgeTypes[0] === 'IMPORTS';
   return store.tx(() => {
     const generation = store.meta('generation');
-    const key = !scope.length && edgeTypes.length === 1 && edgeTypes[0] === 'IMPORTS'
-      ? `graph:hubs:${noTests ? 'source' : 'all'}` : null;
+    const key = cacheable ? `graph:hubs:${noTests ? 'source' : 'all'}` : null;
     const cached = key && JSON.parse(store.meta(key) ?? 'null');
     const limited = (hubs) => ({ ...hubs, fan_in: hubs.fan_in.slice(0, limit), fan_out: hubs.fan_out.slice(0, limit) });
     if (cached?.version === CACHE_VERSION && cached.generation === generation) return { hubs: limited(cached.hubs) };
@@ -36,8 +37,9 @@ export function storedHubs(store, { edgeTypes, scope, limit, within, noTests }) 
       }
     };
     const pred = scopePredicate(graph, scope, { edgeTypes });
-    const hubs = rankHubs(graph, { edgeTypes, noTests, limit: key ? MAX_HUBS : limit, within, nodeFilter: pred.scope.all ? undefined : pred });
+    const { ids: excluded, notices } = sharedKernelModules(graph, sharedKernel);
+    const hubs = rankHubs(graph, { edgeTypes, noTests, limit: key ? MAX_HUBS : limit, within, excluded, nodeFilter: pred.scope.all ? undefined : pred });
     if (key && generation !== null) store.meta(key, JSON.stringify({ version: CACHE_VERSION, generation, hubs }));
-    return { hubs: limited(hubs), warning: emptyScopeWarning(pred.scope) };
-  }, { deferred: scope.length > 0 || edgeTypes.length !== 1 || edgeTypes[0] !== 'IMPORTS' });
+    return { hubs: { ...limited(hubs), ...(notices.length && { shared_kernel_notices: notices }) }, warning: emptyScopeWarning(pred.scope) };
+  }, { deferred: !cacheable });
 }

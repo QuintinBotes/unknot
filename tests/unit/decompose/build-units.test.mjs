@@ -124,23 +124,16 @@ test('a project alone in its community is a candidate, and its own weight counts
   assert.equal(alone.candidate.metrics['boundary.cohesion'], 1);
 });
 
-test('drill-downs match a scoped partition and survive list and prune with correct counts (#338, #388, #404)', async () => {
+test('a robust build-unit candidate stays top-level in list and prune with correct counts (#338, #388, #404)', async () => {
   const cls = (ns, name, i) => `namespace Shop.Web.${ns}\n{\n    public class ${name}${i}\n    {\n        ${i ? `${name}${i - 1} s;` : ''}\n    }\n}\n`;
   const extra = Object.fromEntries([0, 1, 2, 3].flatMap((i) => [[`src/Shop.Web/Admin/Screen${i}.cs`, cls('Admin', 'Screen', i)], [`src/Shop.Web/Store/Cart${i}.cs`, cls('Store', 'Cart', i)]]));
   extra['ambient/Detached.cs'] = 'namespace Detached { public class Detached {} }\n';
   const big = await run('dotnet-projects', { extra, config: { decomposition: { drill_down_files: 10 } } });
   const web = 'package:src/Shop.Web/Shop.Web.csproj';
-  assert.deepEqual(big.out.drill_down.map(({ candidates, ...x }) => x), [{ unit: web, files: 12, command: "unknot decompose 'src/Shop.Web/**'" }]);
-  const inner = big.out.details.filter((d) => d.drill_down_of);
-  assert.ok(inner.length >= 1 && inner.length === big.out.drill_down[0].candidates, JSON.stringify(big.out.drill_down));
-  for (const d of inner) {
-    assert.equal(d.drill_down_of, web);
-    assert.ok(d.candidate.modules.length < 12 && d.candidate.modules.every((m) => m.startsWith('module:src/Shop.Web/')), JSON.stringify(d.candidate.modules));
-  }
-  // The same boundaries, with the same fingerprints, as the scoped run the notice names.
-  const scoped = await decompose(big.ctx, { config: big.config, scope: ['src/Shop.Web/**'], dryRun: true });
+  assert.equal(big.out.drill_down, undefined);
+  assert.ok(big.out.details.every((r) => !r.drill_down_of));
+  assert.ok(big.out.details.find((r) => r.candidate.units?.some((u) => u.id === web))?.candidate.robust);
   const fps = (ds) => ds.map((d) => d.fingerprint).sort();
-  assert.deepEqual(fps(inner), fps(scoped.details.filter((d) => d.candidate.modules.length < 12)));
   // Under the threshold (the default), the records are the run's own and nothing is drilled into.
   const plain = await decompose(big.ctx, { config: { ...big.config, decomposition: { ...big.config.decomposition, drill_down_files: 1000 } }, dryRun: true });
   assert.equal(plain.drill_down, undefined);
@@ -151,7 +144,7 @@ test('drill-downs match a scoped partition and survive list and prune with corre
   const summary = cli();
   const listed = JSON.parse(cli('list', '--json'));
   const top = big.out.details.filter((d) => !d.drill_down_of);
-  assert.equal(listed.length, top.length + inner.length);
+  assert.equal(listed.length, top.length);
   assert.ok(listed.every((r) => r.superseded === null));
   assert.deepEqual(JSON.parse(cli('prune', '--dry-run', '--json')).removed, []);
   const robust = top.filter((d) => d.candidate.robust).length;
@@ -172,10 +165,9 @@ test('drill-downs match a scoped partition and survive list and prune with corre
   const saved = await decompose(big.ctx, { config: big.config });
   const report = compareContextMap(big.ctx, readContextMap(big.ctx, 'contexts.json'));
   const topRecord = saved.details.find((r) => !r.drill_down_of && r.candidate.units.some((u) => u.id === web));
-  const innerAdmin = saved.details.find((r) => r.drill_down_of && r.candidate.modules.every((m) => m.startsWith('module:src/Shop.Web/Admin/')));
   const topShare = 4 / topRecord.candidate.modules.length;
   assert.deepEqual(report.top_level.contexts, [{ name, files: 4, best_match: topRecord.id, jaccard: topShare, purity: topShare, coverage: 1 }]);
-  assert.deepEqual(report.drill_down.contexts, [{ name, files: 4, best_match: innerAdmin.id, jaccard: 1, purity: 1, coverage: 1 }]);
+  assert.deepEqual(report.drill_down.contexts, [{ name, files: 4, best_match: null, jaccard: 0, purity: 0, coverage: 0 }]);
 });
 
 test('census test projects do not count as table writers for findings or T2/T3 (#389)', async () => {

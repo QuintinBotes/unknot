@@ -15,6 +15,7 @@ import { neighbourhood, rankHubs, resolveRef, explainRef } from '../graph/algori
 import { DERIVED_KINDS, readDerived } from '../graph/derived.mjs';
 import { EDGE_TYPES } from '../graph/facts.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { sharedKernelModules } from '../graph/shared-kernel.mjs';
 import { card, evaluate, index as patternIndex } from '../patterns/engine.mjs';
 import { selectNext } from '../plan/next.mjs';
 import { conventionsView, staleEvidence, staleSlices } from '../plan/staleness.mjs';
@@ -208,8 +209,10 @@ export const TOOLS = {
       const edgeTypes = types.length ? types : ['IMPORTS'];
       const pred = scopePredicate(g, a.scope ?? [], { edgeTypes });
       const warning = emptyScopeWarning(pred.scope);
-      const res = rankHubs(g, { edgeTypes, limit: a.limit ?? 15, nodeFilter: pred.scope.all ? undefined : pred, within: a.within === true });
-      return { ...res, ...(pred.scope.all ? {} : { scope: { matched: pred.scope.matched, total: pred.scope.total } }), ...(warning ? { warning } : {}) };
+      const { config } = loadConfig(ctx);
+      const { ids: excluded, notices } = sharedKernelModules(g, config.decomposition.shared_kernel);
+      const res = rankHubs(g, { edgeTypes, limit: a.limit ?? 15, nodeFilter: pred.scope.all ? undefined : pred, within: a.within === true, excluded });
+      return { ...res, ...(notices.length && { shared_kernel_notices: notices }), ...(pred.scope.all ? {} : { scope: { matched: pred.scope.matched, total: pred.scope.total } }), ...(warning ? { warning } : {}) };
     },
   },
   graph_neighbourhood: {
