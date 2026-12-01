@@ -1,5 +1,10 @@
-export function usesMapStaging(store, { config, full }) {
-  return config.map?.staged && (!store.meta('generation') || full);
+const STAGING_FILE_THRESHOLD = 1000;
+const MAX_RECORD_BATCH_BYTES = 1024 * 1024;
+
+export function usesMapStaging(store, { config, full }, files = Infinity) {
+  const enabled = config.map?.staged;
+  return enabled !== false && (enabled === true || files >= STAGING_FILE_THRESHOLD)
+    && (full || !store.meta('generation'));
 }
 
 // The connection owns these tables, so an interrupted mapper leaves no staging
@@ -9,9 +14,9 @@ export function mapStaging(store) {
   const tempStore = db.prepare('PRAGMA temp_store').get().temp_store;
   const cacheSize = db.prepare('PRAGMA main.cache_size').get().cache_size;
   db.exec(`PRAGMA temp_store=FILE;
-    PRAGMA main.cache_size=-65536;
-    PRAGMA temp.cache_size=-65536;
-    PRAGMA temp.journal_mode=MEMORY;
+    PRAGMA main.cache_size=-32768;
+    PRAGMA temp.cache_size=-32768;
+    PRAGMA temp.journal_mode=DELETE;
     CREATE TEMP TABLE map_input(path TEXT, adapter TEXT, facts TEXT NOT NULL, PRIMARY KEY(path, adapter)) WITHOUT ROWID;
     CREATE TEMP TABLE map_records(group_id TEXT, path TEXT, value TEXT NOT NULL, UNIQUE(group_id,path));
     CREATE TEMP TABLE map_seen(group_id TEXT, key TEXT, PRIMARY KEY(group_id,key)) WITHOUT ROWID;
@@ -29,7 +34,6 @@ export function mapStaging(store) {
   return {
     db,
     store,
-    preparePublication() { db.exec('PRAGMA temp.journal_mode=DELETE'); },
     put(path, adapter, json) { put.run(path, adapter, json); },
     get(path, adapter) { return get.get(path, adapter)?.facts; },
     seen(group) {
@@ -77,17 +81,23 @@ export function mapStaging(store) {
     },
     records(group) {
       const pending = [];
+      let bytes = 0;
       const flush = () => {
         if (!pending.length) return;
         store.tx(() => {
           for (const [path, value] of pending) putRecord.run(group, path, value);
         });
         pending.length = 0;
+        bytes = 0;
       };
       return {
         set(path, value) {
-          pending.push([path, JSON.stringify(value)]);
-          if (pending.length === 64) flush();
+          const json = JSON.stringify(value);
+          const size = Buffer.byteLength(json);
+          if (bytes + size > MAX_RECORD_BATCH_BYTES) flush();
+          pending.push([path, json]);
+          bytes += size;
+          if (pending.length === 64 || bytes >= MAX_RECORD_BATCH_BYTES) flush();
         },
         get(path) {
           flush();
@@ -107,7 +117,11 @@ export function mapStaging(store) {
           flush();
           for (const { path, value } of store.iterate('SELECT path,value FROM temp.map_records WHERE group_id=? ORDER BY rowid', group)) yield [path, JSON.parse(value)];
         },
-        clear() { pending.length = 0; dropRecords.run(group); },
+        clear() {
+          pending.length = 0;
+          bytes = 0;
+          dropRecords.run(group);
+        },
         reader(path, decode = (value) => value) {
           return () => decode(this.get(path), path);
         },

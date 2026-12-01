@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system temp directory) and removed
@@ -222,7 +222,11 @@ function relativeSpec(fromRel, toStem) {
   return (up.length ? up : ['.']).concat(to).join('/');
 }
 
-const g = (cwd, ...args) => execFileSync('git', ['-c', 'user.email=bench@example.com', '-c', 'user.name=bench', ...args], { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
+const g = (cwd, ...args) => execFileSync('git', [
+  '-c', 'user.email=bench@example.com', '-c', 'user.name=bench',
+  '-c', 'core.hooksPath=.git/unknot-bench-no-hooks', '-c', 'commit.gpgsign=false',
+  ...args,
+], { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
 
 function dirSize(dir, skip = []) {
   let n = 0;
@@ -326,6 +330,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, csharp
     process.env.GIT_COMMITTER_DATE ??= date;
   }
   const dir = mkdtempSync(join(work, 'uk-bench-repo-'));
+  let failed = false;
   try {
     const t0 = Date.now();
     const shape = csharpScip ? SCIP_SHAPE : SHAPE;
@@ -381,7 +386,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, csharp
     const storeBytes = dirSize(join(dir, '.unknot'));
     return {
       label,
-      ...(staged && { staged: true }),
+      ...(cold.staging_bytes !== undefined && { staged: true }),
       files: count,
       setup_ms: setupMs,
       store_mb: Math.round(storeBytes / 2 ** 20),
@@ -392,10 +397,19 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, csharp
       incremental: { ...changed, touched_files: shape.incrementalTouchedFiles },
       ...(vacuum && { vacuum: measureVacuum(ctx.store) }),
     };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     if (!process.env.UNKNOT_BENCH_KEEP) {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(home, { recursive: true, force: true });
+      for (const path of [dir, home]) {
+        try {
+          rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        } catch (error) {
+          if (!failed) throw error;
+          log(`cleanup failed: ${error.message}`);
+        }
+      }
     }
   }
 }
@@ -485,7 +499,7 @@ async function main() {
   for (const label of labels) {
     if (!SHAPE.sizes[label]) throw new Error(`unknown size ${label}`);
     process.stderr.write(`bench ${label} (${SHAPE.sizes[label]} files)...\n`);
-    const heap = opt('--heap-mb') ?? (staged ? null : 16384);
+    const heap = opt('--heap-mb');
     const child = spawnSync(process.execPath, [...(heap ? [`--max-old-space-size=${Number(heap)}`] : []), fileURLToPath(import.meta.url), '--child', label, '--work', work, ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--csharp-scip'].filter(flag), ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : [])], { encoding: 'utf8', maxBuffer: 1 << 26, stdio: ['ignore', 'pipe', 'inherit'] });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));

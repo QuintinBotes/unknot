@@ -153,9 +153,6 @@ export function impossibleByBuild(graph, members, view = cycleView(graph)) {
     unitOf.set(id, { id: pkg.id, name: packageName(graph, pkg.id), known: ['dotnet', 'cargo'].includes(pkg.attrs?.ecosystem) && !pkg.attrs?.references_unresolved });
   }
   if (new Set([...unitOf.values()].map((u) => u.id)).size < 2) return null;
-  const inComp = new Set(members);
-  const cross = members.flatMap((id) => view.out(id, 'IMPORTS').filter((e) => inComp.has(e.to) && unitOf.has(id) && unitOf.has(e.to) && unitOf.get(id).id !== unitOf.get(e.to).id));
-  if (!cross.length) return null;
   const reaches = (a, b) => {
     const seen = new Set([a]);
     for (const queue = [a]; queue.length;) for (const e of graph.out(queue.pop(), 'DEPENDS_ON')) if (!seen.has(e.to)) { if (e.to === b) return true; seen.add(e.to); queue.push(e.to); }
@@ -163,20 +160,28 @@ export function impossibleByBuild(graph, members, view = cycleView(graph)) {
   };
   // An edge follows a reference its source declares; it goes against the build when its target
   // declares the reverse (the edge would close a cycle) or its source declares no path to it.
-  const verdict = (e) => {
-    const x = unitOf.get(e.from);
-    const y = unitOf.get(e.to);
+  const verdict = (x, y) => {
     if (x.known && reaches(x.id, y.id)) return 'declared';
     if (y.known && reaches(y.id, x.id)) return `${y.name} references ${x.name}`;
     return x.known ? `${x.name} does not reference ${y.name}` : 'unknown';
   };
-  const judged = cross.map((e) => ({ e, v: verdict(e) }));
-  const against = judged.filter((j) => j.v !== 'declared' && j.v !== 'unknown');
-  const closingEdges = against.length ? against : judged.filter((j) => j.v === 'unknown');
-  if (!closingEdges.length) return null;
-  const closing = closingEdges
-    .map(({ e, v }) => ({ from: e.from, to: e.to, from_unit: unitOf.get(e.from).name, to_unit: unitOf.get(e.to).name, ...(v !== 'unknown' && { reason: v }) }))
-    .sort((a, b) => (a.from + a.to < b.from + b.to ? -1 : 1));
+  const closing = [];
+  let hasAgainst = false;
+  for (const [id, from] of unitOf) {
+    for (const e of view.out(id, 'IMPORTS')) {
+      const to = unitOf.get(e.to);
+      if (!to || from.id === to.id) continue;
+      const reason = verdict(from, to);
+      if (reason === 'declared' || (hasAgainst && reason === 'unknown')) continue;
+      if (!hasAgainst && reason !== 'unknown') {
+        closing.length = 0;
+        hasAgainst = true;
+      }
+      closing.push({ from: e.from, to: e.to, from_unit: from.name, to_unit: to.name, ...(reason !== 'unknown' && { reason }) });
+    }
+  }
+  if (!closing.length) return null;
+  closing.sort((a, b) => (a.from + a.to < b.from + b.to ? -1 : 1));
   return { units: [...new Set([...unitOf.values()].map((u) => u.name))].sort(), closing };
 }
 
@@ -249,11 +254,20 @@ function moduleRows(graph, m, spec) {
 }
 
 const bodies = (rows) => rows.map((r) => r.body);
+const MEMBERSHIP_STAMP = 'derived:membership';
+
 function writeMembership(store, components, strict) {
   const strictOf = new Map();
   for (const members of strict) for (const id of members) strictOf.set(id, members[0]);
   const insert = store.db.prepare('INSERT INTO derived_members(member, component, strict) VALUES (?, ?, ?)');
   for (const members of components) for (const id of members) insert.run(id, members[0], strictOf.get(id) ?? null);
+}
+
+function replaceMembership(store, generation, components, strict) {
+  store.run('CREATE TABLE IF NOT EXISTS derived_members (member TEXT PRIMARY KEY, component TEXT NOT NULL, strict TEXT) WITHOUT ROWID');
+  store.run('DELETE FROM derived_members');
+  writeMembership(store, components, strict);
+  store.meta(MEMBERSHIP_STAMP, generation);
 }
 const tag = (d, generation, spec = []) => Object.defineProperties(d, { generation: { value: generation }, layerSpec: { value: spec } });
 const NODE_KINDS = new Set(['public_surface', 'test_code', 'ownership', 'layers']);
@@ -297,11 +311,9 @@ export function writeDerived(ctx, graph, generation = Number(ctx.store.meta('gen
   cache.set(graph, tag(d, generation, spec));
   const ins = ctx.store.db.prepare('INSERT INTO derived(generation, kind, key, body) VALUES (?, ?, ?, ?)');
   ctx.store.tx(() => {
-    ctx.store.run('CREATE TABLE IF NOT EXISTS derived_members (member TEXT PRIMARY KEY, component TEXT NOT NULL, strict TEXT) WITHOUT ROWID');
-    ctx.store.run('DELETE FROM derived_members');
     ctx.store.run('DELETE FROM derived');
     for (const kind of DERIVED_KINDS) for (const r of d[kind]) ins.run(generation, kind, r.key, dump(kind, r.body));
-    writeMembership(ctx.store, d.scc.map((r) => r.body.members), d.scc_strict.map((r) => r.body.members));
+    replaceMembership(ctx.store, generation, d.scc.map((r) => r.body.members), d.scc_strict.map((r) => r.body.members));
     ctx.store.run("INSERT OR REPLACE INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: generation, layers: spec }));
   });
   return d;
@@ -347,6 +359,7 @@ export function writeStagedDerived(store, generation, spec) {
   const view = cycleView(graph);
   const components = stronglyConnectedIds(view, modules, IMPORT);
   const strict = stronglyConnectedIds(strictView(graph), modules, IMPORT);
+  replaceMembership(store, generation, components, strict);
   const compOf = new Map();
   for (const members of components) for (const id of members) compOf.set(id, members[0]);
   const strictByComponent = Map.groupBy(strict, (members) => compOf.get(members[0]));
@@ -456,6 +469,9 @@ export function updateDerived(ctx, delta, from, generation, spec = []) {
   if (done.v !== DERIVED_VERSION || !sameSpec(done.layers, spec)) return false;
   const at = done.rows;
   if (!store.get("SELECT 1 AS present FROM sqlite_schema WHERE name='derived_members'")) return false;
+  // An older staged recompute could leave the membership of a preceding graph.
+  if (store.meta(MEMBERSHIP_STAMP) !== String(at)
+      && JSON.parse(store.meta('map:last') ?? 'null')?.summary?.staging_bytes !== undefined) return false;
   const typeOf = (id) => id.slice(0, id.indexOf(':'));
   const graph = storeGraph(store);
   const touched = new Set();
@@ -549,6 +565,7 @@ export function updateDerived(ctx, delta, from, generation, spec = []) {
       for (const id of region) if (memberOf(id)) drop.run(id);
       writeMembership(store, loose, strict);
     }
+    store.meta(MEMBERSHIP_STAMP, at);
     store.run("DELETE FROM derived WHERE kind = '_done'");
     store.run("INSERT INTO derived(generation, kind, key, body) VALUES (?, '_done', '', ?)", generation, JSON.stringify({ v: DERIVED_VERSION, rows: at, layers: spec }));
   });
