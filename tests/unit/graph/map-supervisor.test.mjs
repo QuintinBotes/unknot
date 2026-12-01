@@ -100,3 +100,12 @@ test('a rejection after projection and derivation rolls back the complete public
     reader.close();
   }
 });
+
+test('the map worker gets a heap sized to the machine, unless the caller chose one', async () => {
+  const { workerExecArgv } = await import('../../../runtime/graph/map-supervisor.mjs');
+  const GB = 1024 ** 3;
+  assert.deepEqual(workerExecArgv([], '', 32 * GB), ['--max-old-space-size=16384']);
+  assert.deepEqual(workerExecArgv([], '', 4 * GB), ['--max-old-space-size=4096']);
+  assert.deepEqual(workerExecArgv(['--max-old-space-size=2048'], '', 32 * GB), ['--max-old-space-size=2048']);
+  assert.deepEqual(workerExecArgv([], '--max-old-space-size=8192', 32 * GB), []);
+});
