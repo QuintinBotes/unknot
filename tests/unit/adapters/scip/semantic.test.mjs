@@ -232,7 +232,7 @@ test('an index committed to the repository, or older than a change to a file it 
   const old = (Date.now() - 3600_000) / 1000;
   utimesSync(join(edited.dir, 'index.scip'), old, old);
   const r2 = await map(edited);
-  assert.ok((r2.notices ?? []).some((n) => /SCIP index not used: .*(changed after index\.scip was written|older than commit)/.test(n)), JSON.stringify(r2.notices));
+  assert.ok((r2.notices ?? []).some((n) => /SCIP index not used: .*every file index\.scip covers changed since it was written/.test(n)), JSON.stringify(r2.notices));
   assert.ok(!importEdge(edited, 'Shop/OrderService.cs', 'Shop/Mailer.cs').unused_evidence);
 });
 
@@ -251,6 +251,45 @@ test('a working-tree edit sets aside only the edited file, and a revert makes it
   const r2 = await map(p);
   assert.ok(!(r2.notices ?? []).some((n) => /changed since the index was written|SCIP index not used/.test(n)), JSON.stringify(r2.notices));
   for (const f of ['Shop/Mailer.cs', 'Shop/OrderService.cs', 'Shop/ReportService.cs', 'Shop/Caller.cs']) assert.equal(moduleAttrs(p, f).parse_quality, 'semantic', f);
+});
+
+test('a commit sets aside only the files it changed, and a revert commit makes them semantic again (#438)', async () => {
+  const p = K.makeProject({ files: FILES });
+  const at = Number(K.git(p.dir, 'log', '-1', '--format=%ct'));
+  const commit = (seconds, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', ...args], { cwd: p.dir, encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: `${at + seconds} +0000` } });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  const index = () => {
+    S.writeIndex(join(p.dir, 'index.scip'), indexBytes());
+    utimesSync(join(p.dir, 'index.scip'), at, at);
+  };
+  const lexical = () => Object.keys(FILES).filter((f) => f.endsWith('.cs') && moduleAttrs(p, f).parse_quality === 'lexical');
+  index();
+  await map(p);
+  const uncovered = lexical();
+
+  writeFileSync(join(p.dir, 'Shop/ReportService.cs'), `${REPORTS}// edited\n`);
+  commit(10, 'commit', '-qam', 'edit');
+  const r1 = await map(p);
+  assert.ok((r1.notices ?? []).some((n) => /1 of 4 files changed since the index was written are read lexically/.test(n)), JSON.stringify(r1.notices));
+  assert.deepEqual(lexical(), [...uncovered, 'Shop/ReportService.cs'].sort((a, b) => Object.keys(FILES).indexOf(a) - Object.keys(FILES).indexOf(b)));
+  const [doctor] = scipChecks(p.dir, {});
+  assert.equal(doctor.level, 'warn');
+  assert.match(doctor.detail, /stale: 1 of them changed/);
+
+  commit(20, 'revert', '--no-edit', 'HEAD');
+  await map(p);
+  assert.deepEqual(lexical(), uncovered);
+
+  // A branch with commits older than the index still changes files when it is merged.
+  commit(-10, 'checkout', '-q', '-b', 'side', 'HEAD~2');
+  writeFileSync(join(p.dir, 'Shop/Caller.cs'), `${FILES['Shop/Caller.cs']}// side\n`);
+  commit(-10, 'commit', '-qam', 'side');
+  commit(-10, 'checkout', '-q', '-');
+  commit(30, 'merge', '-q', '--no-ff', '--no-edit', 'side');
+  await map(p);
+  assert.deepEqual(lexical(), [...uncovered, 'Shop/Caller.cs'].sort((a, b) => Object.keys(FILES).indexOf(a) - Object.keys(FILES).indexOf(b)));
 });
 
 // --- any language: the decision comes from the index alone --------------------------------------------------

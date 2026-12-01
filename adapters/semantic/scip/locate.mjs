@@ -84,30 +84,20 @@ export function indexLanguages(entry) {
   return out;
 }
 
-const CHUNK = 400;
-
 /**
- * Time (seconds) and commit of the latest commit touching any covered file, or null when the
- * repository has none of them or is not a git repository.
+ * The commit the index describes: the newest first-parent commit no later than it, or the empty
+ * tree when HEAD's whole history is later. Merged work counts from its merge, whatever its own dates.
  */
-export function lastCommitTouching(root, paths, repo = isRepo(root)) {
-  if (!repo || !paths.length) return null;
-  let best = null;
-  for (let i = 0; i < paths.length; i += CHUNK) {
-    const r = git(root, ['log', '-1', '--format=%ct %H', '--', ...paths.slice(i, i + CHUNK).map((p) => `:(literal)${p}`)], { check: false });
-    const [t, sha] = r.stdout.trim().split(' ');
-    if (t && (!best || Number(t) > best.time)) best = { time: Number(t), sha };
-  }
-  return best;
+export function indexedCommit(root, entry) {
+  const found = git(root, ['rev-list', '-1', '--first-parent', `--min-age=${Math.floor(entry.mtimeMs / 1000)}`, 'HEAD'], { check: false });
+  if (found.status !== 0) return 'HEAD'; // no commit yet
+  return found.stdout.trim() || git(root, ['hash-object', '-t', 'tree', '/dev/null']).stdout.trim();
 }
-
-const day = 86_400_000;
-const ago = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000))} minutes` : ms < day ? `${Math.round(ms / 3_600_000)} hours` : `${Math.round(ms / day)} days`);
 
 /**
  * The doctor checks for the SCIP index and each detected, table-selected indexer:
  * `[{ name, level, detail }]`.
- * stale = the index file is older than the last commit that touched a file it covers.
+ * stale = files the index covers changed since the commit it describes.
  */
 export function scipChecks(root, options = {}) {
   const checks = [];
@@ -127,13 +117,12 @@ export function scipChecks(root, options = {}) {
     let level = 'ok';
     try {
       const paths = coveredPaths(root, e);
-      const last = lastCommitTouching(root, paths);
+      const stale = staleCoveredFiles(root, e, paths);
       detail += `, covers ${paths.length} files`;
-      if (last && last.time * 1000 > e.mtimeMs) {
+      if (stale.length) {
         level = 'warn';
-        detail += `; stale: ${last.sha.slice(0, 12)} changed covered files ${ago(last.time * 1000 - e.mtimeMs)} after it was written; run the indexer again:\n${how}`;
-      } else if (last) detail += `; current with the last commit touching covered files (${last.sha.slice(0, 12)})`;
-      else detail += '; age against HEAD unknown (not a git repository, or no covered file is tracked)';
+        detail += `; stale: ${stale.length} of them changed since it was written; run the indexer again:\n${how}`;
+      } else detail += isRepo(root) ? '; current with every file it covers' : '; age unknown (not a git repository)';
     } catch (err) {
       level = 'warn';
       detail += `; unreadable: ${err.message}`;
@@ -159,17 +148,14 @@ export function scipChecks(root, options = {}) {
 /**
  * Why an index cannot be evidence for this code, or null. An index committed to the repository
  * is repository content (anyone who can push could write it, and Unknot treats repository text
- * as data); one older than a commit to a file it covers describes other code. Either way its
- * facts would be trusted as compiler-resolved, so it is set aside. In a git checkout a
- * working-tree edit sets aside only that file (staleCoveredFiles); elsewhere any covered file
- * written after the index sets the whole index aside. `lastCommit` gives lastCommitTouching's answer (a caller may keep it per HEAD).
+ * as data), yet its facts would be trusted as compiler-resolved, so it is set aside. In a git
+ * checkout a changed file is set aside on its own (staleCoveredFiles); elsewhere any covered
+ * file written after the index sets the whole index aside.
  */
-export function indexTrustProblem(root, entry, coveredFiles, lastCommit, repo = isRepo(root)) {
+export function indexTrustProblem(root, entry, coveredFiles, repo = isRepo(root)) {
   if (repo && git(root, ['ls-files', '--error-unmatch', '--', `:(literal)${entry.rel}`], { check: false }).status === 0) {
     return `${entry.rel} is committed to the repository; produce it locally and keep it out of git (add it to .gitignore)`;
   }
-  const last = lastCommit ? lastCommit() : lastCommitTouching(root, coveredFiles, repo);
-  if (last && last.time * 1000 > entry.mtimeMs) return `${entry.rel} is older than commit ${last.sha.slice(0, 12)}, which changed files it covers; run the indexer again`;
   if (repo) return null;
   const changed = newerThan(root, entry, coveredFiles)[0];
   return changed ? `${changed} changed after ${entry.rel} was written; run the indexer again` : null;
@@ -183,9 +169,9 @@ const newerThan = (root, entry, files) => files.filter((f) => {
   }
 });
 
-/** The working-tree paths to check against each accepted index. */
-export function workingChanges(root) {
-  const diff = git(root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.'], { check: false });
+/** The paths whose working-tree content differs from `base`, and the untracked ones. */
+export function workingChanges(root, base) {
+  const diff = git(root, ['diff', '--relative', '--no-renames', '--name-only', '-z', base, '--', '.'], { check: false });
   if (diff.status !== 0) return null; // no HEAD yet: nothing to compare against
   const untracked = git(root, ['ls-files', '-z', '--others', '--exclude-standard', '--', '.'], { check: false });
   return { tracked: diff.stdout.split('\0').filter(Boolean), untracked: untracked.stdout.split('\0').filter(Boolean) };
@@ -193,12 +179,13 @@ export function workingChanges(root) {
 
 /**
  * Covered files the accepted index no longer describes: tracked files whose content differs
- * from HEAD, and untracked files written after the index. Outside Git, indexTrustProblem decides.
+ * from the commit it describes, and untracked files written after the index. Outside Git,
+ * indexTrustProblem decides.
  */
 export function staleCoveredFiles(root, entry, coveredFiles, changes) {
   if (changes === undefined) {
     if (!isRepo(root)) return [];
-    changes = workingChanges(root);
+    changes = workingChanges(root, indexedCommit(root, entry));
   }
   if (!changes) return newerThan(root, entry, coveredFiles);
   const covered = new Set(coveredFiles);
