@@ -205,9 +205,7 @@ const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
  * the files with one (every file without it); `gate(f)` its link makes nothing unless some file has such a
  * fact; `copy` its link mutates nothing, so it gets just the facts it reads, as kept from the last map;
  * `own` its link reads the files its adapter extracted facts from (with those `reads` names); `part` only its own
- * facts of them, which it mutates only by drops it also registers (`finish`); `single` it keeps one result row per file;
- * `changed(incremental)` (with `reads`) the files changed since its own last result it can build on, which it reads
- * too, or null: it reads every file.
+ * facts of them, which it mutates only by drops it also registers (`finish`); `single` it keeps one result row per file.
  * Predicates must not read attributes a linker drops. `state` is a linkStates entry; the result gives
  * each adapter's `factsByFile`, worked out when asked, after the linkers before it ran.
  */
@@ -240,17 +238,14 @@ export function linkInputs(state, perFile, adapters) {
   state.save({ v });
   const tagged = new Map();
   for (const [path, e] of entries) for (const k of Object.keys(e)) (tagged.get(k) ?? tagged.set(k, []).get(k)).push(path);
-  return function factsFor(adapter, incremental) {
+  return function factsFor(adapter) {
     const spec = adapter.linkInput;
     if (!spec) return perFile.every();
     const id = adapter.id;
     const mutated = perFile.mutated();
     if (spec.gate && !tagged.get(`${id}!`)?.some((p) => !mutated.has(p)) && ![...mutated].some((p) => perFile.get(p).some(spec.gate))) return new Map();
     if (!spec.reads && !spec.own) return perFile.every();
-    const since = spec.changed && incremental ? spec.changed(incremental) : null;
-    if (spec.changed && !since) return perFile.every();
     const paths = new Set(spec.own ? perFile.extractedBy(id) : []);
-    for (const p of since ?? []) if (perFile.has(p)) paths.add(p);
     if (spec.reads) {
       for (const p of tagged.get(id) ?? []) if (!mutated.has(p)) paths.add(p);
       for (const p of mutated) if (perFile.get(p).some(spec.reads)) paths.add(p);

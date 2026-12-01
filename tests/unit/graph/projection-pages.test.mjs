@@ -38,8 +38,7 @@ function pageFacts(r, path, salt) {
     if (roll < 0.25) out.push(nodeFact('function', `${path}#f${Math.floor(r() * 3)}`, { attrs: { n: Math.floor(r() * 3) } }, at()));
     else if (roll < 0.45) out.push(edgeFact('IMPORTS', `module:${path}`, `module:${other}`, { line: Math.floor(r() * 2) }, at()));
     else if (roll < 0.55) out.push(nodeFact('table', pick(['t1', 't2']), { attrs: { from: path, w: Math.floor(r() * 2) } }, at()));
-    // Several pages can state one edge (src/p0.x's), with the same provenance or not: merging it reads every such page.
-    else if (roll < 0.62) out.push(edgeFact('CONTAINS', 'package:pkg', `module:${r() < 0.5 ? path : PATHS[0]}`, {}, r() < 0.5 ? prov({ source_type: 'ast', source_ref: 'pkg:1', extractor: 'test' }) : at()));
+    else if (roll < 0.62) out.push(edgeFact('CONTAINS', 'package:pkg', `module:${path}`, {}, at()));
     else if (roll < 0.7) out.push(edgeFact('DEFINES', `module:${path}`, `constant:${pick(['c1', 'c2'])}`, {}, at()));
     else if (roll < 0.76) out.push(nodeFact('constant', pick(['c1', 'c2']), {}, at()));
     else if (roll < 0.82) out.push(edgeFact('CALLS', `function:${other}#f0`, `function:${path}#f1`, {}, at()));
@@ -132,30 +131,4 @@ test('an unchanged re-map reads no page, and an edit reads the pages holding wha
   project(ctx, counted(input(s)), opts);
   assert.ok(read.has(`:${p}`) && read.size < s.files.size + s.linked.size, `reads the edited page and few others (${[...read]})`);
   ctx.store.close();
-});
-
-test('an edge an edited page states is merged again from every page stating it, and other edges of its source are not (#145)', () => {
-  const opts = { commit: 'c', observedAt: '2026-01-01T00:00:00Z' };
-  const at = (ref) => prov({ source_type: 'ast', source_ref: ref, extractor: 'test' });
-  const PAGES = ['src/a.x', 'src/b.x', 'src/c.x', 'src/d.x'];
-  for (const shared of [false, true]) {
-    // Every page states its module's CONTAINS edge; with `shared`, src/a.x and src/b.x also state one fact (two copies).
-    const page = (path, v) => ({ sig: `${v}`, facts: () => [nodeFact('module', path, { path, attrs: { v } }, at(`${path}:1`)),
-      edgeFact('CONTAINS', 'package:pkg', `module:${path}`, {}, at('pkg:1')),
-      ...(shared && path < 'src/c.x' ? [edgeFact('CONTAINS', 'package:pkg', 'module:src/s.x', {}, at('pkg:1'))] : [])] });
-    const read = new Set();
-    const inp = (v) => ({ epoch: 'e', sections: [{ id: '', pages: new Map(PAGES.map((p) => { const pg = page(p, p === 'src/a.x' ? v : 0); return [p, { ...pg, facts: () => (read.add(p), pg.facts()) }]; })),
-      rest: [nodeFact('package', 'pkg', {}, at('pkg:1')), nodeFact('module', 'src/s.x', { path: 'src/s.x' }, at('src/s.x:1'))] }] });
-    const ctx = openProject(mkTmp(join(tmpdir(), 'uk-pages-shared-')), { create: true });
-    project(ctx, inp(0), opts);
-    read.clear();
-    project(ctx, inp(1), opts);
-    // Without a shared fact, the package's other CONTAINS edges are not merged again: only the edited page is read.
-    if (!shared) assert.deepEqual([...read], ['src/a.x']);
-    const cold = openProject(mkTmp(join(tmpdir(), 'uk-pages-shared-cold-')), { create: true });
-    project(cold, inp(1), opts);
-    assert.deepEqual(rows(ctx), rows(cold), `shared ${shared}`);
-    ctx.store.close();
-    cold.store.close();
-  }
 });

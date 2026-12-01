@@ -355,11 +355,9 @@ function delta(store, runs, { removedPages, added, pageIds }) {
     if (store.get("SELECT 1 FROM file_index WHERE adapter=? AND CAST(blob AS INTEGER)<0 LIMIT 1", DUPLICATES)) return null;
     const merged = new Set(recount);
     includeMerged(store, merged);
-    return { fresh, staleIds, recount: [...merged], duplicates, lone: () => false };
+    return { fresh, staleIds, recount: [...merged], duplicates };
   }
-  // A fact whose one stored copy is on a page projected again: any new copy is on such a page or outside pages, read too.
-  const lone = (id) => pageIds.has(id) && Number(previous.get(id)?.copies ?? 1) === 1;
-  return { fresh, staleIds, recount, duplicates, lone };
+  return { fresh, staleIds, recount, duplicates };
 }
 
 const chunkOf = (k) => fnv(k.slice(k.indexOf(':') + 1)) % PAGE_CHUNKS; // a file's pages of every section share one
@@ -500,15 +498,13 @@ export function projectionChanges(store, input, generation, stamp) {
     });
     changes = matchStore(store, all, generation !== null);
   }
-  const { fresh, staleIds, recount, duplicates, lone } = changes;
+  const { fresh, staleIds, recount, duplicates } = changes;
   const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
   let count = rest.length;
   for (const { k } of listed) count += memo.has(k) ? memo.get(k).length : seen.get(k)[1];
   return {
     fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
-    /** Whether fact `id` is one copy on a page `each` reads anyway (see delta). */
-    lone: (id) => Boolean(lone?.(id)),
     get hashed() { return hashed; },
     get pages() { return { dirty: dirty.length + gone.length, read: memo.size }; },
     /**
@@ -517,7 +513,7 @@ export function projectionChanges(store, input, generation, stamp) {
      * (the anchor's own path, and those `fact_pages` lists), every dirty page and every fact
      * outside pages. `anchors` null: every fact.
      */
-    each(anchors, fn, near = new Set()) {
+    each(anchors, fn) {
       const want = new Map(sections.map((s) => [s, new Set()]));
       if (full || anchors === null) {
         for (const s of sections) if (s.pages) for (const path of s.pages.keys()) want.get(s).add(path);
@@ -526,8 +522,7 @@ export function projectionChanges(store, input, generation, stamp) {
         for (const a of anchors) {
           const home = homeOf(a);
           for (const s of sections) if (s.pages?.has(home)) want.get(s).add(home);
-          // `near`: an anchor whose facts to merge are all on pages read anyway (a project's CONTAINS edge to one file, #145).
-          for (const r of near.has(a) ? [] : at.all(a)) {
+          for (const r of at.all(a)) {
             const c = r.page.indexOf(':');
             const s = sectionOf.get(r.page.slice(0, c));
             const path = r.page.slice(c + 1);

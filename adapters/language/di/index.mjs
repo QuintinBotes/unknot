@@ -30,38 +30,8 @@ function capFacts(facts) {
   return out;
 }
 
-const registers = (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && Boolean(f.attrs?.di_candidates);
-
-// Bump when what a file's entry in the kept type index holds changes.
-const STATE = 1;
-// The files changed since a kept index this version can build on; null: every file is read.
-const keptSince = (inc) => (inc?.changed && inc.previous?.v === STATE ? inc.changed : null);
-
-/** One file's class/interface nodes, in fact order, as [simple name, id, declaring path]. */
-function typesOf(path, facts) {
-  const out = [];
-  for (const f of facts) {
-    if (f.kind !== 'node' || (f.type !== 'class' && f.type !== 'interface')) continue;
-    const simple = simpleTypeName(String(f.name ?? '').split('#').pop());
-    if (simple && /^[A-Za-z_$][\w$]*$/.test(simple)) out.push([simple, f.id, f.path ?? path]);
-  }
-  return out;
-}
-
-/**
- * Class/interface nodes by simple name, repository-wide and per declaring file. A file's entry is kept
- * between maps (#145): a re-map reads only the files changed since (`linkInput.changed`) and those registering.
- */
-function typeIndex(factsByFile, inc) {
-  const kept = keptSince(inc) && inc.previous.types;
-  const types = kept ? { ...kept } : {};
-  if (kept) for (const p of inc.changed) delete types[p];
-  // No linker adds or drops a class or interface node, so a file's entry changes only with the file.
-  for (const [p, facts] of factsByFile) {
-    const e = typesOf(p, facts);
-    if (e.length) types[p] = e;
-    else delete types[p];
-  }
+/** Class/interface nodes by simple name, repository-wide and per declaring file. */
+function typeIndex(factsByFile) {
   const byName = new Map();
   const byFile = new Map();
   const add = (map, key, entry) => {
@@ -69,15 +39,18 @@ function typeIndex(factsByFile, inc) {
     if (!list.some((e) => e.id === entry.id)) list.push(entry);
     map.set(key, list);
   };
-  for (const path of Object.keys(types).sort()) {
-    for (const [simple, id, at] of types[path]) {
-      const entry = { id, path: at };
+  for (const path of [...factsByFile.keys()].sort()) {
+    for (const f of factsByFile.get(path)) {
+      if (f.kind !== 'node' || (f.type !== 'class' && f.type !== 'interface')) continue;
+      const simple = simpleTypeName(String(f.name ?? '').split('#').pop());
+      if (!simple || !/^[A-Za-z_$][\w$]*$/.test(simple)) continue;
+      const entry = { id: f.id, path: f.path ?? path };
       add(byName, simple, entry);
-      if (!byFile.has(at)) byFile.set(at, new Map());
-      add(byFile.get(at), simple, entry);
+      if (!byFile.has(entry.path)) byFile.set(entry.path, new Map());
+      add(byFile.get(entry.path), simple, entry);
     }
   }
-  return { byName, byFile, types };
+  return { byName, byFile };
 }
 
 export default {
@@ -102,12 +75,11 @@ export default {
     }, P(path, 1, 'medium'))]);
   },
 
-  // Without a registration link makes nothing (#145 M4); with one it reads the registering files, and the
-  // types of the files changed since its last result (#145).
-  linkInput: { gate: registers, reads: registers, changed: keptSince },
+  // Without a registration link makes nothing (#145 M4); with one it reads every type.
+  linkInput: { gate: (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && Boolean(f.attrs?.di_candidates) },
 
   link(ctx) {
-    const { byName, byFile, types } = typeIndex(ctx.factsByFile, ctx.incremental);
+    const { byName, byFile } = typeIndex(ctx.factsByFile);
     const resolve = (raw, registeringPath, line) => {
       const simple = simpleTypeName(raw);
       if (!simple || !/^[A-Za-z_$][\w$]*$/.test(simple)) return null;
@@ -166,8 +138,6 @@ export default {
     if (ctx.notes && unresolved) {
       ctx.notes.push(`di: ${unresolved} of ${registrations} container registration(s) name a service or implementation type that could not be resolved to exactly one declared type; those sides have no edge (${semantic} resolved semantically, ${registrations - semantic - unresolved} by name, ${unresolved} unresolved)`);
     }
-    // A closed gate hands no file: the kept index then stays as last published, and so do the changes since.
-    if (ctx.factsByFile.size) ctx.incremental?.save({ v: STATE, types });
     return capFacts(out);
   },
 };

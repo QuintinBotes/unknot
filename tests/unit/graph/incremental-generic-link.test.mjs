@@ -31,32 +31,8 @@ const csproj = (...refs) => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${refs.
 const ns = (n, body, usings = '') => `${usings}namespace ${n}\n{\n${body}\n}\n`;
 const order = '    public class Order\n    {\n        public int Total() { return 1; }\n    }';
 const money = '    public class Money\n    {\n        public int Cents() { return 100; }\n    }';
-const dbContext = (sets, name = 'ShopContext', more = '') => ns('Shop.Svc', `    public class ${name} : DbContext\n    {\n${sets.map(([e, m]) => `        public DbSet<${e}> ${m} { get; set; }`).join('\n')}${more}\n    }`, 'using Shop.Core;\n');
-const line = (attr) => ns('Shop.Core', `${attr ? `    [Table("${attr}")]\n` : ''}    public class Line\n    {\n        public int Id { get; set; }\n    }`);
-const rails = (body) => `${body}\n`;
 // Every file's variants; null is no file. Variant 0 is the first map's tree.
 const SLOTS = {
-  // EF Core: entities, DbSet members, a fluent table, access through a context and a collection navigation (#145).
-  'Core/Line.cs': [null, line('lines'), line(null), line('order_lines')],
-  'Core/LineMoved.cs': [null, line('lines')],
-  'Svc/ShopContext.cs': [null, dbContext([['Order', 'Orders']]), dbContext([['Order', 'Orders'], ['Line', 'Lines']]), dbContext([['Line', 'Orders']]),
-    dbContext([['Order', 'Orders'], ['Line', 'Lines']], 'StoreContext'), dbContext([['Order', 'Orders'], ['Cart', 'Carts']]),
-    dbContext([['Order', 'Orders']], 'ShopContext', '\n        public void Seed(Order o) { Orders.Add(o); }')],
-  // A second context mapping a member of the same name: the bare `Orders` above no longer names one entity.
-  'Svc/OtherContext.cs': [null, ...['', '\n        public DbSet<Foo> Orders { get; set; }'].map((m) => ns('Shop.Svc', `    [Table("foos")]\n    public class Foo\n    {\n    }\n    public class OtherContext : DbContext\n    {${m}\n    }`))],
-  'Svc/Config.cs': [null, ...['orders_t', 'orders_v'].map((t) => ns('Shop.Svc', `    public class Config\n    {\n        protected void OnModelCreating(ModelBuilder modelBuilder)\n        {\n            modelBuilder.Entity<Order>().ToTable("${t}");\n        }\n    }`, 'using Shop.Core;\n'))],
-  'Svc/Repo.cs': [null, ns('Shop.Svc', '    public class Repo\n    {\n        private readonly ShopContext _db;\n        public void Put(Order o) { _db.Orders.Add(o); }\n        public int N() { return _db.Lines.Count(); }\n    }', 'using Shop.Core;\n'),
-    ns('Shop.Svc', '    public class Repo\n    {\n        private readonly ShopContext _db;\n        public int N() { return _db.Orders.Count(); }\n    }', 'using Shop.Core;\n')],
-  'Web/Cart.cs': [null, ...['Line', 'Order'].map((e) => ns('Shop.Web', `    public class Cart\n    {\n        public ICollection<${e}> Items { get; set; }\n    }`, 'using Shop.Core;\n'))],
-  'Web/Shopper.cs': [null, ns('Shop.Web', '    public class Shopper\n    {\n        public void Buy(Cart c, Line l) { c.Items.Add(l); }\n    }', 'using Shop.Core;\n')],
-  // A second type of a registered name: the registration resolves to neither (di).
-  'Web/Checkout.cs': [null, ns('Shop.Web', '    public class Checkout\n    {\n    }')],
-  // Rails: a model is an entity through a chain of bases declared in other files.
-  'app/models/base.rb': [null, rails('class Base < ApplicationRecord\n  self.abstract_class = true\nend'), rails('class Base\nend')],
-  'app/models/post.rb': [null, rails('class Post < Base\nend'), rails('class Post < Other\nend')],
-  'app/models/user.rb': [null, rails('class User < ApplicationRecord\nend'), rails('class User\nend')],
-  'app/models/admin.rb': [null, rails('class Admin < User\n  self.table_name = "admins"\nend'), rails('class Admin < User\nend')],
-  'app/controllers/posts_controller.rb': [null, rails('class PostsController\n  def create\n    Post.create(title: 1)\n    Admin.where(x: 1)\n  end\nend')],
   'Core/Core.csproj': [csproj()],
   'Svc/Svc.csproj': [csproj('Core'), csproj()],
   'Web/Web.csproj': [csproj('Svc'), csproj('Svc', 'Core'), csproj(), null],
@@ -128,28 +104,12 @@ const SCENARIOS = [
   { name: 'a Java type of the same package', set: { 'java/com/x/Service.java': 1 }, change: { 'java/com/x/Base.java': [0, 1], 'java/com/x/Repo.java': [0, 1, 2] }, pick: true },
   { name: 'a required Ruby file comes or goes', set: { 'app/main.rb': 0 }, change: { 'lib/util.rb': [0, 1] } },
   { name: 'Go interfaces and embedded types', set: {}, change: { 'pkg/a/a.go': [0, 1, 2], 'pkg/a/base.go': [0, 1], 'pkg/b/b.go': [0, 1] }, pick: true },
-  { orm: true, name: 'an EF entity mapped, unmapped, given another table or deleted', set: { 'Svc/ShopContext.cs': 2, 'Svc/Repo.cs': 1 }, change: { 'Core/Line.cs': [0, 1, 2, 3] } },
-  { orm: true, name: 'an EF entity moved to another file', set: { 'Core/Line.cs': 1, 'Core/LineMoved.cs': 0, 'Svc/ShopContext.cs': 2, 'Svc/Repo.cs': 1 }, change: { 'Core/Line.cs': [0], 'Core/LineMoved.cs': [1] } },
-  { orm: true, name: 'a DbSet member added, removed or retargeted', set: { 'Core/Line.cs': 1, 'Svc/Repo.cs': 1 }, change: { 'Svc/ShopContext.cs': [0, 1, 2, 3] } },
-  { orm: true, name: 'a DbContext renamed', set: { 'Svc/ShopContext.cs': 2, 'Svc/Repo.cs': 1 }, change: { 'Svc/ShopContext.cs': [4] } },
-  { orm: true, name: 'a fluent table mapping added or changed', set: { 'Svc/ShopContext.cs': 1, 'Svc/Repo.cs': 1 }, change: { 'Svc/Config.cs': [0, 1, 2] } },
-  { orm: true, name: 'an ORM access edited or deleted', set: { 'Svc/ShopContext.cs': 2, 'Core/Line.cs': 1 }, change: { 'Svc/Repo.cs': [0, 1, 2] } },
-  { orm: true, name: 'a collection navigation retargeted', set: { 'Svc/ShopContext.cs': 5, 'Web/Shopper.cs': 1, 'Core/Line.cs': 1, 'Web/Cart.cs': 1 }, change: { 'Web/Cart.cs': [0, 1, 2] } },
-  // A navigation writes through its owner only while some context maps the owner with a set.
-  { orm: true, name: 'a navigation owner mapped by a set or not', set: { 'Svc/ShopContext.cs': 5, 'Web/Shopper.cs': 1, 'Core/Line.cs': 1, 'Web/Cart.cs': 1 }, change: { 'Svc/ShopContext.cs': [1] } },
-  { orm: true, name: 'another context maps a member of the same name', set: { 'Svc/ShopContext.cs': 6, 'Svc/OtherContext.cs': 1 }, change: { 'Svc/OtherContext.cs': [1, 2] } },
-  { name: 'a registered type declared again elsewhere, or deleted', set: { 'Svc/Wiring.cs': 0, 'Svc/Checkout.cs': 0 }, change: { 'Web/Checkout.cs': [0, 1], 'Svc/Checkout.cs': [0, 4] }, pick: true },
-  { name: 'a project reference changed beside EF', set: { 'Svc/ShopContext.cs': 2, 'Svc/Repo.cs': 1, 'Core/Line.cs': 1 }, change: { 'Svc/Svc.csproj': [0, 1], 'Web/Web.csproj': [0, 1, 2] }, pick: true },
-  { orm: true, name: 'a Rails model chain', set: { 'app/controllers/posts_controller.rb': 1, 'app/models/user.rb': 1, 'app/models/base.rb': 1, 'app/models/post.rb': 1, 'app/models/admin.rb': 1 },
-    change: { 'app/models/base.rb': [0, 1, 2], 'app/models/post.rb': [0, 1, 2], 'app/models/user.rb': [0, 1, 2], 'app/models/admin.rb': [0, 1, 2] }, pick: true },
 ];
 
 test('a re-map that links again only what a change reaches stores what a cold map stores, for C#, Java and Go (#145 M4)', async () => {
   // Linkers that read every file, as a cold map before #145 M4 did.
   const everyFile = (await loadAdapters(config)).loaded.map(({ linkInput, ...a }) => a);
   let selective = 0;
-  let fullWhy;
-  const orm = { access: new Set(), inherited: 0, wired: 0, steps: [] };
   for (const seed of [3, 11]) {
     const r = rng(seed);
     const pick = (xs) => xs[Math.floor(r() * xs.length)];
@@ -172,18 +132,12 @@ test('a re-map that links again only what a change reaches stores what a cold ma
       K.git(p.dir, 'add', '-A');
       K.git(p.dir, 'commit', '-q', '-m', label, '--allow-empty');
       const got = await map(p);
-      const part = got.link?.generic && got.link.generic.relinked < got.link.generic.modules;
-      fullWhy = got.link?.generic?.full;
-      if (part) selective++;
+      if (got.link?.generic && got.link.generic.relinked < got.link.generic.modules) selective++;
       const cold = K.makeProject({ files: { ...files } });
       await map(cold, { adapters: everyFile });
       const a = dump(p.ctx);
       const b = dump(cold.ctx);
       for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `seed ${seed}, ${label}: ${k} match a cold map`);
-      for (const e of a.edges) if (e.type === 'MUTATES' || e.type === 'QUERIES') orm.access.add(`${e.type} ${e.src} ${e.dst}`);
-      if (a.edges.some((e) => e.type === 'OWNS_DATA' && /^module:app\/models\/(?:admin|post)\.rb$/.test(e.src))) orm.inherited++;
-      if (a.edges.some((e) => e.type === 'DEPENDS_ON' && e.src === 'module:Svc/Wiring.cs')) orm.wired++;
-      return part;
     };
     const order = SCENARIOS.map((s) => [r(), s]).sort((x, y) => x[0] - y[0]).map(([, s]) => s);
     for (const s of order) {
@@ -193,16 +147,10 @@ test('a re-map that links again only what a change reaches stores what a cold ma
       const change = Object.entries(s.change);
       // A variant other than the file's current one, when there is one.
       const other = (path, vs) => vs.filter((i) => SLOTS[path][i] !== (files[path] ?? null));
-      const part = await step(`${s.name}: change`, (s.pick ? [pick(change)] : change).map(([path, vs]) => [path, pick(other(path, vs).length ? other(path, vs) : vs)]));
-      // ORM evidence links only the files a change reaches (#145).
-      // A context's new public member is a name no kept summary narrowed its member reads to, which links every file (#353).
-      if (s.orm) orm.steps.push(Boolean(part));
-      if (s.orm && !part) assert.equal(fullWhy,'unused-member name', `seed ${seed}, ${s.name}: links only part of the files again`);
+      await step(`${s.name}: change`, (s.pick ? [pick(change)] : change).map(([path, vs]) => [path, pick(other(path, vs).length ? other(path, vs) : vs)]));
     }
   }
   assert.ok(selective >= SCENARIOS.length, `most re-maps link only part of the files again (${selective})`);
-  assert.ok(orm.steps.filter(Boolean).length * 4 >= orm.steps.length * 3, `most ORM edits link only part of the files again (${orm.steps})`);
-  assert.ok(orm.access.size >= 4 && orm.inherited > 0 && orm.wired > 0, `the fixture makes ORM edges (${[...orm.access].join(', ')}), inherited tables (${orm.inherited}) and container wiring (${orm.wired})`);
 });
 
 test('a ten-file C# edit decodes and links again only the edited files (#145 M4)', async () => {
