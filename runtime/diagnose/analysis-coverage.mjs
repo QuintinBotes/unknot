@@ -40,6 +40,8 @@ function fileAnalyses(facts, mod, expected) {
 
 const expectedFor = (language) => (analysesFor(language).length ? analysesFor(language) : LOCAL_ANALYSES);
 
+const MAX_FILE_GAPS = 200;
+
 /** The analyses one source file's facts show ran, and those it has symbols for (null: no module fact). */
 export function fileAnalysis(facts, language = 'unknown') {
   const mod = moduleFact(facts);
@@ -65,24 +67,23 @@ export function analysisCoverage(files, covered) {
   return [...byLanguage].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([language, entries]) => {
     const expected = entries[0]?.expected ?? LOCAL_ANALYSES;
     const unread = entries.filter((entry) => !entry.mod);
-    const missing = new Set();
-    if (unread.length) {
-      expected.forEach((name) => missing.add(name));
-    } else {
-      for (const name of expected) {
-        const applicable = name === 'size' ? entries : entries.filter((entry) => entry.candidates.has(name) || entry.ran.has(name));
-        if (applicable.length && applicable.some((entry) => !entry.ran.has(name))) missing.add(name);
-      }
-    }
-    const absent = expected.filter((name) => missing.has(name));
-    const reason = !absent.length ? null
-      : unread.length ? `${unread.length} of ${entries.length} source file${entries.length === 1 ? '' : 's'} had no module fact from an adapter`
+    const ran = expected.filter((name) => entries.some((entry) => entry.ran.has(name)));
+    const file_gaps = entries.flatMap((entry) => {
+      const missing = expected.filter((name) => !entry.ran.has(name) &&
+        (!entry.mod || name === 'size' || entry.candidates.has(name)));
+      return missing.length ? [{ path: entry.path, missing, ...(!entry.mod && { no_module_fact: true }) }] : [];
+    });
+    const missing = expected.filter((name) => !ran.includes(name) && file_gaps.some((gap) => gap.missing.includes(name)));
+    const reason = !file_gaps.length ? null
+      : unread.length === entries.length ? `${unread.length} of ${entries.length} source file${entries.length === 1 ? '' : 's'} had no module fact from an adapter`
         : 'the adapter did not emit the metric for every applicable source file';
     return {
       language,
       files: entries.length,
-      ran: expected.filter((name) => !missing.has(name)),
-      missing: absent,
+      ran,
+      missing,
+      // shortcut: the stored list is capped so a large repository's map metadata stays small; raise MAX_FILE_GAPS if --json needs every path.
+      ...(file_gaps.length && { file_gaps: file_gaps.slice(0, MAX_FILE_GAPS), ...(file_gaps.length > MAX_FILE_GAPS && { file_gaps_total: file_gaps.length }) }),
       ...(reason && { reason }),
     };
   });
@@ -101,8 +102,16 @@ export function readAnalysisCoverage(raw) {
 /** Human-readable lines shared by the CLI and tests. */
 export function analysisGapLines(coverage) {
   const list = (items) => items.length < 2 ? items[0] : items.length === 2 ? `${items[0]} and ${items[1]}` : `${items.slice(0, -1).join(', ')}, and ${items.at(-1)}`;
-  return coverage.filter((entry) => entry.missing?.length).map((entry) => {
+  return coverage.flatMap((entry) => {
     const names = entry.missing.map((name) => DISPLAY[name] ?? name);
-    return `  ${entry.language}: ${list(names)} ${names.length === 1 ? 'analysis did' : 'analyses did'} not run (${entry.reason ?? 'no metric was recorded'}).`;
+    if (names.length && (!entry.file_gaps || entry.file_gaps.every((gap) => gap.no_module_fact) && !entry.ran.length)) {
+      return [`  ${entry.language}: ${list(names)} ${names.length === 1 ? 'analysis did' : 'analyses did'} not run (${entry.reason ?? 'no metric was recorded'}).`];
+    }
+    const gaps = entry.file_gaps ?? [];
+    const shown = gaps.slice(0, 5).map((gap) => `    ${gap.path}: ${gap.no_module_fact ? 'no module fact from an adapter' : `missing ${list(gap.missing.map((name) => DISPLAY[name] ?? name))}`}`);
+    // An analysis that ran for no file is still stated for the whole language (#398).
+    const none = names.length ? [`  ${entry.language}: ${list(names)} ${names.length === 1 ? 'analysis' : 'analyses'} ran for no file.`] : [];
+    return gaps.length ? [...none, `  ${entry.language}: ${entry.file_gaps_total ?? gaps.length} of ${entry.files} source file(s) have analysis gaps.`, ...shown,
+      ...((entry.file_gaps_total ?? gaps.length) > shown.length ? [`    ${(entry.file_gaps_total ?? gaps.length) - shown.length} more file(s). Use --json to list ${entry.file_gaps_total > gaps.length ? `the first ${gaps.length}` : 'them'}.`] : [])] : none;
   });
 }

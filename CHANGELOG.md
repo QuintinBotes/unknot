@@ -166,6 +166,11 @@ All notable changes are documented here. The format follows
 - Decomposition flags quotes shared across drivers as unspecific and carries attribution only for the matching driver (#395).
 - Shared-table findings and decomposition readiness checks exclude census-classified test writers (#389).
 - Decomposition names build-unit candidates by file share and retains large, unstable groups with no stable split as the tangled core / remainder (#393).
+- Graph cycles list the largest components first and reuse stored results. Graph hubs group partial types and cache whole-repository import rankings. Both commands accept `--no-tests` (#399).
+- Graph and scan search rank exact type declarations above string and config definitions. Markdown matches appear as uses (#400).
+- Diagnose reports analysis gaps by file and explains the impact-weighted ranking (#398).
+- Cycle explanations for C#, Java and Kotlin use language-specific advice and prefer examples that cross areas. Terminal evidence cites a shared provenance list (#401).
+
 - Standalone maps use a fresh run budget on each invocation. The CLI ends runs whose owner process is confirmed dead as `abandoned` and records the recovery in the audit ledger. Explicitly opened runs still share their budgets across commands (#378).
 - Incremental maps of at least 100,000 files keep decoded link inputs, generic language summaries and clone summaries in SQLite scratch space (#377). Linkers reuse their existing per-file results, and discovery reads cached scans one file at a time.
 

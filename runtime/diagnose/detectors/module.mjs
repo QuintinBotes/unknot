@@ -6,8 +6,9 @@
 import { concentrationDefaults, hasKnowledgeRisk } from '../../graph/history.mjs';
 import { packageName } from '../../core/paths.mjs';
 import { pathInScope, scopePredicate } from '../../core/scope.mjs';
-import { condense, cycleBreakdown, instability, shortestCycle, stronglyConnected } from '../../graph/algorithms.mjs';
+import { condense, cycleBreakdown, instability, partialModuleGroups, shortestCycle, stronglyConnected } from '../../graph/algorithms.mjs';
 import { MAX_CYCLES, derivedFor, impossibleByBuild, layerSpec, layersFor, strictView } from '../../graph/derived.mjs';
+import { LANGUAGE_IDS } from '../../graph/languages.mjs';
 import { clamp, isTestModule, opt } from './local.mjs';
 import { inLibraryDir } from '../conventions.mjs';
 
@@ -118,6 +119,39 @@ function hasCycle(members, edgesOf) {
 /** Cut edges listed as evidence of one cycle finding; the rest are counted. */
 const MAX_CUT_EVIDENCE = 25;
 
+function cycleLanguage(modules) {
+  const languages = new Set(modules.map((m) => m.attrs?.language));
+  if (languages.size === 1 && languages.has(LANGUAGE_IDS.CSHARP)) return LANGUAGE_IDS.CSHARP;
+  if (languages.size && [...languages].every((lang) => lang === LANGUAGE_IDS.JAVA || lang === LANGUAGE_IDS.KOTLIN)) return 'jvm';
+  return null;
+}
+
+function cycleAdvice(lang) {
+  const dotnet = lang === LANGUAGE_IDS.CSHARP;
+  const unit = dotnet ? 'project or namespace' : 'build module or package';
+  return {
+    why_accidental: `A dependency loop makes the types harder to change independently and can couple ${unit} boundaries.`,
+    essential_considerations: [dotnet
+      ? 'Bidirectional navigation properties can represent a required domain relationship. Check whether both sides need a concrete type.'
+      : 'Mutually related domain types can belong to a single cohesive package. Check where a package boundary should be enforced.'],
+    smallest_simplification: dotnet
+      ? 'Check whether a concrete type reference, such as a navigation property, closes the loop. Move stable contracts to a shared namespace or project, or depend on an interface owned by the caller.'
+      : 'Move shared contracts to a lower-level package or build module, or invert a concrete dependency through an interface owned by the caller.',
+    invariants: [dotnet
+      ? 'Preserve public type names, assembly compatibility and dependency injection registrations.'
+      : 'Preserve public type names, build module exports and dependency injection bindings.',
+    dotnet ? 'Preserve navigation, serialization and persistence behaviour where these relationships are mapped.'
+      : 'Preserve runtime behaviour and reflection or serialization contracts.'],
+    risks: [dotnet ? 'Moving a type can change assembly identity, dependency injection or ORM relationship mapping.'
+      : 'Moving a type can change package visibility, module exports or framework discovery.'],
+    alternatives: [
+      { id: 'retain', summary: `Keep tightly coupled types together where they form one cohesive ${unit}.` },
+      { id: 'extract-shared', summary: 'Move shared contracts to a lower-level dependency.' },
+      { id: 'invert-dependency', summary: 'Depend on a caller-owned interface and wire the implementation at composition time.' },
+    ],
+  };
+}
+
 const dependencyCycle = define({
   name: 'dependency-cycle',
   kinds: ['module.dependency-cycle', 'module.package-cycle'],
@@ -136,7 +170,14 @@ const dependencyCycle = define({
     for (const comp of derivedFor(graph, 'scc_strict').map((r) => r.body.members)) {
       const members = comp.filter((id) => modIds.has(id));
       if (members.length < o.min_size) continue;
-      const cycle = shortestCycle(strict, members, IMPORT) ?? members.slice(0, 2);
+      const lang = cycleLanguage(members.map((id) => graph.node(id)));
+      const areas = lang && new Map(members.map((id) => {
+        const node = graph.node(id);
+        const dir = node.path?.split('/').slice(0, -1).join('/');
+        return [id, JSON.stringify([dir, node.attrs?.namespace ?? node.attrs?.package])];
+      }));
+      const acrossAreas = lang && shortestCycle(strict, members, IMPORT, (a, b) => areas.get(a) !== areas.get(b));
+      const cycle = acrossAreas || shortestCycle(strict, members, IMPORT) || members.slice(0, 2);
       const paths = cycle.map((id) => pathOf(graph, id));
       const tests = testsOn(graph, members);
       // The edges whose removal leaves the component acyclic, declared-only ones first; an ordering
@@ -167,19 +208,20 @@ const dependencyCycle = define({
         summary: `unused link: ${pathOf(graph, e.from)} only declares ${e.attrs.unused_member ?? 'a member'} of type ${pathOf(graph, e.to)}`,
         source_ref: `${pathOf(graph, e.from)}:${e.attrs?.line ?? 1}`,
       }));
+      const subject = lang ? 'files form a type dependency cycle' : 'modules form an import cycle';
       fileCycles.set(members.map((id) => pathOf(graph, id)).sort().join('\n'), out.length);
       out.push(draft({
         kind: 'module.dependency-cycle',
         title: unusedOnly
-          ? `${members.length} modules form an import cycle that closes only through ${unusedOnly.file}'s unused member ${unusedOnly.member}: ${[...paths, paths[0]].join(' -> ')}`
-          : `${members.length} modules form an import cycle: ${[...paths, paths[0]].join(' -> ')}`,
+          ? `${members.length} ${subject} that closes only through ${unusedOnly.file}'s unused member ${unusedOnly.member}: ${[...paths, paths[0]].join(' -> ')}`
+          : `${members.length} ${subject}: ${[...paths, paths[0]].join(' -> ')}`,
         scope: members.map((id) => pathOf(graph, id)),
         key: `cycle:${members[0]}`,
         evidence: cycle.map((id, i) => ({
           ref: id,
           label: 'observed',
-          summary: `imports ${pathOf(graph, cycle[(i + 1) % cycle.length])}`,
-          source_ref: `${pathOf(graph, id)}:${graph.out(id, IMPORT).find((e) => e.to === cycle[(i + 1) % cycle.length])?.attrs?.line ?? 1}`,
+          summary: `${lang ? 'depends on' : 'imports'} ${pathOf(graph, cycle[(i + 1) % cycle.length])}`,
+          source_ref: `${pathOf(graph, id)}:${strict.out(id, IMPORT).find((e) => e.to === cycle[(i + 1) % cycle.length])?.attrs?.line ?? 1}`,
         })).concat(cutEvidence, outsideEvidence, unusedEvidence),
         measurements: { 'cycle.size': members.length, 'cycle.cut_edges': breakdown.cut.length, 'cycle.cut_declared_only': breakdown.cut.filter((e) => e.declared_only).length, ...(breakdown.cut_heuristic && { 'cycle.cut_heuristic': true }), ...(outside.length && { 'cycle.outside_scope': outside.length }), 'tests.present': tests, ...(unusedLinks.length && { 'cycle.unused_links': unusedLinks.length }) },
         thresholds: { min_size: o.min_size, 'min_size.note': 'a cycle of two or more modules is a defect in the acyclic-dependencies sense; no heuristic threshold' },
@@ -196,13 +238,17 @@ const dependencyCycle = define({
         factors: unusedOnly
           ? { benefit: 1, evidence: 0.7, reversibility: 0.95, blast: 1, cost: 1, uncertainty: 1 }
           : { benefit: clamp(Math.round(2 + Math.log2(members.length)), 1, 5), evidence: 0.9, reversibility: 0.9, blast: members.length > 5 ? 3 : 2, cost: clamp(Math.ceil(members.length / 3) + 1, 2, 5), uncertainty: 1 },
-        uncertainties: ['Type-only imports are counted as edges when the adapter does not label them, which may overstate a cycle.', ...(build ? [`impossible_by_build: the cycle spans build units ${build.units.join(', ')} that the build cannot have in a cycle, so one of its edges is an analysis artifact or the code does not build; check ${build.closing.slice(0, 5).map((e) => `${pathOf(graph, e.from)} -> ${pathOf(graph, e.to)}`).join(', ')}.`] : [])],
+        uncertainties: [lang
+          ? 'Some type references are inferred from names. Verify their targets and project or package boundaries against the build.'
+          : 'Type-only imports are counted as edges when the adapter does not label them, which may overstate a cycle.', ...(build ? [`impossible_by_build: the cycle spans build units ${build.units.join(', ')} that the build cannot have in a cycle, so one of its edges is an analysis artifact or the code does not build; check ${build.closing.slice(0, 5).map((e) => `${pathOf(graph, e.from)} -> ${pathOf(graph, e.to)}`).join(', ')}.`] : [])],
         alternatives: [
           { id: 'retain', summary: 'Keep the cycle if the modules are one conceptual unit; then merge them or document the grouping so it is treated as a single component.' },
           { id: 'extract-shared', summary: 'Move the shared definitions to a third module that both depend on.' },
           { id: 'invert-dependency', summary: 'Invert one edge behind an interface owned by the depending side.' },
         ],
         patterns: ['domain.acyclic-dependencies', 'domain.dependency-inversion'],
+        ...(lang && cycleAdvice(lang)),
+        ...(lang && unusedOnly && { smallest_simplification: `Remove ${unusedOnly.file}'s unused member ${unusedOnly.member} and its injection, if any. This removes the dependency that closes the cycle.` }),
       }));
     }
 
@@ -237,9 +283,11 @@ const dependencyCycle = define({
         d.evidence.push({ ref: members[0].id, label: 'observed', summary: `the same files form a cycle of ${comp.length} packages: ${[...labels, labels[0]].join(' -> ')}`, source_ref: null });
         continue;
       }
+      const lang = cycleLanguage(members);
+      const units = lang === LANGUAGE_IDS.CSHARP ? 'projects or namespaces' : lang === 'jvm' ? 'build modules or packages' : 'packages';
       out.push(draft({
         kind: 'module.package-cycle',
-        title: `${comp.length} packages depend on each other in a cycle: ${[...labels, labels[0]].join(' -> ')}`,
+        title: `${comp.length} ${units} depend on each other in a cycle: ${[...labels, labels[0]].join(' -> ')}`,
         scope: sortedUnique(edgeLines.map((l) => sample(l.from, l.to)?.split(':')[0]).filter(Boolean)).slice(0, 50),
         key: `package-cycle:${comp[0]}`,
         evidence: edgeLines.map((l) => ({
@@ -266,6 +314,7 @@ const dependencyCycle = define({
           { id: 'extract-shared', summary: 'Extract the mutually needed definitions into a lower package.' },
         ],
         patterns: ['domain.acyclic-dependencies', 'domain.dependency-inversion'],
+        ...(lang && cycleAdvice(lang)),
       }));
     }
     return out;
@@ -369,21 +418,7 @@ const hubModule = define({
     const out = [];
     const mods = sourceModules(graph);
     const ids = new Set(mods.map((m) => m.id));
-    // The files of one partial type are one hub (#75): their fan-in and fan-out are counted once, outside them.
-    // Types sharing a file (a nested partial type, one designer file for several) are one group, named after the outermost.
-    const groupOf = new Map();
-    const partials = [...graph.nodes('class'), ...graph.nodes('interface')].filter((t) => t.attrs?.partial && t.attrs.files?.length > 1)
-      .sort((a, b) => a.id.length - b.id.length || (a.id < b.id ? -1 : 1));
-    for (const t of partials) {
-      const files = t.attrs.files.map((p) => `module:${p}`).filter((id) => ids.has(id));
-      if (files.length < 2) continue;
-      const met = [...new Set(files.map((id) => groupOf.get(id)).filter(Boolean))];
-      const g = met[0] ?? { name: t.name, others: [], files: [] };
-      for (const o of met.slice(1)) { g.others.push(o.name, ...o.others); g.files.push(...o.files); }
-      if (met.length && !g.others.includes(t.name) && g.name !== t.name) g.others.push(t.name);
-      g.files = [...new Set([...g.files, ...files])].sort();
-      for (const id of g.files) groupOf.set(id, g);
-    }
+    const groupOf = partialModuleGroups(graph, ids);
     const done = new Set();
     for (const m of mods) {
       const g = groupOf.get(m.id);
