@@ -70,7 +70,7 @@ For each recommendation (DEC id) show:
   owns how much, so `owners.count` reads with `ownership.alignment`) and, for an unstable
   candidate, `candidate.robustness_detail` (the run and seed that moved which members);
 - rejected treatments with reasons (each leads with the failed predicates: signal, value,
-  threshold; then the evidence that is missing), and the `readiness` rows for T3 and T2: which predicates
+  threshold; then the evidence that is missing), and the `readiness_checks` rows for T3 and T2: which predicates
   are met, which are unmeasured and what evidence would measure them;
 - the driver provenance (source and quote), if any;
 - evidence gaps (for example "no traces, so cross-boundary call cost is unknown"). "No routable

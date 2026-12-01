@@ -211,7 +211,7 @@ test('census test projects do not count as table writers for findings or T2/T3 (
   const candidate = out.details.find((d) => d.candidate.modules.includes(productionFile));
   assert.ok(candidate);
   assert.equal(candidate.candidate.metrics['boundary.shared_table_writers'], 0);
-  const checks = candidate.readiness.filter((x) => ['T2', 'T3'].includes(x.treatment) && x.kind === 'contraindication' && x.signal === 'boundary.shared_table_writers');
+  const checks = candidate.readiness_checks.filter((x) => ['T2', 'T3'].includes(x.treatment) && x.kind === 'contraindication' && x.signal === 'boundary.shared_table_writers');
   assert.deepEqual(checks.map(({ treatment, met }) => [treatment, met]), [['T2', false], ['T3', false]]);
 });
 

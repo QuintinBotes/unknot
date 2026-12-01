@@ -32,10 +32,26 @@ const FRONTEND = ['T0', 'T7', 'T8', 'T9', 'T2'];
 // `decomposition.thresholds` gets the selection it configured (the cards carry defaults).
 const THRESHOLD_METRICS = { 'ownership.alignment': 'ownership_alignment', 'module.co_change_leak': 'co_change_leak', 'boundary.calls_per_request_p95': 'chatty_calls_p95' };
 
-export function withThresholds(card, thresholds = {}) {
+// Only these two card predicates are eligible for percentile adjustment.
+const RELATIVE_LIMITS = {
+  T2: { metric: 'boundary.interface_count', floor: 5 },
+  T3: { metric: 'boundary.outbound_dependencies', floor: 3 },
+};
+
+export function relativeLimits(candidates) {
+  return Object.fromEntries(Object.values(RELATIVE_LIMITS).flatMap(({ metric, floor }) => {
+    const values = candidates.map((c) => c.metrics[metric]).filter(Number.isFinite).sort((a, b) => a - b);
+    return values.length >= 4 ? [[metric, Math.max(floor, values[Math.ceil(values.length / 4) - 1])]] : [];
+  }));
+}
+
+export function withThresholds(card, thresholds = {}, relative = {}) {
   const fix = (list) => (list ?? []).map((item) => {
-    const key = item.predicate && THRESHOLD_METRICS[item.predicate.metric];
-    return key && typeof thresholds[key] === 'number' ? { ...item, predicate: { ...item.predicate, value: thresholds[key] } } : item;
+    if (!item.predicate) return item;
+    const metric = item.predicate.metric;
+    const key = THRESHOLD_METRICS[metric];
+    const value = RELATIVE_LIMITS[card.treatment]?.metric === metric ? relative[metric] : thresholds[key];
+    return typeof value === 'number' ? { ...item, predicate: { ...item.predicate, value } } : item;
   });
   return { ...card, applicability_signals: fix(card.applicability_signals), preconditions: fix(card.preconditions), contraindications: fix(card.contraindications) };
 }
@@ -95,13 +111,13 @@ function rejection(failed, gaps, ...notes) {
  * unmeasured signal has `value: null`, `met: null` and the evidence that would measure it. A
  * runtime or data signal also carries the age of its evidence (`freshness[signal]`).
  */
-export function readinessFor({ target, signals, thresholds = {}, treatments, freshness = {} }) {
+export function readinessFor({ target, signals, thresholds = {}, treatments, freshness = {}, relative = {} }) {
   const rows = [];
   const cards = treatmentCards(target);
   for (const t of [...new Set(treatments)].sort()) {
     const c0 = cards.get(t);
     if (!c0) continue;
-    const c = withThresholds(c0, thresholds);
+    const c = withThresholds(c0, thresholds, relative);
     for (const [kind, list] of [['applicability', c.applicability_signals], ['precondition', c.preconditions], ['contraindication', c.contraindications]]) {
       for (const item of list ?? []) {
         if (!item.predicate) continue;
@@ -123,9 +139,9 @@ export function readinessFor({ target, signals, thresholds = {}, treatments, fre
  * @param {Set<string>} [p.stale] signals measured on expired evidence: never enough on their own to favour a treatment
  * @returns recommendation core (treatment, evaluations, rejected, gaps, confidence)
  */
-export function selectTreatment({ target, signals: given, drivers, thresholds = {}, stale = new Set(), retainBecause = null }) {
+export function selectTreatment({ target, signals: given, drivers, thresholds = {}, relative = {}, stale = new Set(), retainBecause = null }) {
   const signals = given;
-  const cards = new Map([...treatmentCards(target)].map(([t, c]) => [t, withThresholds(c, thresholds)]));
+  const cards = new Map([...treatmentCards(target)].map(([t, c]) => [t, withThresholds(c, thresholds, relative)]));
   // Missing tests do not rule out a behaviour-preserving treatment; they put a
   // characterization slice in front of it (spec §32 Scenario A). Evaluate as if tests
   // existed, and remember which treatments needed that.

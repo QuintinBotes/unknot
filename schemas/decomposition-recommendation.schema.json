@@ -799,7 +799,77 @@
         "additionalProperties": false
       }
     },
+    "sequence": {
+      "description": "Steps of the selected treatment, including any preparation",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "serves": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/driver" }
+    },
+    "evaluations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "treatment": { "$ref": "#/$defs/treatment" },
+          "fit": { "enum": ["fits", "contraindicated", "insufficient_evidence", "not_applicable"] },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["treatment", "fit", "reasons"],
+        "additionalProperties": false
+      }
+    },
     "readiness": {
+      "description": "Extraction-readiness score",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "wave": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Treatment wave in the current run's top-level sequence"
+    },
+    "sequencing": {
+      "type": "object",
+      "properties": {
+        "ref": { "type": "string" },
+        "order": { "type": "integer", "minimum": 1 },
+        "pain": { "type": "number", "minimum": 0, "maximum": 1 },
+        "depends_on": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+        "enable": { "type": "array", "uniqueItems": true, "items": { "enum": ["data", "contracts"] } },
+        "cycle": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "string" } }
+      },
+      "required": ["ref", "order", "pain", "depends_on", "enable"],
+      "additionalProperties": false
+    },
+    "value_tier": {
+      "type": "object",
+      "properties": {
+        "tier": { "enum": ["core", "supporting", "generic"] },
+        "matched": { "type": "integer", "minimum": 1 },
+        "provenance": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "match": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+              "source": { "type": ["string", "null"] },
+              "quote": { "type": ["string", "null"] }
+            },
+            "required": ["match", "source", "quote"],
+            "additionalProperties": false
+          }
+        },
+        "treatment_note": { "type": "string" }
+      },
+      "required": ["tier", "matched", "provenance", "treatment_note"],
+      "additionalProperties": false
+    },
+    "readiness_checks": {
       "type": "array",
       "items": {
         "type": "object",

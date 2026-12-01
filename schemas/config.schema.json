@@ -886,6 +886,28 @@
             }
           }
         },
+        "relative_thresholds": {
+          "type": "boolean",
+          "description": "Allow percentile-relative interface and outbound dependency thresholds for T2 and T3"
+        },
+        "value_tiers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "tier": { "enum": ["core", "supporting", "generic"] },
+              "match": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^(?!\\s*(?:seed:|ns:\\s*(?:\\.\\*?)?\\s*$))\\s*\\S", "minLength": 1 }
+              },
+              "source": { "type": "string" },
+              "quote": { "type": "string" }
+            },
+            "required": ["tier", "match"]
+          }
+        },
         "drivers": {
           "type": "array",
           "items": {

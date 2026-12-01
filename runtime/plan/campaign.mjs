@@ -158,6 +158,23 @@ function draftsFromDecomposition(ctx, decId) {
     observability: { objective: `Add correlation IDs and boundary tracing to ${name} so its runtime coupling can be measured`, include: dirs.map((d) => `${d}**`) },
     ownership: { objective: `Record the owners of ${name} (CODEOWNERS or service catalog) so ownership alignment can be measured`, include: ['CODEOWNERS', '.github/CODEOWNERS', '**/catalog-info.yaml'] },
   };
+  const sequencing = rec.sequencing;
+  const wave = sequencing ? `Wave ${rec.wave}, pain ${sequencing.pain}${sequencing.depends_on.length ? `, depends on ${sequencing.depends_on.join(', ')}` : ''}${sequencing.cycle ? ', coordinate cycle members' : ''}.` : '';
+  const advice = [wave, rec.value_tier?.treatment_note].filter(Boolean).join(' ');
+  const enable = {
+    data: `Agree and document ownership and write contracts for the shared tables of ${name}`,
+    contracts: `Pin cross-boundary calls of ${name} with contract tests and document any event prerequisites`,
+  };
+  if (steps.some((step) => ['T2', 'T3', 'T7'].includes(step))) {
+    for (const prerequisite of sequencing?.enable ?? []) drafts.push({
+      objective: enable[prerequisite],
+      kind: 'code',
+      scope: { include: [...include, ...PREPARE.contracts.include], exclude: ['**/migrations/**'] },
+      invariants: ['Observable behaviour is unchanged', 'No data is moved and no schema changes'],
+      sources: [decId],
+      rationale: `From ${decId}: enable ${prerequisite} before extraction. ${advice}`,
+    });
+  }
   for (const step of steps) {
     if (step === 'T0') continue;
     if (PREPARE[step]) {
@@ -184,7 +201,7 @@ function draftsFromDecomposition(ctx, decId) {
       rationale: `From ${decId}: ${rec.favoring_signals.map((f) => `${f.signal}=${f.value}`).join(', ') || 'no favouring signals (retain)'}`,
     });
   }
-  return { drafts, characterizationPlanned: steps.includes('characterization'), alternatives: ['retain_and_document', ...rec.rejected_treatments.map((r) => r.treatment), rec.treatment].filter((v, i, a) => a.indexOf(v) === i), selected: rec.treatment, drivers: rec.driver };
+  return { drafts, characterizationPlanned: steps.includes('characterization'), alternatives: ['retain_and_document', ...rec.rejected_treatments.map((r) => r.treatment), rec.treatment].filter((v, i, a) => a.indexOf(v) === i), selected: rec.treatment, drivers: rec.driver, advice };
 }
 
 function draftsFromFindings(ctx, ids) {
@@ -279,7 +296,7 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
     baseline,
     alternatives: plan.alternatives,
     selected: plan.selected,
-    rationale: proposal?.rationale ?? `Selected ${plan.selected} from ${decomposition ?? findings?.join(', ') ?? 'proposal'}; alternatives were evaluated by the runtime`,
+    rationale: proposal?.rationale ?? `Selected ${plan.selected} from ${decomposition ?? findings?.join(', ') ?? 'proposal'}; alternatives were evaluated by the runtime${plan.advice ? `. ${plan.advice}` : ''}`,
     risks: [...new Set(slices.filter((s) => s.risk !== 'low').map((s) => `${s.id} is ${s.risk} risk`))],
     slices: slices.map((s) => s.id),
     approvals: [...new Set(slices.flatMap((s) => s.approvals))],

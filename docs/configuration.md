@@ -484,6 +484,8 @@ These are heuristics and each finding says so in its `thresholds`. `unknot learn
 | `thresholds.co_change_leak` | 0.2 | Maximum share of retained co-change weight crossing the boundary. Used by the `decomposition.co-change-leak` detector and overrides the pattern-card value (default 0.2). |
 | `thresholds.chatty_calls_p95` | 5 | Maximum cross-boundary calls per request. Overrides the pattern-card value (default 5). |
 | `thresholds.robustness` | 0.9 | Share of a candidate's modules that must keep their membership under perturbation. Used. |
+| `relative_thresholds` | `false` | Opt into lower-quartile thresholds for the T2 interface count and T3 outbound dependency count. Each target and drill-down uses its own candidate cohort. See [decomposition](decomposition.md#extraction-readiness). |
+| `value_tiers` | `[]` | Declare areas as `core`, `supporting` or `generic` using `{tier, match}`. `match` lists repository path globs or `ns:` prefixes. Optional source and quote fields name the decision or document and record the person's words. |
 | `drivers` | `[]` | Recorded decomposition drivers: list of `{id, scope?, evidence?, owner?, source?, quote?}`, where `source` is where the driver was stated (a URL or document) and `quote` the sentence that states it. `id` is one of `independent_deploy`, `independent_scale`, `availability_isolation`, `security_isolation`, `team_autonomy`, `technology_divergence`, `build_time`. |
 
 All of these are heuristics, not measured facts, and the output lists the ones it used. See [decomposition.md](decomposition.md).

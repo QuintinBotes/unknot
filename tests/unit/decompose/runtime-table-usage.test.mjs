@@ -130,7 +130,7 @@ test('imported table hits and endpoint edges survive map and feed data affinity 
   const orders = result.details.find(({ candidate }) => candidate.modules.includes('module:shop/orders/api.js'));
   assert.equal(orders.candidate.metrics['boundary.shared_table_writers'], 1);
   for (const treatment of ['T3', 'T6']) {
-    const readiness = orders.readiness.find((row) => row.treatment === treatment && row.signal === 'boundary.shared_table_writers');
+    const readiness = orders.readiness_checks.find((row) => row.treatment === treatment && row.signal === 'boundary.shared_table_writers');
     assert.deepEqual([readiness.value, readiness.met, readiness.stale], [1, true, false]);
   }
   assert.deepEqual(orders.table_access_evidence.edges, [access.id]);
