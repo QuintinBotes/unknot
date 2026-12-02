@@ -163,9 +163,12 @@ export function requireHumanTTY(what, { args = process.argv.slice(2) } = {}) {
   throw new UnknotError('UK_POLICY_DENIED', [message, ...rest].join('\n'), { details: { policy: 'approval.human_only' } });
 }
 
+/** A secret prompt says its typing is hidden, so a silent terminal does not read as skipped (#494). */
+export const secretLabel = (question) => (/\(typing is hidden\)/.test(question) ? question : question.replace(/:\s*$/, ' (typing is hidden): '));
+
 /** Read a line from the controlling terminal, optionally without echo. */
 export function prompt(question, { secret = false } = {}) {
-  writeSync(1, question);
+  writeSync(1, secret ? secretLabel(question) : question);
   if (secret && process.stdin.isTTY) process.stdin.setRawMode(true);
   const fd = openSync('/dev/tty', 'r');
   const buf = Buffer.alloc(1);
