@@ -238,7 +238,11 @@ export class Store {
   }
 
   run(sql, ...params) {
-    return this.db.prepare(sql).run(...params);
+    try {
+      return this.db.prepare(sql).run(...params);
+    } catch (err) {
+      throw busyError(err, (sql) => this.get(sql));
+    }
   }
 
   // Node 22.13 finalizes a statement nothing references while its rows stream ("statement has
@@ -259,7 +263,11 @@ export class Store {
     const outer = this.depth === 0;
     const sp = `sp${this.depth}`;
     const begin = deferred ? 'BEGIN' : 'BEGIN IMMEDIATE';
-    this.db.exec(outer ? begin : `SAVEPOINT ${sp}`);
+    try {
+      this.db.exec(outer ? begin : `SAVEPOINT ${sp}`);
+    } catch (err) {
+      throw busyError(err, (sql) => this.get(sql));
+    }
     this.depth++;
     try {
       const result = fn(this);
@@ -385,8 +393,36 @@ export function parseJSONColumns(row, cols) {
 const open = new Map();
 
 /** SQLite's own words say neither which file nor what to do about it (result codes: 8 read-only, 11 corrupt, 14 cannot open, 26 not a database). */
+/**
+ * Another connection held the write lock past busy_timeout, usually a long map (#484): say so
+ * and that a retry will work. UK_TOOL_FAILED keeps the guard hook failing closed for edits.
+ */
+function busyError(err, read) {
+  const code = err?.code === 'ERR_SQLITE_ERROR' ? err.errcode & 0xff : 0;
+  if (code !== 5 && code !== 6) return err;
+  let holder = '';
+  try {
+    const run = read('SELECT id, command FROM runs WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1');
+    if (run) holder = ` (run ${run.id}, ${run.command})`;
+  } catch {
+    // The runs table could not be read either: the message still says what to do.
+  }
+  return new UnknotError('UK_TOOL_FAILED', `the project state is busy: another Unknot command is writing it${holder}. Retry when it finishes; \`unknot status\` shows what is running`, { retryable: true, cause: err });
+}
+
 function storeError(err, file) {
   const code = err?.code === 'ERR_SQLITE_ERROR' ? err.errcode & 0xff : 0;
+  // Opening for writing migrates under the write lock, so a long map elsewhere is met here.
+  if (code === 5 || code === 6) {
+    return busyError(err, (sql) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare(sql).get();
+      } finally {
+        db.close();
+      }
+    });
+  }
   if (code === 11 || code === 26) return new UnknotError('UK_INTEGRITY', `${file} is damaged (${err.message}): move it aside and run unknot map, or restore a backup (approvals and decisions are in it)`);
   if (code === 8 || code === 14) return new UnknotError('UK_TOOL_FAILED', `${file} cannot be written (${err.message}): make it and its directory writable for this user`);
   return err;
