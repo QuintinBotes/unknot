@@ -272,7 +272,7 @@ export function census(root, { config, scope = [], cache = null } = {}) {
     if (!c.context) byKind[entry.kind] = (byKind[entry.kind] ?? 0) + 1;
   }
   if (fresh.length) cache?.save(plan.rulesKey, fresh);
-  const commit = plan.repo ? git(root, ['rev-parse', 'HEAD'], { check: false }).stdout.trim() || null : null;
+  const commit = plan.repo ? git(root, ['rev-parse', '-q', '--verify', 'HEAD'], { check: false }).stdout.trim() || null : null;
   return { files, repo: plan.repo, commit, byKind, cached };
 }
 

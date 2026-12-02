@@ -187,8 +187,10 @@ function describeContent(modules, graph) {
   }
   const ranked = [...below].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const top = ranked.length < 2 || ranked[0][1] > ranked[1][1] ? ranked[0]?.[0] : undefined;
-  const base = [...prefix, ...(top ? [top] : [])].join('/') || '.';
-  return { name: base, base, basis: 'directory', share: top ? below.get(top) / modules.length : 1 };
+  // Directories that share nothing above them are named together.
+  const named = top ? [top] : prefix.length ? [] : ranked.slice(0, 2).map(([k]) => k);
+  const base = prefix.length || top ? [...prefix, ...named].join('/') : named.length ? `${named.join(' + ')}${ranked.length > 2 ? ` (+${ranked.length - 2} more)` : ''}` : 'repository root';
+  return { name: base, base, basis: 'directory', share: named.length ? named.reduce((n, k) => n + below.get(k), 0) / modules.length : 1 };
 }
 
 export function describeName(modules, graph = null) {

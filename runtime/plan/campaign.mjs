@@ -18,7 +18,7 @@ import { riskRank } from '../policy/defaults.mjs';
 import { sliceEvidence } from '../policy/evidence.mjs';
 import { planOnlyReason } from '../policy/kinds.mjs';
 import { provenDeletion } from '../policy/proven.mjs';
-import { classifyRisk, DEP_MANIFESTS, requiredApprovals, touchesKnowledgeRisk } from '../policy/risk.mjs';
+import { classifyRisk, movesBoundary, DEP_MANIFESTS, requiredApprovals, touchesKnowledgeRisk } from '../policy/risk.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
@@ -107,6 +107,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
   const evidence = sliceEvidence(ctx, body);
   body.gaps = evidence.gaps;
   body.evidence_strength = evidence.strength;
+  if (kind === 'code' && body.sources.some((s) => movesBoundary(ctx.store.get('SELECT kind FROM findings WHERE id = ?', s)?.kind ?? ''))) body.surfaces = { ...body.surfaces, module_boundary: true };
   if (touchesKnowledgeRisk(ctx, body, config)) body.surfaces = { ...body.surfaces, knowledge_concentration: true };
   const risk = classifyRisk(body, { config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, body, { config }) });
   body.risk = risk.risk;
@@ -246,7 +247,7 @@ export function createCampaign(ctx, request) {
 }
 
 function storeCampaign(ctx, { config, actor, objective, scope = [], constraints = [], decomposition, findings, proposal, fromUpgrade }) {
-  if ((objective || !fromUpgrade) && (objective?.length ?? 0) < 5) throw new UnknotError('UK_SCHEMA_INVALID', 'a campaign needs an objective');
+  if ((objective || !fromUpgrade) && (objective?.length ?? 0) < 5) throw new UnknotError('UK_SCHEMA_INVALID', 'a campaign needs an objective of at least 5 characters');
   let plan;
   if (fromUpgrade) {
     const upgrade = upgradeDrafts(ctx, typeof fromUpgrade === 'string' ? fromUpgrade : undefined);
@@ -278,7 +279,7 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
     const applicable = !planOnlyReason(ctx, { kind: 'code', ...draft }, config);
     const implicit = applicable ? previousApplicable : previous;
     const preconditions = fromUpgrade
-      ? draft.upgrade.references.map((ref) => projectSlices.get(ref))
+      ? draft.upgrade.references.map((ref) => projectSlices.get(ref)).filter(Boolean)
       : draft.preconditions ?? (implicit ? [implicit] : []);
     const preparation = coveragePrerequisite(ctx, coverage, draft);
     let dependency;
