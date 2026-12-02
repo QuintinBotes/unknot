@@ -53,7 +53,7 @@ export function nearest(word, known) {
   return d <= Math.max(2, Math.floor(best.length / 3)) && d < word.length ? best : null;
 }
 
-export function parseArgs(argv) {
+export function parseArgs(argv, { command = null } = {}) {
   const positional = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -66,8 +66,11 @@ export function parseArgs(argv) {
       const eq = a.indexOf('=');
       const key = (eq === -1 ? a.slice(2) : a.slice(2, eq)).replace(/-/g, '_');
       if (!FLAGS.has(key)) {
+        const shown = eq === -1 ? a : a.slice(0, eq);
+        // `exec` runs a configured command: its own flags go after `--` (#489).
+        if (command === 'exec') throw new UnknotError('UK_USAGE', `unknown flag ${shown}: to pass it to the configured command, put the command's own arguments after --: unknot exec <name> -- ${a}`);
         const near = nearest(key, FLAGS);
-        throw new UnknotError('UK_USAGE', `unknown flag ${eq === -1 ? a : a.slice(0, eq)}${near ? `. Did you mean --${near.replace(/_/g, '-')}?` : ''}`);
+        throw new UnknotError('UK_USAGE', `unknown flag ${shown}${near ? `. Did you mean --${near.replace(/_/g, '-')}?` : ''}`);
       }
       if (eq !== -1) flags[key] = a.slice(eq + 1);
       else if (!SWITCHES.has(key) && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) flags[key] = argv[++i];

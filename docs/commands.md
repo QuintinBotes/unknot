@@ -427,9 +427,9 @@ Shows where a slice's approvals stand: the roles and number of approvers needed,
 
 Signs a human-review obligation (for example "data owner confirms a tested restore exists"). Then run `unknot verify <slice>` again.
 
-### `unknot exec <name> [args...] [--slice <id>]`
+### `unknot exec <name> [args...] [--slice <id>] [-- --flag...]`
 
-Runs `commands.<name>` through the broker as recorded evidence: no shell, minimal environment, sandbox, output digests. Extra arguments must match `[A-Za-z0-9_./:@,+=-]+` and may not start with `--require`, `--loader` or `--import`. With `--slice`, runs in that slice's worktree. Exit 0 only on a pass. `--json` supported.
+Runs `commands.<name>` through the broker as recorded evidence: no shell, minimal environment, sandbox, output digests. Extra arguments must match `[A-Za-z0-9_./:@,+=-]+` and may not start with `--require`, `--loader` or `--import`. With `--slice`, runs in that slice's worktree. Exit 0 only on a pass. `--json` supported. Arguments that start with `--` are read as Unknot flags; put the command's own flags after `--`, for example `unknot exec build -- --no-restore`.
 
 ### `unknot rollback <slice>`
 

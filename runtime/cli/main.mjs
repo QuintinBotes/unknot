@@ -85,7 +85,7 @@ export async function main(argv) {
   }
   let args = { flags: { json: rest.includes('--json') } };
   try {
-    args = parseArgs(rest);
+    args = parseArgs(rest, { command: name });
     const mod = await import(`./commands/${name}.mjs`);
     const code = await mod.run(args);
     return typeof code === 'number' ? code : 0;
