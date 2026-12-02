@@ -286,6 +286,8 @@ describe('brokered environment', () => {
       // A private temp dir outside the project (dogfood round 3: scratch git repos must not
       // nest inside the analysed repository).
       assert.ok(!env.TMPDIR.startsWith(p.dir) && /unknot-/.test(env.TMPDIR), 'TMPDIR is a private dir outside the project');
+      // macOS: short enough that .NET's pipes fit inside it (a socket path is at most 104 bytes) (#487).
+      if (process.platform === 'darwin') assert.ok(env.TMPDIR.startsWith('/private/tmp/unknot-') && env.TMPDIR.length <= 60, env.TMPDIR);
     } finally {
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete process.env[k];

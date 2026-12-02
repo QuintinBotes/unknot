@@ -6,7 +6,7 @@
 import { forbiddenAtRoot } from '../core/guidance.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, appendFileSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve as resolvePath } from 'node:path';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
@@ -318,7 +318,10 @@ export async function brokerExec(ctx, req) {
   // under TMPDIR behave differently when it sits inside another repository (dogfood
   // round 3: circuit-breaker's suite failed only under Unknot for this reason).
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  const tmp = mkdtempSync(join(transform ? realCwd : tmpdir(), `unknot-${(run?.id ?? 'adhoc').replace(/[^a-z0-9-]/gi, '')}-`));
+  // Short on macOS (#487): a socket path must fit in 104 bytes, and .NET puts its pipes under
+  // TMPDIR only when they fit; the default /var/folders/… path sends them to /tmp, outside it.
+  const tmpBase = transform ? realCwd : process.platform === 'darwin' && existsSync('/private/tmp') ? '/private/tmp' : tmpdir();
+  const tmp = mkdtempSync(join(tmpBase, process.platform === 'darwin' && !transform ? 'unknot-' : `unknot-${(run?.id ?? 'adhoc').replace(/[^a-z0-9-]/gi, '')}-`));
   const wt = /^(.*\/\.unknot\/worktrees\/[^/]+)(\/|$)/.exec(realCwd);
   const rootFiles = wt ? trackedRootFiles(ctx.root) : [];
   // SCIP indexers get precisely their one fresh output file. The command log is appended by

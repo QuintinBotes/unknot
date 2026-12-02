@@ -184,6 +184,8 @@ function sbplString(p) {
  * With `hideRoot` (the main checkout, when the command runs in a slice worktree) only the
  * working directory and MAIN_CHECKOUT_READABLE stay readable there.
  */
+const MSBUILD_PIPES = '#"^/private/tmp/MSBuild"';
+
 export function macosProfile({ writable, network, sockets = [], hideRoot = null, rootFiles = [], cwd = null, loopback = false }) {
   const home = realpathLenient(homedir());
   const lines = ['(version 1)', '(allow default)'];
@@ -199,6 +201,9 @@ export function macosProfile({ writable, network, sockets = [], hideRoot = null,
     if (sockets.length) {
       const sp = sockets.map((p) => `(subpath ${sbplString(realpathLenient(p))})`).join(' ');
       lines.push(`(allow network* (local unix-socket ${sp}))`, `(allow network* (remote unix-socket ${sp}))`);
+      // MSBuild puts its node pipes at /tmp/MSBuild… on macOS whatever TMPDIR says (#487). Only that
+      // prefix: other programs keep control sockets in /tmp (tmux-<uid>/default), out of reach.
+      lines.push(`(allow network* (local unix-socket (regex ${MSBUILD_PIPES})))`, `(allow network* (remote unix-socket (regex ${MSBUILD_PIPES})))`);
     }
   }
   lines.push('(deny file-write*)');
