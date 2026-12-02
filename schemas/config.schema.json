@@ -523,6 +523,10 @@
           "type": "string",
           "pattern": "^\\d+\\s*(ms|s|m|h|d|w)$"
         },
+        "delegation": {
+          "description": "Whether a person may sign a delegation (unknot delegate approve) that approves the plans and machine-proven changes of slices inside its bounds. false forbids it; an organization policy can only turn it off.",
+          "type": "boolean"
+        },
         "via": {
           "description": "Where change approvals come from: local signatures (default), GitHub pull request reviews bound to the head (forge), or either (both). See docs/forge-approvals.md.",
           "enum": ["local", "forge", "both"]

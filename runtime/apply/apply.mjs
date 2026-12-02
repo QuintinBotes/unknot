@@ -15,6 +15,7 @@ import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
 import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
+import { checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
 import { assertEvidence } from '../policy/evidence.mjs';
@@ -87,7 +88,8 @@ function inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash }) {
 export function approvalStatus(ctx, slice, stage, { cfg, commit, diffHash }) {
   const current = currentBinding(ctx, slice, stage, { cfg, commit, diffHash });
   const inherited = inheritedApproval(ctx, slice, stage, { cfg, commit, diffHash });
-  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited });
+  const delegated = (row, binding) => (row.slice_id === slice.id ? delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) : ['a delegated approval is not carried to another slice']);
+  const status = evaluateApprovals(ctx, { config: cfg.config, slice, current, needed: neededApprovals(slice, cfg.config, ctx), inherited, delegated });
   return withForge(ctx, status, { config: cfg.config, slice, current });
 }
 
@@ -153,13 +155,15 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   const approvals = approvalStatus(ctx, slice, 'plan', { cfg, commit });
   // A person's signed lane can stand in for the plan approval of a slice it covers.
   const lane = approvals.satisfied ? { lane: null, reasons: [] } : laneFor(ctx, { cfg, slice });
+  // Then a person's signed delegation (#496), whose bounds the slice must sit inside.
+  const delegation = approvals.satisfied || lane.lane ? { delegation: null, reasons: [] } : delegationFor(ctx, { cfg, slice });
   const guard = () => ({
-    ok: approvals.satisfied || Boolean(lane.lane),
+    ok: approvals.satisfied || Boolean(lane.lane) || Boolean(delegation.delegation),
     id: 'approval.plan',
-    detail: approvals.satisfied ? 'plan approved' : lane.lane ? `plan approved within lane ${lane.lane.id}` : `plan approval missing: roles ${approvals.missing_roles.join(', ') || '—'}; approvers ${approvals.approvers}/${approvals.needed.min_approvers}${approvals.stale.length ? `; stale: ${approvals.stale.map((s) => `${s.id} (${s.reasons.join(', ')})`).join('; ')}` : ''}${slice.campaign_id && !/^no lane/.test(lane.reasons[0] ?? '') ? `; lanes: ${lane.reasons.join('; ')}` : ''}`,
+    detail: approvals.satisfied ? 'plan approved' : lane.lane ? `plan approved within lane ${lane.lane.id}` : delegation.delegation ? `plan approved within delegation ${delegation.delegation.id}` : `plan approval missing: roles ${approvals.missing_roles.join(', ') || '—'}; approvers ${approvals.approvers}/${approvals.needed.min_approvers}${approvals.stale.length ? `; stale: ${approvals.stale.map((s) => `${s.id} (${s.reasons.join(', ')})`).join('; ')}` : ''}${slice.campaign_id && !/^no lane/.test(lane.reasons[0] ?? '') ? `; lanes: ${lane.reasons.join('; ')}` : ''}${delegation.reasons.length ? `; delegations: ${delegation.reasons.join('; ')}` : ''}`,
   });
   if (!guard().ok) {
-    throw new UnknotError('UK_APPROVAL_REQUIRED', guard().detail, { slice_id: sliceId, details: { missing_roles: approvals.missing_roles, stale: approvals.stale, needed: approvals.needed, lanes: lane.reasons } });
+    throw new UnknotError('UK_APPROVAL_REQUIRED', guard().detail, { slice_id: sliceId, details: { missing_roles: approvals.missing_roles, stale: approvals.stale, needed: approvals.needed, lanes: lane.reasons, delegations: delegation.reasons } });
   }
   const protectedTouched = protectedScope(ctx, slice.body.scope.include, config);
   if (protectedTouched.length && !['high', 'critical'].includes(slice.risk)) {
@@ -191,7 +195,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   });
   appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
-  appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null } });
+  appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null, delegation_id: delegation.delegation?.id ?? null } });
   return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };
 }
 
@@ -251,6 +255,15 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
     const fit = checkLaneDiff(lane, stat);
     if (!fit.ok) {
       throw new UnknotError('UK_POLICY_DENIED', `the patch leaves lane ${lane.id}: ${fit.problems.join('; ')}. Shrink it to fit, run \`unknot apply ${sliceId} replan --reason "..."\`, or a person approves this slice's plan (unknot approve ${sliceId} --stage plan)`, { slice_id: sliceId, details: { policy: 'lane.fit', lane: lane.id, problems: fit.problems } });
+    }
+  }
+  // Under a delegation the patch must stay inside its bounds: caps, scope and the diff's own kinds.
+  const delegation = delegationOfSlice(ctx, sliceId);
+  if (delegation) {
+    const removed = delegation.body.kinds.includes('public-interface') || cfg.config.repository?.publishes_api === false ? false : await publicSurfaceRemoved(ctx, { config: cfg.config, slice });
+    const fit = checkDelegatedDiff(delegation, slice.body, stat, { publicSurfaceRemoved: removed });
+    if (!fit.ok) {
+      throw new UnknotError('UK_POLICY_DENIED', `the patch leaves delegation ${delegation.id}: ${fit.problems.join('; ')}. Shrink it to fit, run \`unknot apply ${sliceId} replan --reason "..."\`, or a person approves this slice's plan (unknot approve ${sliceId} --stage plan)`, { slice_id: sliceId, details: { policy: 'delegation.fit', delegation: delegation.id, problems: fit.problems } });
     }
   }
   // A proven deletion must still be one when the patch exists: a line added, or a second file, ends it.

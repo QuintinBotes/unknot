@@ -12,6 +12,7 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- Signed delegation: `unknot delegate approve --scope <glob> --as <approver>` (human) signs bounds once: scope, change kinds, highest risk, per-patch caps and an expiry. Slices inside them are applied with no per-slice plan approval, and their changes are accepted against the delegation when every proof obligation passed by a machine verdict; anything a person must attest, anything outside the bounds, a revocation, expiry or config change falls back to normal approvals. The approval is re-derived from the signed bounds on every read. `delegate status`, `delegate revoke`; `approvals.delegation: false` forbids it (tighten-only). `unknot status` and the pull request body name the delegation (#496).
 - `apply.worktree_files`: globs of files git ignores in the main checkout (.NET restore output, generated sources) copied into each new slice worktree before its baseline, so builds run with the network off. Never part of a diff; secret-shaped, protected, symlinked and linked-dependency paths are skipped and named; bounded; tighten-only (#488).
 - Configure `decomposition.shared_kernel` to exclude platform modules from affinity and graph hub rankings. Decomposition summaries suggest modules from open hub findings (#394).
 - Decomposition can drill into large shared build units at type level, check the resulting boundaries for robustness, and report how much of the unit each sub-candidate covers (#405).

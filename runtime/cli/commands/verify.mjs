@@ -62,7 +62,11 @@ export async function run({ positional, flags }) {
   for (const r of res.results.filter((x) => x.stderr)) lines.push('', `--- ${r.id} stderr (tail) ---`, r.stderr);
   if (res.waiting_for_human.length) lines.push('', `Waiting for human attestation: ${res.waiting_for_human.map((o) => `${o.id} (${o.kind})`).join(', ')} — a person runs: unknot attest <PO-id> --result pass|fail --note "..." --as <approver>`);
   if (res.notes.length) lines.push('', `Notes: ${res.notes.join('; ')}`);
-  if (res.bundle) lines.push('', `Proof bundle: ${res.bundle}. Review it, then a human approves the change: unknot approve ${sliceId} --role <role> --as <approver>`);
+  if (res.delegation?.accepted) lines.push('', `Accepted under delegation ${res.delegation.id}: every obligation passed by a machine verdict. ${res.delegation.message}`);
+  else if (res.bundle) {
+    if (res.delegation) lines.push('', `Delegation ${res.delegation.id} does not accept this change: ${res.delegation.problems.join('; ')}.`);
+    lines.push('', `Proof bundle: ${res.bundle}. Review it, then a human approves the change: unknot approve ${sliceId} --role <role> --as <approver>`);
+  }
   output(lines.join('\n'));
-  return res.state === 'REVIEW_READY' ? 0 : 1;
+  return res.state === 'REVIEW_READY' || res.state === 'ACCEPTED' ? 0 : 1;
 }

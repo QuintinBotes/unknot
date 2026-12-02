@@ -124,6 +124,8 @@ The (human) steps need a separate terminal window: Claude Code's `!` prefix has 
 
 **Fewer steps for low-risk work.** For a campaign of deletions or new tests (dead code, missing tests), approve a lane once instead of each plan: (human) `unknot lane approve CMP-0001 --as <name>`. Claude then applies and verifies every slice that fits (`/unknot:lane`): low risk, no protected paths, and a patch that only deletes code or only changes tests, within a size cap. You still accept the changes, all at once after reading them: (human) `unknot lane review LN-…`, then `unknot approve --lane LN-… --as <name>`.
 
+**Fewer steps for low-risk refactors too.** Sign a delegation once for a bounded class of changes: (human) `unknot delegate approve --scope 'src/**' --as <name>` (refactors, deletions and tests by default, low risk, 5 files and 100 lines per patch, 72 hours). Inside those bounds Claude applies a slice without a per-slice plan approval, and Unknot accepts its change against your signature when every proof obligation passed by a machine verdict. Anything a person must attest, or anything outside the bounds, still comes to you; `unknot delegate revoke DG-…` ends it.
+
 If an assumption in the plan turns out wrong, `/unknot:apply UK-0001 replan` returns the slice to planning. `/unknot:rollback UK-0001` discards an unaccepted slice, or prepares a revert branch for an accepted one.
 
 ## Commands

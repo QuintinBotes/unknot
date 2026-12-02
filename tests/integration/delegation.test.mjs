@@ -1,0 +1,175 @@
+// Signed delegation end to end (#496): a person signs bounds once; the agent applies and verifies a
+// low-risk refactor inside them and the change is accepted against that signature, with no
+// per-slice terminal step. Outside the bounds, after revocation or expiry, and for anything a person
+// must attest, the normal approvals apply. A stored approval row never extends the signed bounds.
+
+import '../helpers/git-env.mjs';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { mkTmp } from '../helpers/tmp.mjs';
+
+process.env.UNKNOT_HOME = mkTmp(join(tmpdir(), 'uk-home-'));
+delete process.env.CLAUDECODE;
+delete process.env.CLAUDE_CODE_ENTRYPOINT;
+
+const { openProject } = await import('../../runtime/context.mjs');
+const { loadConfig, recordAcceptedConfig } = await import('../../runtime/policy/config.mjs');
+const { createCampaign } = await import('../../runtime/plan/campaign.mjs');
+const { generateApproverKey, loadApproverKey } = await import('../../runtime/core/keys.mjs');
+const { digest } = await import('../../runtime/core/canonical.mjs');
+const { nowISO } = await import('../../runtime/core/clock.mjs');
+const D = await import('../../runtime/policy/delegations.mjs');
+const { approvalStatus, currentBinding, finishApply, loadSlice, startApply } = await import('../../runtime/apply/apply.mjs');
+const { verifySlice } = await import('../../runtime/verify/verify.mjs');
+const { startRun, endRun } = await import('../../runtime/state/runs.mjs');
+const { stringifyYAML } = await import('../../runtime/core/yaml.mjs');
+
+const BIN = new URL('../../bin/unknot', import.meta.url).pathname;
+const UTIL = `export function total(items) {
+  let sum = 0;
+  for (const i of items) sum += i.price;
+  return sum;
+}
+`;
+const TEST = `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { total } from '../src/util.mjs';
+test('total', () => assert.equal(total([{ price: 2 }, { price: 3 }]), 5));
+`;
+const g = (cwd, ...args) => execFileSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
+
+test('a signed delegation approves the plan and the machine-proven change of a slice inside its bounds', { timeout: 180_000 }, async () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-deleg-'));
+  for (const d of ['src', 'test', 'db']) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, 'src/util.mjs'), UTIL);
+  writeFileSync(join(dir, 'src/other.mjs'), 'export const one = () => 1;\n');
+  writeFileSync(join(dir, 'test/util.test.mjs'), TEST);
+  writeFileSync(join(dir, 'db/schema.sql'), 'create table orders (id int);\n');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module', scripts: { test: 'node --test test/' } }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+
+  const pub = generateApproverKey('alice', 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({
+    version: 1,
+    mode: 'assist',
+    protected_paths: ['db/**'],
+    commands: { test_unit: ['node', '--test'] },
+    approvers: { alice: { roles: ['code-owner'], public_key: pub } },
+  }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'unknot config');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const { config } = cfg;
+
+  const { slices } = createCampaign(ctx, {
+    config,
+    actor: 'model:main',
+    objective: 'Simplify totals',
+    proposal: {
+      slices: [
+        { objective: 'Use reduce in total', kind: 'code', scope: { include: ['src/util.mjs'] } },
+        { objective: 'Drop the unused orders table', kind: 'code', scope: { include: ['db/schema.sql'] } },
+        { objective: 'Inline one', kind: 'code', scope: { include: ['src/other.mjs'] } },
+      ],
+    },
+  });
+  const [covered, protectedSlice, later] = slices.map((s) => loadSlice(ctx, s.id));
+  assert.equal(covered.risk, 'low');
+
+  const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: covered.id, config, configDigest: cfg.digest });
+  await assert.rejects(startApply(ctx, { cfg, run, sliceId: covered.id, actor: 'model:main' }), (e) => e.code === 'UK_APPROVAL_REQUIRED', 'nothing signed: no patching');
+
+  // The bounds: refactors in src/**, one file and 20 lines per patch, low risk.
+  const key = loadApproverKey('alice', 'correct horse battery');
+  const delegation = D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxFiles: 1, maxLines: 20, role: 'code-owner' });
+  assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], maxFiles: 10_000, role: 'code-owner' }), /cannot exceed the configured limits/);
+  const row = D.recordDelegation(ctx, { config, delegation, approver: 'alice', privateKey: key });
+  assert.deepEqual(D.delegationValidity(D.getDelegation(ctx, row.id), cfg), []);
+  assert.equal(D.delegationFor(ctx, { cfg, slice: covered }).delegation?.id, row.id);
+  assert.match(D.delegationFor(ctx, { cfg, slice: protectedSlice }).reasons.join(' '), /reaches outside src\/\*\*.*protected paths db\/schema\.sql/);
+
+  // The agent applies the covered slice with no per-slice plan approval.
+  await startApply(ctx, { cfg, run, sliceId: covered.id, actor: 'model:main' });
+  let slice = loadSlice(ctx, covered.id);
+  assert.equal(slice.state, 'PATCHING');
+
+  // A patch over the caps leaves the delegation and is refused at finish.
+  writeFileSync(join(slice.worktree, 'src/util.mjs'), 'export const total = (items) => items.reduce((sum, i) => sum + i.price, 0);\n');
+  writeFileSync(join(slice.worktree, 'src/other.mjs'), 'export const one = () => 1; // touched\n');
+  await assert.rejects(finishApply(ctx, { cfg, run, sliceId: covered.id, actor: 'model:main' }), (e) => e.code === 'UK_POLICY_DENIED' && /leaves delegation/.test(e.message) && /2 files changed/.test(e.message));
+  g(slice.worktree, 'checkout', slice.baseline_commit, '--', 'src/other.mjs');
+  await finishApply(ctx, { cfg, run, sliceId: covered.id, actor: 'model:main' });
+
+  // Every obligation passes by machine verdict: the change is accepted against the delegation.
+  const v = await verifySlice(ctx, { cfg, run, sliceId: covered.id, actor: 'model:main' });
+  assert.equal(v.state, 'ACCEPTED', JSON.stringify({ results: v.results, delegation: v.delegation }, null, 1));
+  assert.equal(v.delegation.id, row.id);
+  slice = loadSlice(ctx, covered.id);
+  assert.equal(slice.state, 'ACCEPTED');
+  const ap = ctx.store.get("SELECT * FROM approvals WHERE slice_id = ? AND stage = 'change'", slice.id);
+  assert.equal(JSON.parse(ap.binding).delegation_id, row.id);
+  const status = approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash });
+  assert.ok(status.satisfied);
+  assert.equal(status.valid[0].delegation, row.id);
+  assert.equal(readFileSync(join(dir, 'src/util.mjs'), 'utf8'), UTIL, 'the main checkout was never touched');
+
+  // The approval is re-derived on every read: an obligation a person must attest, or one that failed, voids it.
+  const po = ctx.store.get('SELECT id FROM proof_obligations WHERE slice_id = ? ORDER BY id LIMIT 1', slice.id).id;
+  ctx.store.run('UPDATE proof_obligations SET requires_human = 1 WHERE id = ?', po);
+  assert.equal(approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }).satisfied, false);
+  assert.match(approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }).stale[0].reasons.join(' '), /needs a person/);
+  ctx.store.run("UPDATE proof_obligations SET requires_human = 0, status = 'fail' WHERE id = ?", po);
+  assert.match(approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }).stale[0].reasons.join(' '), /no passing evidence/);
+  ctx.store.run("UPDATE proof_obligations SET status = 'pass' WHERE id = ?", po);
+  assert.ok(approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }).satisfied);
+
+  // A row written straight into the store for a slice outside the bounds counts for nothing.
+  const forgedBinding = { ...currentBinding(ctx, protectedSlice, 'change', { cfg, commit: slice.baseline_commit, diffHash: 'sha256:forged' }), delegation_id: row.id };
+  ctx.store.insert('approvals', { id: 'AP-forged', slice_id: protectedSlice.id, stage: 'change', role: 'code-owner', approver: 'alice', key_fingerprint: row.key_fingerprint, binding: forgedBinding, binding_hash: digest(forgedBinding), signature: row.signature, expires_at: forgedBinding.expires_at, created_at: nowISO() });
+  const forged = approvalStatus(ctx, protectedSlice, 'change', { cfg, commit: slice.baseline_commit, diffHash: 'sha256:forged' });
+  assert.equal(forged.satisfied, false);
+  assert.match(forged.stale[0].reasons.join(' '), /not started under/);
+
+  // status names the delegation a slice relied on.
+  const out = spawnSync(process.execPath, [BIN, 'status', '--json'], { cwd: dir, encoding: 'utf8', env: { ...process.env } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(JSON.parse(out.stdout).slices.find((s) => s.id === covered.id).delegation, row.id);
+
+  // An agent cannot sign or revoke a delegation.
+  for (const args of [['delegate', 'approve', '--scope', 'src/**', '--as', 'alice'], ['delegate', 'revoke', row.id]]) {
+    const r = spawnSync(process.execPath, [BIN, ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, CLAUDECODE: '1' } });
+    assert.notEqual(r.status, 0);
+    assert.match(r.stdout + r.stderr, /must be done by a human/);
+  }
+
+  // Revocation ends coverage; so does expiry, and so does a config change.
+  const laterNow = loadSlice(ctx, later.id);
+  assert.equal(D.delegationFor(ctx, { cfg, slice: laterNow }).delegation?.id, row.id);
+  assert.match(D.delegationFor(ctx, { cfg: { ...cfg, digest: 'sha256:other' }, slice: laterNow }).reasons.join(' '), /configuration changed/);
+  D.revokeDelegation(ctx, row.id, { reason: 'done', actor: 'human:alice' });
+  assert.match(D.delegationFor(ctx, { cfg, slice: laterNow }).reasons.join(' '), /revoked: done/);
+  assert.equal(approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }).satisfied, false, 'a revoked delegation approves nothing');
+  const short = D.recordDelegation(ctx, { config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', expiry: '1ms' }), approver: 'alice', privateKey: key });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(D.delegationFor(ctx, { cfg, slice: laterNow }).reasons.join(' '), new RegExp(`${short.id}: expired`));
+  endRun(ctx, run.id);
+});
+
+test('delegated patch shapes: caps, scope and the diff\'s kinds', () => {
+  const d = { scope: ['src/**'], kinds: ['refactor'], max_changed_files: 2, max_diff_lines: 20 };
+  const body = { kind: 'code', scope: { include: ['src/**'] } };
+  assert.ok(D.checkDelegatedDiff(d, body, { files: 1, lines: 4, added: 2, paths: ['src/a.mjs'] }).ok);
+  assert.match(D.checkDelegatedDiff(d, body, { files: 1, lines: 40, added: 2, paths: ['src/a.mjs'] }).problems.join(), /40 lines changed/);
+  assert.match(D.checkDelegatedDiff(d, body, { files: 1, lines: 4, added: 2, paths: ['lib/a.mjs'] }).problems.join(), /outside src/);
+  assert.match(D.checkDelegatedDiff(d, body, { files: 1, lines: 4, added: 2, paths: ['src/a.mjs'] }, { publicSurfaceRemoved: true }).problems.join(), /public-interface/);
+  assert.match(D.checkDelegatedDiff({ ...d, kinds: ['tests'] }, body, { files: 1, lines: 4, added: 2, paths: ['src/a.mjs'] }).problems.join(), /refactor, which is not delegated/);
+});
+

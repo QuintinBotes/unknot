@@ -95,7 +95,7 @@ export function toOperation(toolName, input = {}, cwd) {
  * runtime's own state, configuration, decisions and keys are never model-writable.
  */
 // `pr` is a common word, so it counts only as the subcommand (after any leading flags).
-const HUMAN_ONLY_TEXT = /\bunknot\b[^\n;|&]*\b(approve|approvals|keys|config\s+accept|run\s+end|policy\s+sign|shred|unlock|lane\s+(?:approve|revoke))\b|\bunknot(?:\s+-\S+)*\s+pr\b/;
+const HUMAN_ONLY_TEXT = /\bunknot\b[^\n;|&]*\b(approve|approvals|keys|config\s+accept|run\s+end|policy\s+sign|shred|unlock|(?:lane|delegate)\s+(?:approve|revoke))\b|\bunknot(?:\s+-\S+)*\s+pr\b/;
 // Commands whose arguments and input are data: words in them name nothing that runs. Anything
 // else (a shell, eval, xargs, an interpreter, a package runner) may run text as code.
 const DATA_ONLY = new Set(['cat', 'echo', 'printf', 'tee', 'gh', 'git', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'ls', 'mkdir', 'touch', 'cp', 'mv', 'diff', 'jq', 'true', 'cd', 'pwd', 'test', '[']);
@@ -243,7 +243,7 @@ export function alwaysOn(ctx, op, { pluginRoot } = {}) {
       return deny('approval.human_only', 'approving a pull request is a person\'s decision (with forge approvals a review can count as an Unknot approval); leave the review to the user');
     }
     if (humanOnlyCommand(cmd)) {
-      return deny('approval.human_only', "approvals, lanes, keys, config acceptance and ending runs are done by a person in a separate terminal window (Claude Code's ! prefix is not interactive); give the user the block headed 'For you, in your own terminal:' from unknot status");
+      return deny('approval.human_only', "approvals, lanes, delegations, keys, config acceptance and ending runs are done by a person in a separate terminal window (Claude Code's ! prefix is not interactive); give the user the block headed 'For you, in your own terminal:' from unknot status");
     }
     if (/(^|[\s;|&])(sqlite3?|python3?|node|perl|ruby)\b[^\n]*\.unknot\/state/.test(cmd) || /\.config\/unknot|UNKNOT_HOME=/.test(cmd)) {
       return deny('state.protected', 'direct access to Unknot state or key material is not allowed');

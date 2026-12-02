@@ -7,6 +7,7 @@ import { head } from '../../apply/git.mjs';
 import { checkoutNote, checkoutNotice } from '../../graph/checkout.mjs';
 import { reapprovalSlices, staleSlices } from '../../plan/staleness.mjs';
 import { waitingProposal } from '../../policy/config.mjs';
+import { delegatedSlices } from '../../policy/delegations.mjs';
 import { humanSteps } from '../../policy/human-steps.mjs';
 import { provenDeletion } from '../../policy/proven.mjs';
 import { activeRun } from '../../state/runs.mjs';
@@ -41,7 +42,9 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
   const runWarning = runOwnerWarning(run, abandonedRun);
   const mapped = ctx.store.meta('mapped_commit');
   const current = head(ctx.root);
-  const slices = ctx.store.all('SELECT id, campaign_id, state, risk, updated_at FROM slices ORDER BY id');
+  // The delegation (#496) a slice was started under, so a reader sees whose signature it relied on.
+  const delegated = delegatedSlices(ctx);
+  const slices = ctx.store.all('SELECT id, campaign_id, state, risk, updated_at FROM slices ORDER BY id').map((s) => (delegated[s.id] ? { ...s, delegation: delegated[s.id] } : s));
   const campaigns = ctx.store.all('SELECT id, status, body FROM campaigns ORDER BY id').map((c) => ({ id: c.id, status: c.status, objective: JSON.parse(c.body).objective }));
   const findings = ctx.store.all('SELECT status, COUNT(*) AS n FROM findings GROUP BY status');
   const expired = ctx.store.get('SELECT COUNT(*) AS n FROM facts WHERE expires_at IS NOT NULL AND expires_at < ?', now).n;
@@ -103,7 +106,7 @@ export async function run({ flags, positional = [] }, { unknotOnPath } = {}) {
     table(campaigns, ['id', 'status', 'objective']),
     '',
     'Slices:',
-    table(slices, ['id', 'campaign_id', 'state', 'risk']),
+    table(slices, ['id', 'campaign_id', 'state', 'risk', ...(Object.keys(delegated).length ? ['delegation'] : [])]),
   ];
   if (tempo) lines.push(tempo.source + ' collected ' + tempo.collected_at + ', expires ' + tempo.expires_at + (tempo.partial ? ' (partial coverage)' : ''));
   if (proven.qualifying.length || proven.not_qualifying.length) {

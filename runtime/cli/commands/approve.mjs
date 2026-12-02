@@ -46,7 +46,7 @@ export async function accept(ctx, cfg, slice, status, approver, { actor = `human
   });
   if (modeRank(cfg.config.mode) >= modeRank('governed')) {
     const { git } = await import('../../apply/git.mjs');
-    git(slice.worktree, ['-c', `user.name=unknot`, '-c', 'user.email=unknot@localhost', 'commit', '-q', '-m', `${slice.id}: ${slice.body.objective}\n\nApproved: ${status.valid.map((v) => `${v.approver} (${v.role})`).join(', ')}\nDiff: ${slice.diff_hash}`]);
+    git(slice.worktree, ['-c', `user.name=unknot`, '-c', 'user.email=unknot@localhost', 'commit', '-q', '-m', `${slice.id}: ${slice.body.objective}\n\nApproved: ${status.valid.map((v) => `${v.approver} (${v.role})${v.delegation ? ` by delegation ${v.delegation}` : ''}`).join(', ')}\nDiff: ${slice.diff_hash}`]);
     return `${slice.id} ACCEPTED and committed on ${slice.branch}. Unknot does not merge or push; open a pull request from that branch.`;
   }
   return `${slice.id} ACCEPTED. The change is staged in ${slice.worktree} on ${slice.branch}; commit and merge it through your normal review flow.`;

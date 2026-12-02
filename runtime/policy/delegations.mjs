@@ -1,0 +1,237 @@
+// Signed delegation (#496): a lane generalised beyond deletions and tests. A person signs, once,
+// bounds: the scope globs (and optionally one campaign), the change kinds, the highest risk, per-slice
+// caps on files and lines, and an expiry. While it holds, a slice inside those bounds needs no
+// per-slice plan approval, and its change is accepted against the same signature when every proof
+// obligation passed by a machine verdict. Anything a person must attest, and anything outside the
+// bounds, falls back to the normal approvals.
+//
+// The authority is the signature over the bounds; nothing stored next to it extends them. A change
+// approval recorded under a delegation is re-derived every time it is read: the delegation must
+// still verify, the slice must still be covered, its patch (as the ledger recorded it) must fit and
+// every obligation must still be machine-proven.
+
+import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
+import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
+import { UnknotError } from '../core/errors.mjs';
+import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
+import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { appendEvent } from '../state/ledger.mjs';
+import { holdsRole } from './approvals.mjs';
+import { modulePaths } from './evidence.mjs';
+import { forgeVia } from './forge.mjs';
+import { CHANGE_KINDS, diffKinds, plannedKinds, refusedKinds } from './kinds.mjs';
+import { laneProblems } from './lanes.mjs';
+import { provenDeletion } from './proven.mjs';
+import { classifyRisk, requiredApprovals } from './risk.mjs';
+import { machineProven } from '../verify/evidence-valid.mjs';
+
+export const DELEGATION_RISKS = Object.freeze(['low', 'medium']);
+export const DELEGATION_DEFAULTS = Object.freeze({ kinds: ['deletion', 'refactor', 'tests'], max_risk: 'low', max_changed_files: 5, max_diff_lines: 100, expiry: '72h' });
+
+const forbidden = (config) => config.approvals?.delegation === false;
+
+/** The delegation a person would sign, checked against the config; throws on bad bounds. */
+export function draftDelegation(ctx, { cfg, scope, campaignId = null, kinds = DELEGATION_DEFAULTS.kinds, maxRisk = DELEGATION_DEFAULTS.max_risk, maxFiles = DELEGATION_DEFAULTS.max_changed_files, maxLines = DELEGATION_DEFAULTS.max_diff_lines, expiry = DELEGATION_DEFAULTS.expiry, role }) {
+  const config = cfg.config;
+  if (forbidden(config)) throw new UnknotError('UK_POLICY_DENIED', 'approvals.delegation is false in this configuration (or the organization policy): delegations are not allowed');
+  if (!Array.isArray(scope) || !scope.length || scope.some((g) => typeof g !== 'string' || !g.trim())) throw new UnknotError('UK_CONFIG_INVALID', 'a delegation needs at least one scope glob (--scope "src/**")');
+  const bad = kinds.filter((k) => !CHANGE_KINDS.includes(k));
+  if (!kinds.length || bad.length) throw new UnknotError('UK_CONFIG_INVALID', `delegation kinds must be some of ${CHANGE_KINDS.join(', ')}${bad.length ? `; got ${bad.join(', ')}` : ''}`);
+  if (!DELEGATION_RISKS.includes(maxRisk)) throw new UnknotError('UK_CONFIG_INVALID', `--max-risk must be ${DELEGATION_RISKS.join(' or ')}`);
+  if (![maxFiles, maxLines].every((n) => Number.isInteger(n) && n > 0)) throw new UnknotError('UK_CONFIG_INVALID', 'delegation caps must be positive integers');
+  if (maxFiles > config.limits.max_changed_files || maxLines > config.limits.max_diff_lines) {
+    throw new UnknotError('UK_POLICY_DENIED', `delegation caps cannot exceed the configured limits (${config.limits.max_changed_files} files, ${config.limits.max_diff_lines} lines)`);
+  }
+  if (!role) throw new UnknotError('UK_CONFIG_INVALID', 'a delegation needs the role it signs as (--role)');
+  if (campaignId && !ctx.store.get('SELECT id FROM campaigns WHERE id = ?', campaignId)) throw new UnknotError('UK_NOT_FOUND', `no campaign ${campaignId}`);
+  return {
+    purpose: 'unknot-delegation-v1',
+    scope: [...new Set(scope.map((g) => g.trim()))].sort(),
+    campaign_id: campaignId,
+    kinds: [...new Set(kinds)].sort(),
+    max_risk: maxRisk,
+    max_changed_files: maxFiles,
+    max_diff_lines: maxLines,
+    role,
+    policy_digest: cfg.digest,
+    expires_at: addMs(nowISO(), parseDuration(expiry)),
+  };
+}
+
+const statement = (delegation, approver) => canonicalJSON({ delegation, approver, purpose: 'unknot-delegation-approval-v1' });
+
+/** Sign and store a delegation. The private key was unlocked with a passphrase on a TTY. */
+export function recordDelegation(ctx, { config, delegation, approver, privateKey, actor }) {
+  if (forbidden(config)) throw new UnknotError('UK_POLICY_DENIED', 'approvals.delegation is false: delegations are not allowed');
+  const reg = config.approvers?.[approver];
+  if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
+  if (!holdsRole(reg, delegation.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${delegation.role}`);
+  const pub = publicKeyOf(privateKey);
+  if (keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+  const row = {
+    id: `DG-${randomId(5)}`,
+    body: delegation,
+    approver,
+    key_fingerprint: keyFingerprint(pub),
+    signature: signText(privateKey, statement(delegation, approver)),
+    expires_at: delegation.expires_at,
+    created_at: nowISO(),
+  };
+  ctx.store.tx(() => {
+    ctx.store.insert('delegations', row);
+    appendEvent(ctx, { type: 'delegation.approved', campaign_id: delegation.campaign_id, actor: actor ?? `human:${approver}`, payload: { delegation_id: row.id, delegation_hash: digest(delegation), scope: delegation.scope, kinds: delegation.kinds, max_risk: delegation.max_risk, caps: [delegation.max_changed_files, delegation.max_diff_lines] } });
+  });
+  return row;
+}
+
+const parse = (row) => ({ ...row, body: typeof row.body === 'string' ? JSON.parse(row.body) : row.body });
+
+export function getDelegation(ctx, id) {
+  const row = ctx.store.get('SELECT * FROM delegations WHERE id = ?', id);
+  if (!row) throw new UnknotError('UK_NOT_FOUND', `no delegation ${id}`);
+  return parse(row);
+}
+
+export const allDelegations = (ctx) => ctx.store.all('SELECT * FROM delegations ORDER BY created_at').map(parse);
+
+/** Why a delegation no longer holds (empty when it does), checked against the current config. */
+export function delegationValidity(d, cfg) {
+  const reasons = [];
+  if (forbidden(cfg.config)) reasons.push('approvals.delegation is false');
+  if (d.revoked_at) reasons.push(`revoked: ${d.revoked_reason ?? 'no reason given'}`);
+  // The signed body is authoritative; the columns only index it.
+  if (!(new Date(d.body.expires_at) > now())) reasons.push('expired');
+  if (d.body.policy_digest !== cfg.digest) reasons.push('the configuration changed since it was signed');
+  const reg = cfg.config.approvers?.[d.approver];
+  if (!reg) reasons.push('approver no longer registered');
+  else if (!holdsRole(reg, d.body.role)) reasons.push('approver no longer holds the role');
+  else if (!verifyText(reg.public_key, statement(d.body, d.approver), d.signature)) reasons.push('signature does not verify');
+  return reasons;
+}
+
+/** Why this delegation's bounds do not cover the slice's plan (empty when they do). */
+export function coverageProblems(ctx, d, slice, config) {
+  const b = d.body;
+  const problems = [];
+  if (b.campaign_id && slice.campaign_id !== b.campaign_id) problems.push(`${slice.id} is not in ${b.campaign_id}`);
+  const inScope = (p) => matchAny(p, b.scope);
+  const include = slice.body.scope?.include ?? [];
+  const known = modulePaths(ctx);
+  const planned = (slice.body.changes ?? []).map((c) => c.path).filter(Boolean);
+  if (!include.length || !scopeReachesOnly(include, inScope, known) || !planned.every(inScope)) problems.push(`scope ${include.join(', ') || '(none)'} reaches outside ${b.scope.join(', ')}`);
+  const refused = refusedKinds({ apply: { allowed_kinds: b.kinds } }, plannedKinds(ctx, slice.body));
+  if (refused.length) problems.push(`planned kinds ${[...new Set(refused)].join(', ')} are not delegated`);
+  problems.push(...laneProblems({ ...slice, state: 'AWAITING_APPROVAL' }, config, ctx, { maxRisk: b.max_risk }));
+  const needed = requiredApprovals(classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: provenDeletion(ctx, slice, { config }) }), config);
+  if (!problems.length && needed.roles[0] !== b.role) problems.push(`${slice.id} needs role ${needed.roles[0]}, not ${b.role}`);
+  return problems;
+}
+
+/**
+ * The delegation that approves this slice's plan right now, or the reasons none does.
+ * @returns {{delegation: object|null, reasons: string[]}}
+ */
+export function delegationFor(ctx, { cfg, slice }) {
+  const reasons = [];
+  for (const d of allDelegations(ctx).reverse()) {
+    const why = [...delegationValidity(d, cfg), ...coverageProblems(ctx, d, slice, cfg.config)];
+    if (!why.length) return { delegation: d, reasons: [] };
+    reasons.push(`${d.id}: ${why.join('; ')}`);
+  }
+  return { delegation: null, reasons };
+}
+
+/** Whether a staged patch stays inside the delegation: caps, scope, and change kinds of the diff itself. */
+export function checkDelegatedDiff(d, body, stat, { publicSurfaceRemoved = false } = {}) {
+  const b = d.body ?? d;
+  const problems = [];
+  if (stat.files > b.max_changed_files) problems.push(`${stat.files} files changed (delegation cap ${b.max_changed_files})`);
+  if (stat.lines > b.max_diff_lines) problems.push(`${stat.lines} lines changed (delegation cap ${b.max_diff_lines})`);
+  const outside = stat.paths.filter((p) => !matchAny(p, b.scope));
+  if (outside.length) problems.push(`changes outside ${b.scope.join(', ')} (${outside.slice(0, 3).join(', ')})`);
+  const refused = refusedKinds({ apply: { allowed_kinds: b.kinds } }, diffKinds(body, stat, { publicSurfaceRemoved }));
+  if (refused.length) problems.push(`the patch is ${[...new Set(refused)].join(', ')}, which is not delegated`);
+  return { ok: problems.length === 0, problems };
+}
+
+/** The delegation a slice was started under, from the ledger (null when a person or a lane approved its plan). */
+export function delegationOfSlice(ctx, sliceId) {
+  const row = ctx.store.get("SELECT payload FROM events WHERE type = 'lane.applied' AND slice_id = ? ORDER BY seq DESC LIMIT 1", sliceId);
+  const id = row ? JSON.parse(row.payload).delegation_id : null;
+  return id ? getDelegation(ctx, id) : null;
+}
+
+/** Slice id → delegation id, for every slice whose latest start was under a delegation. */
+export function delegatedSlices(ctx) {
+  const out = {};
+  for (const r of ctx.store.all("SELECT slice_id, payload FROM events WHERE type = 'lane.applied' ORDER BY seq")) out[r.slice_id] = JSON.parse(r.payload).delegation_id ?? null;
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v));
+}
+
+/** The staged diff stat the ledger recorded at `apply finish` for this diff hash (null if none). */
+const finishedStat = (ctx, slice) => {
+  for (const r of ctx.store.all("SELECT payload FROM events WHERE type = 'apply.finished' AND slice_id = ? ORDER BY seq DESC", slice.id)) {
+    const p = JSON.parse(r.payload);
+    if (p.diff_hash === slice.diff_hash) return p.stat ?? null;
+  }
+  return null;
+};
+
+/**
+ * Why a change approval recorded under a delegation does not count (empty when it does). Re-derived
+ * from the signed delegation and the ledger, never from the approval row alone.
+ */
+export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
+  const reasons = [];
+  if (binding.stage !== 'change') return ['a delegation approves only changes'];
+  if (forgeVia(cfg.config) !== 'local') return ['with forge approvals the change approval is the pull request review'];
+  let d;
+  try {
+    d = getDelegation(ctx, binding.delegation_id);
+  } catch {
+    return [`no delegation ${binding.delegation_id}`];
+  }
+  if (row.approver !== d.approver || row.role !== d.body.role || row.signature !== d.signature) reasons.push('the approval does not match its delegation');
+  reasons.push(...delegationValidity(d, cfg));
+  if (delegationOfSlice(ctx, slice.id)?.id !== d.id) reasons.push(`${slice.id} was not started under ${d.id}`);
+  reasons.push(...coverageProblems(ctx, d, slice, cfg.config));
+  const stat = finishedStat(ctx, slice);
+  if (!stat) reasons.push('no recorded patch for this diff');
+  else reasons.push(...checkDelegatedDiff(d, slice.body, stat).problems);
+  const proof = machineProven(ctx, slice, cfg.config);
+  if (!proof.ok) reasons.push(...proof.problems);
+  return reasons;
+}
+
+/** A change approval row recorded against a delegation: its signature is the delegation's own. */
+export function recordDelegatedApproval(ctx, { d, slice, binding }) {
+  const bound = { ...binding, delegation_id: d.id };
+  const row = {
+    id: `AP-${randomId(5)}`,
+    slice_id: slice.id,
+    stage: 'change',
+    role: d.body.role,
+    approver: d.approver,
+    key_fingerprint: d.key_fingerprint,
+    binding: bound,
+    binding_hash: digest(bound),
+    signature: d.signature,
+    expires_at: bound.expires_at,
+    created_at: nowISO(),
+  };
+  ctx.store.tx(() => {
+    ctx.store.insert('approvals', row);
+    appendEvent(ctx, { type: 'approval.recorded', slice_id: slice.id, campaign_id: slice.campaign_id, actor: `runtime:delegation/${d.id}`, payload: { approval_id: row.id, stage: 'change', role: row.role, binding_hash: row.binding_hash, delegation_id: d.id } });
+  });
+  return row;
+}
+
+export function revokeDelegation(ctx, id, { reason, actor }) {
+  const d = getDelegation(ctx, id);
+  if (d.revoked_at) return d;
+  ctx.store.tx(() => {
+    ctx.store.run('UPDATE delegations SET revoked_at = ?, revoked_reason = ? WHERE id = ?', nowISO(), reason ?? null, id);
+    appendEvent(ctx, { type: 'delegation.revoked', campaign_id: d.body.campaign_id, actor, payload: { delegation_id: id, reason: reason ?? null } });
+  });
+  return getDelegation(ctx, id);
+}

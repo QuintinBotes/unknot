@@ -118,6 +118,12 @@ testHelp('lane', [
   ['revoke', 'LN-id'],
 ]);
 
+testHelp('delegate', [
+  ['approve'],
+  ['status'],
+  ['revoke', 'DG-id'],
+]);
+
 testHelp('run', [
   ['start', 'command'],
   ['end'],

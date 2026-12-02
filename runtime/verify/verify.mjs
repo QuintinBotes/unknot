@@ -11,17 +11,16 @@ import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { forbiddenCommand, guidanceForScope, loadGuidance } from '../core/guidance.mjs';
 import { brokerExec } from '../broker/broker.mjs';
-import { loadSlice, approvalStatus } from '../apply/apply.mjs';
+import { approvalStatus, currentBinding, loadSlice } from '../apply/apply.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { settleProven } from '../policy/proven.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
-import { architecturePolicyDigest } from '../graph/architecture-rules.mjs';
-import { coveragePolicyDigest } from './touched-coverage.mjs';
 import { CHECKS, changedPaths, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
 import { emitProofBundle } from './bundle.mjs';
+import { evidenceValid } from './evidence-valid.mjs';
 
 export function obligationsOf(ctx, sliceId) {
   return ctx.store.all('SELECT * FROM proof_obligations WHERE slice_id = ? ORDER BY CAST(substr(id, 4) AS INTEGER)', sliceId).map((o) => ({ ...o, body: JSON.parse(o.body) }));
@@ -160,26 +159,6 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
 }
 
 /** Evidence for an obligation is valid only if it is for this exact diff. */
-function evidenceValid(ctx, slice, o, config) {
-  if (o.status !== 'pass' || !o.evidence_id) return false;
-  const ev = ctx.store.get('SELECT verdict, diff_hash, record FROM evidence WHERE id = ?', o.evidence_id);
-  if (!ev || ev.verdict !== 'pass' || ev.diff_hash !== slice.diff_hash) return false;
-  const record = JSON.parse(ev.record);
-  if (o.kind === 'transform-reproducible' && (record.kind !== 'builtin' || record.transform_reproducible?.baseline !== slice.baseline_commit ||
-      record.transform_reproducible?.replayed_diff_hash !== slice.diff_hash || record.transform_reproducible?.transform_digest !== digest(slice.body.transform))) return false;
-  if (o.kind === 'architecture-rules' && (record.kind !== 'builtin' ||
-      record.architecture_rules?.policy_digest !== architecturePolicyDigest(config))) return false;
-  if (o.kind === 'characterization' && config.commands?.test_coverage && record.kind !== 'human') {
-    if (!record.touched_coverage?.measured || record.touched_coverage.policy_digest !== coveragePolicyDigest(config)) return false;
-  }
-  const want = digest(record);
-  for (const e of ctx.store.all("SELECT payload FROM events WHERE type = 'evidence.recorded' AND slice_id = ?", slice.id)) {
-    const p = JSON.parse(e.payload);
-    if (p.evidence === o.evidence_id && p.obligation === o.id && p.record_digest === want && p.verdict === 'pass' && p.diff_hash === slice.diff_hash) return true;
-  }
-  return false;
-}
-
 // Which configured command an obligation planned before #499 (no command_name) runs, by kind.
 const LEGACY_COMMAND = { unit: 'test_unit', characterization: 'test_unit', parse: 'build', typecheck: 'typecheck', integration: 'test_integration', contract: 'contract', 'security-scan': 'sast', 'migration-rehearsal': 'migration_rehearsal', performance: 'performance' };
 
@@ -285,5 +264,30 @@ export function attest(ctx, { cfg, run, obligationId, result, note, approver, pr
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */
 export async function verifySlice(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
-  return withSpan('verify', {}, () => verifySliceInner(ctx, opts));
+  const summary = await withSpan('verify', {}, () => verifySliceInner(ctx, opts));
+  return summary.state === 'REVIEW_READY' ? { ...summary, ...(await acceptDelegated(ctx, opts)) } : summary;
+}
+
+/**
+ * A slice started under a signed delegation (#496) whose every obligation passed by machine
+ * verdict is accepted against that signature. Anything short of that leaves it REVIEW_READY for a
+ * person, with the reasons. With forge approvals the pull request review stays the change approval.
+ */
+async function acceptDelegated(ctx, { cfg, sliceId }) {
+  const { delegatedApprovalProblems, delegationOfSlice, recordDelegatedApproval } = await import('../policy/delegations.mjs');
+  const d = delegationOfSlice(ctx, sliceId);
+  if (!d) return {};
+  const slice = loadSlice(ctx, sliceId);
+  const binding = { ...currentBinding(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }), delegation_id: d.id };
+  const problems = delegatedApprovalProblems(ctx, { cfg, slice, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding });
+  if (problems.length) {
+    appendEvent(ctx, { type: 'delegation.declined', slice_id: slice.id, actor: 'runtime:verifier', payload: { delegation_id: d.id, diff_hash: slice.diff_hash, problems } });
+    return { delegation: { id: d.id, accepted: false, problems } };
+  }
+  recordDelegatedApproval(ctx, { d, slice, binding });
+  const status = approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash });
+  if (!status.satisfied) return { delegation: { id: d.id, accepted: false, problems: [`still needed: roles ${status.missing_roles.join(', ') || '—'}`] } };
+  const { accept } = await import('../cli/commands/approve.mjs');
+  const message = await accept(ctx, cfg, slice, status, d.approver, { actor: `runtime:delegation/${d.id}` });
+  return { state: 'ACCEPTED', delegation: { id: d.id, accepted: true, message } };
 }

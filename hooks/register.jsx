@@ -19,7 +19,7 @@ const PANE = 'unknot-panel'
 const panel = atom({ plugin: 'unknot', key: 'panel' }, { status: null, at: null, error: null, isUninitialised: false }, { shape: 'panel-1' })
 
 // The only two commands the mod runs, both read-only. Nothing here may run approve, attest,
-// config accept, lane approve or any other command that records a person's decision.
+// config accept, lane approve, delegate approve or any other command that records a person's decision.
 // Both open the project read-only; the paths go after `--`, so none is read as a flag.
 const STATUS = ['status', '--read-only', '--json']
 const PATCHING = ['slice', 'patching', '--json']

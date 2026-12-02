@@ -30,13 +30,13 @@ export const LANE_DEFAULTS = Object.freeze({ kinds: ['deletion', 'tests'], max_c
 const classify = (slice, config, ctx) => classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: ctx ? provenDeletion(ctx, slice, { config }) : null });
 const neededFor = (slice, config, ctx) => requiredApprovals(classify(slice, config, ctx), config);
 
-/** Why a slice cannot be in a lane (empty when it can). */
-export function laneProblems(slice, config, ctx = null) {
+/** Why a slice cannot be in a lane (empty when it can); a delegation (#496) may raise the risk to `maxRisk`. */
+export function laneProblems(slice, config, ctx = null, { maxRisk = 'low' } = {}) {
   const problems = [];
   if (slice.state !== 'AWAITING_APPROVAL') problems.push(`state ${slice.state}`);
   const current = classify(slice, config, ctx);
   const risk = riskRank(current.risk) > riskRank(slice.risk) ? current.risk : slice.risk;
-  if (risk !== 'low') problems.push(`${risk} risk`);
+  if (riskRank(risk) > riskRank(maxRisk)) problems.push(`${risk} risk`);
   const needed = requiredApprovals(current, config);
   if (needed.roles.length !== 1 || needed.min_approvers > 1) problems.push(`needs ${needed.roles.join('+')} from ${needed.min_approvers} approver(s)`);
   const touched = protectedScope(ctx, slice.body.scope?.include ?? [], config);
