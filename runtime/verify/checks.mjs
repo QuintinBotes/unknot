@@ -7,6 +7,7 @@ import { storedExtractions } from '../state/extraction-cache.mjs';
 import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
+import { modelled, removedLines, removedPublic } from './public-lines.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadAdapters } from '../../adapters/registry.mjs';
@@ -170,9 +171,24 @@ export const CHECKS = {
     const added = after.filter((c) => !before.has(sccKey(c)) && ![...before].some((k) => c.every((x) => k.split('|').includes(x))));
     return added.length ? { verdict: 'fail', detail: `new dependency cycle(s): ${added.map((c) => c.slice(0, 6).join(' → ')).join('; ')}`, data: { cycles: added } } : { verdict: 'pass', detail: `no new cycles (${after.length} pre-existing)`, data: {} };
   },
-  api({ pair, changes }) {
+  api({ pair, changes, patch, slice }) {
     const removed = [];
     const unused = [];
+    // Languages without a modelled public surface are read lexically from the diff (#500).
+    const unjudged = [];
+    const unmodelled = new Set();
+    const removedByFile = removedLines(patch);
+    for (const c of changes) {
+      const language = languageOf(c.path);
+      const gone = removedByFile.get(c.path) ?? [];
+      if (!language || modelled(language) || !gone.length) continue;
+      unmodelled.add(language);
+      const before = slice?.worktree && slice?.baseline_commit
+        ? git(slice.worktree, ['show', `${slice.baseline_commit}:${c.path}`], { check: false }).stdout : '';
+      const pub = removedPublic(language, before, gone);
+      if (pub === null) unjudged.push(`${c.path}: ${gone.length} line(s) removed or changed`);
+      else for (const p of pub) unjudged.push(`${c.path}:${p.line} ${p.text}`);
+    }
     for (const c of changes) {
       const id = `module:${c.path}`;
       const was = pair.before.node(id);
@@ -194,7 +210,16 @@ export const CHECKS = {
     }
     const note = unused.length ? `public but unused in this repository; consumers outside it are not visible: ${unused.slice(0, 10).join('; ')}` : null;
     if (removed.length) return { verdict: 'fail', detail: `public surface removed: ${removed.slice(0, 10).join('; ')}`, data: { removed, ...(unused.length && { unused_public: unused }) } };
-    return { verdict: 'pass', detail: note ? `only unused public members removed (${note})` : 'exports and endpoints of changed modules preserved', data: unused.length ? { unused_public: unused, note } : {} };
+    const langs = [...unmodelled].sort().join(', ');
+    if (unjudged.length) {
+      return {
+        verdict: 'inconclusive', needsHuman: true,
+        detail: `public declarations removed or changed in ${langs}, whose public surface Unknot does not model; a person confirms compatibility: ${unjudged.slice(0, 10).join('; ')}${unjudged.length > 10 ? `; +${unjudged.length - 10} more` : ''}`,
+        data: { public_lines: unjudged, unmodelled: [...unmodelled].sort() },
+      };
+    }
+    const lexical = unmodelled.size ? `; ${langs}: public surface not modelled, and no public declaration was removed or changed` : '';
+    return { verdict: 'pass', detail: (note ? `only unused public members removed (${note})` : 'exports and endpoints of changed modules preserved') + lexical, data: unused.length ? { unused_public: unused, note } : {} };
   },
   complexity({ pair, changes, config }) {
     const allowed = config.quality.max_complexity_increase ?? 0;

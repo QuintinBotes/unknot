@@ -70,6 +70,10 @@ const row = (value) => {
     frontend: false,
     frontendByDirectory: false,
     qualityFamily: null,
+    // How the api-compatibility check reads public declarations (#500): 'modelled' (the derived
+    // public_surface), 'braced' (public/protected, interface members, public signatures), 'capitalised'
+    // (Go's exported names), 'pub' (Rust), 'public' (PHP keyword), or null (not read: a person confirms).
+    publicSurface: null,
     config: false,
     documentation: false,
     template: false,
@@ -174,6 +178,7 @@ export const testGlobs = () => languages().flatMap((value) => value.testGlobs);
 export const longLineGeneratedExtensions = () => languages().flatMap((value) => value.longLineGeneratedExtensions);
 export const pathMentionExtensions = () => languages().flatMap((value) => value.pathMentionExtensions);
 export const analysesFor = (id) => language(id)?.analyses ?? [];
+export const publicSurfaceRule = (id) => language(id)?.publicSurface ?? null;
 export const analysisNames = () => [...new Set(languages().flatMap((value) => value.analyses))];
 export const languagesForEcosystem = (ecosystem) => languages().filter((value) => value.ecosystems.includes(ecosystem)).map((value) => value.id);
 
@@ -184,6 +189,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...code,
     id: ids.JAVASCRIPT,
+    publicSurface: 'modelled',
     extensions: ['.js', '.mjs', '.cjs', '.jsx'],
     resolverExtensions: ['.js', '.jsx', '.mjs', '.cjs'],
     adapter: 'javascript',
@@ -200,6 +206,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...code,
     id: ids.TYPESCRIPT,
+    publicSurface: 'modelled',
     extensions: ['.ts', '.mts', '.cts', '.tsx'],
     resolverExtensions: ['.ts', '.tsx', '.mts', '.cts'],
     noJsxExtensions: ['.ts', '.mts', '.cts'],
@@ -224,6 +231,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...code,
     id: ids.PYTHON,
+    publicSurface: 'modelled',
     extensions: ['.py', '.pyi'],
     adapter: 'python',
     qualityFamily: QUALITY_FAMILIES.PYTHON,
@@ -238,6 +246,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.GO,
+    publicSurface: 'capitalised',
     extensions: ['.go'],
     lexer: { char: true, backtick: true, rawTick: true },
     declarations: { functionPatterns: [
@@ -281,6 +290,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.JAVA,
+    publicSurface: 'braced',
     extensions: ['.java'],
     lexer: { char: true, tq: true },
     declarations: { typePatterns: [/(?<![.\w])(@interface|class|interface|enum|record)\s+([A-Za-z_$][\w$]*)/g] },
@@ -315,6 +325,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.KOTLIN,
+    publicSurface: 'braced',
     extensions: ['.kt', '.kts'],
     lexer: { char: true, tq: true, nested: true },
     declarations: {
@@ -368,6 +379,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.CSHARP,
+    publicSurface: 'braced',
     extensions: ['.cs'],
     lexer: { char: true, tq: true, verbatim: true },
     declarations: { typePatterns: [/(?<![.\w@])(class|interface|struct|enum|record(?:\s+(?:class|struct))?)\s+([A-Za-z_]\w*)/g] },
@@ -404,6 +416,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.RUST,
+    publicSurface: 'pub',
     extensions: ['.rs'],
     lexer: { char: true, nested: true, rustRaw: true, multi: true },
     declarations: {
@@ -465,6 +478,7 @@ const generic = { ...code, adapter: 'generic', generic: true, lexical: true };
   {
     ...generic,
     id: ids.PHP,
+    publicSurface: 'public',
     extensions: ['.php'],
     lexer: { php: true, sq: true, multi: true, hash: true, backtick: true },
     declarations: {
