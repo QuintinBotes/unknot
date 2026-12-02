@@ -19,7 +19,7 @@ import { matcher } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.4.3';
+const VERSION = '0.4.4';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
@@ -445,7 +445,7 @@ async function link(ctx) {
       return typeIds.get(path);
     };
     const { path } = r;
-    const unref = r.members.filter((member) => !member.refs).map((member) => `${member.owner ? `${member.owner}.` : ''}${member.name}`).sort();
+    const unref = r.members.filter((member) => !member.refs && !member.unresolved).map((member) => `${member.owner ? `${member.owner}.` : ''}${member.name}`).sort();
     const out = [nodeFact('module', path, {
       name: path,
       path,

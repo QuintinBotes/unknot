@@ -314,6 +314,10 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
   return out;
 }
 
+// scip-dotnet files members it could not place in their type (seen with primary constructors) under
+// `<invalid-global-code>` and records none of their uses (#485): the index cannot say they are unused.
+const unresolvedOwner = (sym) => sym.includes('`<invalid-global-code>`#');
+
 /**
  * Document `i`'s result from its pass 2 (`local`) and pass 1 (`one`). `counts(symbol)` is
  * [references, reads, reads outside the definition] over every mapped document.
@@ -340,7 +344,7 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
     return false;
   };
   const names = templateNames.get(language);
-  const isRead = (sym) => Boolean(counts(sym)[2] || local.annotated.has(sym) || readThroughSuper(sym) || names?.has(classify(sym)?.name));
+  const isRead = (sym) => Boolean(unresolvedOwner(sym) || counts(sym)[2] || local.annotated.has(sym) || readThroughSuper(sym) || names?.has(classify(sym)?.name));
   const typeOf = (t) => (def.get(t)?.k === KIND.type ? def.get(t) : undefined);
   const typeSymbolsOf = (sym) => {
     const rel = typeRel.get(sym);
@@ -392,7 +396,7 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
     language,
     definitions: m.definitions,
     types: m.types,
-    members: members.map((s) => ({ ...classify(s), kind: def.get(s).k === KIND.method ? 'method' : 'member', refs: counts(s)[0], reads: counts(s)[1] })),
+    members: members.map((s) => ({ ...classify(s), kind: def.get(s).k === KIND.method ? 'method' : 'member', refs: counts(s)[0], reads: counts(s)[1], ...(unresolvedOwner(s) && { unresolved: true }) })),
     deps,
     links,
     retained: local.retained,
