@@ -15,6 +15,14 @@ test('unix sockets are allowed only inside the run directories, never globally (
   assert.ok(!/unix-socket/.test(macosProfile({ writable: ['/w'], network: false, sockets: [] })));
 });
 
+test('MSBuild node pipes in /tmp are reachable, nothing else in /tmp is (#487)', () => {
+  const prof = macosProfile({ writable: ['/w'], network: false, sockets: ['/w/run'] });
+  assert.match(prof, /\(allow network\* \(local unix-socket \(regex #"\^\/private\/tmp\/MSBuild"\)\)\)/);
+  assert.match(prof, /\(allow network\* \(remote unix-socket \(regex #"\^\/private\/tmp\/MSBuild"\)\)\)/);
+  assert.ok(!/unix-socket \(subpath "\/(private\/)?tmp"\)/.test(prof), 'not all of /tmp: tmux and other control sockets live there');
+  assert.ok(!/MSBuild/.test(macosProfile({ writable: ['/w'], network: false, sockets: [] })), 'transforms get no sockets at all');
+});
+
 test('agent and tool credentials are hidden; the main checkout is hidden except the worktree, .git and dependency directories', () => {
   const prof = macosProfile({ writable: ['/p/.unknot/worktrees/UK-1'], network: false, hideRoot: '/p', cwd: '/p/.unknot/worktrees/UK-1' });
   for (const s of ['.claude.json', '/.claude"', '.codex', '.terraform.d', 'credentials.toml']) assert.ok(prof.includes(s), s);

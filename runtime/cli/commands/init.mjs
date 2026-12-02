@@ -126,6 +126,8 @@ function detectDotnet(root, files, commands, notes) {
   commands.test_unit ??= ['dotnet', 'test', target];
   notes.push(`dotnet: ${sols.length ? 'solution' : 'project'} ${target}${sols.length > 1 ? `; other solutions not used: ${sols.slice(1).join(', ')}` : ''}`);
   if (!onPath('dotnet')) notes.push('dotnet is not on PATH: install the .NET SDK before baseline checks run, or every check will fail');
+  // The test host reports to `dotnet test` over TCP on localhost, which the sandbox denies by default (#487).
+  notes.push('dotnet test needs loopback inside the command sandbox: set security.sandbox_loopback: true before apply or verify runs tests');
   const sdk = readJSON(join(root, 'global.json'))?.sdk?.version;
   if (sdk) notes.push(`global.json pins .NET SDK ${sdk}`);
   return target;
