@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { GATES, RELEASE_GATES, gate, generateFixture, touch } from '../../../scripts/bench.mjs';
+import { GATES, RELEASE_GATES, SYNTHETIC_GATES, gate, generateFixture, touch } from '../../../scripts/bench.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const listing = (dir) => {
@@ -42,6 +42,15 @@ test('the bench gate checks the ratios of #88 against their bounds', () => {
   assert.deepEqual(run(100, 10, 20, 30, 10), { ratios: { unchanged_vs_cold: 0.1, changed_vs_unchanged: 2, store_vs_tree: 3 }, over: [] }, 'each bound is inclusive');
   assert.deepEqual(run(100, 11, 23, 31, 10).over, ['unchanged_vs_cold', 'changed_vs_unchanged', 'store_vs_tree']);
   assert.deepEqual(run(100, 5, 11, 1, 10).over, ['changed_vs_unchanged']);
+});
+
+test('the synthetic tiers bound the store per mapped file and only report store / tree (#467)', () => {
+  assert.deepEqual(SYNTHETIC_GATES, { unchanged_vs_cold: 0.1, changed_vs_unchanged: 2, store_bytes_per_file: 8192 });
+  // main at 50k (#145): cold 255.3 s, no change 0.62 s, 10 files 1.17 s, store 340,265,416 bytes, tree 24,481,117 bytes.
+  const main = { cold: { wall_ms: 255300 }, unchanged: { wall_ms: 620 }, incremental: { wall_ms: 1170 }, files: 50000, store_bytes: 340265416, tree_bytes: 24481117 };
+  assert.deepEqual(gate(main, SYNTHETIC_GATES).over, [], 'main passes although its store is 13.9 times the tree');
+  assert.deepEqual(gate({ ...main, store_bytes: main.store_bytes * 2 }, SYNTHETIC_GATES).over, ['store_bytes_per_file']);
+  assert.deepEqual(gate(main).over, ['store_vs_tree'], 'the real-repository bound is unchanged');
 });
 
 test('the release gate checks only the bounds main meets: no change and changed against cold', () => {

@@ -92,6 +92,7 @@ All notable changes are documented here. The format follows
 ### Changed
 
 - The MCP `graph_hubs` tool ranks hubs from the store, as `unknot graph hubs` does, instead of loading the whole graph: its first call on a 1.25M-edge repository went from 12.8 s to milliseconds with a ranking already saved, about 3 s without, with the same result (#472).
+- `scripts/bench.mjs --gate` bounds the synthetic tiers' store at 8 KiB per mapped file (`SYNTHETIC_GATES`) and reports the store against the tree without gating it: tiny synthetic files kept that ratio near 14 at every tier, so the gate always failed. `scripts/bench-map.mjs` keeps the 3× store bound on a real repository (#467).
 - A re-map reuses extraction and analysis coverage from the census, relinks JavaScript and Python files reached by an edit, and projects affected pages when the previous publication matches. Git history reuses churn and co-change totals when new commits extend the saved history window. Map JSON reports extraction, linking, history and projection work (#145).
 
 - JavaScript and TypeScript barrel imports count toward the modules supplying the exports in hub rankings and decomposition coupling. Graph queries retain the original imports, and decomposition keeps barrels in candidate and slice scope. Decomposition excludes private tooling-only JavaScript workspace packages without production consumers and reports their paths (#386).
