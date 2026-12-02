@@ -12,6 +12,7 @@ import * as S from '../../../helpers/scip.mjs';
 import { mapRepository } from '../../../../runtime/graph/builder.mjs';
 import { indexedCommit, scipChecks } from '../../../../adapters/semantic/scip/locate.mjs';
 import { graphPair } from '../../../../runtime/verify/checks.mjs';
+import { diagnose } from '../../../../runtime/diagnose/engine.mjs';
 
 after(() => K.cleanup());
 
@@ -331,6 +332,31 @@ test('after a checkout or reset to older code, the files that differ from what t
   assert.equal(indexedCommit(p.dir, entry), tip);
   rmSync(join(p.dir, '.git', 'logs'), { recursive: true, force: true });
   assert.equal(indexedCommit(p.dir, entry), K.git(p.dir, 'rev-parse', 'HEAD').trim());
+});
+
+test("a member scip-dotnet files under <invalid-global-code> is not reported unused (#485)", async () => {
+  // A primary-constructor class: scip-dotnet defines `_mailer` under a broken owner and records no read of it.
+  const WIDGETS = 'namespace Shop\n{\n    public sealed class Widgets(Mailer mailer)\n    {\n        private readonly Mailer _mailer = mailer;\n        public void Go() { _mailer.Send(); }\n    }\n}\n';
+  const p = K.makeProject({ files: { ...FILES, 'Shop/Widgets.cs': WIDGETS } });
+  const widgets = S.sym('Shop', 'Widgets');
+  const broken = S.sym('Shop', '`<invalid-global-code>`', '_mailer.');
+  const go = S.sym('Shop', '`<invalid-global-code>`', 'Go().');
+  const bytes = indexBytes();
+  bytes.documents.push(S.document({ path: 'Shop/Widgets.cs', occurrences: [def(widgets, 2), def(broken, 4), ref(sy.mailer, 4, 0), def(go, 5), ref(sy.send, 5, 0)] }));
+  S.writeIndex(join(p.dir, 'index.scip'), bytes);
+  await map(p);
+  const edge = importEdge(p, 'Shop/Widgets.cs', 'Shop/Mailer.cs');
+  assert.ok(edge, 'Widgets imports Mailer');
+  assert.ok(!edge.declared_only, JSON.stringify(edge));
+  assert.ok(!(moduleAttrs(p, 'Shop/Widgets.cs').semantic?.unreferenced ?? []).some((n) => /_mailer/.test(n)));
+  // A member the index resolved and nobody reads is still reported.
+  assert.equal(importEdge(p, 'Shop/OrderService.cs', 'Shop/Mailer.cs').declared_only, true);
+  const config = K.cfg({ mode: 'plan' });
+  const { run } = K.startTestRun(p, { command: 'diagnose' });
+  await diagnose(p.ctx, { config, run, scope: [] });
+  const titles = p.ctx.store.all("SELECT body FROM findings WHERE kind = 'code.unused-injected-member'").map((r) => JSON.parse(r.body).title);
+  assert.ok(!titles.some((t) => /Widgets/.test(t)), titles.join('; '));
+  assert.ok(titles.some((t) => /OrderService/.test(t)), titles.join('; '));
 });
 
 // --- any language: the decision comes from the index alone --------------------------------------------------
