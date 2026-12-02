@@ -55,7 +55,7 @@ export function detectFramework(path, text = '') {
   if ((m = /(?:^|\/)migrations\/(\d{4})_(.+)\.py$/.exec(p))) {
     return { framework: 'django', version: m[1], order_key: m[1], description: m[2] };
   }
-  if (/(?:^|\/)(?:db\.)?changelog[^/]*\.(xml|ya?ml|json)$/i.test(p) || (/\.(xml|ya?ml|json)$/.test(name) && /databaseChangeLog/.test(text.slice(0, 4000)))) {
+  if (/\.(xml|ya?ml|json)$/i.test(name) && /databaseChangeLog/.test(text.slice(0, 4000))) {
     return { framework: 'liquibase', version: null, order_key: name, description: name };
   }
   if (/\.sql$/i.test(name) && /^--\s*liquibase formatted sql/i.test(text.slice(0, 200))) {
