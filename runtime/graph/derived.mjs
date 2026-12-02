@@ -362,11 +362,28 @@ export function lookupGraph(store) {
   const shape = (r) => r && { id: r.id, type: r.type, name: r.name, path: r.path, attrs: r.attrs, label: r.label, fact_ids: JSON.parse(r.fact_ids) };
   const byType = new Map();
   const nodes = (type) => store.all('SELECT * FROM nodes WHERE type = ? ORDER BY id', type).map((r) => shape({ ...r, attrs: JSON.parse(r.attrs) }));
+  const edge = (r) => ({ id: r.id, type: r.type, from: r.src, to: r.dst, attrs: JSON.parse(r.attrs), label: r.label, fact_ids: JSON.parse(r.fact_ids) });
   return {
     node: (id) => shape(g.node(id)),
     nodes: (type) => byType.get(type) ?? byType.set(type, nodes(type)).get(type),
     out: g.out,
     in: g.in,
+    /** The first `limit` nodes of a type in id order, and how many there are (#481). */
+    nodePage: (type, limit) => ({
+      nodes: store.all('SELECT * FROM nodes WHERE type = ? ORDER BY id LIMIT ?', type, limit).map((r) => shape({ ...r, attrs: JSON.parse(r.attrs) })),
+      total: store.get('SELECT COUNT(*) AS n FROM nodes WHERE type = ?', type).n,
+    }),
+    /** The first `limit` edges of a type in id order, and how many there are (#481). */
+    edgePage: (type, limit) => ({
+      edges: store.all('SELECT * FROM edges WHERE type = ? ORDER BY id LIMIT ?', type, limit).map(edge),
+      total: store.get('SELECT COUNT(*) AS n FROM edges WHERE type = ?', type).n,
+    }),
+    /** Node and edge totals and nodes per type, types in the order of their first node id, as Graph gives them. */
+    counts: () => {
+      const types = {};
+      for (const r of store.all('SELECT type, COUNT(*) AS n, MIN(id) AS first FROM nodes GROUP BY type ORDER BY first')) types[r.type] = r.n;
+      return { nodes: Object.values(types).reduce((a, b) => a + b, 0), edges: store.get('SELECT COUNT(*) AS n FROM edges').n, types };
+    },
   };
 }
 

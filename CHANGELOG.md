@@ -91,6 +91,7 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- The MCP tool `graph_query` answers its listings (counts by type, the nodes of a type, the edges of a type) from the store, as `unknot graph stats|nodes|edges` do, instead of loading the whole graph: the first `{"type":"module","limit":2}` on a 1.25M-edge repository went from 5.3 s to 15 ms with the same result (#481).
 - The MCP `graph_hubs` tool ranks hubs from the store, as `unknot graph hubs` does, instead of loading the whole graph: its first call on a 1.25M-edge repository went from 12.8 s to milliseconds with a ranking already saved, about 3 s without, with the same result (#472).
 - `scripts/bench.mjs --gate` bounds the synthetic tiers' store at 8 KiB per mapped file (`SYNTHETIC_GATES`) and reports the store against the tree without gating it: tiny synthetic files kept that ratio near 14 at every tier, so the gate always failed. `scripts/bench-map.mjs` keeps the 3× store bound on a real repository (#467).
 - Questions about one node read it and its edges from the store's indexes instead of loading the whole graph: `graph neighbourhood`, `graph edges <node>`, `--from`/`--to`, and the MCP tools `graph_query` with `id` and `graph_neighbourhood`. Same output; on a 1.25M-edge repository 0.1–1.4 s and under 110 MB instead of 7–11 s and 2.1 GB, about 0.7 s and 530 MB when a type or file name has to be looked up among all modules (#473).

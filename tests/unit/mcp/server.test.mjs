@@ -336,6 +336,25 @@ test('graph_query: edges without an id, direction with an id, compact by default
   const full = await c.call('graph_query', { type: 'file', limit: 1, full: true });
   assert.ok(full.structuredContent.nodes[0].fact_ids);
   assert.equal(full.structuredContent.nodes[0].attrs.blob.length, 200);
+
+  // Listings read the store (#481): the same answers as the loaded graph gives.
+  const { Graph } = await import('../../../runtime/graph/graph.mjs');
+  const ro = openProject(proj, { readOnly: true });
+  const g = Graph.fromStore(ro.store);
+  ro.store.close();
+  const types = {};
+  for (const n of g.nodes()) types[n.type] = (types[n.type] ?? 0) + 1;
+  const counts = (await c.call('graph_query', {})).structuredContent;
+  assert.deepEqual(counts, { ...g.size, types, hint: 'pass type, edge_type or id for detail' });
+  assert.deepEqual(Object.keys(counts.types), Object.keys(types), 'types in the order of their first node');
+  for (const type of ['module', 'file', 'nothing']) {
+    const r = (await c.call('graph_query', { type, limit: 3, full: true })).structuredContent;
+    assert.deepEqual({ nodes: r.nodes, total: r.total }, { nodes: g.nodes(type).slice(0, 3), total: g.nodes(type).length }, type);
+  }
+  for (const edgeType of ['IMPORTS', 'TESTS', 'NOPE']) {
+    const r = (await c.call('graph_query', { edge_type: edgeType, limit: 3, full: true })).structuredContent;
+    assert.deepEqual({ edges: r.edges, total: r.total }, { edges: g.edges(edgeType).slice(0, 3), total: g.edges(edgeType).length }, edgeType);
+  }
 });
 
 test('graph_query: default limit 50, byte cap marks truncation and says how to narrow', async () => {
@@ -483,11 +502,15 @@ test('graph calls on one map load the graph once; a re-map is seen; a bad patter
   const mod = (n) => nodeFact('module', `src/${n}.ts`, { name: n, path: `src/${n}.ts` }, p);
   project(ctx, [mod('a')], { commit: 'a', observedAt: '2026-01-01T00:00:00Z' });
   const load = t.mock.method(Graph, 'fromStore');
+  // Listings and hubs read the store and load no graph (#472, #481); search_text holds one per map.
   for (let i = 0; i < 3; i++) assert.equal(TOOLS.graph_query.run(ctx, { type: 'module' }).total, 1);
   TOOLS.graph_hubs.run(ctx, {});
+  assert.equal(load.mock.callCount(), 0);
+  for (let i = 0; i < 3; i++) await TOOLS.search_text.run(ctx, { text: 'src' });
   assert.equal(load.mock.callCount(), 1);
   project(ctx, [mod('a'), mod('b')], { commit: 'b', observedAt: '2026-01-01T00:00:01Z' });
   assert.equal(TOOLS.graph_query.run(ctx, { type: 'module' }).total, 2);
+  await TOOLS.search_text.run(ctx, { text: 'src' });
   assert.equal(load.mock.callCount(), 2);
   await assert.rejects(TOOLS.search_text.run(ctx, { text: '((', regex: true }), { code: 'UK_SCHEMA_INVALID' });
   ctx.store.close();

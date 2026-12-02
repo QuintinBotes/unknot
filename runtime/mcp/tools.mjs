@@ -193,19 +193,16 @@ export const TOOLS = {
         if (note) result.note = note;
         return capResult(result, ['edges'], 'narrow with edge_type and direction, or lower limit');
       }
-      const g = graphOf(ctx);
       if (a.type && a.edge_type) throw new UnknotError('UK_SCHEMA_INVALID', "pass type (list nodes) or edge_type (list edges), not both; to filter one node's edges pass id");
+      // Listings read the store, as `unknot graph nodes|edges|stats` do, without loading the graph (#481).
+      const g = lookupGraph(ctx.store);
       if (a.edge_type) {
-        const edges = g.edges(a.edge_type);
-        return capResult({ edges: edges.slice(0, max).map((e) => edgeView(e, full)), total: edges.length }, ['edges'], 'lower limit, or query one node with id and direction');
+        const { edges, total } = g.edgePage(a.edge_type, max);
+        return capResult({ edges: edges.map((e) => edgeView(e, full)), total }, ['edges'], 'lower limit, or query one node with id and direction');
       }
-      if (!a.type) {
-        const types = {};
-        for (const n of g.nodes()) types[n.type] = (types[n.type] ?? 0) + 1;
-        return { ...g.size, types, hint: 'pass type, edge_type or id for detail' };
-      }
-      const nodes = g.nodes(a.type);
-      return capResult({ nodes: nodes.slice(0, max).map((n) => nodeView(n, full)), total: nodes.length }, ['nodes'], 'lower limit, or look up one node with id');
+      if (!a.type) return { ...g.counts(), hint: 'pass type, edge_type or id for detail' };
+      const { nodes, total } = g.nodePage(a.type, max);
+      return capResult({ nodes: nodes.map((n) => nodeView(n, full)), total }, ['nodes'], 'lower limit, or look up one node with id');
     },
   },
 
