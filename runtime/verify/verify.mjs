@@ -105,7 +105,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   const hookPaths = changes.filter((c) => c.status !== 'D').map((c) => c.path);
   for (const o of obligations) {
     const coverageCommand = o.kind === 'characterization' && config.commands?.test_coverage;
-    const command = coverageCommand || o.body.command;
+    const command = coverageCommand || currentCommand(config, o) || o.body.command;
     const rule = command && forbiddenCommand(guide, command);
     const scoped = command && o.body.hook ? scopedHookArgv(o.body.hook, hookPaths) : null;
     const builtin = coverageCommand ? 'touched-coverage' : o.body.builtin;
@@ -148,10 +148,10 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
       const body = { ...o.body, command: null, requires_human: true, description: `${String(o.body.description).replace(/ \(not run: .*$/, '')} (${note})` };
       ctx.store.run('UPDATE proof_obligations SET requires_human = 1, body = ?, version = version + 1 WHERE id = ?', JSON.stringify(body), o.id);
       results.push({ id: o.id, kind: o.kind, verdict: 'needs_human', detail: `${command.join(' ')} ${note}` });
-    } else if (o.body.command) {
-      const r = await brokerExec(ctx, { argv: scoped ?? o.body.command, cwd: slice.worktree, origin: 'configured', run, config, writable: [slice.worktree], timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000, obligation: o.id, sliceId, diffHash: slice.diff_hash });
+    } else if (command) {
+      const r = await brokerExec(ctx, { argv: scoped ?? command, cwd: slice.worktree, origin: 'configured', run, config, writable: [slice.worktree], timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000, obligation: o.id, sliceId, diffHash: slice.diff_hash });
       recordEvidence(ctx, { run, slice, obligation: o, record: { ...r.record, kind: 'command' }, verdict: r.record.verdict });
-      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, detail: `${(scoped ?? o.body.command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
+      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, detail: `${(scoped ?? command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
     } else {
       results.push({ id: o.id, kind: o.kind, verdict: 'inconclusive', detail: 'no command configured and not a built-in check' });
     }
@@ -178,6 +178,21 @@ function evidenceValid(ctx, slice, o, config) {
     if (p.evidence === o.evidence_id && p.obligation === o.id && p.record_digest === want && p.verdict === 'pass' && p.diff_hash === slice.diff_hash) return true;
   }
   return false;
+}
+
+// Which configured command an obligation planned before #499 (no command_name) runs, by kind.
+const LEGACY_COMMAND = { unit: 'test_unit', characterization: 'test_unit', parse: 'build', typecheck: 'typecheck', integration: 'test_integration', contract: 'contract', 'security-scan': 'sast', 'migration-rehearsal': 'migration_rehearsal', performance: 'performance' };
+
+/**
+ * The accepted config's current argv for an obligation's configured command (#499): a slice planned
+ * before the commands changed runs what the person approved under, not a copy from plan time.
+ * Hook checks and built-ins keep their own command; an obligation without a command stays without one.
+ */
+export function currentCommand(config, o) {
+  if (!o.body.command || o.body.hook || o.body.builtin) return null;
+  const name = o.body.command_name ?? LEGACY_COMMAND[o.kind];
+  const argv = name ? config.commands?.[name] : null;
+  return Array.isArray(argv) && argv.length ? argv : null;
 }
 
 export async function decide(ctx, { cfg, run, slice, actor, results = [], notes = [], pair = null }) {

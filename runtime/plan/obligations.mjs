@@ -12,7 +12,8 @@ export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) 
 
 export const TOUCHED_COVERAGE_DESCRIPTION = 'Baseline tests execute the touched lines and the tests pass after the change';
 
-const ob = (kind, description, { command = null, builtin = null, requires_human = false } = {}) => ({ kind, description, command, builtin, requires_human });
+// `command_name` names the configured command, so verify runs the accepted config's current form of it (#499).
+const ob = (kind, description, { command = null, command_name = null, builtin = null, requires_human = false } = {}) => ({ kind, description, command, ...(command_name && command && { command_name }), builtin, requires_human });
 
 /**
  * @param {object} slice slice body
@@ -45,41 +46,41 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (slice.upgrade || config.quality.public_api_compatibility === 'required') out.push(ob('api-compatibility', 'Exported symbols and endpoints of touched modules are unchanged or only added to', { builtin: 'api' }));
     out.push(ob('architecture-fitness', 'Complexity of touched functions does not increase beyond quality.max_complexity_increase', { builtin: 'complexity' }));
     if (slice.upgrade) out.push(ob('parse', 'The retargeted manifest declares ' + slice.upgrade.target, { builtin: 'upgrade-target' }));
-    if (c.lint) out.push(ob('lint', 'Project linter passes', { command: c.lint }));
-    if (c.typecheck) out.push(ob('typecheck', 'Type check passes', { command: c.typecheck }));
-    if (c.build) out.push(ob('parse', 'Project builds', { command: c.build }));
+    if (c.lint) out.push(ob('lint', 'Project linter passes', { command: c.lint, command_name: 'lint' }));
+    if (c.typecheck) out.push(ob('typecheck', 'Type check passes', { command: c.typecheck, command_name: 'typecheck' }));
+    if (c.build) out.push(ob('parse', 'Project builds', { command: c.build, command_name: 'build' }));
     else if (slice.upgrade) out.push(ob('parse', 'Confirm the project builds for ' + slice.upgrade.target + ' (no build command configured)', { requires_human: true }));
-    if (c.test_unit) out.push(ob('unit', 'Unit tests pass on the changed worktree (and passed on the baseline)', { command: c.test_unit }));
+    if (c.test_unit) out.push(ob('unit', 'Unit tests pass on the changed worktree (and passed on the baseline)', { command: c.test_unit, command_name: 'test_unit' }));
     else out.push(ob('unit', 'No unit test command is configured: a human confirms behaviour is preserved', { requires_human: true }));
-    if (c.test_integration && risk.risk !== 'low') out.push(ob('integration', 'Integration tests pass', { command: c.test_integration }));
+    if (c.test_integration && risk.risk !== 'low') out.push(ob('integration', 'Integration tests pass', { command: c.test_integration, command_name: 'test_integration' }));
     const changesContract = ['T3', 'T5', 'T7', 'T9'].includes(slice.treatment) || slice.patterns?.includes('migration.expose-events');
-    if (changesContract && c.contract) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract }));
+    if (changesContract && c.contract) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract, command_name: 'contract' }));
     else if (changesContract) out.push(ob('contract', 'No contract test command is configured: a human confirms consumer compatibility', { requires_human: true }));
   }
   if (((slice.sources ?? []).length || (c.test_coverage && slice.kind === 'code' && !plannedDocsOnly(slice))) && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
     if (c.test_coverage) out.push(ob('characterization', TOUCHED_COVERAGE_DESCRIPTION,
-      { command: c.test_coverage, builtin: 'touched-coverage' }));
-    else out.push(ob('characterization', 'Behaviour of the touched code is pinned by tests that pass before and after the change', { command: c.test_unit ?? null, requires_human: !c.test_unit }));
+      { command: c.test_coverage, command_name: 'test_coverage', builtin: 'touched-coverage' }));
+    else out.push(ob('characterization', 'Behaviour of the touched code is pinned by tests that pass before and after the change', { command: c.test_unit ?? null, command_name: 'test_unit', requires_human: !c.test_unit }));
   }
   if (c.sast && (config.security.sast === 'required' || (config.security.sast === 'required_for_high_risk' && high))) {
-    out.push(ob('security-scan', 'Static analysis reports no new issues', { command: c.sast }));
+    out.push(ob('security-scan', 'Static analysis reports no new issues', { command: c.sast, command_name: 'sast' }));
   } else if (config.security.sast === 'required' || (config.security.sast === 'required_for_high_risk' && high)) {
     out.push(ob('security-scan', 'SAST is required but no `sast` command is configured: a security owner reviews the delta', { requires_human: true }));
   }
   if (slice.kind === 'database') {
-    out.push(ob('migration-rehearsal', 'The migration runs on an empty and a representative database; lock forecast matches observation', { command: c.migration_rehearsal ?? null, requires_human: !c.migration_rehearsal }));
+    out.push(ob('migration-rehearsal', 'The migration runs on an empty and a representative database; lock forecast matches observation', { command: c.migration_rehearsal ?? null, command_name: 'migration_rehearsal', requires_human: !c.migration_rehearsal }));
     out.push(ob('reconciliation', 'Counts, checksums and domain invariants reconcile between old and new representations', { requires_human: true }));
     out.push(ob('rollback-rehearsal', 'The recovery path (revert, roll forward or restore) was exercised on a non-production copy', { requires_human: true }));
     if (high) out.push(ob('human-review', 'Data owner confirms a tested restore exists for the affected data (spec §14.11)', { requires_human: true }));
   }
   if (slice.kind === 'infrastructure') {
     out.push(ob('infra-plan', 'The saved plan contains no unapproved delete or replacement and matches the approved plan hash and state serial', { builtin: 'infra-plan' }));
-    if (c.iac_validate) out.push(ob('lint', 'IaC validation passes', { command: c.iac_validate }));
+    if (c.iac_validate) out.push(ob('lint', 'IaC validation passes', { command: c.iac_validate, command_name: 'iac_validate' }));
     if (high) out.push(ob('human-review', 'Platform owner reviews blast radius, privilege and recovery deltas (spec §15.9)', { requires_human: true }));
   }
   if (['T3', 'T6', 'T7'].includes(slice.treatment)) {
     out.push(ob('rollback-rehearsal', 'Flipping the route/flag back was rehearsed outside production', { requires_human: true }));
-    out.push(ob('performance', 'Latency and error budgets are unchanged within the agreed window', { command: c.performance ?? null, requires_human: !c.performance }));
+    out.push(ob('performance', 'Latency and error budgets are unchanged within the agreed window', { command: c.performance ?? null, command_name: 'performance', requires_human: !c.performance }));
   }
   if (touchesDependencies(slice) && config.security.dependency_changes === 'approval_required') {
     out.push(ob('human-review', 'Dependency change reviewed: new or changed packages, versions, licences and their provenance (security.dependency_changes)', { requires_human: true }));
