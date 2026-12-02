@@ -31,7 +31,7 @@ function reportPath(root, path) {
 
 async function measure(ctx, { config, run, slice, obligation, patch }) {
   const id = 'coverage-' + randomId(12);
-  const tree = createWorktree(ctx, id, slice.baseline_commit);
+  const tree = createWorktree(ctx, id, slice.baseline_commit, { files: config.apply?.worktree_files ?? [], protectedPaths: config.protected_paths ?? [] });
   try {
     if (patch) git(tree.path, ['apply', '--index', '--binary', '--whitespace=nowarn', '-'], { input: patch });
     const touched = new Map();

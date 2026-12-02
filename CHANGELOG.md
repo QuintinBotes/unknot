@@ -12,6 +12,7 @@ All notable changes are documented here. The format follows
 
 ### Added
 
+- `apply.worktree_files`: globs of files git ignores in the main checkout (.NET restore output, generated sources) copied into each new slice worktree before its baseline, so builds run with the network off. Never part of a diff; secret-shaped, protected, symlinked and linked-dependency paths are skipped and named; bounded; tighten-only (#488).
 - Configure `decomposition.shared_kernel` to exclude platform modules from affinity and graph hub rankings. Decomposition summaries suggest modules from open hub findings (#394).
 - Decomposition can drill into large shared build units at type level, check the resulting boundaries for robustness, and report how much of the unit each sub-candidate covers (#405).
 - Decomposition ranks candidates by extraction readiness and shows dependency-ordered treatment waves, including data and call-contract prerequisites. Opt in to relative T2/T3 thresholds with `decomposition.relative_thresholds` or declare value tiers and their provenance with `decomposition.value_tiers`. In record JSON, `readiness` is the score and `readiness_checks` holds the treatment predicate table (#390, #406, #407).
