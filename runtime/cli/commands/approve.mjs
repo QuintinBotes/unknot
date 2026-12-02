@@ -71,6 +71,7 @@ async function approveLane(flags) {
   ].join('\n'));
   if (prompt(`Type ${lane.id} to approve these changes: `).trim() !== lane.id) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
   const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+  process.stderr.write(`key unlocked for ${approver}\n`);
   output((await approveLaneSlices(ctx, cfg, { ready, role, approver, key })).join('\n'));
 }
 
@@ -137,6 +138,7 @@ export async function run({ positional, flags }) {
   ].join('\n'));
   if (prompt(`Type ${sliceId} to approve: `).trim() !== sliceId) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
   const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+  process.stderr.write(`key unlocked for ${approver}\n`);
   const row = recordApproval(ctx, { config: cfg.config, slice, binding, role, approver, privateKey: key, actor: `human:${approver}` });
   const status = approvalStatus(ctx, slice, stage, { cfg, commit, diffHash: binding.diff_hash });
   const lines = [`Recorded ${row.id}. ${status.satisfied ? 'All required approvals are present.' : `Still needed: roles ${status.missing_roles.join(', ') || '—'}; approvers ${status.approvers}/${status.needed.min_approvers}.`}`];
