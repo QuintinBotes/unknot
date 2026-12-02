@@ -333,6 +333,17 @@ and widen the list, through `unknot config accept`, only once the first slices h
 
 Container and deployment files (Dockerfiles, compose files, Helm charts) are infrastructure for risk too: a slice reaching one is at least medium risk, and they are in the default `protected_paths`, so in practice high.
 
+`worktree_files` lists globs of files **git ignores** in the main checkout that are copied into each new slice worktree before its baseline runs (#488): build inputs a fresh worktree cannot make with the network off, such as .NET restore output or sources a networked generator writes. Ignored files never enter a slice's diff. A symlink, a secret-shaped path, a protected path or a path inside a linked dependency directory is skipped and named in `apply`'s output; at most 20,000 files and 1 GiB are copied. Tighten-only, like `allowed_kinds`.
+
+```yaml
+apply:
+  worktree_files:
+    - "**/obj/project.assets.json"
+    - "**/obj/*.nuget.g.props"
+    - "**/obj/*.nuget.g.targets"
+    - "**/obj/project.nuget.cache"
+```
+
 ### `approvals` and `approvers`
 
 | Key | Default | Meaning |
