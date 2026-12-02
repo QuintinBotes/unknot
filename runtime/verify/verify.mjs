@@ -13,7 +13,9 @@ import { forbiddenCommand, guidanceForScope, loadGuidance } from '../core/guidan
 import { brokerExec } from '../broker/broker.mjs';
 import { approvalStatus, currentBinding, loadSlice } from '../apply/apply.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
-import { settleProven } from '../policy/proven.mjs';
+import { provenDeletion, settleProven } from '../policy/proven.mjs';
+import { classifyRisk } from '../policy/risk.mjs';
+import { generateObligations } from '../plan/obligations.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
@@ -141,7 +143,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
         diff_hash: slice.diff_hash,
       };
       recordEvidence(ctx, { run, slice, obligation: o, record, verdict: res.verdict, humanDetail: res.needsHuman ? res.detail : null });
-      results.push({ id: o.id, kind: o.kind, verdict: res.verdict, detail: res.detail, check });
+      results.push({ id: o.id, kind: o.kind, verdict: res.verdict, detail: res.detail, check, ...(o.body.hook && { hook: o.body.hook }) });
     } else if (rule) {
       // Guidance can forbid a command, never permit one: the obligation is left for a person.
       const note = `not run: ${rule.file}:${rule.line} says "${rule.sentence}"; a person confirms`;
@@ -151,7 +153,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
     } else if (command) {
       const r = await brokerExec(ctx, { argv: scoped ?? command, cwd: slice.worktree, origin: 'configured', run, config, writable: [slice.worktree], timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000, obligation: o.id, sliceId, diffHash: slice.diff_hash });
       recordEvidence(ctx, { run, slice, obligation: o, record: { ...r.record, kind: 'command' }, verdict: r.record.verdict });
-      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, argv: scoped ?? command, detail: `${(scoped ?? command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
+      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, argv: scoped ?? command, ...(o.body.hook && { hook: o.body.hook }), detail: `${(scoped ?? command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
     } else {
       results.push({ id: o.id, kind: o.kind, verdict: 'inconclusive', detail: 'no command configured and not a built-in check' });
     }
@@ -273,10 +275,12 @@ export async function verifySlice(ctx, opts) {
 
 /**
  * Why the verdicts this verify run produced itself, in memory, do not prove the slice (empty when
- * they do): every obligation ran now and passed by a command or check, none waits on a person, and
- * the checks the accepted config always asks for are among them, with its own command argv.
+ * they do). The obligations it must prove are derived again from the planning rules, the accepted
+ * config and the risk as classified today, on the paths the diff in git changes: each must have
+ * passed in this run by the same check, or by the config's own command argv. Every stored
+ * obligation must have run and passed too. Stored rows can add checks, never remove one.
  */
-function ranHere(ctx, slice, config, results) {
+function ranHere(ctx, slice, config, results, diffPaths) {
   const problems = [];
   const byId = new Map(results.map((r) => [r.id, r]));
   for (const o of obligationsOf(ctx, slice.id)) {
@@ -286,11 +290,24 @@ function ranHere(ctx, slice, config, results) {
   }
   for (const r of results) if (r.verdict !== 'pass') problems.push(`${r.id} ${r.kind} ${r.verdict}`);
   const passed = results.filter((r) => r.verdict === 'pass');
-  const checks = ['scope', 'diff-budget', 'parse', ...(config.security?.secrets_scan !== 'off' ? ['secrets'] : [])];
-  for (const c of checks) if (!passed.some((r) => r.check === c)) problems.push(`the ${c} check did not pass in this verification`);
-  for (const name of ['build', 'typecheck', 'lint', 'test_unit']) {
-    const argv = config.commands?.[name];
-    if (Array.isArray(argv) && argv.length && !passed.some((r) => canonicalJSON(r.argv ?? null) === canonicalJSON(argv))) problems.push(`the configured ${name} command did not pass in this verification`);
+  let derived;
+  try {
+    const body = { ...slice.body, changes: diffPaths.map((path) => ({ path, operation: 'modify' })) };
+    const risk = classifyRisk(body, { ctx, config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, { ...slice, body }, { config }) });
+    derived = generateObligations(body, { config, risk, root: ctx.root });
+  } catch (e) {
+    return [...problems, `the obligations this slice needs cannot be derived (${e.message})`];
+  }
+  const guide = guidanceForScope(ctx.root, slice.body.scope?.include ?? [], loadGuidance(ctx.root));
+  const same = (a, b) => canonicalJSON(a ?? null) === canonicalJSON(b ?? null);
+  for (const o of derived) {
+    const what = `${o.kind}${o.command_name ? ` (${o.command_name})` : o.builtin ? ` (${o.builtin})` : ''}`;
+    if (o.requires_human || (o.command && !o.builtin && forbiddenCommand(guide, o.command))) {
+      problems.push(`${what} needs a person`);
+      continue;
+    }
+    const ok = passed.some((r) => r.kind === o.kind && (o.hook ? r.hook === o.hook : o.builtin ? r.check === o.builtin : same(r.argv, o.command)));
+    if (!ok) problems.push(`${what} did not pass in this verification${o.command && !o.builtin ? ` with the configured ${JSON.stringify(o.command)}` : ''}`);
   }
   return problems;
 }
@@ -306,7 +323,13 @@ async function acceptDelegated(ctx, { cfg, sliceId }, summary) {
   if (!d) return {};
   const slice = loadSlice(ctx, sliceId);
   const binding = { ...currentBinding(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }), delegation_id: d.id };
-  const problems = [...ranHere(ctx, slice, cfg.config, summary.results), ...delegatedApprovalProblems(ctx, { cfg, slice, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding })];
+  let paths = null;
+  try {
+    paths = stagedStat(slice.worktree, slice.baseline_commit).paths;
+  } catch {
+    // an unreadable worktree: delegatedApprovalProblems names it, and nothing is accepted
+  }
+  const problems = [...(paths ? ranHere(ctx, slice, cfg.config, summary.results, paths) : ['the patch cannot be re-read from the slice worktree']), ...delegatedApprovalProblems(ctx, { cfg, slice, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding })];
   if (problems.length) {
     appendEvent(ctx, { type: 'delegation.declined', slice_id: slice.id, actor: 'runtime:verifier', payload: { delegation_id: d.id, diff_hash: slice.diff_hash, problems } });
     return { delegation: { id: d.id, accepted: false, problems } };

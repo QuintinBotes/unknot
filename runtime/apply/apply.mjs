@@ -15,7 +15,7 @@ import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
 import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
-import { checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
+import { anchorProblems, checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
 import { assertEvidence } from '../policy/evidence.mjs';
@@ -227,6 +227,10 @@ export async function assertPatchKinds(ctx, { config, slice, stat = stagedStat(s
 export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   let slice = loadSlice(ctx, sliceId);
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
+  // Under a delegation the worktree, branch and baseline are confirmed from git before anything is staged.
+  const delegated = delegationOfSlice(ctx, sliceId);
+  const anchors = delegated ? anchorProblems(ctx, slice) : [];
+  if (anchors.length) throw new UnknotError('UK_POLICY_DENIED', `${sliceId} cannot be finished under delegation ${delegated.id}: ${anchors.join('; ')}`, { slice_id: sliceId, details: { policy: 'delegation.anchors', problems: anchors } });
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
   let provenance = null;
@@ -258,7 +262,7 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
     }
   }
   // Under a delegation the patch must stay inside its bounds: caps, scope and the diff's own kinds.
-  const delegation = delegationOfSlice(ctx, sliceId);
+  const delegation = delegated;
   if (delegation) {
     const removed = delegation.body.kinds.includes('public-interface') || cfg.config.repository?.publishes_api === false ? false : await publicSurfaceRemoved(ctx, { config: cfg.config, slice });
     const fit = checkDelegatedDiff(delegation, slice.body, stat, { publicSurfaceRemoved: removed, protectedPaths: cfg.config.protected_paths ?? [] });

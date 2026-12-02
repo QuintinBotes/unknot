@@ -17,7 +17,9 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
-import { stagePatch, stagedStat } from '../apply/worktree.mjs';
+import { realpathSync } from 'node:fs';
+import { git } from '../apply/git.mjs';
+import { branchName, stagePatch, stagedStat, worktreePath } from '../apply/worktree.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
@@ -180,6 +182,40 @@ export function delegatedSlices(ctx) {
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v));
 }
 
+/**
+ * Why the slice's worktree, branch and baseline, as git shows them, are not the ones Unknot made
+ * (empty when they are). The slice row's `worktree`, `branch` and `baseline_commit` are only
+ * claims: the worktree must be the linked worktree Unknot derives for this slice, on its branch,
+ * with no commit of its own on top of the baseline (one, Unknot's acceptance commit, once ACCEPTED),
+ * and the baseline must be in the main checkout's history. Anything that cannot be checked fails.
+ */
+export function anchorProblems(ctx, slice) {
+  const problems = [];
+  try {
+    const real = (p) => realpathSync(p);
+    const wt = real(slice.worktree);
+    if (wt !== real(worktreePath(ctx, slice.id))) problems.push(`the slice worktree is not ${worktreePath(ctx, slice.id)}`);
+    if (wt === real(ctx.root)) problems.push('the slice worktree is the main checkout');
+    const gitDir = real(git(wt, ['rev-parse', '--absolute-git-dir']).stdout.trim());
+    const common = real(git(ctx.root, ['rev-parse', '--absolute-git-dir']).stdout.trim());
+    if (gitDir === common || real(git(wt, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim()) !== common) problems.push('the slice worktree is not a linked worktree of this repository');
+    const branch = git(wt, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim();
+    if (branch !== branchName(slice.id) || slice.branch !== branch) problems.push(`the slice worktree is on ${branch || 'a detached HEAD'}, not ${branchName(slice.id)}`);
+    const head = git(wt, ['rev-parse', 'HEAD']).stdout.trim();
+    const base = git(ctx.root, ['rev-parse', '--verify', '-q', `${slice.baseline_commit}^{commit}`], { check: false }).stdout.trim();
+    if (!base) problems.push('the baseline is not a commit');
+    else {
+      const parent = git(wt, ['rev-parse', '-q', '--verify', 'HEAD^1'], { check: false }).stdout.trim();
+      const accepted = slice.state === 'ACCEPTED' && parent === base && git(wt, ['rev-list', '--count', `${base}..HEAD`]).stdout.trim() === '1';
+      if (head !== base && !accepted) problems.push('the slice worktree has commits on top of its baseline');
+      if (git(ctx.root, ['merge-base', '--is-ancestor', base, 'HEAD'], { check: false }).status !== 0) problems.push('the baseline is not in the main checkout\'s history');
+    }
+  } catch (e) {
+    problems.push(`the slice worktree cannot be checked (${e.message})`);
+  }
+  return problems;
+}
+
 /** The diff in the slice worktree, re-read from git: never a stat a stored row reports. */
 export function worktreeDiff(slice) {
   try {
@@ -208,10 +244,13 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
   reasons.push(...delegationValidity(d, cfg, ctx));
   if (delegationOfSlice(ctx, slice.id)?.id !== d.id) reasons.push(`${slice.id} was not started under ${d.id}`);
   reasons.push(...coverageProblems(ctx, d, slice, cfg.config));
-  const diff = worktreeDiff(slice);
-  if (!diff) reasons.push('the patch cannot be re-read from the slice worktree');
-  else if (diff.diff_hash !== slice.diff_hash || diff.diff_hash !== binding.diff_hash) reasons.push('the worktree does not hold the approved diff');
-  else reasons.push(...checkDelegatedDiff(d, slice.body, diff.stat, { protectedPaths: cfg.config.protected_paths ?? [] }).problems);
+  // The diff is read only from a worktree whose anchors git confirms.
+  const anchors = anchorProblems(ctx, slice);
+  reasons.push(...anchors);
+  const diff = anchors.length ? null : worktreeDiff(slice);
+  if (!anchors.length && !diff) reasons.push('the patch cannot be re-read from the slice worktree');
+  else if (diff && (diff.diff_hash !== slice.diff_hash || diff.diff_hash !== binding.diff_hash)) reasons.push('the worktree does not hold the approved diff');
+  else if (diff) reasons.push(...checkDelegatedDiff(d, slice.body, diff.stat, { protectedPaths: cfg.config.protected_paths ?? [] }).problems);
   const proof = machineProven(ctx, slice, cfg.config);
   if (!proof.ok) reasons.push(...proof.problems);
   return reasons;

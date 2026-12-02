@@ -266,3 +266,85 @@ test('clearing the revoked column does not un-revoke a delegation or a lane: the
   ctx.store.run('UPDATE lanes SET revoked_at = NULL, revoked_reason = NULL WHERE id = ?', ln.id);
   assert.match(laneValidity(getLane(ctx, ln.id), cfg, ctx).join(' '), /revoked: halt/);
 });
+
+// Round two of the review: the slice row's anchors and its obligation rows are claims too.
+async function delegatedSlice(name, extraConfig = {}) {
+  const dir = mkTmp(join(tmpdir(), `uk-deleg-${name}-`));
+  for (const d of ['src', 'test', 'db']) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, 'src/util.mjs'), UTIL);
+  writeFileSync(join(dir, 'src/other.mjs'), 'export const one = () => 1;\n');
+  writeFileSync(join(dir, 'test/util.test.mjs'), TEST);
+  writeFileSync(join(dir, 'db/schema.sql'), 'create table orders (id int);\n');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey(name, 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'governed', protected_paths: ['db/**'], commands: { test_unit: ['node', '--test'] }, approvers: { [name]: { roles: ['code-owner'], public_key: pub } }, ...extraConfig, ...(extraConfig.commands && { commands: { test_unit: ['node', '--test'], ...extraConfig.commands } }) }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'cfg');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Simplify totals', proposal: { slices: [{ objective: 'Use reduce in total', kind: 'code', scope: { include: ['src/util.mjs'] } }] } });
+  const sid = slices[0].id;
+  D.recordDelegation(ctx, { config: cfg.config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxFiles: 1, maxLines: 20, role: 'code-owner' }), approver: name, privateKey: loadApproverKey(name, 'correct horse battery') });
+  const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: sid, config: cfg.config, configDigest: cfg.digest });
+  await startApply(ctx, { cfg, run, sliceId: sid, actor: 'model:main' });
+  const notAccepted = (v) => {
+    const s = loadSlice(ctx, sid);
+    assert.notEqual(v?.state, 'ACCEPTED', JSON.stringify(v?.delegation));
+    assert.notEqual(s.state, 'ACCEPTED');
+    assert.doesNotMatch(g(dir, 'log', '--all', '--format=%B'), /by delegation/, 'nothing committed under the delegation');
+  };
+  return { dir, ctx, cfg, sid, run, notAccepted, wt: loadSlice(ctx, sid).worktree };
+}
+const REDUCED = 'export function total(items) {\n  return items.reduce((sum, i) => sum + i.price, 0);\n}\n';
+
+test('a rewritten baseline cannot hide out-of-bounds commits in the worktree', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('base');
+  writeFileSync(join(t.wt, 'db/schema.sql'), 'drop table orders;\n');
+  writeFileSync(join(t.wt, 'src/other.mjs'), 'export const one = () => 2;\n');
+  g(t.wt, 'add', '-A');
+  g(t.wt, 'commit', '-qm', 'wip');
+  t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', g(t.wt, 'rev-parse', 'HEAD').trim(), t.sid);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /not in the main checkout's history|commits on top of its baseline/);
+  t.notAccepted(null);
+  endRun(t.ctx, t.run.id);
+});
+
+test('a deleted obligation row does not drop a check the planning rules require', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('obl', { commands: { sast: ['false'] }, security: { sast: 'required' } });
+  const scan = t.ctx.store.all('SELECT id, body FROM proof_obligations WHERE slice_id = ?', t.sid).find((o) => JSON.parse(o.body).command_name === 'sast');
+  assert.ok(scan, 'the plan has a sast obligation');
+  t.ctx.store.run('DELETE FROM proof_obligations WHERE id = ?', scan.id);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  const v = await verifySlice(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  t.notAccepted(v);
+  assert.match(v.delegation.problems.join(' '), /security-scan \(sast\) did not pass/);
+  endRun(t.ctx, t.run.id);
+});
+
+test('a slice row pointed at the main checkout is neither finished nor accepted under a delegation', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('wt');
+  t.ctx.store.run('UPDATE slices SET worktree = ? WHERE id = ?', t.dir, t.sid);
+  writeFileSync(join(t.dir, 'src/util.mjs'), REDUCED);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /the slice worktree is the main checkout/);
+  // Rewritten after a genuine finish instead: the delegation still refuses to accept.
+  const u = await delegatedSlice('wt2');
+  writeFileSync(join(u.wt, 'src/util.mjs'), REDUCED);
+  await finishApply(u.ctx, { cfg: u.cfg, run: u.run, sliceId: u.sid, actor: 'model:main' });
+  const s = loadSlice(u.ctx, u.sid);
+  const { delegatedApprovalProblems } = D;
+  u.ctx.store.run('UPDATE slices SET worktree = ? WHERE id = ?', u.dir, u.sid);
+  const moved = loadSlice(u.ctx, u.sid);
+  const binding = { ...currentBinding(u.ctx, moved, 'change', { cfg: u.cfg, commit: s.baseline_commit, diffHash: s.diff_hash }), delegation_id: D.allDelegations(u.ctx)[0].id };
+  const d = D.allDelegations(u.ctx)[0];
+  assert.match(delegatedApprovalProblems(u.ctx, { cfg: u.cfg, slice: moved, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding }).join(' '), /main checkout/);
+  await verifySlice(u.ctx, { cfg: u.cfg, run: u.run, sliceId: u.sid, actor: 'model:main' }).then(u.notAccepted, () => u.notAccepted(null));
+  t.notAccepted(null);
+  endRun(t.ctx, t.run.id);
+  endRun(u.ctx, u.run.id);
+});
