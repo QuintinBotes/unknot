@@ -39,7 +39,12 @@ export function storedHubs(store, { edgeTypes, scope, limit, within, noTests, sh
     const pred = scopePredicate(graph, scope, { edgeTypes });
     const { ids: excluded, notices } = sharedKernelModules(graph, sharedKernel);
     const hubs = rankHubs(graph, { edgeTypes, noTests, limit: key ? MAX_HUBS : limit, within, excluded, nodeFilter: pred.scope.all ? undefined : pred });
-    if (key && generation !== null) store.meta(key, JSON.stringify({ version: CACHE_VERSION, generation, hubs }));
-    return { hubs: { ...limited(hubs), ...(notices.length && { shared_kernel_notices: notices }) }, warning: emptyScopeWarning(pred.scope) };
-  }, { deferred: !cacheable });
+    // A read-only store (the MCP server's) is not written: the ranking is recomputed next time.
+    if (key && generation !== null && !store.readOnly) store.meta(key, JSON.stringify({ version: CACHE_VERSION, generation, hubs }));
+    return {
+      hubs: { ...limited(hubs), ...(notices.length && { shared_kernel_notices: notices }) },
+      warning: emptyScopeWarning(pred.scope),
+      ...(!pred.scope.all && { scope: { matched: pred.scope.matched, total: pred.scope.total } }),
+    };
+  }, { deferred: !cacheable || store.readOnly });
 }

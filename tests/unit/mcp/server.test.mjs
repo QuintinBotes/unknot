@@ -405,6 +405,20 @@ test('graph_hubs: edge_types union, scope, within and a consistent limit; graph_
   assert.equal((await c.request('tools/call', { name: 'graph_hubs', arguments: { limit: 201 } })).error?.code, -32602);
   assert.equal((await c.request('tools/call', { name: 'graph_hubs', arguments: { scope: 'src' } })).error?.code, -32602);
   assert.equal((await c.request('tools/call', { name: 'graph_hubs', arguments: { bogus: 1 } })).error?.code, -32602);
+  // Ranked from the store (#472): the same as ranking the whole graph in memory.
+  const { Graph } = await import('../../../runtime/graph/graph.mjs');
+  const { rankHubs } = await import('../../../runtime/graph/algorithms.mjs');
+  const { scopePredicate } = await import('../../../runtime/core/scope.mjs');
+  const ro = openProject(proj, { readOnly: true });
+  const g = Graph.fromStore(ro.store);
+  for (const args of [{}, { edge_types: ['IMPORTS', 'TESTS'] }, { scope: ['src/b.ts', 'src/c.ts'] }, { scope: ['src/b.ts', 'src/c.ts'], within: true }]) {
+    const edgeTypes = args.edge_types ?? ['IMPORTS'];
+    const pred = scopePredicate(g, args.scope ?? [], { edgeTypes });
+    const memory = rankHubs(g, { edgeTypes, limit: 15, nodeFilter: pred.scope.all ? undefined : pred, within: args.within === true, excluded: new Set() });
+    const { fan_in, fan_out } = (await c.call('graph_hubs', args)).structuredContent;
+    assert.deepEqual({ fan_in, fan_out }, { fan_in: memory.fan_in, fan_out: memory.fan_out }, JSON.stringify(args));
+  }
+  ro.store.close();
 
   const hood = await c.call('graph_neighbourhood', { id: 'src/a.ts' });
   assert.deepEqual(Object.keys(hood.structuredContent.nodes[0]).sort(), ['id', 'name', 'path', 'type']);

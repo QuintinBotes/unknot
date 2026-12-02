@@ -149,6 +149,7 @@ export class Store {
   constructor(file, { readOnly = false } = {}) {
     if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.file = file;
+    this.readOnly = readOnly;
     this.db = readOnly ? openReadOnly(file) : new DatabaseSync(file);
     this.depth = 0;
     registerCachePayloads(this.db);
