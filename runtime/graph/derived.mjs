@@ -352,6 +352,24 @@ export function storeGraph(store) {
   return g;
 }
 
+/**
+ * Graph-shaped reads for questions about a few nodes (#473): a node by id, the nodes of one type
+ * and one node's edges, each from the store's indexes, without loading every edge. Nodes and edges
+ * have the shape and order Graph.fromStore gives them.
+ */
+export function lookupGraph(store) {
+  const g = storeGraph(store);
+  const shape = (r) => r && { id: r.id, type: r.type, name: r.name, path: r.path, attrs: r.attrs, label: r.label, fact_ids: JSON.parse(r.fact_ids) };
+  const byType = new Map();
+  const nodes = (type) => store.all('SELECT * FROM nodes WHERE type = ? ORDER BY id', type).map((r) => shape({ ...r, attrs: JSON.parse(r.attrs) }));
+  return {
+    node: (id) => shape(g.node(id)),
+    nodes: (type) => byType.get(type) ?? byType.set(type, nodes(type)).get(type),
+    out: g.out,
+    in: g.in,
+  };
+}
+
 /** Derive inside the candidate publication, keeping only component IDs across passes. */
 export function writeStagedDerived(store, generation, spec) {
   const graph = storeGraph(store);

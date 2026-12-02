@@ -12,7 +12,7 @@ import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, impactOf, impactRank } from '
 import { guidanceFor } from '../core/guidance.mjs';
 import { neighbourhood, resolveRef, explainRef } from '../graph/algorithms.mjs';
 import { storedHubs } from '../graph/hubs.mjs';
-import { DERIVED_KINDS, derivedDone, readDerived } from '../graph/derived.mjs';
+import { DERIVED_KINDS, derivedDone, lookupGraph, readDerived } from '../graph/derived.mjs';
 import { EDGE_TYPES } from '../graph/facts.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { card, evaluate, index as patternIndex } from '../patterns/engine.mjs';
@@ -179,8 +179,9 @@ export const TOOLS = {
         const cutHint = "a row with fields_cut had those lists shortened to fit (each value is the list's length before); `unknot graph cycles --json` prints every component in full";
         return rows.some((r) => r.fields_cut) ? { ...result, truncated: true, hint: result.hint ? `${result.hint}; ${cutHint}` : cutHint } : result;
       }
-      const g = graphOf(ctx);
       if (a.id) {
+        // One node's edges come from the store's indexes, without loading the graph (#473).
+        const g = lookupGraph(ctx.store);
         const { ids, note, suggestions } = explainRef(g, a.id);
         if (!ids.length) {
           const msg = `no such node. Accepted: a path, module:<path>, <type>:<path>#<Name>, or a bare type name.${suggestions.length ? ` Did you mean ${suggestions.slice(0, 2).join(', ')}?` : ''}`;
@@ -192,6 +193,7 @@ export const TOOLS = {
         if (note) result.note = note;
         return capResult(result, ['edges'], 'narrow with edge_type and direction, or lower limit');
       }
+      const g = graphOf(ctx);
       if (a.type && a.edge_type) throw new UnknotError('UK_SCHEMA_INVALID', "pass type (list nodes) or edge_type (list edges), not both; to filter one node's edges pass id");
       if (a.edge_type) {
         const edges = g.edges(a.edge_type);
@@ -233,7 +235,7 @@ export const TOOLS = {
       'Breadth-first subgraph around a node (id, module path or type name), up to three hops, optionally limited to edge_types. Compact by default; full: true returns every attribute. At most 300 nodes and about 40 KB; a cut result says how to narrow.',
     inputSchema: schema({ id: str(), depth: limit(3), edge_types: { type: 'array', items: str(), maxItems: 32 }, full: { type: 'boolean' } }, ['id']),
     run(ctx, a) {
-      const g = graphOf(ctx);
+      const g = lookupGraph(ctx.store);
       const { ids: roots, note, suggestions } = explainRef(g, a.id);
       if (!roots.length) {
         const msg = `no such node. Accepted: a path, module:<path>, <type>:<path>#<Name>, or a bare type name.${suggestions.length ? ` Did you mean ${suggestions.slice(0, 2).join(', ')}?` : ''}`;

@@ -3,7 +3,7 @@ import { UnknotError } from '../../core/errors.mjs';
 import { matchAny } from '../../core/glob.mjs';
 import { emptyScopeWarning, resolveScope, scopePredicate } from '../../core/scope.mjs';
 import { compareComponentSize, cycleBreakdown, neighbourhood, explainRef, stronglyConnected, stronglyConnectedIds } from '../../graph/algorithms.mjs';
-import { MAX_CYCLES, cycleView, impossibleByBuild, impossibleWarning, readDerived, storedSccs, storeGraph, DERIVED_EDGE_TYPES } from '../../graph/derived.mjs';
+import { MAX_CYCLES, cycleView, impossibleByBuild, impossibleWarning, lookupGraph, readDerived, storedSccs, storeGraph, DERIVED_EDGE_TYPES } from '../../graph/derived.mjs';
 
 const ALL_CYCLES = 5000;
 import { EDGE_TYPES } from '../../graph/facts.mjs';
@@ -147,7 +147,7 @@ export async function run({ positional, flags }) {
     };
     if (types.length) addIn('type', types);
     if (flags.from !== undefined || flags.to !== undefined || nodeArg) {
-      const g = Graph.fromStore(ctx.store);
+      const g = lookupGraph(ctx.store);
       if (flags.from !== undefined) addIn('src', refIds(g, 'from', flags.from));
       if (flags.to !== undefined) addIn('dst', refIds(g, 'to', flags.to));
       if (nodeArg) {
@@ -279,7 +279,7 @@ export async function run({ positional, flags }) {
   }
   if (sub === 'neighbourhood') {
     if (!arg) throw usage('graph neighbourhood needs a node id, module path or type name');
-    const g = Graph.fromStore(ctx.store);
+    const g = lookupGraph(ctx.store);
     const { ids: roots, note, suggestions } = explainRef(g, arg);
     if (note) {
       process.stderr.write(`unknot: ${note}\n`);
