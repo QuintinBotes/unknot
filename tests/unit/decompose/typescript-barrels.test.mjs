@@ -161,6 +161,32 @@ test('pnpm excludes entry points used by devDependencies, test and config files,
   }
 });
 
+test('a private test-helper package imported only from e2e config and tests is tooling (#463)', async () => {
+  const extra = (production) => ({
+    'package.json': '{"private":true,"workspaces":["packages/*"]}',
+    'packages/test-tools/package.json': '{"name":"@fixture/test-tools","private":true,"exports":{"./vitest":"./vitest/index.ts"}}',
+    'packages/test-tools/vitest/index.ts': "export { render } from './render';",
+    'packages/test-tools/vitest/render.ts': 'export const render = () => null;',
+    // Declared a runtime dependency by mistake, as monorepos often do: only an import protects it.
+    'packages/app/package.json': '{"name":"@fixture/app","private":true,"dependencies":{"@fixture/test-tools":"*","@fixture/cli":"*"},"devDependencies":{"@fixture/dev-cli":"*"}}',
+    'packages/dev-cli/package.json': '{"name":"@fixture/dev-cli","private":true}',
+    'packages/dev-cli/src/report.ts': "import { render } from '@fixture/test-tools/vitest'; export const report = render;",
+    'packages/app/e2e/config.ts': "import { render } from '@fixture/test-tools/vitest'; export const config = { render };",
+    'packages/app/src/page.test.ts': "import { render } from '@fixture/test-tools/vitest'; export const t = render;",
+    ...(production && { 'packages/app/src/page.ts': "import { render } from '@fixture/test-tools/vitest'; export const page = render;" }),
+  });
+  for (const production of [false, true]) {
+    const { ctx } = await analyse('typescript-barrels', { skipDiagnose: true, extra: extra(production) });
+    try {
+      const graph = Graph.fromStore(ctx.store);
+      const dirs = toolingPackages(graph, testSet(graph)).packages.map((p) => p.attrs.dir);
+      assert.equal(dirs.includes('packages/test-tools'), !production, `production importer: ${production}`);
+    } finally {
+      ctx.store.close();
+    }
+  }
+});
+
 test('production path aliases, relative imports and runtime dependencies protect entryless packages', async () => {
   const { ctx } = await analyse('typescript-barrels', { skipDiagnose: true, extra: {
     'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@rules":["packages/alias-rules/eslint.config.ts"]}}}',
