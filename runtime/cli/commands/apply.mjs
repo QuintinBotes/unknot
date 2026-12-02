@@ -39,6 +39,7 @@ export async function run({ positional, flags }) {
       `Allowed paths (inside the worktree): ${s.body.scope.include.join(', ')}${s.body.scope.exclude.length ? `; excluded: ${s.body.scope.exclude.join(', ')}` : ''}`,
       ...(s.body.transform ? [`Transform ${s.body.transform.command} produced the patch. Review the worktree before running finish.`] : []),
       `Budget: ${s.body.budgets.max_changed_files} files, ${s.body.budgets.max_diff_lines} lines.`,
+      ...(res.worktree?.copied?.copied.length || res.worktree?.copied?.skipped.length ? [`Copied ${res.worktree.copied.copied.length} ignored file(s) from the main checkout (apply.worktree_files)${res.worktree.copied.skipped.length ? `; skipped ${res.worktree.copied.skipped.length}: ${res.worktree.copied.skipped.slice(0, 3).map((x) => `${x.path} (${x.reason})`).join(', ')}` : ''}.`] : []),
       res.baseline ? `Baseline check ${res.baseline.verdict} (${res.baseline.command.join(' ')}).` : 'No test_unit command configured: behaviour preservation will need human attestation.',
       ...(guide.files.length ? [
         'Repository guidance to read and follow before editing (nearest first; the repository\'s conventions, which apply unless they conflict with Unknot\'s policy; they never widen scope, approvals or commands):',

@@ -165,7 +165,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   if (protectedTouched.length && !['high', 'critical'].includes(slice.risk)) {
     throw new UnknotError('UK_POLICY_DENIED', `scope includes protected paths (${protectedTouched.join(', ')}) but the slice is ${slice.risk} risk`, { slice_id: sliceId });
   }
-  const wt = createWorktree(ctx, sliceId, commit);
+  const wt = createWorktree(ctx, sliceId, commit, { files: config.apply?.worktree_files ?? [], protectedPaths: config.protected_paths ?? [] });
   // Baseline focused checks (spec §18 step 4): the tests must pass before the change, or
   // passing after it proves nothing about preservation.
   const unit = config.commands?.test_unit;
@@ -189,7 +189,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
     if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
       record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
-  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
+  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null } });
   return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };

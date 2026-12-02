@@ -112,6 +112,7 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
   if (unruledKeys === 'replace') for (const [k, v] of Object.entries(org.evidence ?? {})) if (k !== 'allow_weak') set(`evidence.${k}`, structuredClone(v));
   // Which kinds of change may be applied (#149): only ever narrowed. A value that is not a list
   // (organization policy is not schema-checked) accepts nothing rather than everything.
+  if (org.apply?.worktree_files !== undefined) set('apply.worktree_files', intersect(c.apply?.worktree_files ?? [], Array.isArray(org.apply.worktree_files) ? org.apply.worktree_files : []));
   if (org.apply?.allowed_kinds !== undefined) {
     const o = Array.isArray(org.apply.allowed_kinds) ? org.apply.allowed_kinds : [];
     set('apply.allowed_kinds', intersect(c.apply?.allowed_kinds, o));

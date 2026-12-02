@@ -2,8 +2,10 @@
 // its own branch, created from the approved baseline commit. The main checkout is never
 // touched, so abandoning a slice is deleting a directory and a branch.
 
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { globToRegExp } from '../core/glob.mjs';
+import { isSecretPath } from '../core/paths.mjs';
 import { sha256 } from '../core/canonical.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { LANGUAGE_IDS } from '../graph/languages.mjs';
@@ -50,8 +52,47 @@ function findDependencyDirs(root, dir = '', depth = 0, out = []) {
   return out;
 }
 
+// Bounds on apply.worktree_files: a copy, not a second checkout.
+const MAX_COPIED_FILES = 20_000;
+const MAX_COPIED_BYTES = 1024 * 1024 * 1024;
+
+/**
+ * Copy the files git ignores in the main checkout that `apply.worktree_files` names (#488):
+ * restore output and generated sources a fresh worktree cannot make offline. Only ignored files,
+ * so a copy never enters a diff; a symlink, a secret-shaped, protected or linked-dependency path is
+ * skipped with its reason. Returns `{ copied, bytes, skipped }`.
+ */
+export function copyWorktreeFiles(root, path, globs = [], { protectedPaths = [] } = {}) {
+  const out = { copied: [], bytes: 0, skipped: [] };
+  if (!globs.length) return out;
+  const isProtected = (rel) => protectedPaths.some((g) => globToRegExp(g).test(rel));
+  const listed = git(root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', ...globs.map((g) => `:(glob)${g}`)], { check: false });
+  for (const rel of new Set(listed.stdout.split('\0').filter(Boolean))) {
+    const skip = (reason) => out.skipped.push({ path: rel, reason });
+    if (out.copied.length >= MAX_COPIED_FILES) { skip(`more than ${MAX_COPIED_FILES} files`); continue; }
+    if (isSecretPath(rel)) { skip('secret-shaped path'); continue; }
+    if (isProtected(rel)) { skip('protected path'); continue; }
+    if (rel.split('/').some((seg) => LINKED.includes(seg))) { skip('inside a linked dependency directory'); continue; }
+    let st;
+    try {
+      st = lstatSync(join(root, rel));
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) { skip(st.isSymbolicLink() ? 'symlink' : 'not a regular file'); continue; }
+    if (out.bytes + st.size > MAX_COPIED_BYTES) { skip('over the size bound'); continue; }
+    const target = join(path, rel);
+    if (existsSync(target)) continue;
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(root, rel), target);
+    out.copied.push(rel);
+    out.bytes += st.size;
+  }
+  return out;
+}
+
 /** Create (or reuse) the slice worktree at `baseCommit`. Returns its path and branch. */
-export function createWorktree(ctx, sliceId, baseCommit) {
+export function createWorktree(ctx, sliceId, baseCommit, { files = [], protectedPaths = [] } = {}) {
   const path = worktreePath(ctx, sliceId);
   const branch = branchName(sliceId);
   // A slice starts from its approved baseline. A branch or worktree of that name at another
@@ -62,7 +103,7 @@ export function createWorktree(ctx, sliceId, baseCommit) {
     const onBranch = git(path, ['rev-parse', '--abbrev-ref', 'HEAD'], { check: false }).stdout.trim();
     if (onBranch !== branch) throw new UnknotError('UK_STATE_CONFLICT', `${path} exists but is not on ${branch}`);
     if (current !== baseCommit) throw stray(current);
-    return { path, branch, head: current, reused: true, linked: [] };
+    return { path, branch, head: current, reused: true, linked: [], copied: copyWorktreeFiles(ctx.root, path, files, { protectedPaths }) };
   }
   const exists = git(ctx.root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], { check: false }).status === 0;
   if (exists) {
@@ -71,7 +112,7 @@ export function createWorktree(ctx, sliceId, baseCommit) {
     git(ctx.root, ['worktree', 'add', path, branch]);
   }
   else git(ctx.root, ['worktree', 'add', '-b', branch, path, baseCommit]);
-  return { path, branch, head: head(path), reused: false, linked: linkDependencies(ctx.root, path) };
+  return { path, branch, head: head(path), reused: false, linked: linkDependencies(ctx.root, path), copied: copyWorktreeFiles(ctx.root, path, files, { protectedPaths }) };
 }
 
 export function linkDependencies(root, path) {

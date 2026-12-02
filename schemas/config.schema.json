@@ -466,6 +466,13 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "enum": ["tests", "deletion", "documentation", "refactor", "extraction", "migration", "infrastructure", "public-interface"] }
+        },
+        "worktree_files": {
+          "description": "Globs of files git ignores in the main checkout (restore output, generated sources) copied into each new slice worktree before its baseline. Never part of a diff. Tighten-only.",
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1, "maxLength": 512 }
         }
       }
     },
