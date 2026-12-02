@@ -91,9 +91,10 @@ That leaves what Unknot wrote outside the plugin. Delete it to remove everything
 | `~/.config/unknot/projects/` | One directory per project with its audit signing key, cache key and capability key. |
 | `~/.config/unknot/policy-keys/` | Trusted organization-policy keys. |
 | `~/.config/unknot/daemon/` | Local API daemon state. |
-| `<repository>/.unknot/` | Per repository: `config.yaml`, saved decompositions, campaigns and slices (meant to be committed); `.unknot/state/` (the store with its ledger), `.unknot/cas/` (the encrypted artifact cache), `.unknot/runs/`, `.unknot/worktrees/` and `.unknot/telemetry/` (local state, ignored by git). |
+| `<repository>/.unknot/` | Per repository: `config.yaml`, saved decompositions, campaigns and slices (meant to be committed); `.unknot/state/` (the store with its ledger), `.unknot/cas/` (the encrypted artifact cache), `.unknot/runs/`, `.unknot/telemetry/` and, for slices opened before #486, `.unknot/worktrees/` (local state, ignored by git). |
+| `<parent>/.<repository>.unknot-worktrees/` | Slice worktrees, beside the checkout so builds that look above the repository root see what a fresh clone would (#486). Removed with each slice. |
 
-Remove each repository's `.unknot/` (delete the committed files with a normal commit if you want them out of history going forward), and run `git worktree prune` in repositories that had slices applied. Nothing else is written outside the repository and `~/.config/unknot/`.
+Remove each repository's `.unknot/` (delete the committed files with a normal commit if you want them out of history going forward), remove any `.<repository>.unknot-worktrees/` folder beside it, and run `git worktree prune` in repositories that had slices applied. Nothing else is written outside the repository and `~/.config/unknot/`.
 
 ## Quickstart
 

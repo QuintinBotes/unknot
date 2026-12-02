@@ -44,14 +44,15 @@ export async function main(eventName) {
     const target = event.tool_input?.file_path ?? event.tool_input?.path ?? event.tool_input?.notebook_path ?? null;
     if (root && name === 'PreToolUse' && target) {
       const { isSecretPath } = await import('../core/paths.mjs');
-      const { relative } = await import('node:path');
       const { isAbsolute, resolve } = await import('node:path');
       const abs = isAbsolute(String(target)) ? String(target) : resolve(event.cwd ?? process.cwd(), String(target));
       const home = unknotHome();
       // While policy cannot be evaluated, nothing outside the project and no credential
       // path is read, wherever UNKNOT_HOME points.
-      const rel = relative(root, abs);
-      if (rel.startsWith('..') || isAbsolute(rel) || isSecretPath(rel) || abs === home || abs.startsWith(`${home}/`) || /\.config\/unknot|\.ssh\//.test(abs)) {
+      // The project includes its slice worktrees beside the checkout (#486).
+      const { projectRel } = await import('../core/project.mjs');
+      const rel = projectRel(root, abs);
+      if (rel === null || isSecretPath(rel) || abs === home || abs.startsWith(`${home}/`) || /\.config\/unknot|\.ssh\//.test(abs)) {
         respond(preToolDeny('Unknot could not evaluate policy and will not expose credential paths meanwhile; run `unknot doctor`.'));
         return;
       }
