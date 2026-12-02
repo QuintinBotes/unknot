@@ -313,6 +313,10 @@ export function wrap(argv, { kind = detectSandbox(), writable = [], network = fa
       if (real && !isRealDir(real)) args.push('--ro-bind', '/dev/null', real);
     }
     args.push('--ro-bind', PLUGIN_ROOT, PLUGIN_ROOT); // after the tmpfs mounts: see macosProfile
+    // The tmpfs hiding the main checkout is writable; once every mount point inside it exists,
+    // make it read-only, so a write there fails instead of landing in memory (#486: a worktree
+    // beside the checkout no longer re-binds the checkout's tracked files read-only).
+    if (hide) args.push('--remount-ro', realpathLenient(hide));
     if (!network) args.push('--unshare-net');
     // The checked real path, never the name that was checked (a link could be swapped).
     return { file: bwrapPath() ?? untrusted(BWRAP_PATHS[0]), args: [...args, '--', ...argv], sandbox: kind };
