@@ -11,6 +11,7 @@ import { loadConfig } from '../../policy/config.mjs';
 import { git } from '../../apply/git.mjs';
 import { diffStat } from '../../apply/worktree.mjs';
 import { isInside, realpathLenient, toPosix } from '../../core/paths.mjs';
+import { projectRel } from '../../core/project.mjs';
 import { sliceScopeDenial } from '../../policy/pdp.mjs';
 import { activeRun } from '../../state/runs.mjs';
 import { redact } from '../../core/redact.mjs';
@@ -74,7 +75,8 @@ function judge(ctx, config, run, slices, paths, flags) {
   const root = realpathLenient(ctx.root);
   for (const p of paths) {
     const real = realpathLenient(resolve(flags.cwd ?? process.cwd(), p));
-    if (!isInside(root, real)) continue;
+    // The project includes its slice worktrees beside the checkout (#486).
+    if (projectRel(root, real) === null) continue;
     const owner = slices.filter((s) => s.worktree && isInside(realpathLenient(s.worktree), real));
     const runSlice = slices.filter((s) => s.id === run?.slice_id);
     const candidates = owner.length ? owner : runSlice.length ? runSlice : slices;

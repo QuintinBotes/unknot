@@ -2,7 +2,7 @@
 // its own branch, created from the approved baseline commit. The main checkout is never
 // touched, so abandoning a slice is deleting a directory and a branch.
 
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmdirSync, symlinkSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { sha256 } from '../core/canonical.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -15,7 +15,9 @@ const LINKED = ['node_modules', '.venv', 'venv', 'vendor/bundle'];
 const MAX_LINK_DEPTH = 3;
 
 export function worktreePath(ctx, sliceId) {
-  return join(ctx.paths.worktrees, sliceId);
+  // A slice opened before #486 keeps the worktree it has inside the checkout.
+  const legacy = ctx.paths.legacyWorktrees && join(ctx.paths.legacyWorktrees, sliceId);
+  return legacy && existsSync(legacy) ? legacy : join(ctx.paths.worktrees, sliceId);
 }
 
 export const branchName = (sliceId) => `unknot/${sliceId}`;
@@ -90,6 +92,12 @@ export function removeWorktree(ctx, sliceId, { deleteBranch = false } = {}) {
   const path = worktreePath(ctx, sliceId);
   if (existsSync(path)) git(ctx.root, ['worktree', 'remove', '--force', path]);
   git(ctx.root, ['worktree', 'prune'], { check: false });
+  // The folder beside the checkout goes with its last worktree.
+  try {
+    rmdirSync(ctx.paths.worktrees);
+  } catch {
+    // not empty, or already gone
+  }
   if (deleteBranch) git(ctx.root, ['branch', '-D', branchName(sliceId)], { check: false });
 }
 

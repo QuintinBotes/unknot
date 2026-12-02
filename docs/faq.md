@@ -2,7 +2,7 @@
 
 ### What can Unknot change in my repository?
 
-By default, nothing in your source. In `plan` mode (the default) it writes only under `.unknot/` (state, campaigns, slices, decisions, decompositions) and, for `/unknot:architecture`, documentation under `.unknot/docs/architecture/`. Source changes happen only after you have raised the mode to `assist` or higher in an accepted config, a human has approved a specific slice, and then only inside that slice's git worktree (`.unknot/worktrees/<slice>/`) and its declared scope. Your main checkout is not edited. Unknot never merges, pushes or opens a pull request. You do that from the slice branch.
+By default, nothing in your source. In `plan` mode (the default) it writes only under `.unknot/` (state, campaigns, slices, decisions, decompositions) and, for `/unknot:architecture`, documentation under `.unknot/docs/architecture/`. Source changes happen only after you have raised the mode to `assist` or higher in an accepted config, a human has approved a specific slice, and then only inside that slice's git worktree (`<parent>/.<repository>.unknot-worktrees/<slice>/`, a hidden folder beside the checkout) and its declared scope. Your main checkout is not edited. Unknot never merges, pushes or opens a pull request. You do that from the slice branch.
 
 ### Why does it say my config "has never been accepted" and run in plan mode?
 

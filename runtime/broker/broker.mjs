@@ -13,6 +13,7 @@ import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { isInside, realpathLenient, resolveInside } from '../core/paths.mjs';
+import { projectRel } from '../core/project.mjs';
 import { redact } from '../core/redact.mjs';
 import { charge } from '../policy/budget.mjs';
 import { editablePathsFor, trackedRootFiles } from '../apply/worktree.mjs';
@@ -280,7 +281,8 @@ export async function brokerExec(ctx, req) {
     if (rule) throw new UnknotError('UK_POLICY_DENIED', `${argv.join(' ')} is not run: ${rule.file}:${rule.line} says "${rule.sentence}"; a person decides`, { details: { policy: 'guidance.command', file: rule.file, line: rule.line } });
   }
   const realCwd = realpathLenient(cwd);
-  if (!isInside(realpathLenient(ctx.root), realCwd)) throw new UnknotError('UK_SCOPE_VIOLATION', `cwd ${cwd} is outside the project`);
+  // The project includes its slice worktrees beside the checkout (#486).
+  if (projectRel(ctx.root, realCwd) === null) throw new UnknotError('UK_SCOPE_VIOLATION', `cwd ${cwd} is outside the project`);
   if (transform && (network || !isInside(realpathLenient(ctx.paths.worktrees), realCwd) || realCwd === realpathLenient(ctx.paths.worktrees) || !req.transform?.executable?.digest)) {
     throw new UnknotError('UK_POLICY_DENIED', 'transforms require a pinned executable in an isolated offline worktree');
   }
@@ -310,7 +312,7 @@ export async function brokerExec(ctx, req) {
   if (transform && (!resolved || digest(readFileSync(resolved)) !== req.transform.executable.digest)) {
     throw new UnknotError('UK_APPROVAL_REQUIRED', 'transform executable no longer matches the approved digest');
   }
-  if (origin === 'internal' && resolved && isInside(realpathLenient(ctx.root), realpathLenient(resolved))) {
+  if (origin === 'internal' && resolved && projectRel(ctx.root, resolved) !== null) {
     throw new UnknotError('UK_POLICY_DENIED', `${argv[0]} resolves inside the repository (${resolved}); the runtime does not execute repository-supplied tools`);
   }
   const runDir = join(ctx.paths.runs, run?.id ?? 'adhoc');

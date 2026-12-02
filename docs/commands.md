@@ -15,7 +15,7 @@ Every Unknot capability is a subcommand of the `unknot` CLI (`bin/unknot` in the
 
 Some commands (`slice`, `config show`, `graph stats|node`, `pattern show|fit`) always print JSON.
 
-**Where the project is.** Unknot walks up from the working directory to the nearest `.unknot/` (and treats a path inside `.unknot/worktrees/<id>` as belonging to its parent project). `UNKNOT_HOME` overrides where per-user secrets live (default `~/.config/unknot`).
+**Where the project is.** Unknot walks up from the working directory to the nearest `.unknot/` (and treats a path inside a slice worktree as belonging to its project: `<parent>/.<repository>.unknot-worktrees/<id>`, beside the checkout so a build that looks above its root sees what a fresh clone would, or `.unknot/worktrees/<id>` for slices opened before #486). `UNKNOT_HOME` overrides where per-user secrets live (default `~/.config/unknot`).
 
 **Output is redacted.** Credential-shaped values in anything the CLI prints are replaced with `[REDACTED:<kind>]`.
 
