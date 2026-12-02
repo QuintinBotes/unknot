@@ -192,6 +192,7 @@ All notable changes are documented here. The format follows
 - `diagnose --only` takes a detector group or a finding kind and refuses one that does not exist, `architecture --max-nodes` a value that is no number, and `slice`, `rollback`, `exec` and `graph node` print their usage (exit 2) without an argument (#460).
 - A private workspace package for tests (`test-tools`, `test-utils`, `testing`, `e2e`, …) and files under `e2e/` count as tooling, so a test-helper package without production importers no longer forms decomposition candidates (#463).
 - `database` shows first the statements that make a migration hazardous (#465).
+- After a checkout or reset to older code, the files that differ from what the SCIP index describes are read lexically. The index's commit now comes from HEAD's reflog (what was checked out when it was written), with first-parent history as the fallback (#468).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).

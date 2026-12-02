@@ -4,13 +4,13 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { utimesSync, writeFileSync } from 'node:fs';
+import { rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../../../helpers/kernel.mjs';
 import * as S from '../../../helpers/scip.mjs';
 import { mapRepository } from '../../../../runtime/graph/builder.mjs';
-import { scipChecks } from '../../../../adapters/semantic/scip/locate.mjs';
+import { indexedCommit, scipChecks } from '../../../../adapters/semantic/scip/locate.mjs';
 import { graphPair } from '../../../../runtime/verify/checks.mjs';
 
 after(() => K.cleanup());
@@ -290,6 +290,47 @@ test('a commit sets aside only the files it changed, and a revert commit makes t
   commit(30, 'merge', '-q', '--no-ff', '--no-edit', 'side');
   await map(p);
   assert.deepEqual(lexical(), [...uncovered, 'Shop/Caller.cs'].sort((a, b) => Object.keys(FILES).indexOf(a) - Object.keys(FILES).indexOf(b)));
+});
+
+test('after a checkout or reset to older code, the files that differ from what the index describes are read lexically (#468)', async () => {
+  const p = K.makeProject({ files: FILES });
+  const at = Number(K.git(p.dir, 'log', '-1', '--format=%ct'));
+  const git = (seconds, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', ...args], { cwd: p.dir, encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: `${at + seconds} +0000` } });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  const lexical = () => Object.keys(FILES).filter((f) => f.endsWith('.cs') && moduleAttrs(p, f).parse_quality === 'lexical');
+  const order = (files) => files.sort((a, b) => Object.keys(FILES).indexOf(a) - Object.keys(FILES).indexOf(b));
+  // A branch, then main moves on with commits dated before the index, which describes main's tip.
+  git(1, 'checkout', '-q', '-b', 'older');
+  writeFileSync(join(p.dir, 'Shop/Caller.cs'), `${FILES['Shop/Caller.cs']}// older\n`);
+  git(2, 'commit', '-qam', 'older');
+  git(3, 'checkout', '-q', '-');
+  writeFileSync(join(p.dir, 'Shop/ReportService.cs'), `${REPORTS}// main\n`);
+  git(4, 'commit', '-qam', 'main');
+  const tip = K.git(p.dir, 'rev-parse', 'HEAD').trim();
+  S.writeIndex(join(p.dir, 'index.scip'), indexBytes());
+  utimesSync(join(p.dir, 'index.scip'), at + 5, at + 5);
+  await map(p);
+  const uncovered = lexical();
+
+  git(10, 'checkout', '-q', 'older');
+  await map(p);
+  assert.deepEqual(lexical(), order([...uncovered, 'Shop/Caller.cs', 'Shop/ReportService.cs']));
+
+  git(20, 'checkout', '-q', '-');
+  await map(p);
+  assert.deepEqual(lexical(), uncovered);
+
+  git(30, 'reset', '-q', '--hard', 'HEAD~1');
+  await map(p);
+  assert.deepEqual(lexical(), order([...uncovered, 'Shop/ReportService.cs']));
+
+  // Without a reflog old enough (a fresh clone), the commit is still read from first-parent history.
+  const entry = { rel: 'index.scip', mtimeMs: (at + 5) * 1000 };
+  assert.equal(indexedCommit(p.dir, entry), tip);
+  rmSync(join(p.dir, '.git', 'logs'), { recursive: true, force: true });
+  assert.equal(indexedCommit(p.dir, entry), K.git(p.dir, 'rev-parse', 'HEAD').trim());
 });
 
 // --- any language: the decision comes from the index alone --------------------------------------------------

@@ -89,7 +89,16 @@ export function indexLanguages(entry) {
  * tree when HEAD's whole history is later. Merged work counts from its merge, whatever its own dates.
  */
 export function indexedCommit(root, entry) {
-  const found = git(root, ['rev-list', '-1', '--first-parent', `--min-age=${Math.floor(entry.mtimeMs / 1000)}`, 'HEAD'], { check: false });
+  const at = Math.floor(entry.mtimeMs / 1000);
+  // HEAD's reflog names what was checked out when the index was written, also after a checkout or reset to older code (#468).
+  const reflog = git(root, ['log', '-g', '--date=unix', '--format=%H %gd', 'HEAD'], { check: false });
+  if (reflog.status === 0) {
+    for (const line of reflog.stdout.split('\n')) {
+      const m = /^([0-9a-f]+) HEAD@\{(\d+)\}$/.exec(line);
+      if (m && Number(m[2]) <= at) return m[1];
+    }
+  }
+  const found = git(root, ['rev-list', '-1', '--first-parent', `--min-age=${at}`, 'HEAD'], { check: false });
   if (found.status !== 0) return 'HEAD'; // no commit yet
   return found.stdout.trim() || git(root, ['hash-object', '-t', 'tree', '/dev/null']).stdout.trim();
 }
