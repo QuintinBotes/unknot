@@ -36,3 +36,27 @@ test('a repository without commits has no mapped commit (#457)', async () => {
   assert.ok(r.files > 0);
   assert.match(unknot(p, 'map').stdout, /at working tree/);
 });
+
+test('a store another command is writing is busy, named with its run, and worth retrying (#484)', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const p = K.makeProject({ files: { 'a.js': 'export const a = 1;\n' } });
+  K.startTestRun(p, { command: 'map' });
+  // A long map holds the write lock through a connection of its own.
+  const holder = new DatabaseSync(p.ctx.paths.db);
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    const busy = /the project state is busy: another Unknot command is writing it \(run run-[\w-]+, map\)\. Retry when it finishes/;
+    // Writing through an open store.
+    assert.throws(() => p.ctx.store.tx(() => p.ctx.store.run("UPDATE meta SET value = value WHERE key = 'x'")), (err) => err.code === 'UK_TOOL_FAILED' && err.retryable === true && busy.test(err.message));
+    // Opening one, which migrates under the write lock: what `unknot plan` and `config accept` meet.
+    const r = unknot(p, 'plan', 'x', '--json');
+    assert.equal(r.status, 1);
+    const { error } = JSON.parse(r.stdout);
+    assert.equal(error.code, 'UK_TOOL_FAILED');
+    assert.equal(error.retryable, true);
+    assert.match(error.message, busy);
+  } finally {
+    holder.exec('ROLLBACK');
+    holder.close();
+  }
+});
