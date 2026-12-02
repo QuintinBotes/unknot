@@ -26,7 +26,7 @@ const VALUED = new Map(Object.entries({
   rationale: '"<text>"', reason: '<reason>', days: '<days>', session: '<id>', as: '<approver>', role: '<role>', result: 'pass|fail',
   note: '"<text>"', limit: '<n>', slice: '<UK-id>', run: '<run-id>', cwd: '<dir>', objective: '"<text>"', fail_on: 'new:<severity>',
   lane: '<LN-id>', kinds: '<kind>[,<kind>...]', only: '<id>[,<id>...]', max: '<n>', max_files: '<n>', max_lines: '<n>', max_cycles: '<n>',
-  max_nodes: '<n>', expires: '<time>', stage: 'plan|change|rollback', target: '<target>', treatment: '<treatment>', category: '<category>',
+  max_nodes: '<n>', max_risk: 'low|medium', campaign: '<CMP-id>', expires: '<time>', stage: 'plan|change|rollback', target: '<target>', treatment: '<treatment>', category: '<category>',
   drivers_file: '<file>', passphrase_file: '<file>', direction: 'in|out|both', budget_seconds: '<n>', port: '<port>',
   signals: '<json>', container: '<id>', outcome: '<outcome>', after: '<seq>', path: '<glob>',
   package_metadata: '<file>', context_map: '<file>', from_ci: '<pull request url or number>', in_ci: '<evidence file>',
