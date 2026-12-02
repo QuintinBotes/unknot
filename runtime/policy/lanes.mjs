@@ -164,10 +164,12 @@ export function lanesFor(ctx, campaignId = null) {
   return rows.map(parse);
 }
 
-/** Why a lane no longer holds (empty when it does), checked against the current config. */
-export function laneValidity(lane, cfg) {
+/** Why a lane no longer holds (empty when it does), checked against the current config and the ledger. */
+export function laneValidity(lane, cfg, ctx) {
   const reasons = [];
-  if (lane.revoked_at) reasons.push(`revoked: ${lane.revoked_reason ?? 'no reason given'}`);
+  // The ledger's revocation counts too: clearing the column does not undo it.
+  const revoked = ctx.store.get("SELECT payload FROM events WHERE type = 'lane.revoked' AND json_extract(payload, '$.lane_id') = ? ORDER BY seq LIMIT 1", lane.id);
+  if (lane.revoked_at || revoked) reasons.push(`revoked: ${lane.revoked_reason ?? (revoked && JSON.parse(revoked.payload).reason) ?? 'no reason given'}`);
   // The signed body is authoritative; the columns only index it.
   if (new Date(lane.body.expires_at) <= now()) reasons.push('expired');
   if (lane.body.policy_digest !== cfg.digest) reasons.push('the configuration changed since it was approved');
@@ -186,7 +188,7 @@ export function laneFor(ctx, { cfg, slice }) {
   if (!slice.campaign_id) return { lane: null, reasons: ['the slice is not in a campaign'] };
   const reasons = [];
   for (const lane of lanesFor(ctx, slice.campaign_id).reverse()) {
-    const why = laneValidity(lane, cfg);
+    const why = laneValidity(lane, cfg, ctx);
     const signed = lane.body.slices[slice.id];
     if (!signed) why.push(`${slice.id} is not in it`);
     else if (signed !== sliceDigest(slice.body)) why.push(`${slice.id} changed since it was approved`);

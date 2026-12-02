@@ -6,8 +6,10 @@
 // bounds, falls back to the normal approvals.
 //
 // The authority is the signature over the bounds; nothing stored next to it extends them. A change
+// is accepted under a delegation only by the verify run that just executed every obligation itself
+// (verdicts held in memory, never read back from the store), on the diff re-read from git. A change
 // approval recorded under a delegation is re-derived every time it is read: the delegation must
-// still verify, the slice must still be covered, its patch (as the ledger recorded it) must fit and
+// still verify, the slice must still be covered, the diff re-read from the worktree must fit and
 // every obligation must still be machine-proven.
 
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
@@ -15,6 +17,7 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
@@ -94,11 +97,18 @@ export function getDelegation(ctx, id) {
 
 export const allDelegations = (ctx) => ctx.store.all('SELECT * FROM delegations ORDER BY created_at').map(parse);
 
-/** Why a delegation no longer holds (empty when it does), checked against the current config. */
-export function delegationValidity(d, cfg) {
+/** The ledger's revocation of a delegation or lane, if any: clearing the column does not undo it. */
+export const revokedEvent = (ctx, type, key, id) => {
+  const row = ctx.store.get(`SELECT payload FROM events WHERE type = ? AND json_extract(payload, '$.${key}') = ? ORDER BY seq LIMIT 1`, type, id);
+  return row ? JSON.parse(row.payload) : null;
+};
+
+/** Why a delegation no longer holds (empty when it does), checked against the current config and the ledger. */
+export function delegationValidity(d, cfg, ctx) {
   const reasons = [];
   if (forbidden(cfg.config)) reasons.push('approvals.delegation is false');
-  if (d.revoked_at) reasons.push(`revoked: ${d.revoked_reason ?? 'no reason given'}`);
+  const revoked = revokedEvent(ctx, 'delegation.revoked', 'delegation_id', d.id);
+  if (d.revoked_at || revoked) reasons.push(`revoked: ${d.revoked_reason ?? revoked?.reason ?? 'no reason given'}`);
   // The signed body is authoritative; the columns only index it.
   if (!(new Date(d.body.expires_at) > now())) reasons.push('expired');
   if (d.body.policy_digest !== cfg.digest) reasons.push('the configuration changed since it was signed');
@@ -134,21 +144,23 @@ export function coverageProblems(ctx, d, slice, config) {
 export function delegationFor(ctx, { cfg, slice }) {
   const reasons = [];
   for (const d of allDelegations(ctx).reverse()) {
-    const why = [...delegationValidity(d, cfg), ...coverageProblems(ctx, d, slice, cfg.config)];
+    const why = [...delegationValidity(d, cfg, ctx), ...coverageProblems(ctx, d, slice, cfg.config)];
     if (!why.length) return { delegation: d, reasons: [] };
     reasons.push(`${d.id}: ${why.join('; ')}`);
   }
   return { delegation: null, reasons };
 }
 
-/** Whether a staged patch stays inside the delegation: caps, scope, and change kinds of the diff itself. */
-export function checkDelegatedDiff(d, body, stat, { publicSurfaceRemoved = false } = {}) {
+/** Whether a staged patch stays inside the delegation: caps, scope, protected paths, and change kinds of the diff itself. */
+export function checkDelegatedDiff(d, body, stat, { publicSurfaceRemoved = false, protectedPaths = [] } = {}) {
   const b = d.body ?? d;
   const problems = [];
   if (stat.files > b.max_changed_files) problems.push(`${stat.files} files changed (delegation cap ${b.max_changed_files})`);
   if (stat.lines > b.max_diff_lines) problems.push(`${stat.lines} lines changed (delegation cap ${b.max_diff_lines})`);
   const outside = stat.paths.filter((p) => !matchAny(p, b.scope));
   if (outside.length) problems.push(`changes outside ${b.scope.join(', ')} (${outside.slice(0, 3).join(', ')})`);
+  const guarded = stat.paths.filter((p) => matchAny(p, protectedPaths, { nocase: true }));
+  if (guarded.length) problems.push(`changes protected paths (${guarded.slice(0, 3).join(', ')})`);
   const refused = refusedKinds({ apply: { allowed_kinds: b.kinds } }, diffKinds(body, stat, { publicSurfaceRemoved }));
   if (refused.length) problems.push(`the patch is ${[...new Set(refused)].join(', ')}, which is not delegated`);
   return { ok: problems.length === 0, problems };
@@ -168,14 +180,15 @@ export function delegatedSlices(ctx) {
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v));
 }
 
-/** The staged diff stat the ledger recorded at `apply finish` for this diff hash (null if none). */
-const finishedStat = (ctx, slice) => {
-  for (const r of ctx.store.all("SELECT payload FROM events WHERE type = 'apply.finished' AND slice_id = ? ORDER BY seq DESC", slice.id)) {
-    const p = JSON.parse(r.payload);
-    if (p.diff_hash === slice.diff_hash) return p.stat ?? null;
+/** The diff in the slice worktree, re-read from git: never a stat a stored row reports. */
+export function worktreeDiff(slice) {
+  try {
+    const { diff_hash } = stagePatch(slice.worktree, slice.baseline_commit);
+    return { diff_hash, stat: stagedStat(slice.worktree, slice.baseline_commit) };
+  } catch {
+    return null;
   }
-  return null;
-};
+}
 
 /**
  * Why a change approval recorded under a delegation does not count (empty when it does). Re-derived
@@ -192,12 +205,13 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
     return [`no delegation ${binding.delegation_id}`];
   }
   if (row.approver !== d.approver || row.role !== d.body.role || row.signature !== d.signature) reasons.push('the approval does not match its delegation');
-  reasons.push(...delegationValidity(d, cfg));
+  reasons.push(...delegationValidity(d, cfg, ctx));
   if (delegationOfSlice(ctx, slice.id)?.id !== d.id) reasons.push(`${slice.id} was not started under ${d.id}`);
   reasons.push(...coverageProblems(ctx, d, slice, cfg.config));
-  const stat = finishedStat(ctx, slice);
-  if (!stat) reasons.push('no recorded patch for this diff');
-  else reasons.push(...checkDelegatedDiff(d, slice.body, stat).problems);
+  const diff = worktreeDiff(slice);
+  if (!diff) reasons.push('the patch cannot be re-read from the slice worktree');
+  else if (diff.diff_hash !== slice.diff_hash || diff.diff_hash !== binding.diff_hash) reasons.push('the worktree does not hold the approved diff');
+  else reasons.push(...checkDelegatedDiff(d, slice.body, diff.stat, { protectedPaths: cfg.config.protected_paths ?? [] }).problems);
   const proof = machineProven(ctx, slice, cfg.config);
   if (!proof.ok) reasons.push(...proof.problems);
   return reasons;

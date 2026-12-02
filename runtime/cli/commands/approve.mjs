@@ -57,7 +57,7 @@ async function approveLane(flags) {
   const { getLane, laneSlices, laneValidity } = await import('../../policy/lanes.mjs');
   const { ctx, cfg } = open(flags);
   const lane = getLane(ctx, flags.lane);
-  const invalid = laneValidity(lane, cfg);
+  const invalid = laneValidity(lane, cfg, ctx);
   const role = flags.role ?? lane.body.role;
   const approver = flags.as;
   if (!approver) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot approve --lane <LN-id> --as <approver> [--role <role>]');

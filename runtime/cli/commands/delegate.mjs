@@ -69,9 +69,9 @@ function status(positional, flags) {
   const rows = (id ? [getDelegation(ctx, id)] : allDelegations(ctx));
   const bySlice = delegatedSlices(ctx);
   const view = rows.map((d) => {
-    const problems = delegationValidity(d, cfg);
+    const problems = delegationValidity(d, cfg, ctx);
     const slices = Object.entries(bySlice).filter(([, v]) => v === d.id).map(([s]) => `${s}:${ctx.store.get('SELECT state FROM slices WHERE id = ?', s)?.state ?? '?'}`);
-    return { id: d.id, approver: `${d.approver}/${d.body.role}`, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', scope: d.body.scope.join(',') + (d.body.campaign_id ? ` in ${d.body.campaign_id}` : ''), kinds: d.body.kinds.join(','), risk: d.body.max_risk, caps: `${d.body.max_changed_files}f/${d.body.max_diff_lines}l`, expires: d.expires_at, slices: slices.join(' ') };
+    return { id: d.id, approver: `${d.approver}/${d.body.role}`, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', scope: d.body.scope.join(',') + (d.body.campaign_id ? ` in ${d.body.campaign_id}` : ''), kinds: d.body.kinds.join(','), risk: d.body.max_risk, caps: `${d.body.max_changed_files}f/${d.body.max_diff_lines}l`, expires: d.body.expires_at, slices: slices.join(' ') };
   });
   if (flags.json) return output(view, { json: true });
   output(view.length ? table(view, ['id', 'approver', 'valid', 'scope', 'kinds', 'risk', 'caps', 'expires', 'slices']) : 'No delegations.');

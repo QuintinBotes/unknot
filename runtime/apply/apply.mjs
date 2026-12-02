@@ -261,7 +261,7 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   const delegation = delegationOfSlice(ctx, sliceId);
   if (delegation) {
     const removed = delegation.body.kinds.includes('public-interface') || cfg.config.repository?.publishes_api === false ? false : await publicSurfaceRemoved(ctx, { config: cfg.config, slice });
-    const fit = checkDelegatedDiff(delegation, slice.body, stat, { publicSurfaceRemoved: removed });
+    const fit = checkDelegatedDiff(delegation, slice.body, stat, { publicSurfaceRemoved: removed, protectedPaths: cfg.config.protected_paths ?? [] });
     if (!fit.ok) {
       throw new UnknotError('UK_POLICY_DENIED', `the patch leaves delegation ${delegation.id}: ${fit.problems.join('; ')}. Shrink it to fit, run \`unknot apply ${sliceId} replan --reason "..."\`, or a person approves this slice's plan (unknot approve ${sliceId} --stage plan)`, { slice_id: sliceId, details: { policy: 'delegation.fit', delegation: delegation.id, problems: fit.problems } });
     }

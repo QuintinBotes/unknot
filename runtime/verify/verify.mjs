@@ -72,7 +72,7 @@ export function assertArchitectureEvidence(ctx, slice, config) {
 }
 
 /** Run every executable obligation of a slice in VERIFYING and decide the next state. */
-async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
+async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false }) {
   const config = cfg.config;
   let slice = loadSlice(ctx, sliceId);
   if (slice.state !== 'VERIFYING') {
@@ -92,7 +92,8 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
   const planned = obligationsOf(ctx, sliceId);
   assertArchitecturePlan(planned, config);
   replayObligation(slice, planned);
-  const obligations = planned.filter((o) => !o.requires_human && (o.status !== 'pass' ||
+  // A slice a delegation may accept runs every obligation now: a pass recorded earlier is a stored row, which never counts for it.
+  const obligations = planned.filter((o) => !o.requires_human && (runAll || o.status !== 'pass' ||
     ((o.kind === 'architecture-rules' || o.kind === 'transform-reproducible' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
@@ -140,7 +141,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
         diff_hash: slice.diff_hash,
       };
       recordEvidence(ctx, { run, slice, obligation: o, record, verdict: res.verdict, humanDetail: res.needsHuman ? res.detail : null });
-      results.push({ id: o.id, kind: o.kind, verdict: res.verdict, detail: res.detail });
+      results.push({ id: o.id, kind: o.kind, verdict: res.verdict, detail: res.detail, check });
     } else if (rule) {
       // Guidance can forbid a command, never permit one: the obligation is left for a person.
       const note = `not run: ${rule.file}:${rule.line} says "${rule.sentence}"; a person confirms`;
@@ -150,7 +151,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor }) {
     } else if (command) {
       const r = await brokerExec(ctx, { argv: scoped ?? command, cwd: slice.worktree, origin: 'configured', run, config, writable: [slice.worktree], timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000, obligation: o.id, sliceId, diffHash: slice.diff_hash });
       recordEvidence(ctx, { run, slice, obligation: o, record: { ...r.record, kind: 'command' }, verdict: r.record.verdict });
-      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, detail: `${(scoped ?? command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
+      results.push({ id: o.id, kind: o.kind, verdict: r.record.verdict, argv: scoped ?? command, detail: `${(scoped ?? command).join(' ')} → exit ${r.record.exit_code}${r.record.timed_out ? ' (timed out)' : ''}`, stderr: r.record.verdict === 'pass' ? undefined : r.stderrTail.slice(-1200) });
     } else {
       results.push({ id: o.id, kind: o.kind, verdict: 'inconclusive', detail: 'no command configured and not a built-in check' });
     }
@@ -264,8 +265,34 @@ export function attest(ctx, { cfg, run, obligationId, result, note, approver, pr
 /** Instrumented entry point (spec §27); a no-op span when telemetry is disabled. */
 export async function verifySlice(ctx, opts) {
   const { withSpan } = await import('../telemetry/otel.mjs');
-  const summary = await withSpan('verify', {}, () => verifySliceInner(ctx, opts));
-  return summary.state === 'REVIEW_READY' ? { ...summary, ...(await acceptDelegated(ctx, opts)) } : summary;
+  const { delegationOfSlice } = await import('../policy/delegations.mjs');
+  const delegated = Boolean(delegationOfSlice(ctx, opts.sliceId));
+  const summary = await withSpan('verify', {}, () => verifySliceInner(ctx, { ...opts, runAll: delegated }));
+  return delegated && summary.state === 'REVIEW_READY' ? { ...summary, ...(await acceptDelegated(ctx, opts, summary)) } : summary;
+}
+
+/**
+ * Why the verdicts this verify run produced itself, in memory, do not prove the slice (empty when
+ * they do): every obligation ran now and passed by a command or check, none waits on a person, and
+ * the checks the accepted config always asks for are among them, with its own command argv.
+ */
+function ranHere(ctx, slice, config, results) {
+  const problems = [];
+  const byId = new Map(results.map((r) => [r.id, r]));
+  for (const o of obligationsOf(ctx, slice.id)) {
+    const r = byId.get(o.id);
+    if (o.requires_human) problems.push(`${o.id} ${o.kind} needs a person`);
+    else if (!r) problems.push(`${o.id} ${o.kind} did not run in this verification`);
+  }
+  for (const r of results) if (r.verdict !== 'pass') problems.push(`${r.id} ${r.kind} ${r.verdict}`);
+  const passed = results.filter((r) => r.verdict === 'pass');
+  const checks = ['scope', 'diff-budget', 'parse', ...(config.security?.secrets_scan !== 'off' ? ['secrets'] : [])];
+  for (const c of checks) if (!passed.some((r) => r.check === c)) problems.push(`the ${c} check did not pass in this verification`);
+  for (const name of ['build', 'typecheck', 'lint', 'test_unit']) {
+    const argv = config.commands?.[name];
+    if (Array.isArray(argv) && argv.length && !passed.some((r) => canonicalJSON(r.argv ?? null) === canonicalJSON(argv))) problems.push(`the configured ${name} command did not pass in this verification`);
+  }
+  return problems;
 }
 
 /**
@@ -273,13 +300,13 @@ export async function verifySlice(ctx, opts) {
  * verdict is accepted against that signature. Anything short of that leaves it REVIEW_READY for a
  * person, with the reasons. With forge approvals the pull request review stays the change approval.
  */
-async function acceptDelegated(ctx, { cfg, sliceId }) {
+async function acceptDelegated(ctx, { cfg, sliceId }, summary) {
   const { delegatedApprovalProblems, delegationOfSlice, recordDelegatedApproval } = await import('../policy/delegations.mjs');
   const d = delegationOfSlice(ctx, sliceId);
   if (!d) return {};
   const slice = loadSlice(ctx, sliceId);
   const binding = { ...currentBinding(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash }), delegation_id: d.id };
-  const problems = delegatedApprovalProblems(ctx, { cfg, slice, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding });
+  const problems = [...ranHere(ctx, slice, cfg.config, summary.results), ...delegatedApprovalProblems(ctx, { cfg, slice, row: { approver: d.approver, role: d.body.role, signature: d.signature }, binding })];
   if (problems.length) {
     appendEvent(ctx, { type: 'delegation.declined', slice_id: slice.id, actor: 'runtime:verifier', payload: { delegation_id: d.id, diff_hash: slice.diff_hash, problems } });
     return { delegation: { id: d.id, accepted: false, problems } };

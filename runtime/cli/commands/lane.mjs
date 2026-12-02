@@ -63,9 +63,9 @@ function status(positional, flags) {
   const arg = positional[1];
   const lanes = arg?.startsWith('LN-') ? [getLane(ctx, arg)] : lanesFor(ctx, arg ?? null);
   const rows = lanes.map((l) => {
-    const problems = laneValidity(l, cfg);
+    const problems = laneValidity(l, cfg, ctx);
     const slices = Object.keys(l.body.slices).map((id) => `${id}:${ctx.store.get('SELECT state FROM slices WHERE id = ?', id)?.state ?? '?'}`);
-    return { id: l.id, campaign: l.campaign_id, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', kinds: l.body.kinds.join(','), caps: `${l.body.max_changed_files}f/${l.body.max_diff_lines}l`, expires: l.expires_at, slices: slices.join(' ') };
+    return { id: l.id, campaign: l.campaign_id, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', kinds: l.body.kinds.join(','), caps: `${l.body.max_changed_files}f/${l.body.max_diff_lines}l`, expires: l.body.expires_at, slices: slices.join(' ') };
   });
   if (flags.json) return output(rows, { json: true });
   output(rows.length ? table(rows, ['id', 'campaign', 'valid', 'kinds', 'caps', 'expires', 'slices']) : 'No lanes.');

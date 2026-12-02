@@ -96,7 +96,7 @@ test('a signed lane lets the agent apply and verify a deletion-only slice; accep
 
   const key = loadApproverKey('alice', 'correct horse battery');
   const row = recordLane(ctx, { config, lane, approver: 'alice', privateKey: key });
-  assert.deepEqual(laneValidity({ ...row, body: lane }, cfg), []);
+  assert.deepEqual(laneValidity({ ...row, body: lane }, cfg, ctx), []);
 
   // The agent applies the covered slice with no per-slice plan approval.
   await startApply(ctx, { cfg, run, sliceId: inLane, actor: 'model:main' });

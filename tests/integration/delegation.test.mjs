@@ -92,7 +92,7 @@ test('a signed delegation approves the plan and the machine-proven change of a s
   const delegation = D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxFiles: 1, maxLines: 20, role: 'code-owner' });
   assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], maxFiles: 10_000, role: 'code-owner' }), /cannot exceed the configured limits/);
   const row = D.recordDelegation(ctx, { config, delegation, approver: 'alice', privateKey: key });
-  assert.deepEqual(D.delegationValidity(D.getDelegation(ctx, row.id), cfg), []);
+  assert.deepEqual(D.delegationValidity(D.getDelegation(ctx, row.id), cfg, ctx), []);
   assert.equal(D.delegationFor(ctx, { cfg, slice: covered }).delegation?.id, row.id);
   assert.match(D.delegationFor(ctx, { cfg, slice: protectedSlice }).reasons.join(' '), /reaches outside src\/\*\*.*protected paths db\/schema\.sql/);
 
@@ -173,3 +173,96 @@ test('delegated patch shapes: caps, scope and the diff\'s kinds', () => {
   assert.match(D.checkDelegatedDiff({ ...d, kinds: ['tests'] }, body, { files: 1, lines: 4, added: 2, paths: ['src/a.mjs'] }).problems.join(), /refactor, which is not delegated/);
 });
 
+
+// Adversarial review of #504: an agent that writes the store directly (a forged finish stat, forged
+// passing evidence, a skipped `apply finish`) and patches outside the bounds gets nothing accepted.
+test('forged store rows never make an out-of-bounds patch ACCEPTED under a delegation', { timeout: 180_000 }, async () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-deleg-forge-'));
+  for (const d of ['src', 'test', 'db', 'lib']) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, 'src/util.mjs'), UTIL);
+  writeFileSync(join(dir, 'lib/x.mjs'), 'export const x = 1;\n');
+  writeFileSync(join(dir, 'test/util.test.mjs'), TEST);
+  writeFileSync(join(dir, 'db/schema.sql'), 'create table orders (id int);\n');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey('bob', 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'governed', protected_paths: ['db/**'], commands: { test_unit: ['node', '--test'] }, approvers: { bob: { roles: ['code-owner'], public_key: pub } } }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'cfg');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const { config } = cfg;
+  const { canonicalJSON } = await import('../../runtime/core/canonical.mjs');
+  const { stagePatch } = await import('../../runtime/apply/worktree.mjs');
+  const { slices } = createCampaign(ctx, { config, actor: 'model:main', objective: 'Simplify totals', proposal: { slices: [{ objective: 'Use reduce in total', kind: 'code', scope: { include: ['src/util.mjs'] } }] } });
+  const sid = slices[0].id;
+  const key = loadApproverKey('bob', 'correct horse battery');
+  const dg = D.recordDelegation(ctx, { config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxFiles: 1, maxLines: 20, role: 'code-owner' }), approver: 'bob', privateKey: key });
+  const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: sid, config, configDigest: cfg.digest });
+  await startApply(ctx, { cfg, run, sliceId: sid, actor: 'model:main' });
+  const forge = async (files, bodyScope) => {
+    const slice = loadSlice(ctx, sid);
+    for (const [p, text] of Object.entries(files)) writeFileSync(join(slice.worktree, p), text);
+    const { diff_hash } = stagePatch(slice.worktree, slice.baseline_commit);
+    const S = ctx.store;
+    S.run("UPDATE slices SET state = 'VERIFYING', diff_hash = ? WHERE id = ?", diff_hash, sid);
+    if (bodyScope) S.run("UPDATE slices SET body = json_set(body, '$.scope.include', json(?)) WHERE id = ?", JSON.stringify(bodyScope), sid);
+    let n = 0;
+    const ev = (type, payload) => S.insert('events', { id: `ev-forged-${diff_hash.slice(7, 15)}-${n++}`, schema_version: '1.0', type, slice_id: sid, actor: 'runtime:x', payload: canonicalJSON(payload), at: nowISO(), prev_hash: 'sha256:x', hash: `sha256:x${diff_hash}${n}`, signature: null });
+    ev('apply.finished', { diff_hash, stat: { files: 1, lines: 2, added: 1, paths: ['src/util.mjs'] } });
+    for (const o of S.all('SELECT * FROM proof_obligations WHERE slice_id = ?', sid)) {
+      const record = { id: `ex-f${o.id}-${diff_hash.slice(7, 13)}`, obligation: o.id, kind: 'command', verdict: 'pass', diff_hash };
+      S.insert('evidence', { id: record.id, obligation_id: o.id, slice_id: sid, run_id: run.id, record, verdict: 'pass', diff_hash, at: nowISO() });
+      S.run("UPDATE proof_obligations SET status = 'pass', evidence_id = ? WHERE id = ?", record.id, o.id);
+      ev('evidence.recorded', { obligation: o.id, kind: o.kind, verdict: 'pass', evidence: record.id, record_digest: digest(record), diff_hash });
+    }
+    const v = await verifySlice(ctx, { cfg, run, sliceId: sid, actor: 'model:main' });
+    const after = loadSlice(ctx, sid);
+    assert.notEqual(v.state, 'ACCEPTED', JSON.stringify(v.delegation));
+    assert.notEqual(after.state, 'ACCEPTED');
+    assert.equal(approvalStatus(ctx, after, 'change', { cfg, commit: after.baseline_commit, diffHash: after.diff_hash }).satisfied, false);
+    assert.doesNotMatch(g(after.worktree, 'log', '-1', '--format=%B'), /delegation/, 'nothing committed under the delegation');
+    return v;
+  };
+  // A protected file and a second file, a broken test, forged rows: verify runs everything again and fails.
+  await forge({ 'src/util.mjs': 'export const total = () => 42;\n', 'db/schema.sql': 'drop table orders;\n' });
+  // Out of the signed scope, with the slice's own scope widened to match so its scope check passes:
+  // the diff re-read from git leaves the delegation's bounds.
+  g(loadSlice(ctx, sid).worktree, 'checkout', loadSlice(ctx, sid).baseline_commit, '--', '.');
+  const v = await forge({ 'lib/x.mjs': 'export const x = 2;\n' }, ['lib/**']);
+  assert.equal(v.state, 'REVIEW_READY');
+  assert.match(v.delegation.problems.join(' '), /outside src\/\*\*/);
+  endRun(ctx, run.id);
+  void dg;
+});
+
+test('clearing the revoked column does not un-revoke a delegation or a lane: the ledger event counts', { timeout: 60_000 }, async () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-deleg-revoke-'));
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'src/util.mjs'), UTIL);
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey('carol', 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'assist', approvers: { carol: { roles: ['code-owner'], public_key: pub } } }));
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const key = loadApproverKey('carol', 'correct horse battery');
+  const dg = D.recordDelegation(ctx, { config: cfg.config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner' }), approver: 'carol', privateKey: key });
+  D.revokeDelegation(ctx, dg.id, { reason: 'stop', actor: 'human:carol' });
+  ctx.store.run('UPDATE delegations SET revoked_at = NULL, revoked_reason = NULL WHERE id = ?', dg.id);
+  assert.match(D.delegationValidity(D.getDelegation(ctx, dg.id), cfg, ctx).join(' '), /revoked: stop/);
+
+  const { createCampaign: cc } = await import('../../runtime/plan/campaign.mjs');
+  const { draftLane, recordLane, revokeLane, getLane, laneValidity } = await import('../../runtime/policy/lanes.mjs');
+  const { campaign } = cc(ctx, { config: cfg.config, actor: 'model:main', objective: 'Tidy the code', proposal: { slices: [{ objective: 'Tidy util', kind: 'code', scope: { include: ['src/util.mjs'] } }] } });
+  const { lane } = draftLane(ctx, { cfg, campaignId: campaign.id, kinds: ['deletion'] });
+  const ln = recordLane(ctx, { config: cfg.config, lane, approver: 'carol', privateKey: key });
+  revokeLane(ctx, ln.id, { reason: 'halt', actor: 'human:carol' });
+  ctx.store.run('UPDATE lanes SET revoked_at = NULL, revoked_reason = NULL WHERE id = ?', ln.id);
+  assert.match(laneValidity(getLane(ctx, ln.id), cfg, ctx).join(' '), /revoked: halt/);
+});
