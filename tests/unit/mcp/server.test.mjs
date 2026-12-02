@@ -461,3 +461,20 @@ test('every bundled agent that uses Unknot tools is told to pass project for a n
   assert.ok(using.length > 0);
   for (const f of using) assert.match(readFileSync(join(dir, f), 'utf8'), /`project`/, f);
 });
+
+test('graph calls on one map load the graph once; a re-map is seen; a bad pattern is an argument error (#458)', async (t) => {
+  const { TOOLS } = await import('../../../runtime/mcp/tools.mjs');
+  const { Graph } = await import('../../../runtime/graph/graph.mjs');
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-mcp-held-')), { create: true });
+  const mod = (n) => nodeFact('module', `src/${n}.ts`, { name: n, path: `src/${n}.ts` }, p);
+  project(ctx, [mod('a')], { commit: 'a', observedAt: '2026-01-01T00:00:00Z' });
+  const load = t.mock.method(Graph, 'fromStore');
+  for (let i = 0; i < 3; i++) assert.equal(TOOLS.graph_query.run(ctx, { type: 'module' }).total, 1);
+  TOOLS.graph_hubs.run(ctx, {});
+  assert.equal(load.mock.callCount(), 1);
+  project(ctx, [mod('a'), mod('b')], { commit: 'b', observedAt: '2026-01-01T00:00:01Z' });
+  assert.equal(TOOLS.graph_query.run(ctx, { type: 'module' }).total, 2);
+  assert.equal(load.mock.callCount(), 2);
+  await assert.rejects(TOOLS.search_text.run(ctx, { text: '((', regex: true }), { code: 'UK_SCHEMA_INVALID' });
+  ctx.store.close();
+});

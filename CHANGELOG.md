@@ -181,6 +181,7 @@ All notable changes are documented here. The format follows
 - `database` lists a migration as hazardous when it is destructive, rewrites a table or locks an existing table exclusively; migrations without a down script or a known forecast are counted instead. `security` counts only destructive ones (#451).
 - A file is a Liquibase changelog only when it declares `databaseChangeLog`; a workflow named `changelog-check.yml` is no longer a migration (#448).
 - `decompose list` says that the drivers changed, not the members, when a record was replaced by one with other drivers (#449).
+- MCP graph tools reuse the loaded graph between calls on one map (released after a minute without calls) instead of loading it for each, and an invalid search pattern is an argument error in the CLI and MCP (#458).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).
