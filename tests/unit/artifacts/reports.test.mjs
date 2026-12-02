@@ -61,12 +61,13 @@ test('database inventory: a missing down script and an unknown forecast are coun
       { kind: 'create_table', table: 'public.users', forecast: { lock_mode: 'NONE', rewrite: 'none' } }, { kind: 'create_index', table: 'public.users', forecast: { lock_mode: 'SHARE', rewrite: 'index' } },
       { kind: 'alter_table.add_column', table: 'public.orders', forecast: unknown }] } }),
     node('migration', 'prisma/z.sql', { path: 'prisma/z.sql', // No engine, so no forecast: the statement itself says it drops a column.
-      attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: false, statements: [{ kind: 'alter_table.add_column+drop_column', table: 'public.orders', forecast: unknown }] } }),
+      attrs: { framework: 'prisma', has_down: false, irreversible: true, destructive: false, statements: [{ kind: 'create_index', table: 'public.orders', forecast: unknown }, { kind: 'alter_table.add_column+drop_column', table: 'public.orders', forecast: unknown }] } }),
   ]);
   const inv = databaseInventory(graph);
   assert.ok(!inv.hazardous_migrations.some((m) => m.path === 'prisma/a.sql'));
   assert.equal(inv.hazardous_migrations[0].path, 'prisma/z.sql');
   assert.deepEqual(inv.hazardous_migrations[0].hazards, ['destructive', 'no down migration']);
+  assert.equal(inv.hazardous_migrations[0].forecasts[0].statement, 'alter_table.add_column+drop_column', 'the statement that drops comes first (#465)');
   assert.equal(inv.migrations.without_down, 3);
   assert.equal(inv.migrations.unforecast, 2);
   const threat = threatChecklist(graph).find((t) => t.id === 'destructive-actions');
