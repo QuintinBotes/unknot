@@ -8,6 +8,7 @@ import { edgeNameId } from '../state/dictionary-keys.mjs';
 import { readFileSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { UnknotError } from '../core/errors.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { pathGlobs } from '../core/scope.mjs';
 import { census, censusPlan, readEntry } from './census.mjs';
@@ -169,7 +170,14 @@ function viaIn(f, body, word, m) {
 }
 
 const matcherFor = (text, regex) => {
-  const pattern = regex ? new RegExp(text) : null;
+  let pattern = null;
+  if (regex) {
+    try {
+      pattern = new RegExp(text);
+    } catch (err) {
+      throw new UnknotError('UK_SCHEMA_INVALID', err.message);
+    }
+  }
   return { text, regex, typeName: !regex && /^[A-Za-z_]\w*$/.test(text), body: (b) => (pattern ? pattern.test(b) : b.includes(text)), line: (l) => (pattern ? pattern.test(l) : l.includes(text)) };
 };
 
