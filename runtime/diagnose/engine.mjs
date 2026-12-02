@@ -204,18 +204,29 @@ export function mergeFunctionFindings(findings) {
 async function loadDetectors(config, only) {
   const out = [];
   const errors = [];
-  const unknown = only?.find((o) => !o || !DETECTORS.some((entry) => entry.id.startsWith(o)));
-  if (unknown !== undefined) throw new UnknotError('UK_SCHEMA_INVALID', `--only ${unknown}: no such detector group; the groups are ${DETECTORS.map((d) => d.id).join(', ')}`);
+  // A group (or its prefix) runs that group; a finding kind runs the detectors that report it.
+  const groups = only?.filter((o) => !o.includes('.'));
+  const kinds = only?.filter((o) => o.includes('.'));
+  const unknownGroup = groups?.find((o) => !o || !DETECTORS.some((entry) => entry.id.startsWith(o)));
+  if (unknownGroup !== undefined) throw new UnknotError('UK_SCHEMA_INVALID', `--only ${unknownGroup}: no such detector group or finding kind; the groups are ${DETECTORS.map((d) => d.id).join(', ')}`);
+  const reported = new Set();
   for (const entry of DETECTORS) {
-    if (only && !only.some((o) => entry.id.startsWith(o))) continue;
+    const whole = !only || groups.some((o) => entry.id.startsWith(o));
+    if (!whole && !kinds.length) continue;
     if (config.detectors?.[entry.id]?.enabled === false) continue;
     try {
       const mod = await import(new URL(entry.module, new URL('./detectors/', import.meta.url)));
-      for (const d of Array.isArray(mod.default) ? mod.default : [mod.default]) out.push(d);
+      for (const d of Array.isArray(mod.default) ? mod.default : [mod.default]) {
+        for (const k of d.kinds ?? []) reported.add(k);
+        if (whole) out.push(d);
+        else if (d.kinds?.some((k) => kinds.includes(k))) out.push(Object.assign(Object.create(d), { onlyKinds: kinds }));
+      }
     } catch (err) {
       errors.push({ detector: entry.id, error: err.code === 'ERR_MODULE_NOT_FOUND' ? 'not installed' : err.message });
     }
   }
+  const unknownKind = kinds?.find((k) => !reported.has(k));
+  if (unknownKind && !errors.length) throw new UnknotError('UK_SCHEMA_INVALID', `--only ${unknownKind}: no such detector group or finding kind; the groups are ${DETECTORS.map((d) => d.id).join(', ')}`);
   return { detectors: out, errors };
 }
 
@@ -259,7 +270,8 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
       const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope, historyChanges: () => mappedHistoryChanges(ctx, history) }) ?? [];
-      for (const draft of out) drafts.push({ draft, detector: d });
+      // A detector run for named kinds keeps only those.
+      for (const draft of out) if (!d.onlyKinds || d.onlyKinds.includes(draft.kind)) drafts.push({ draft, detector: d });
     } catch (err) {
       errors.push({ detector: d.id, error: String(err?.message ?? err) });
     }
