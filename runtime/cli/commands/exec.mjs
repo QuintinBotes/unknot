@@ -10,7 +10,7 @@ import { open, sliceRow } from './_shared.mjs';
 const SAFE_ARG = /^(?:[A-Za-z0-9_./:@,+=-]+)$/;
 
 export async function run({ positional, flags }) {
-  if (!positional[0]) throw new UnknotError('UK_USAGE', 'usage: unknot exec <name> [args]');
+  if (!positional[0]) throw new UnknotError('UK_USAGE', 'usage: unknot exec <name> [args] (the command\'s own --flags after --: unknot exec <name> -- --flag)');
   const [name, ...extra] = positional;
   const { ctx, cfg, config, actor } = open(flags);
   const base = config.commands?.[name];
