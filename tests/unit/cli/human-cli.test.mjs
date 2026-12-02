@@ -44,7 +44,9 @@ const denial = (what, args) => {
 };
 
 test('requireHumanTTY: no terminal says so and points at a separate window; same policy id', () => {
-  const err = withEnv({}, false, () => denial('approving a slice', ['approve', 'UK-1']));
+  // No `unknot` on PATH and no installed shim under HOME, so the install hint shows whatever this machine has installed (#490).
+  const home = mkTmp(join(tmpdir(), 'uk-tty-home-'));
+  const err = withEnv({ PATH: '/usr/bin:/bin', HOME: home }, false, () => denial('approving a slice', ['approve', 'UK-1']));
   assert.equal(err.code, 'UK_POLICY_DENIED');
   assert.equal(err.details.policy, 'approval.human_only');
   assert.match(err.message, /no interactive terminal detected/);
