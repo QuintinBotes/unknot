@@ -56,18 +56,21 @@ adapters, history length) will move them.
   `link_inputs.loaded` counts copied inputs read from their retained rows.
   `projection.metadata_chunks` counts the previous projection's metadata chunks opened
   for comparison. `projection.pages` counts fact pages read and changed separately.
-- **Gate** (`--gate`, #88): every result carries the three ratios of #88 with their bounds
-  (`GATES` in `scripts/bench.mjs`): a no-change re-map at most 0.1 of the cold map, a re-map
-  after the small change at most 2 times the no-change one, and the store at most 3 times the
-  source tree (`tree_bytes`, the fixture without `.git` and `.unknot`). With `--gate` the script
-  exits 1 and names each ratio over its bound. `scripts/bench-map.mjs --gate` checks the same
-  ratios on a pinned public repository, with one edited file as the change. Ratios rather than
+- **Gate** (`--gate`, #88, #467): every result carries its ratios with their bounds
+  (`SYNTHETIC_GATES` in `scripts/bench.mjs`): a no-change re-map at most 0.1 of the cold map, a
+  re-map after the small change at most 2 times the no-change one, and the store at most 8 KiB
+  per mapped file. The synthetic files are a few hundred bytes, so the store is about 14 times
+  the source tree at every tier; that ratio (`store_vs_tree`, against `tree_bytes`, the fixture
+  without `.git` and `.unknot`) is reported, not gated. With `--gate` the script exits 1 and names
+  each ratio over its bound. `scripts/bench-map.mjs --gate` checks the #88 ratios (`GATES`),
+  including the store at most 3 times the tree, on a pinned public repository, with one edited
+  file as the change. Ratios rather than
   times keep the bounds the same on every machine, but a machine whose file opens are slow
   (an endpoint scanner, a cold disk) inflates the census, which every map pays, and so moves them.
 - **Release gate** (`--release-gate`, #154): `release.yml` runs `--sizes 10k --release-gate` and
   publishes only when the ratios of `RELEASE_GATES` hold: a no-change re-map at most 0.1 of the
   cold map and a re-map after the small change at most 0.5 of it. Those are the bounds `main`
-  meets; the other two #88 ratios are printed but not gated until it meets them (#145). On an
+  meets on a shared runner; the changed / no-change ratio and the store are printed but not gated. On an
   Apple M5 Max the 10k tier gave 0.017 and 0.159 (cold 15.5 s, no change 0.3 s, 10 changed 2.5 s).
 
 Results are written as `results.json` and `results.md` in the output directory (default: the system
@@ -113,8 +116,9 @@ deterministic bounds in `tests/unit/graph/remap-cost.test.mjs`, which also compa
 a fast-forward map with a cold map of the same HEAD.
 
 The unchanged census took 388 ms in the current run and
-351 ms in round 2. The changed re-map met its 2× bound. The full gate command
-still exits nonzero because `store_vs_tree` is 13.863× against its 3× bound.
+351 ms in round 2. The changed re-map met its 2× bound. The store was 13.863× the
+tree, which the gate now reports rather than bounds; it bounds the store per
+mapped file instead (#467).
 
 ### Opt-in SCIP indexer benchmark
 

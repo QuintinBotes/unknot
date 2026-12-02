@@ -32,9 +32,9 @@ telemetry is emitted (spec §27, §16.5).
      120 minutes;
    - **benchmark**: `scripts/bench.mjs --sizes 10k --release-gate`: a no-change re-map at most 0.1
      of the cold map and a re-map after a 10-file change at most 0.5 of it (`RELEASE_GATES`). The
-     other two #88 bounds (a changed re-map at most twice the no-change one, the store at most three
-     times the tree) are reported in the job log but not gated, because `main` does not meet them
-     yet (#145); they move into `RELEASE_GATES` once it does;
+     changed re-map against the no-change one and the store size are reported in the job log but
+     not gated: a shared runner's load moves the first, and the store has its own bound in
+     `--gate` (#467);
    - **accuracy**: `scripts/accuracy-compare.mjs <previous> <current> --gate` compares the
      consistency gate's `accuracy.json` with the one attached to the previous final release (see
      [Accuracy regressions](#accuracy-regressions)).
