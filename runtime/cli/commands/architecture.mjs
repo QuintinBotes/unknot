@@ -35,13 +35,15 @@ export async function run({ positional, flags }) {
     });
     return output(flags.json ? result : `Wrote ${result.count} violation(s) to ${result.path}. Commit the file to freeze them.`, { json: flags.json });
   }
+  const maxNodes = flags.max_nodes === undefined ? 60 : Number(flags.max_nodes);
+  if (!Number.isSafeInteger(maxNodes) || maxNodes < 1) throw new UnknotError('UK_SCHEMA_INVALID', '--max-nodes needs a whole number of at least 1');
   const res = await withRun(ctx, cfg, 'architecture', { actor, scope: positional }, async () => {
     const graph = Graph.fromStore(ctx.store);
     if (graph.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
     const warning = unmatchedScopeWarning(graph, scopePredicate(graph, positional));
     if (warning) process.stderr.write(`unknot: ${warning}\n`);
     readDerived(ctx, 'layers', { graph }); // seeds the stored layers the layered style reads
-    const result = architectureViews(graph, { scope: positional, maxNodes: flags.max_nodes ? Number(flags.max_nodes) : 60, container: flags.container ?? null, layers: layersFor(graph, configuredLayers(config)) });
+    const result = architectureViews(graph, { scope: positional, maxNodes, container: flags.container ?? null, layers: layersFor(graph, configuredLayers(config)) });
     const pages = new Map();
     for (const [name, v] of Object.entries(result.views)) pages.set(`unknot-${name.replace(/_/g, '-')}.md`, renderViewPage(name, v));
     pages.set('unknot-events.md', renderEventsPage(result.events));

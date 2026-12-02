@@ -54,3 +54,24 @@ test('a missing node, campaign or id is an error, and --limit takes a number', (
   }
   assert.equal(JSON.parse(unknot('graph', 'node', 'nope', '--json').out).error.code, 'UK_NOT_FOUND');
 });
+
+test('an unknown --only, a bad --max-nodes and a missing argument are errors (#460)', () => {
+  for (const [args, code, message] of [
+    [['diagnose', '--only', 'nope'], 1, /--only nope: no such detector group or finding kind; the groups are .*module/],
+    [['diagnose', '--only', 'module.nope'], 1, /no such detector group/],
+    [['diagnose', '--only', 'module,'], 1, /no such detector group/],
+    [['architecture', '--max-nodes', 'abc'], 1, /--max-nodes needs a whole number of at least 1/],
+    [['graph', 'cycles', '--max-cycles', 'abc'], 1, /--max-cycles needs a whole number/],
+    [['slice'], 2, /usage: unknot slice/],
+    [['rollback'], 2, /usage: unknot rollback/],
+    [['exec'], 2, /usage: unknot exec/],
+    [['graph', 'node'], 2, /usage: unknot graph node/],
+  ]) {
+    const r = unknot(...args);
+    assert.equal(r.code, code, `${args.join(' ')}: ${r.err}`);
+    assert.match(r.err, message);
+  }
+  assert.equal(unknot('diagnose', '--only', 'module,local').code, 0);
+  const only = JSON.parse(unknot('diagnose', '--only', 'code.long-function', '--json').out).findings;
+  assert.ok(only.every((f) => f.kind === 'code.long-function'), 'a kind keeps that kind');
+});

@@ -20,6 +20,7 @@ import { open, sliceRow } from './_shared.mjs';
 
 export async function run({ positional: args, flags }) {
   const positional = args[0] === 'show' ? args.slice(1) : args;
+  if (!positional[0]) throw new UnknotError('UK_USAGE', 'usage: unknot slice <id> [diff] | patching [path...]');
   if (positional[0] === 'patching') return output(patching(positional.slice(1), flags), { json: true });
   const { ctx, config } = open(flags);
   const s = sliceRow(ctx, positional[0]);

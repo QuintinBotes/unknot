@@ -12,6 +12,7 @@ import { output, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
 export async function run({ positional, flags }) {
+  if (!positional[0]) throw new UnknotError('UK_USAGE', 'usage: unknot rollback <slice>');
   const sliceId = positional[0];
   const { ctx, cfg, actor } = open(flags);
   const slice = loadSlice(ctx, sliceId);
