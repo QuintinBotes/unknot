@@ -347,3 +347,17 @@ test('Linux: from a worktree, the main checkout\'s committed manifest is readabl
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('Linux: the tmpfs hiding the main checkout is remounted read-only after every mount, so a write there fails (#486)', () => {
+  const root = mkTmp(join(tmpdir(), 'uk-remount-'));
+  const wt = mkTmp(join(tmpdir(), 'uk-remount-wt-'));
+  const { args } = wrap(['true'], { kind: 'linux-bwrap', writable: [wt], hideRoot: root, cwd: wt });
+  const real = realpathSync(root);
+  const i = args.indexOf('--remount-ro');
+  assert.ok(i !== -1 && args[i + 1] === real, args.join(' '));
+  const tmpfsAt = args.findIndex((a, j) => a === '--tmpfs' && args[j + 1] === real);
+  assert.ok(tmpfsAt !== -1 && tmpfsAt < i, 'after the tmpfs that hides it');
+  const lastMount = Math.max(...args.map((a, j) => (['--bind', '--ro-bind', '--ro-bind-try', '--tmpfs'].includes(a) ? j : -1)));
+  assert.ok(i > lastMount, 'after every mount, so no mount point is needed inside it later');
+  assert.ok(!wrap(['true'], { kind: 'linux-bwrap', writable: [wt], cwd: wt }).args.includes('--remount-ro'), 'nothing hidden, nothing remounted');
+});
