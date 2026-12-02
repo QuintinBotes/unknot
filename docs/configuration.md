@@ -475,7 +475,7 @@ These are heuristics and each finding says so in its `thresholds`. `unknot learn
 | `weights.runtime` | 0.25 | Weight of the runtime component R: call counts between services from imported traces. Used only when traces exist. |
 | `min_shared_commits` | 10 | Minimum commits a pair must share to count as co-changing. Applied to each file pair in the graph and after counting shared commits for each build-unit or candidate pair in decomposition. |
 | `max_changeset` | 50 | Commits touching more files than this are ignored for co-change. |
-| `history_days` | 365 | Git history window. |
+| `history_days` | 365 | Git history window, counted back from midnight UTC of the day of the map. |
 | `history_min_commits` | 1000 | Read at least this many recent commits when `history_days` holds fewer, so a quiet repository still has co-change evidence. |
 | `shared_kernel` | `[]` | Exclude modules and their incident edges from decomposition affinity and graph hub rankings. Select by module ID (`module:src/Platform/Guard.cs`), repository-relative path or glob (`src/Platform/**`), namespace prefix (`ns:Shop.Platform`), or build-unit ID (`package:src/Platform/Platform.csproj`). |
 | `drill_down_files` | 1000 | Minimum source files for a type-level drill-down in a whole-repository run when the unit is in a non-robust candidate or the remainder. See [decomposition](decomposition.md#the-affinity-graph). |

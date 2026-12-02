@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
-import { nowISO } from '../core/clock.mjs';
+import { now, nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { tempoSnapshot } from './tempo-import.mjs';
 import { matcher } from '../core/glob.mjs';
@@ -1233,8 +1233,9 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
   const collectAuthors = contributorAnalysisEnabled(config);
   const logArgs = collectAuthors ? GIT_LOG_ARGS : [...GIT_LOG_ARGS, '--format=%x1e%H%x1f%ct'];
   const list = (args) => head ? git(root, [...GIT_LIST_ARGS, ...args, head], { check: false, maxBuffer }).stdout.trim().split('\n').filter(Boolean) : [];
-  // Git's commit times have second precision.
-  const start = Math.floor(Date.now() / 1000) * 1000 - d.history_days * 86_400_000;
+  // The window starts at a UTC day boundary, the day the history cache is keyed by, so a re-map
+  // later the same day counts the same commits as a cold map (#469).
+  const start = Math.floor(now().getTime() / 86_400_000) * 86_400_000 - d.history_days * 86_400_000;
   const partialConfig = git(root, ['config', '--get-regexp', '^(extensions\\.partialclone|remote\\..*\\.promisor)$'], { check: false });
   const completeClone = partialConfig.status === 1;
   const range = !shallow && completeClone && cached && historyExtension(root, head, inputs, start, previous, maxBuffer);
