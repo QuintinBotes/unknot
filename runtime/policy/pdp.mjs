@@ -7,7 +7,7 @@ import { existsSync, lstatSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { matchAny } from '../core/glob.mjs';
 import { isInside, isSecretPath, realpathLenient, toPosix } from '../core/paths.mjs';
-import { unknotHome } from '../core/project.mjs';
+import { projectRel, unknotHome } from '../core/project.mjs';
 import { profileFor } from './capability.mjs';
 import { COMMANDS } from '../state/runs.mjs';
 import { basenameOf, effectiveCommands, parseShell } from '../core/shell.mjs';
@@ -366,11 +366,8 @@ function isStatePath(rel) {
   );
 }
 
-function relFrom(root, abs) {
-  const r = realpathLenient(root);
-  if (!isInside(r, abs)) return null;
-  return toPosix(relative(r, abs));
-}
+// The project includes its slice worktrees beside the checkout, named as `.unknot/worktrees/<id>/…` (#486).
+const relFrom = (root, abs) => projectRel(root, abs);
 
 /**
  * Decide an operation inside an active run.
@@ -397,7 +394,7 @@ export function decide({ ctx, config, run, slice = null, actor = {}, capability 
       if (!permits('fs.read')) return deny('capability.read', `${profile.name} may not read files`, base);
       for (const p of op.paths) {
         const real = realpathLenient(p);
-        const inRoot = isInside(realpathLenient(ctx.root), real);
+        const inRoot = relFrom(ctx.root, real) !== null;
         const inPlugin = pluginRoot && isInside(realpathLenient(pluginRoot), real);
         const taskOutput = isHarnessTaskOutputFile(p, run.session_id);
         if (!inRoot && !inPlugin && !taskOutput) return deny('scope.read_outside', `reading outside the project is not allowed during a run: ${p}`, base);
@@ -422,7 +419,7 @@ export function decide({ ctx, config, run, slice = null, actor = {}, capability 
         const asked = resolve(op.cwd ?? ctx.root, r);
         const real = realpathLenient(asked);
         if (isInside(home, real)) return deny('keys.protected', 'Unknot key material is not readable by agents', base);
-        const inRoot = isInside(root, real);
+        const inRoot = relFrom(root, real) !== null;
         const inPlugin = pluginRoot && isInside(realpathLenient(pluginRoot), real);
         // The unresolved path, so the final lstat still sees a symlink.
         const taskOutput = isHarnessTaskOutputFile(asked, run.session_id);
@@ -485,7 +482,7 @@ function decideWrite({ ctx, config, run, slice, profile, capability, op, base })
       return deny('slice.not_patching', 'source changes happen only for one approved slice in PATCHING, inside its worktree (run /unknot:apply <slice>)', base);
     }
     const wt = realpathLenient(slice.worktree);
-    if (!isInside(wt, real)) return deny('scope.worktree', `writes must be inside the slice worktree ${toPosix(relative(ctx.root, wt))}/, not ${rel}`, base);
+    if (!isInside(wt, real)) return deny('scope.worktree', `writes must be inside the slice worktree ${relFrom(ctx.root, wt)}/, not ${rel}`, base);
     const inner = toPosix(relative(wt, real));
     const held = sliceScopeDenial({ config, slice, inner });
     if (held) return deny(held.rule, held.reason, held.risk ? { ...base, risk: held.risk } : base);

@@ -19,6 +19,7 @@ const m = async (p) => import(new URL(`../../runtime/${p}`, import.meta.url).hre
 
 export const keys = await m('core/keys.mjs');
 export const clock = await m('core/clock.mjs');
+export const project = await m('core/project.mjs');
 export const canonical = await m('core/canonical.mjs');
 export const errors = await m('core/errors.mjs');
 export const defaults = await m('policy/defaults.mjs');
@@ -121,6 +122,8 @@ export function cleanup() {
   clock.resetClock();
   for (const p of made.splice(0)) {
     rmSync(p.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Slice worktrees live beside the checkout (#486).
+    rmSync(project.worktreesDir(p.dir), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   rmSync(HOME, { recursive: true, force: true });
 }
