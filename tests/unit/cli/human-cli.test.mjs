@@ -195,3 +195,10 @@ test('init reports state_dir (ignored or not) and doctor reports the CLI check',
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a secret prompt says its typing is hidden (#494)', async () => {
+  const { secretLabel } = await import('../../../runtime/cli/util.mjs');
+  assert.equal(secretLabel('Passphrase for quintin: '), 'Passphrase for quintin (typing is hidden): ');
+  assert.equal(secretLabel('Repeat passphrase: '), 'Repeat passphrase (typing is hidden): ');
+  assert.equal(secretLabel('Passphrase (typing is hidden): '), 'Passphrase (typing is hidden): ', 'labelled once');
+});

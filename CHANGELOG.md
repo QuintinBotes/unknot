@@ -197,6 +197,7 @@ All notable changes are documented here. The format follows
 - `diagnose --only` takes a detector group or a finding kind and refuses one that does not exist, `architecture --max-nodes` a value that is no number, and `slice`, `rollback`, `exec` and `graph node` print their usage (exit 2) without an argument (#460).
 - A private workspace package for tests (`test-tools`, `test-utils`, `testing`, `e2e`, …) and files under `e2e/` count as tooling, so a test-helper package without production importers no longer forms decomposition candidates (#463).
 - `database` shows first the statements that make a migration hazardous (#465).
+- Hidden passphrase prompts say `(typing is hidden)`, and `approve` confirms `key unlocked for <name>`, so a silent terminal no longer looks like a skipped step (#494).
 - `dotnet build` and `dotnet test` run inside the macOS command sandbox: MSBuild's node pipes at `/tmp/MSBuild…` are reachable (nothing else in `/tmp`), and the private temp dir is short enough for .NET's own pipes. `dotnet test` also needs `security.sandbox_loopback: true`, which `init` now says for .NET projects (#487).
 - A proven-deletion test no longer gives findings random ids that could collide on their fingerprint and fail CI (#479).
 - After a checkout or reset to older code, the files that differ from what the SCIP index describes are read lexically. The index's commit now comes from HEAD's reflog (what was checked out when it was written), with first-parent history as the fallback (#468).
