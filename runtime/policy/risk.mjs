@@ -46,6 +46,9 @@ export function touchesKnowledgeRisk(ctx, slice, config) {
     && (changes.has(m.path) || ((!include.length || included(m.path)) && !excluded(m.path))));
 }
 
+/** Whether acting on a finding of this kind moves a module boundary or changes what modules offer each other. */
+export const movesBoundary = (kind) => /^(?:module|architecture)\.|^decomposition\.misplaced-module$/.test(kind) && kind !== 'module.knowledge-concentration';
+
 /**
  * @param {object} slice slice body (spec §17.3 schema)
  * @param {{ctx?: object, config: object, surfaces?: object, proven?: {qualifies: boolean, reasons?: string[]}|null}} opts surfaces are

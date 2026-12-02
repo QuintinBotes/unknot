@@ -21,7 +21,7 @@ export async function run({ positional, flags }) {
       return { id: s.id, state: s.state, risk: s.risk, objective: body.objective, risk_reasons: st.risk_reasons, approvals: st.approvals.roles, lane: st.lane, proven_deletion: st.proven_deletion, plan_only: st.plan_only };
     });
     const why = slices.map((s) => `  ${s.id} ${s.risk}: ${s.risk_reasons.join('; ')}; approvals ${s.approvals.join('+')}; ${s.plan_only ? `${s.plan_only}; ` : ''}${laneLine(s)}${s.proven_deletion ? `; ${provenLine(s)}` : ''}`);
-    return output(flags.json ? { campaign: c, slices } : `${c.id}: ${c.objective}\nselected ${c.selected} (alternatives: ${c.alternatives.join(', ')})\n\n${table(slices, ['id', 'state', 'risk', 'objective'])}\n\nWhy each risk, and whether a lane can cover it:\n${why.join('\n')}`, { json: flags.json });
+    return output(flags.json ? { campaign: c, slices } : `${c.id}: ${c.objective}\nselected ${c.selected} (alternatives: ${c.alternatives.filter((a) => a !== c.selected).join(', ')})\n\n${table(slices, ['id', 'state', 'risk', 'objective'])}\n\nWhy each risk, and whether a lane can cover it:\n${why.join('\n')}`, { json: flags.json });
   }
   if (modeRank(config.mode) < modeRank('plan')) throw new UnknotError('UK_POLICY_DENIED', `mode ${config.mode} does not permit writing plans; a human sets mode: plan in .unknot/config.yaml`);
   const fromUpgrade = flags.from_upgrade;
@@ -36,7 +36,7 @@ export async function run({ positional, flags }) {
   if (flags.json) return output({ ...res, standing: Object.fromEntries(res.slices.map((s) => [s.id, standing(s)])) }, { json: true });
   output([
     `Created ${res.campaign.id}: ${res.campaign.objective}`,
-    `Selected: ${res.campaign.selected}; alternatives considered: ${res.campaign.alternatives.join(', ')}`,
+    `Selected: ${res.campaign.selected}; alternatives considered: ${res.campaign.alternatives.filter((a) => a !== res.campaign.selected).join(', ')}`,
     '',
     table(res.slices.map((s) => ({ id: s.id, risk: s.risk, approvals: s.approvals.join('+'), obligations: s.proof_obligations.length, objective: s.objective })), ['id', 'risk', 'approvals', 'obligations', 'objective']),
     '',
