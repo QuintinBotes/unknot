@@ -191,6 +191,7 @@ All notable changes are documented here. The format follows
 - `diagnose --only` refuses a detector group that does not exist, `architecture --max-nodes` a value that is no number, and `slice`, `rollback`, `exec` and `graph node` print their usage (exit 2) without an argument (#460).
 - `diagnose --only` takes a detector group or a finding kind and refuses one that does not exist, `architecture --max-nodes` a value that is no number, and `slice`, `rollback`, `exec` and `graph node` print their usage (exit 2) without an argument (#460).
 - A private workspace package for tests (`test-tools`, `test-utils`, `testing`, `e2e`, …) and files under `e2e/` count as tooling, so a test-helper package without production importers no longer forms decomposition candidates (#463).
+- `database` shows first the statements that make a migration hazardous (#465).
 - `search` no longer nests parentheses in its scan note (#434).
 - Bound schema 23 migration batches and decoded fact caches by bytes. The first large map after the upgrade reconciles facts in SQLite staging and preserves matching observations' timestamps (#433).
 - Decomposition excludes schema migration files from candidates. Recommendations put actionable treatments before retain (T0), and readiness ties favour larger boundaries, then lower coupling (#430).

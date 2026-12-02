@@ -37,10 +37,14 @@ export const DB_INVARIANTS = [
 const HAZARD_LOCK = /ACCESS EXCLUSIVE|^EXCLUSIVE$/i;
 
 /** Whether a migration drops or empties data, whatever its engine: read from its statements, as a forecast needs the engine. */
+const DROPS = /^(?:drop_table|truncate)$|\bdrop_column\b/;
+/** How much a statement explains why its migration is hazardous: data loss, then a table rewrite or exclusive lock, then the rest. */
+const weight = (s) => (!s.recreated && DROPS.test(s.kind) ? 2 : s.forecast?.rewrite === 'table' || HAZARD_LOCK.test(s.forecast?.lock_mode ?? '') ? 1 : 0);
+
 function losesData(m) {
   const statements = m.attrs?.statements ?? [];
   if (!statements.length) return Boolean(m.attrs?.destructive);
-  return statements.some((s) => !s.recreated && /^(?:drop_table|truncate)$|\bdrop_column\b/.test(s.kind)) || Boolean(m.attrs.destructive && statements.some((s) => s.kind === 'delete'));
+  return statements.some((s) => !s.recreated && DROPS.test(s.kind)) || Boolean(m.attrs.destructive && statements.some((s) => s.kind === 'delete'));
 }
 
 function hazards(m) {
@@ -93,7 +97,7 @@ export function databaseInventory(graph, { config = {}, catalog = null } = {}) {
 
   const hazardous = migrations.map((m) => ({ m, why: hazards(m) })).filter((x) => x.why.length).sort((a, b) => Number(losesData(b.m)) - Number(losesData(a.m))).map(({ m, why }) => ({
     id: m.id, path: m.path, framework: m.attrs?.framework ?? null, hazards: why,
-    forecasts: (m.attrs?.statements ?? []).filter((s) => s.forecast).map((s) => ({
+    forecasts: (m.attrs?.statements ?? []).filter((s) => s.forecast).sort((a, b) => weight(b) - weight(a)).map((s) => ({
       statement: s.kind, table: s.table ?? null, lock_mode: s.forecast.lock_mode ?? null, rewrite: s.forecast.rewrite ?? null,
       scan: s.forecast.scan ?? null, safer_alternative: s.forecast.safer_alternative ?? null, confidence: s.forecast.confidence ?? null,
     })),
