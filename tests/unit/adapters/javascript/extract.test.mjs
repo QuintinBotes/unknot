@@ -12,7 +12,7 @@ const edges = (facts, type) => facts.filter((f) => f.kind === 'edge' && f.type =
 
 test('adapter contract: identity and capabilities', () => {
   assert.equal(adapter.id, 'javascript');
-  assert.equal(adapter.version, '0.1.18');
+  assert.equal(adapter.version, '0.1.19');
   assert.equal(adapter.capabilities.statement_flow, true);
   assert.equal(adapter.kind, 'language');
   assert.deepEqual(adapter.capabilities.executes, []);
@@ -27,7 +27,7 @@ test('adapter contract: identity and capabilities', () => {
 test('every fact carries provenance with the extractor id and a path:line source_ref', () => {
   const facts = extractOne('src/a.ts', 'export function f() { return 1; }\nexport class C {}');
   for (const f of facts) {
-    assert.equal(f.provenance.extractor, 'javascript@0.1.11');
+    assert.equal(f.provenance.extractor, 'javascript@0.1.12');
     assert.match(f.provenance.source_ref, /^src\/a\.ts:\d+$/);
     assert.equal(f.provenance.source_type, 'ast');
   }
@@ -297,6 +297,12 @@ test('package.json becomes a package node with dependency edges', () => {
   const pricing = extractOne('packages/pricing/package.json', fixture('monorepo', 'packages', 'pricing', 'package.json')).find((f) => f.type === 'package');
   assert.deepEqual([pricing.attrs.main, pricing.attrs.types], ['dist/index.js', 'dist/index.d.ts']);
   assert.throws(() => extractOne('package.json', '{ not json'));
+  // The source files each script names (#474).
+  const scripted = extractOne('package.json', JSON.stringify({ scripts: {
+    gen: 'yarn tsx ./src/gen.ts && node scripts/post.mjs', start: 'node dist/server.js', lint: 'eslint .', test: 'vitest run "src/a.test.ts"', bad: 1,
+  } })).find((f) => f.type === 'package');
+  assert.deepEqual(scripted.attrs.script_files, { gen: ['./src/gen.ts', 'scripts/post.mjs'], start: ['dist/server.js'], test: ['src/a.test.ts'] });
+  assert.deepEqual(root.attrs.script_files, {});
 });
 
 test('tsconfig is parsed as JSONC into a build_target', () => {

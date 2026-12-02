@@ -187,6 +187,34 @@ test('a private test-helper package imported only from e2e config and tests is t
   }
 });
 
+test('a test package used through a build CLI that only a package script runs is tooling (#474)', async () => {
+  const extra = ({ production = false, start = false } = {}) => ({
+    // The workspace root declares the CLI as a runtime dependency; the root is never shipped.
+    'package.json': '{"private":true,"workspaces":["packages/*"],"dependencies":{"@fixture/builder":"*"}}',
+    'packages/test-tools/package.json': '{"name":"@fixture/test-tools","private":true,"exports":{"./vitest":"./vitest/index.ts"}}',
+    'packages/test-tools/vitest/index.ts': 'export const render = () => null;',
+    'packages/builder/package.json': '{"name":"@fixture/builder","private":true}',
+    'packages/builder/src/coverage.ts': "import { render } from '@fixture/test-tools/vitest'; export const coverage = render;",
+    'packages/metrics/package.json': `{"name":"@fixture/metrics","private":true,"dependencies":{"@fixture/builder":"*"},"scripts":{"${start ? 'start' : 'gen:routes'}":"yarn tsx ./src/gen.ts"}}`,
+    'packages/metrics/src/gen.ts': "import { coverage } from '@fixture/builder/src/coverage'; export const gen = coverage;",
+    'packages/metrics/src/index.ts': 'export const metrics = 1;',
+    ...(production && { 'packages/metrics/src/report.ts': "import { coverage } from '@fixture/builder/src/coverage'; export const report = coverage;" }),
+  });
+  for (const [options, excluded] of [[{}, true], [{ production: true }, false], [{ start: true }, false]]) {
+    const { ctx } = await analyse('typescript-barrels', { skipDiagnose: true, extra: extra(options) });
+    try {
+      const graph = Graph.fromStore(ctx.store);
+      assert.ok(graph.out('module:packages/metrics/src/gen.ts', 'IMPORTS').length, 'the script entry imports the CLI');
+      const dirs = toolingPackages(graph, testSet(graph)).packages.map((p) => p.attrs.dir);
+      assert.equal(dirs.includes('packages/test-tools'), excluded, JSON.stringify(options));
+      assert.equal(dirs.includes('packages/builder'), excluded, `the CLI is a development tool: ${JSON.stringify(options)}`);
+      assert.ok(!dirs.includes('packages/metrics'), 'a package with production code stays a candidate');
+    } finally {
+      ctx.store.close();
+    }
+  }
+});
+
 test('production path aliases, relative imports and runtime dependencies protect entryless packages', async () => {
   const { ctx } = await analyse('typescript-barrels', { skipDiagnose: true, extra: {
     'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@rules":["packages/alias-rules/eslint.config.ts"]}}}',

@@ -4,7 +4,7 @@
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { normalize } from './resolver.mjs';
 
-export const EXTRACTOR = 'javascript@0.1.11';
+export const EXTRACTOR = 'javascript@0.1.12';
 
 const DEP_GROUPS = ['dependencies', 'peerDependencies', 'optionalDependencies', 'devDependencies'];
 
@@ -52,6 +52,21 @@ function sortedKeys(obj) {
   return obj && typeof obj === 'object' ? Object.keys(obj).sort() : [];
 }
 
+// A source file a script command names: `tsx ./src/gen.ts`, `node scripts/build.mjs`.
+const SCRIPT_FILE = /(?:^|[\s='"])((?:\.{1,2}\/)?[\w@.\/-]+\.(?:[cm]?[jt]sx?))(?=$|[\s'";&|])/g;
+
+/** The source files each package.json script names, by script: `{ "gen:routes": ["./src/gen.ts"] }`. */
+function scriptFiles(scripts) {
+  if (!scripts || typeof scripts !== 'object') return {};
+  const out = {};
+  for (const name of sortedKeys(scripts)) {
+    if (typeof scripts[name] !== 'string') continue;
+    const files = [...new Set([...scripts[name].matchAll(SCRIPT_FILE)].map((m) => m[1]))];
+    if (files.length) out[name] = files;
+  }
+  return out;
+}
+
 /** Facts for a package.json: a package node plus DEPENDS_ON edges to dependency nodes. */
 export function packageFacts(path, text) {
   const json = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
@@ -76,6 +91,7 @@ export function packageFacts(path, text) {
     types: typeof json.types === 'string' ? json.types : typeof json.typings === 'string' ? json.typings : null,
     exports: json.exports ?? null,
     scripts: sortedKeys(json.scripts),
+    script_files: scriptFiles(json.scripts),
     dependencies,
   };
   const facts = [nodeFact('package', key, { name: name ?? key, path, attrs }, p())];
