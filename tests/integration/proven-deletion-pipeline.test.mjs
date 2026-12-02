@@ -52,8 +52,9 @@ for (const c of CASES) {
 test('the problem text names the measured value against the requirement', async () => {
   const p = K.makeProject({ files: CASES[0].files });
   const config = K.cfg({ mode: 'plan', repository: { publishes_api: false } });
+  let next = 1000;
   const insert = (over) => {
-    const id = `F-${Math.floor(Math.random() * 9000) + 1000}`;
+    const id = `F-${next++}`; // distinct by construction: random ids collided on the fingerprint (#479)
     const body = { id, status: 'open', kind: 'code.unused-injected-member', category: 'code', title: 't', scope: [CASES[0].file], evidence: [{ ref: 'r', label: 'observed', summary: 's', source_ref: null }], measurements: { 'member.public': false }, patterns: [{ id: 'code.remove-dead-code' }], ...over };
     p.ctx.store.insert('findings', { id, fingerprint: `fp-${id}`, schema_version: '1', kind: body.kind, category: 'code', status: 'open', priority: 1, body, first_seen_commit: 'c', last_seen_commit: 'c', last_run_id: null, created_at: 'x', updated_at: 'x' });
     return id;
