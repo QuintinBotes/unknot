@@ -10,12 +10,11 @@ import { getFinding, rejectReasons } from '../diagnose/engine.mjs';
 import { applyObjective } from '../diagnose/objectives.mjs';
 import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, impactOf, impactRank } from '../diagnose/impact.mjs';
 import { guidanceFor } from '../core/guidance.mjs';
-import { emptyScopeWarning, scopePredicate } from '../core/scope.mjs';
-import { neighbourhood, rankHubs, resolveRef, explainRef } from '../graph/algorithms.mjs';
+import { neighbourhood, resolveRef, explainRef } from '../graph/algorithms.mjs';
+import { storedHubs } from '../graph/hubs.mjs';
 import { DERIVED_KINDS, derivedDone, readDerived } from '../graph/derived.mjs';
 import { EDGE_TYPES } from '../graph/facts.mjs';
 import { Graph } from '../graph/graph.mjs';
-import { sharedKernelModules } from '../graph/shared-kernel.mjs';
 import { card, evaluate, index as patternIndex } from '../patterns/engine.mjs';
 import { selectNext } from '../plan/next.mjs';
 import { conventionsView, staleEvidence, staleSlices } from '../plan/staleness.mjs';
@@ -219,15 +218,14 @@ export const TOOLS = {
       limit: limit(200),
     }),
     run(ctx, a) {
-      const g = graphOf(ctx);
       const types = edgeTypesArg(a);
-      const edgeTypes = types.length ? types : ['IMPORTS'];
-      const pred = scopePredicate(g, a.scope ?? [], { edgeTypes });
-      const warning = emptyScopeWarning(pred.scope);
       const { config } = loadConfig(ctx);
-      const { ids: excluded, notices } = sharedKernelModules(g, config.decomposition.shared_kernel);
-      const res = rankHubs(g, { edgeTypes, limit: a.limit ?? 15, nodeFilter: pred.scope.all ? undefined : pred, within: a.within === true, excluded });
-      return { ...res, ...(notices.length && { shared_kernel_notices: notices }), ...(pred.scope.all ? {} : { scope: { matched: pred.scope.matched, total: pred.scope.total } }), ...(warning ? { warning } : {}) };
+      // Ranked from the store like `unknot graph hubs`, without loading the whole graph (#472).
+      const { hubs, scope, warning } = storedHubs(ctx.store, {
+        edgeTypes: types.length ? types : ['IMPORTS'], scope: a.scope ?? [], limit: a.limit ?? 15,
+        within: a.within === true, noTests: false, sharedKernel: config.decomposition.shared_kernel,
+      });
+      return { ...hubs, ...(scope && { scope }), ...(warning ? { warning } : {}) };
     },
   },
   graph_neighbourhood: {
