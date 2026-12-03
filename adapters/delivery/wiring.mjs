@@ -25,7 +25,7 @@ const MAX_NAMES = 2000;
 export function templateCalls(text) {
   const out = new Set();
   for (const m of text.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) out.add(m[1]);
-  for (const m of text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>|\bon\w+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+  for (const m of text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>|\bon\w+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
     for (const [id] of (m[1] ?? m[2] ?? m[3]).matchAll(/[A-Za-z_$][\w$]*/g)) out.add(id);
   }
   return [...out].sort().slice(0, MAX_NAMES);
