@@ -1,4 +1,4 @@
-// `unknot delegate approve --scope <glob> [--scope ...] --as <approver> [--role R] [--campaign CMP-id]
+// `unknot delegate approve --scope <glob> [--scope ...] --as <approver> [--role R] [--base <branch>] [--campaign CMP-id]
 //    [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h]`
 // `unknot delegate status [DG-id]`, `unknot delegate revoke <DG-id> --reason "..."`
 // A delegation is one signed approval of bounds (see policy/delegations.mjs). Approving and revoking
@@ -10,7 +10,7 @@ import { DELEGATION_DEFAULTS, allDelegations, coverageProblems, delegatedSlices,
 import { output, prompt, requireHumanTTY, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot delegate approve --scope <glob> --as <approver> [--role <role>] [--campaign <CMP-id>] [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h] | status [DG-id] | revoke <DG-id> --reason "..."';
+export const USAGE = 'usage: unknot delegate approve --scope <glob> --as <approver> [--role <role>] [--base <branch>] [--campaign <CMP-id>] [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h] | status [DG-id] | revoke <DG-id> --reason "..."';
 
 const int = (v, name) => {
   if (v === undefined) return undefined;
@@ -34,6 +34,7 @@ async function approve(flags) {
     cfg,
     scope,
     role,
+    baseBranch: flags.base ?? null,
     campaignId: flags.campaign ?? null,
     kinds: list(flags.kinds),
     maxRisk: flags.max_risk ?? flags['max-risk'],
@@ -47,6 +48,7 @@ async function approve(flags) {
   output([
     `Delegation as ${approver} / ${role}`,
     `Scope: ${delegation.scope.join(', ')}${delegation.campaign_id ? ` (campaign ${delegation.campaign_id} only)` : ''}`,
+    `Base branch: ${delegation.base_branch} (a slice's baseline must be in its history)`,
     `Kinds: ${delegation.kinds.join(', ')}; risk at most ${delegation.max_risk}; each patch within ${delegation.max_changed_files} files and ${delegation.max_diff_lines} lines`,
     'Until it expires or you revoke it, the agent may apply any slice inside these bounds without asking you per slice,',
     'and Unknot accepts its change against this signature when every proof obligation passed by a machine verdict.',
@@ -71,10 +73,10 @@ function status(positional, flags) {
   const view = rows.map((d) => {
     const problems = delegationValidity(d, cfg, ctx);
     const slices = Object.entries(bySlice).filter(([, v]) => v === d.id).map(([s]) => `${s}:${ctx.store.get('SELECT state FROM slices WHERE id = ?', s)?.state ?? '?'}`);
-    return { id: d.id, approver: `${d.approver}/${d.body.role}`, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', scope: d.body.scope.join(',') + (d.body.campaign_id ? ` in ${d.body.campaign_id}` : ''), kinds: d.body.kinds.join(','), risk: d.body.max_risk, caps: `${d.body.max_changed_files}f/${d.body.max_diff_lines}l`, expires: d.body.expires_at, slices: slices.join(' ') };
+    return { id: d.id, approver: `${d.approver}/${d.body.role}`, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', scope: d.body.scope.join(',') + (d.body.campaign_id ? ` in ${d.body.campaign_id}` : ''), base: d.body.base_branch ?? '—', kinds: d.body.kinds.join(','), risk: d.body.max_risk, caps: `${d.body.max_changed_files}f/${d.body.max_diff_lines}l`, expires: d.body.expires_at, slices: slices.join(' ') };
   });
   if (flags.json) return output(view, { json: true });
-  output(view.length ? table(view, ['id', 'approver', 'valid', 'scope', 'kinds', 'risk', 'caps', 'expires', 'slices']) : 'No delegations.');
+  output(view.length ? table(view, ['id', 'approver', 'valid', 'scope', 'base', 'kinds', 'risk', 'caps', 'expires', 'slices']) : 'No delegations.');
 }
 
 export async function run({ positional, flags }) {

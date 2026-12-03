@@ -310,7 +310,7 @@ test('a rewritten baseline cannot hide out-of-bounds commits in the worktree', {
   g(t.wt, 'commit', '-qm', 'wip');
   t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', g(t.wt, 'rev-parse', 'HEAD').trim(), t.sid);
   writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
-  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /baseline is not in the history of refs\/heads\/|commits on top of its baseline/);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /baseline is not in the history of|commits on top of its baseline|not the commit the slice started from/);
   t.notAccepted(null);
   endRun(t.ctx, t.run.id);
 });
@@ -362,7 +362,7 @@ test('a main checkout detached at the agent\'s own commit does not anchor a forg
   g(t.dir, 'checkout', '-q', '--detach', x);
   t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', x, t.sid);
   writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
-  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), new RegExp(`baseline is not in the history of refs/heads/${branch}`));
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), new RegExp(`baseline is not in the history of ${branch}`));
   t.notAccepted(null);
   g(t.dir, 'checkout', '-q', branch);
   endRun(t.ctx, t.run.id);
@@ -399,4 +399,45 @@ test('governed mode: the delegated acceptance commit runs no repository hook and
   assert.equal(g(t.wt, 'show', 'HEAD:src/util.mjs'), REDUCED, 'the hook did not run');
   assert.ok(approvalStatus(t.ctx, s, 'change', { cfg: t.cfg, commit: s.baseline_commit, diffHash: s.diff_hash }).satisfied, 'the approval still holds on re-read after the commit');
   endRun(t.ctx, t.run.id);
+});
+
+// Round four: remote-tracking refs are not a trust line; the base branch is in the signed bounds.
+test('repointing origin/HEAD at the agent\'s commit does not anchor a forged baseline', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('origin');
+  const d = D.allDelegations(t.ctx)[0];
+  assert.equal(d.body.base_branch, g(t.dir, 'symbolic-ref', '--short', 'HEAD').trim(), 'the signed base branch defaults to the checkout\'s branch');
+  writeFileSync(join(t.wt, 'db/schema.sql'), 'drop table orders;\n');
+  writeFileSync(join(t.wt, 'src/other.mjs'), 'export const one = () => 2;\n');
+  g(t.wt, 'add', '-A');
+  g(t.wt, 'commit', '-qm', 'wip');
+  const x = g(t.wt, 'rev-parse', 'HEAD').trim();
+  g(t.dir, 'update-ref', 'refs/remotes/origin/evil', x);
+  g(t.dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/evil');
+  t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', x, t.sid);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /not in the history of|not the commit the slice started from/);
+  t.notAccepted(null);
+  endRun(t.ctx, t.run.id);
+});
+
+test('a delegation is not signed from a detached HEAD or a slice branch without --base', () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-deleg-base-'));
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'src/util.mjs'), UTIL);
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const main = g(dir, 'symbolic-ref', '--short', 'HEAD').trim();
+  const pub = generateApproverKey('dave', 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'assist', approvers: { dave: { roles: ['code-owner'], public_key: pub } } }));
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  g(dir, 'checkout', '-q', '--detach');
+  assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner' }), /base branch.*--base/);
+  g(dir, 'checkout', '-q', '-b', 'unknot/UK-9');
+  assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner' }), /slice branch/);
+  assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', baseBranch: 'unknot/UK-9' }), /slice branch/);
+  assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', baseBranch: 'nope' }), /does not exist/);
+  assert.equal(D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', baseBranch: main }).base_branch, main);
 });
