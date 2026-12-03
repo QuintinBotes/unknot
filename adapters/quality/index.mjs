@@ -617,12 +617,21 @@ function linkAll(ctx, inc, prior) {
  * meanwhile, or a boilerplate hash became rare.
  */
 function linkChanged(ctx, inc, prior, kept, stagedClones) {
-  const changed = inc.changed;
   const mods = new Map();
   const mod = (path) => {
     if (!mods.has(path)) mods.set(path, moduleOf(ctx, path, ctx.factsByFile?.get(path)));
     return mods.get(path);
   };
+  // A changed file with the fingerprints and census entry it had (a comment edit) changes no pair: no posting row
+  // of its hashes is read (#569), and its row is written again. Its pairs are listed again, with the differences
+  // read from the text (#524).
+  const same = (path) => {
+    if (!inc.sameEntry?.(path) || !inc.previousFacts) return false;
+    const was = moduleOf(ctx, path, inc.previousFacts(path));
+    const now = mod(path);
+    return Boolean(was && now) && was.lines === now.lines && was.count === now.count && JSON.stringify(was.fps) === JSON.stringify(now.fps);
+  };
+  const changed = new Set([...inc.changed].filter((path) => !same(path)));
   const buckets = new Map();
   const bucket = (hash) => {
     const k = bucketOf(hash);
@@ -642,6 +651,8 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
     }
   }
   const affected = new Set([...changed].filter(mod));
+  // Files whose every pair is worked out again: the changed files and the holders of a hash that became boilerplate.
+  const drivers = new Set(affected);
   const dirty = new Set();
   for (const [hash, d] of delta) {
     if (common.has(hash)) {
@@ -656,7 +667,7 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
     const unchanged = paths.filter((p) => !changed.has(p));
     if (count > MAX_POSTINGS) {
       // Newly boilerplate: the pairs it made are gone.
-      for (const p of unchanged) affected.add(p);
+      for (const p of unchanged) affected.add(p), drivers.add(p);
       common.set(hash, count);
       delete b[hash];
       dirty.add(bucketOf(hash));
@@ -672,12 +683,22 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
   const peers = (hash) => (common.has(hash) ? [] : bucket(hash)[hash]?.[1] ?? []);
   for (const path of changed) for (const [hash] of mod(path)?.fps ?? []) for (const p of peers(hash)) affected.add(p);
   const before = stagedClones ?? Object.entries(prior.clones);
+  const keptOf = stagedClones ? (path) => stagedClones.get(path) : (path) => prior.clones[path];
   for (const [path, fact] of before) if (!changed.has(path) && fact.attrs.clones.some((c) => changed.has(c.other))) affected.add(path);
+  const sameFps = new Set([...inc.changed].filter((path) => !changed.has(path)));
+  for (const [path, fact] of before) if (sameFps.has(path) || fact.attrs.clones.some((c) => sameFps.has(c.other))) affected.add(path);
+  // Any other affected file keeps its pairs with unchanged files (#569): its list changes only by its pairs with the
+  // changed files, so only the changed files' peers are read. Not when its kept list was cut at MAX_CLONES and held a
+  // changed file: a pair below the cut can rise.
+  for (const path of affected) {
+    const was = keptOf(path)?.attrs.clones;
+    if (was?.length >= MAX_CLONES && was.some((c) => changed.has(c.other))) drivers.add(path);
+  }
 
-  // Every pair with an affected module, from the posting rows of its hashes.
+  // Every pair with a driver, from the posting rows of its hashes.
   const clones = new Map();
   const seen = new Set();
-  for (const a of [...affected].sort(cmp)) {
+  for (const a of [...drivers].sort(cmp)) {
     for (const [hash] of mod(a).fps) {
       for (const b of peers(hash)) {
         if (b === a) continue;
@@ -692,15 +713,23 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
         for (const fpA of x.fps) for (const fj of at.get(fpA[0]) ?? []) matches.push([fpA[1], fpA[2], y.fps[fj][1], y.fps[fj][2]]);
         const found = clonePair(x, y, matches);
         if (!found) continue;
-        for (const [m, entry] of [[x, found[0]], [y, found[1]]]) if (affected.has(m.path)) (clones.get(m.path) ?? clones.set(m.path, []).get(m.path)).push(entry);
+        const withChanged = changed.has(x.path) || changed.has(y.path);
+        for (const [m, entry] of [[x, found[0]], [y, found[1]]]) {
+          if (drivers.has(m.path) || (withChanged && affected.has(m.path))) (clones.get(m.path) ?? clones.set(m.path, []).get(m.path)).push(entry);
+        }
       }
     }
+  }
+  for (const path of affected) {
+    if (drivers.has(path)) continue;
+    const keep = (keptOf(path)?.attrs.clones ?? []).filter((c) => !changed.has(c.other)).map(({ diffs, ...c }) => structuredClone(c));
+    if (keep.length) clones.set(path, [...keep, ...(clones.get(path) ?? [])]);
   }
   // Rows read after another map published are not this publication's: link everything.
   if (kept.get(POSTINGS) === undefined) return null;
 
   const rows = new Map([...dirty].map((k) => [k, buckets.get(k)]));
-  for (const path of changed) if (mod(path)) rows.set(path, mod(path).fps.map(([hash]) => hash));
+  for (const path of inc.changed) if (mod(path)) rows.set(path, mod(path).fps.map(([hash]) => hash));
   if (stagedClones) {
     const updates = new Map();
     const order = [];

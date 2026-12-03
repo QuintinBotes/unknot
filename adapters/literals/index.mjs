@@ -324,11 +324,13 @@ export default {
     if (!unique.size) return [];
     const users = new Map(); // name → [{path, line}]
     const token = /[A-Za-z_$][\w$]*/g;
-    // Per file, what the scan finds depends on its text and on the names looked for: cached by blob and a digest of the names.
-    const key = createHash('sha1').update([...unique.keys()].sort().join('\n')).digest('hex');
+    // Per file, what the scan finds depends on its text and on the names looked for: cached by blob and a digest of the
+    // names, with the names found that the file itself defines (its extraction, so the per-file cap too), so that a
+    // re-map reads no file's facts it does not scan again (#569).
+    const key = createHash('sha1').update([...unique.keys()].sort().join('\n')).update(`\nown ${options.max_per_file ?? MAX_PER_FILE}`).digest('hex');
     for (const f of census) {
       if ((f.kind !== 'source' && f.kind !== 'test') || f.too_large || f.context || !EXT_RE.test(f.path)) continue;
-      let hits = cache?.get(f.path, f.blob, key);
+      let [hits, own] = cache?.get(f.path, f.blob, key) ?? [];
       if (!hits) {
         let text;
         try {
@@ -351,12 +353,13 @@ export default {
           }
         }
         hits = [...seen];
-        cache?.put(f.path, f.blob, key, hits);
+        const defined = new Set(hits.length ? (factsByFile.get(f.path) ?? []).filter((x) => x.kind === 'edge' && x.type === 'DEFINES').map((x) => x.attrs.name) : []);
+        own = hits.map(([name]) => name).filter((name) => defined.has(name));
+        cache?.put(f.path, f.blob, key, [hits, own]);
       }
       if (!hits.length) continue;
-      const own = new Set((factsByFile.get(f.path) ?? []).filter((x) => x.kind === 'edge' && x.type === 'DEFINES').map((x) => x.attrs.name));
       for (const [name, s] of hits) {
-        if (own.has(name) && s.n < 2) continue;
+        if (own.includes(name) && s.n < 2) continue;
         (users.get(name) ?? users.set(name, []).get(name)).push({ path: f.path, line: s.line });
       }
     }

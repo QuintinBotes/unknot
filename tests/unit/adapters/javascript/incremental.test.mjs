@@ -19,7 +19,7 @@ const rel = (fromDir, to) => {
   return (f.length > i ? '../'.repeat(f.length - i) : './') + t.slice(i).join('/');
 };
 
-function source(path, r) {
+function source(path, r, members) {
   const dir = path.slice(0, path.lastIndexOf('/'));
   const pick = (xs) => xs[Math.floor(r() * xs.length)];
   // A stem, the same with `.js` (resolved to .ts too), a directory holding an index, or an asset.
@@ -31,6 +31,9 @@ function source(path, r) {
   if (r() < 0.3) lines.push(`export { e${Math.floor(r() * 3)} } from '${spec()}';`);
   for (let e = 0; e < 3; e++) if (r() < 0.6) lines.push(`export function e${e}() { return v${Math.floor(r() * n)}(); }`);
   if (r() < 0.3) lines.push('export class K extends v0 {}');
+  // Unused-member evidence (#569): a member held through an imported type, and member reads in any file.
+  if (members && path.endsWith('.ts') && r() < 0.3) lines.push(`import { K as Held } from '${spec()}';`, 'export class S {\n  constructor(private readonly held: Held) {}\n}');
+  if (members && path.endsWith('.ts') && r() < 0.15) lines.push(`export function use(x: ${pick(['S', 'K'])}) { return x.held; }`);
   return lines.join('\n') + '\n';
 }
 
@@ -52,8 +55,9 @@ function link(texts, inc, stats = {}, semantic = new Map()) {
 test('an incremental JavaScript link equals a cold link over random edits (#145)', () => {
   const semantic = new Map([['Foreign.cs', { declared: new Map() }]]);
   let relinked = 0, linked = 0;
-  for (const seed of [1, 2, 3, 4, 5, 6]) {
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
     const r = rng(seed);
+    const members = seed > 5;
     const texts = new Map();
     const inc = memory();
     const pathOf = () => {
@@ -61,7 +65,7 @@ test('an incremental JavaScript link equals a cold link over random edits (#145)
       return r() < 0.15 ? `${stem.slice(0, stem.lastIndexOf('/'))}/index.js` : `${stem}${r() < 0.5 ? '.js' : '.ts'}`;
     };
     for (let i = 0; i < 10; i++) texts.set(pathOf(), '');
-    for (const p of texts.keys()) texts.set(p, source(p, r));
+    for (const p of texts.keys()) texts.set(p, source(p, r, members));
     for (let step = 0; step < 25; step++) {
       const edits = 1 + Math.floor(r() * 3);
       for (let e = 0; e < edits; e++) {
@@ -70,7 +74,7 @@ test('an incremental JavaScript link equals a cold link over random edits (#145)
         const p = roll < 0.25 && existing.length > 3 ? existing[Math.floor(r() * existing.length)] : pathOf();
         if (roll < 0.25 && existing.length > 3) texts.delete(p);
         else if (roll < 0.3) texts.set(`${DIRS[Math.floor(r() * DIRS.length)]}/style${Math.floor(r() * 2)}.css`, '');
-        else texts.set(p, source(p, r));
+        else texts.set(p, source(p, r, members));
       }
       const stats = {};
       assert.equal(link(texts, inc, stats, semantic), link(texts), `seed ${seed}, step ${step}`);

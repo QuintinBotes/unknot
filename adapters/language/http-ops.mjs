@@ -227,7 +227,7 @@ export function clientFacts(c) {
   return facts;
 }
 
-const bare = (n) => String(n).replace(/<.*$/, '').split(/[.:]/).pop();
+export const bare = (n) => String(n).replace(/<.*$/, '').split(/[.:]/).pop();
 const tail = (n) => String(n).slice(String(n).lastIndexOf('.') + 1);
 
 /**

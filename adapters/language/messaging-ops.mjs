@@ -199,16 +199,18 @@ export function channelFacts(path, candidate, pv, resolve = () => null) {
       ...(unresolved ? { channel_unresolved: true } : {}) }, pv(candidate.line))];
 }
 
-/** Constant facts are authoritative. Same-file definitions win; conflicting names never guess. */
-export function constantResolver(factsByFile, path) {
+/** The constants a file's facts define, as [name, value]. */
+export const constantsOf = (facts) => facts.filter((f) => f.kind === 'edge' && f.type === 'DEFINES' && f.to.startsWith('constant:') && f.attrs?.name)
+  .map((f) => [f.attrs.name, f.to.slice('constant:'.length)]);
+
+/** Constant facts are authoritative. Same-file definitions win; conflicting names never guess. `constants`: path → constantsOf. */
+export function constantResolver(constants, path) {
   const local = new Map();
   const all = new Map();
-  for (const [file, facts] of factsByFile) for (const f of facts) {
-    if (f.kind !== 'edge' || f.type !== 'DEFINES' || !f.to.startsWith('constant:') || !f.attrs?.name) continue;
+  for (const [file, pairs] of constants) for (const [key, value] of pairs) {
     for (const map of file === path ? [local, all] : [all]) {
-      const key = f.attrs.name;
       if (!map.has(key)) map.set(key, new Set());
-      map.get(key).add(f.to.slice('constant:'.length));
+      map.get(key).add(value);
     }
   }
   return (expression) => {

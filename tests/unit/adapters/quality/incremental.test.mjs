@@ -24,14 +24,20 @@ const moduleFact = (path, fps) => ({ kind: 'node', id: `module:${path}`, type: '
 // as the number of modules holding its segment.
 const fpsOf = (rnd, n, pool) => Array.from({ length: n }, () => Math.floor(rnd() * pool)).flatMap((seg, s) => Array.from({ length: 10 }, (_, i) => [seg * 100 + i, (s * 10 + i) * 2 + 1, (s * 10 + i) * 2 + 6]));
 
+/** The files whose facts a link read one by one. */
+class Reads extends Map {
+  read = new Set();
+  get(path) { this.read.add(path); return super.get(path); }
+}
+
 /** One link over `tree` (path → fingerprints), with or without incremental state. */
 function link(tree, incremental) {
-  const factsByFile = new Map(Object.entries(tree).map(([p, fps]) => [p, [moduleFact(p, fps.map((x) => [...x]))]]));
+  const factsByFile = new Reads(Object.entries(tree).map(([p, fps]) => [p, [moduleFact(p, fps.map((x) => [...x]))]]));
   // Every seventh module is a test: test-to-test pairs are skipped.
   const files = new Map(Object.keys(tree).map((p) => [p, { path: p, kind: Number(p.slice(1, -3)) % 7 === 0 ? 'test' : 'source' }]));
   const stats = {};
   const out = adapter.link({ files, factsByFile, options: {}, stats, incremental });
-  return { out: JSON.parse(JSON.stringify(out)), stats };
+  return { out: JSON.parse(JSON.stringify(out)), stats, read: factsByFile.read };
 }
 
 /** An incremental state as linkStates gives it: the previous publication's state and kept rows, which `saveFiles` updates. */
@@ -133,6 +139,73 @@ test('a changed file with the fingerprints it had writes no posting bucket again
   state.saveFiles = function (entries) { written = [...entries.keys()]; save.call(this, entries); };
   const got = link(tree, state);
   assert.deepEqual(written, ['m4.js']);
+  assert.deepEqual(got.out, link(tree, stateFrom(null, new Map(), null)).out);
+  assert.deepEqual([...state.rows].sort(), [...first.rows].sort());
+});
+
+// Segments `ids` in slots 0, 1, …: modules holding a segment share its ten hashes, a clone.
+const segments = (ids) => ids.flatMap((seg, s) => Array.from({ length: 10 }, (_, i) => [seg * 100 + i, (s * 10 + i) * 2 + 1, (s * 10 + i) * 2 + 6]));
+
+test('a change reads the changed files and their clone peers, not the peers of those (#569)', () => {
+  // m1 shares segment 1 with m2; m2 shares segment 2 with m15..m19, which m1 does not hold.
+  const tree = { 'm1.js': segments([1, 3]), 'm2.js': segments([1, 2]) };
+  for (let i = 15; i < 20; i++) tree[`m${i}.js`] = segments([2, i]);
+  const first = stateFrom(null, new Map(), null);
+  link(tree, first);
+  const next = { ...tree, 'm1.js': segments([1, 4]) };
+  const state = stateFrom(first.data, first.rows, new Set(['m1.js']));
+  const got = link(next, state);
+  assert.deepEqual([...got.read].sort(), ['m1.js', 'm2.js']);
+  assert.deepEqual(got.out, link(next, stateFrom(null, new Map(), null)).out);
+  // m2's pairs with m15..m19 are kept from its last list.
+  assert.equal(got.out.find((f) => f.path === 'm2.js').attrs.clones.length, 6);
+});
+
+test('clone lists cut at fifty entries equal a full link across random edits (#569)', () => {
+  let cut = 0;
+  for (let seed = 1; seed <= 4; seed++) {
+    const rnd = prng(seed);
+    // About seventeen holders per segment, six segments a module: some modules have more than fifty clones.
+    let tree = {};
+    for (let i = 0; i < 200; i++) tree[`m${i}.js`] = segments(Array.from({ length: 6 }, () => Math.floor(rnd() * 70)));
+    let state = stateFrom(null, new Map(), null);
+    link(tree, state);
+    for (let round = 0; round < 4; round++) {
+      const next = { ...tree };
+      const changed = new Set();
+      for (let k = 0; k < 1 + Math.floor(rnd() * 3); k++) {
+        const p = `m${Math.floor(rnd() * 200)}.js`;
+        changed.add(p);
+        next[p] = segments(Array.from({ length: 6 }, () => Math.floor(rnd() * 70)));
+      }
+      const inc = stateFrom(state.data, state.rows, changed);
+      const got = link(next, inc);
+      const full = link(next, stateFrom(null, new Map(), null));
+      assert.deepEqual(got.out, full.out, `seed ${seed} round ${round}`);
+      cut += full.out.filter((f) => f.attrs.clones.length === 50).length;
+      state = inc;
+      tree = next;
+    }
+  }
+  assert.ok(cut > 0, 'some lists are cut');
+});
+
+test('a changed file with the fingerprints and census entry it had reads no posting row (#569)', () => {
+  const rnd = prng(11);
+  const tree = {};
+  for (let i = 0; i < 30; i++) tree[`m${i}.js`] = fpsOf(rnd, 3, 10);
+  const first = stateFrom(null, new Map(), null);
+  link(tree, first);
+  // A comment edit: the file was extracted again, with the fingerprints it had.
+  const state = stateFrom(first.data, first.rows, new Set(['m4.js']));
+  state.sameEntry = () => true;
+  state.previousFacts = (path) => [moduleFact(path, tree[path])];
+  const kept = state.kept;
+  const read = [];
+  state.kept = function () { const k = kept.call(this); return { get: (key) => { read.push(key); return k.get(key); } }; };
+  const got = link(tree, state);
+  // Only the head row that tells the kept rows are this publication's.
+  assert.deepEqual(read, ['//postings']);
   assert.deepEqual(got.out, link(tree, stateFrom(null, new Map(), null)).out);
   assert.deepEqual([...state.rows].sort(), [...first.rows].sort());
 });
