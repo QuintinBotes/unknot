@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Graph } from '../../../runtime/graph/graph.mjs';
-import { architectureViews, renderStylesPage, renderViewPage } from '../../../runtime/artifacts/architecture.mjs';
+import { architectureViews, renderDsmPage, renderStylesPage, renderViewPage } from '../../../runtime/artifacts/architecture.mjs';
 import { plain } from '../../../runtime/artifacts/mermaid.mjs';
 import { distributedMonolith, edge, eventDriven, imp, layeredMonolith, microservices, mod, node } from '../../fixtures/artifacts/systems.mjs';
 
@@ -228,6 +228,50 @@ test('components: aggregates beyond maxNodes as "+N more"', () => {
   for (let i = 0; i < 20; i++) many.push(node('service', `s${i}`, { name: `s${i}` }));
   const c = architectureViews(Graph.fromFacts(many), { maxNodes: 5 }).views.containers.mermaid;
   assert.match(c, /"\+16 more"/);
+});
+
+test('components: three import clusters in one directory become three components and a levelized DSM (#519)', () => {
+  const facts = [];
+  for (const k of ['a', 'b', 'c']) {
+    for (let i = 1; i <= 3; i++) facts.push(mod(`app/${k}${i}.ts`));
+    facts.push(imp(`app/${k}1.ts`, `app/${k}2.ts`), imp(`app/${k}2.ts`, `app/${k}3.ts`), imp(`app/${k}3.ts`, `app/${k}1.ts`), imp(`app/${k}1.ts`, `app/${k}3.ts`));
+  }
+  // a -> b -> c, two imports each; one back edge c -> a.
+  facts.push(imp('app/a1.ts', 'app/b1.ts'), imp('app/a2.ts', 'app/b2.ts'), imp('app/b1.ts', 'app/c1.ts'), imp('app/b2.ts', 'app/c2.ts'), imp('app/c3.ts', 'app/a3.ts'));
+  const r = architectureViews(Graph.fromFacts(facts));
+  const comp = r.views.components;
+  assert.equal((comp.mermaid.match(/Component\(/g) ?? []).length, 3);
+  assert.deepEqual((comp.mermaid.match(/"\d+ imports?"/g) ?? []).sort(), ['"1 import"', '"2 imports"', '"2 imports"']);
+  assert.ok(comp.notes.some((n) => /Leiden/.test(n)));
+  assert.ok(!('dsm' in comp));
+
+  const { dsm } = r;
+  assert.equal(dsm.basis, 'partition');
+  const cluster = (c) => c.members.map((p) => p[4]).join('');
+  assert.deepEqual(dsm.components.map(cluster), ['ccc', 'bbb', 'aaa']);
+  assert.deepEqual(dsm.matrix, [[0, 0, 1], [2, 0, 0], [0, 2, 0]]);
+  assert.equal(dsm.total, 5);
+  assert.deepEqual(dsm.back_edges.map((e) => [e.from, e.to, e.count]), [[dsm.components[0].name, dsm.components[2].name, 1]]);
+  assert.deepEqual(dsm.cyclic_blocks, [dsm.components.map((c) => c.name)]);
+  assert.ok(dsm.components.every((c) => c.cyclic));
+
+  const page = renderDsmPage(dsm);
+  assert.match(page, /^# Dependency structure matrix/);
+  assert.match(page, /\| 1 \| .+ \(cycle\) \| 0 \| 3 \| - \|  \| \*\*1\*\* \|/);
+  assert.match(page, /read from a Leiden partition of the import graph/);
+  assert.match(page, /5 imports cross components; 1 of them sits above the diagonal/);
+});
+
+test('components: a layered DSM has every count below the diagonal and no cyclic block (#519)', () => {
+  const facts = [];
+  for (const k of ['a', 'b', 'c']) for (let i = 1; i <= 3; i++) facts.push(mod(`app/${k}${i}.ts`), imp(`app/${k}${i}.ts`, `app/${k}${i % 3 + 1}.ts`));
+  facts.push(imp('app/a1.ts', 'app/b1.ts'), imp('app/b1.ts', 'app/c1.ts'));
+  const { dsm } = architectureViews(Graph.fromFacts(facts));
+  assert.deepEqual(dsm.components.map((c) => [c.members[0][4], c.level]), [['c', 0], ['b', 1], ['a', 2]]);
+  assert.deepEqual(dsm.matrix, [[0, 0, 0], [1, 0, 0], [0, 1, 0]]);
+  assert.deepEqual(dsm.back_edges, []);
+  assert.deepEqual(dsm.cyclic_blocks, []);
+  assert.match(renderDsmPage(dsm), /None: the components form a layered order/);
 });
 
 test('cycles view draws the shortest loop with thick arrows', () => {

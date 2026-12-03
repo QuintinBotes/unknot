@@ -3,7 +3,9 @@
 // and identifiers from the repository are untrusted: ids are generated (`n1`, `c2`...),
 // labels pass through `plain()`, and no view ever emits click/href/directive syntax.
 
-import { shortestCycle, stronglyConnected } from '../graph/algorithms.mjs';
+import { shortestCycle, stronglyConnected, stronglyConnectedIds } from '../graph/algorithms.mjs';
+import { leiden, modularity } from '../graph/community.mjs';
+import { Graph } from '../graph/graph.mjs';
 import { IdMap, mermaidFence, plain } from './mermaid.mjs';
 import {
   appModules, dataAccess, dedupe, dirOf, edgesOf, isTestNode, moduleOf, publicEntries, riskyRole, scopedGraph, systemDeployables, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
@@ -316,50 +318,192 @@ function structurizrDsl(graph, units, c, rels, hasUsers, stores) {
   return out.join('\n');
 }
 
+// A component reading must give 10-40 components on a large container (#519), none holding half the modules.
+const COMPONENTS = { min: 10, max: 40 };
+const UNCONNECTED = '(unconnected)';
+const BASIS = { projects: 'declared projects and packages', directories: 'directories', partition: 'a Leiden partition of the import graph' };
+const NOUN = { projects: ['project', 'projects'], directories: ['directory', 'directories'], partition: ['component', 'components'] };
+
+/** Modules grouped by key; a null key goes to `rest`. */
+function groupBy(mods, key, rest) {
+  const groups = new Map();
+  for (const m of mods) {
+    const k = key(m) ?? rest;
+    if (!groups.has(k)) groups.set(k, { id: k, modules: [] });
+    groups.get(k).modules.push(m);
+  }
+  return [...groups.values()];
+}
+
+/** The directory holding most of `modules` (its last two segments), with "+N" for the other directories. */
+function dirName(modules, rel) {
+  const counts = new Map();
+  for (const m of modules) counts.set(dirOf(rel(m)), (counts.get(dirOf(rel(m))) ?? 0) + 1);
+  const [[top]] = [...counts].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1));
+  return `${top.split('/').slice(-2).join('/') || '(root)'}${counts.size > 1 ? ` +${counts.size - 1}` : ''}`;
+}
+
+/**
+ * Leiden (the decompose algorithm) over the container's module import graph, at the lowest
+ * resolution of 1, 2, 4 giving `want` components. A community under 1% of the modules joins
+ * the large one it imports most with, else the one holding most of its directory, else "(unconnected)".
+ */
+function partitionGroups(mods, imports, rel, want) {
+  const ids = new Set(mods.map((m) => m.id));
+  const edges = imports.filter((e) => ids.has(e.from) && ids.has(e.to) && e.from !== e.to).map((e) => ({ a: e.from, b: e.to, w: e.attrs?.count ?? 1 }));
+  const input = { nodes: [...ids], edges };
+  const small = Math.max(2, Math.ceil(mods.length * 0.01));
+  const heaviest = (m) => (m?.size ? [...m].sort((x, y) => y[1] - x[1] || x[0] - y[0])[0][0] : null);
+  const add = (map, k, c, w) => { if (!map.has(k)) map.set(k, new Map()); map.get(k).set(c, (map.get(k).get(c) ?? 0) + w); };
+  let best = null;
+  for (const resolution of [1, 2, 4]) {
+    const { partition } = leiden(input, { resolution });
+    const size = new Map();
+    for (const c of partition.values()) size.set(c, (size.get(c) ?? 0) + 1);
+    const large = (c) => size.get(c) >= small;
+    const pull = new Map();
+    for (const { a, b, w } of edges) {
+      const ca = partition.get(a);
+      const cb = partition.get(b);
+      if (ca === cb) continue;
+      if (!large(ca) && large(cb)) add(pull, ca, cb, w);
+      if (!large(cb) && large(ca)) add(pull, cb, ca, w);
+    }
+    const byDir = new Map();
+    for (const m of mods) if (large(partition.get(m.id))) add(byDir, dirOf(rel(m)), partition.get(m.id), 1);
+    const final = (m) => {
+      const c = partition.get(m.id);
+      return large(c) ? c : heaviest(pull.get(c)) ?? heaviest(byDir.get(dirOf(rel(m))));
+    };
+    const groups = groupBy(mods, final, UNCONNECTED);
+    if (best && groups.length > COMPONENTS.max) break;
+    best = { groups, resolution };
+    if (groups.length >= want) break;
+  }
+  // Communities sharing a directory name are told apart by their first file.
+  const taken = new Set([UNCONNECTED]);
+  for (const g of best.groups.sort((a, b) => b.modules.length - a.modules.length)) {
+    if (g.id === UNCONNECTED) continue;
+    const name = dirName(g.modules, rel);
+    const first = [...g.modules].map(rel).sort()[0].split('/').pop();
+    g.id = [name, `${name} (${first})`].find((x) => !taken.has(x)) ?? `${name} (${first}, ${taken.size})`;
+    taken.add(g.id);
+  }
+  const label = new Map(best.groups.flatMap((g, i) => g.modules.map((m) => [m.id, i])));
+  return { groups: best.groups, resolution: best.resolution, modularity: modularity(input, label) };
+}
+
+/** Declared projects or packages, then directories, then the import partition: the first that fits. */
+function componentGroups(graph, pick, mods, imports) {
+  const rel = (m) => { const p = m.path ?? ''; return pick.root && p.startsWith(`${pick.root}/`) ? p.slice(pick.root.length + 1) : p; };
+  const want = Math.min(COMPONENTS.min, Math.floor(mods.length / 50));
+  const fits = (groups) => groups.length >= Math.max(2, want) && groups.length <= COMPONENTS.max && groups.every((g) => g.modules.length * 2 <= mods.length);
+  const pkg = unitModel(graph).pkg;
+  const names = new Map(pkg.units.map((u) => [u.id, u.name]));
+  const projects = groupBy(mods, (m) => names.get(pkg.moduleUnit.get(m.id)), '(no project)');
+  if (fits(projects)) return { basis: 'projects', groups: projects };
+  // Directories, deepening until there are enough groups (or depth 4).
+  const key = (m, d) => dirOf(rel(m)).split('/').filter(Boolean).slice(0, d).join('/') || '(root)';
+  let depth = 1;
+  while (depth < 4 && new Set(mods.map((m) => key(m, depth))).size < Math.max(2, want) && new Set(mods.map((m) => key(m, depth + 1))).size > 1) depth++;
+  const dirs = groupBy(mods, (m) => key(m, depth));
+  if (fits(dirs)) return { basis: 'directories', groups: dirs };
+  // shortcut: Leiden runs on every module of the container (under a second for 2,600), so a container of tens of thousands of files with no fitting projects or directories takes seconds; roll files up to directories if that shows up.
+  return { basis: 'partition', min: Math.max(2, want), ...partitionGroups(mods, imports, rel, want) };
+}
+
+/**
+ * A levelized dependency structure matrix (Sangal et al. 2005): `matrix[i][j]` counts imports
+ * from component i into component j. Level 0 depends on no other component; level n on some of
+ * level n-1. Components are ordered by level, so every count sits below the diagonal except
+ * inside a cyclic block, where the order puts the lightest dependencies above it (back edges).
+ */
+function levelizedDsm(groups, agg, basis) {
+  const ids = groups.map((g) => g.id).sort();
+  const w = (a, b) => agg.get(`${a}\0${b}`)?.count ?? 0;
+  const cg = new Graph();
+  for (const id of ids) cg.addNode(id, 'component');
+  for (const { from, to } of agg.values()) cg.addEdge('DEPENDS_ON', from, to);
+  const blockOf = new Map(ids.map((id) => [id, [id]]));
+  for (const scc of stronglyConnectedIds(cg, ids, ['DEPENDS_ON'])) for (const id of scc) blockOf.set(id, scc);
+  const level = new Map();
+  const levelOf = (block) => {
+    if (!level.has(block)) {
+      const deps = new Set(block.flatMap((id) => cg.out(id, 'DEPENDS_ON').map((e) => blockOf.get(e.to))).filter((b) => b !== block));
+      level.set(block, deps.size ? 1 + Math.max(...[...deps].map(levelOf)) : 0);
+    }
+    return level.get(block);
+  };
+  const blocks = [...new Set(blockOf.values())].sort((a, b) => levelOf(a) - levelOf(b) || (a[0] < b[0] ? -1 : 1));
+  const order = [];
+  for (const block of blocks) {
+    // Inside a cycle, place first the member most depended on, net, by the members still to place (Eades et al. 1993).
+    const left = new Set(block);
+    while (left.size) {
+      const net = (id) => [...left].reduce((s, o) => s + w(id, o) - w(o, id), 0);
+      const next = [...left].sort((a, b) => net(a) - net(b) || (a < b ? -1 : 1))[0];
+      order.push(next);
+      left.delete(next);
+    }
+  }
+  const members = new Map(groups.map((g) => [g.id, g.modules.map((m) => m.path ?? m.id.replace(/^module:/, '')).sort()]));
+  const matrix = order.map((a) => order.map((b) => (a === b ? 0 : w(a, b))));
+  const backEdges = [];
+  matrix.forEach((row, i) => row.forEach((n, j) => { if (j > i && n) backEdges.push({ from: order[i], to: order[j], count: n }); }));
+  return {
+    basis,
+    components: order.map((id) => ({ name: id, modules: members.get(id).length, level: levelOf(blockOf.get(id)), cyclic: blockOf.get(id).length > 1, members: members.get(id) })),
+    matrix,
+    total: matrix.flat().reduce((s, n) => s + n, 0),
+    back_edges: backEdges,
+    cyclic_blocks: blocks.filter((b) => b.length > 1).map((b) => order.filter((id) => b.includes(id))),
+  };
+}
+
 function components(graph, maxNodes, container) {
   const sys = systemModel(graph);
   const set = sys.set;
   const pick = (container && sys.units.find((u) => u.id === container || u.name === container)) ?? [...sys.units].sort((a, b) => b.moduleCount - a.moduleCount)[0];
   const notes = [];
   if (!pick || pick.moduleCount === 0) {
-    return view('C4Component\n  title Components\n  Component(c1, "No modules", "n/a", "No source modules were mapped to a container")', ['No modules are mapped to any container, so no component view can be drawn (unknown).'], []);
+    return view('C4Component\n  title Components\n  Component(c1, "No modules", "n/a", "No source modules were mapped to a container")', ['No modules are mapped to any container, so no component view can be drawn (unknown).'], [], { dsm: levelizedDsm([], new Map(), null) });
   }
   const mods = appModules(graph).filter((m) => set.moduleUnit.get(m.id) === pick.id);
-  // Group by directory, deepening until more than one group exists (or depth 4).
-  const rel = (m) => { const p = m.path ?? ''; return pick.root && p.startsWith(`${pick.root}/`) ? p.slice(pick.root.length + 1) : p; };
-  let depth = 1;
-  const groupKey = (m, d) => dirOf(rel(m)).split('/').filter(Boolean).slice(0, d).join('/') || '(root)';
-  while (depth < 4 && new Set(mods.map((m) => groupKey(m, depth))).size < 2 && new Set(mods.map((m) => groupKey(m, depth + 1))).size > 1) depth++;
-  const groups = new Map();
-  for (const m of mods) {
-    const k = groupKey(m, depth);
-    if (!groups.has(k)) groups.set(k, { id: k, modules: [] });
-    groups.get(k).modules.push(m);
-  }
-  const all = [...groups.values()];
+  const imports = graph.edges('IMPORTS');
+  const reading = componentGroups(graph, pick, mods, imports);
+  const all = reading.groups;
+  const [one, many] = NOUN[reading.basis];
   const { shown, hidden } = cap(all, maxNodes, (g) => g.modules.length);
   const groupOf = new Map();
-  for (const g of shown) for (const m of g.modules) groupOf.set(m.id, g.id);
-  for (const g of hidden) for (const m of g.modules) groupOf.set(m.id, MORE);
+  for (const g of all) for (const m of g.modules) groupOf.set(m.id, g.id);
+  const shownIds = new Set(shown.map((g) => g.id));
   const c = new IdMap('c');
   const lines = ['C4Component', `  title Components of ${plain(pick.name, 40)}`, `  Container_Boundary(${c.get('boundary')}, "${plain(pick.name, 40)}") {`];
-  for (const g of shown) lines.push(`    Component(${c.get(g.id)}, "${plain(g.id, 40)}", "directory", "${pl(g.modules.length, 'module')}")`);
-  if (hidden.length) lines.push(`    Component(${c.get(MORE)}, "+${hidden.length} more", "aggregate", "${pl(hidden.reduce((s, g) => s + g.modules.length, 0), 'module')} in ${pl(hidden.length, 'directory', 'directories')}")`);
+  for (const g of shown) lines.push(`    Component(${c.get(g.id)}, "${plain(g.id, 40)}", "${one}", "${pl(g.modules.length, 'module')}")`);
+  if (hidden.length) lines.push(`    Component(${c.get(MORE)}, "+${hidden.length} more", "aggregate", "${pl(hidden.reduce((s, g) => s + g.modules.length, 0), 'module')} in ${pl(hidden.length, one, many)}")`);
   lines.push('  }');
   const agg = new Map();
   const used = [...mods];
-  for (const e of graph.edges('IMPORTS')) {
+  for (const e of imports) {
     const a = groupOf.get(e.from);
     const b = groupOf.get(e.to);
     if (!a || !b || a === b) continue;
     const k = `${a}\0${b}`;
-    agg.set(k, (agg.get(k) ?? 0) + (e.attrs?.count ?? 1));
+    if (!agg.has(k)) agg.set(k, { from: a, to: b, count: 0 });
+    agg.get(k).count += e.attrs?.count ?? 1;
     used.push(e);
   }
-  for (const [k, n] of agg) { const [a, b] = k.split('\0'); lines.push(`  Rel(${c.get(a)}, ${c.get(b)}, "imports", "${pl(n, 'import')}")`); }
-  notes.push(`Container "${plain(pick.name, 40)}": ${pl(mods.length, 'module')} in ${all.length} director${all.length === 1 ? 'y' : 'ies'}; showing ${shown.length}.`);
-  if (hidden.length) notes.push(`${hidden.length} smaller director${hidden.length === 1 ? 'y is' : 'ies are'} aggregated as "+${hidden.length} more".`);
-  return view(lines.join('\n'), notes, used);
+  const shownRel = new Map();
+  for (const { from, to, count } of agg.values()) {
+    const a = shownIds.has(from) ? from : MORE;
+    const b = shownIds.has(to) ? to : MORE;
+    if (a !== b) shownRel.set(`${a}\0${b}`, (shownRel.get(`${a}\0${b}`) ?? 0) + count);
+  }
+  for (const [k, n] of shownRel) { const [a, b] = k.split('\0'); lines.push(`  Rel(${c.get(a)}, ${c.get(b)}, "imports", "${pl(n, 'import')}")`); }
+  notes.push(`Container "${plain(pick.name, 40)}": ${pl(mods.length, 'module')} in ${pl(all.length, one, many)}; showing ${shown.length}.`);
+  if (reading.basis === 'partition') notes.push(`Components are communities of the import graph (Leiden, resolution ${reading.resolution}, modularity Q ${reading.modularity.toFixed(2)}), named by the directory most of their modules share: no declared projects or directories gave ${reading.min}-${COMPONENTS.max} components with none holding half the modules (inferred).`);
+  if (hidden.length) notes.push(`${hidden.length} smaller ${hidden.length === 1 ? `${one} is` : `${many} are`} aggregated as "+${hidden.length} more".`);
+  return view(lines.join('\n'), notes, used, { dsm: levelizedDsm(all, agg, reading.basis) });
 }
 
 function deployment(graph, maxNodes) {
@@ -697,8 +841,10 @@ export function architectureViews(graph, { scope = [], maxNodes = 60, container 
   };
   const views = {};
   for (const [name, build] of Object.entries(builders)) views[name] = timed(name, build);
+  const { dsm, ...comp } = views.components;
+  views.components = comp;
   const events = eventCatalogue(g, scope.length > 0);
-  return { styles, views, events, labels: tally([...g.nodes(), ...g.edges()]), timings };
+  return { styles, views, events, dsm, labels: tally([...g.nodes(), ...g.edges()]), timings };
 }
 
 export const VIEW_TITLES = {
@@ -716,9 +862,10 @@ export const VIEW_TITLES = {
 
 const evidenceTable = (ev) => ['| Label | Elements |', '|---|---:|', ...Object.entries(ev).map(([k, v]) => `| ${k} | ${v} |`)].join('\n');
 
+const cell = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  .replace(/[\\`*_!~<>\[\]|&]/g, '\\$&');
+
 export function renderEventsPage({ rows, evidence }) {
-  const cell = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
-    .replace(/[\\`*_!~<>\[\]|&]/g, '\\$&');
   const list = (values) => values.length ? values.map(cell).join(', ') : '—';
   return [
     '# Events catalogue',
@@ -729,6 +876,37 @@ export function renderEventsPage({ rows, evidence }) {
     '## Evidence labels',
     '',
     evidenceTable(evidence),
+    '',
+  ].join('\n');
+}
+
+/** The levelized DSM of the component view as a page: back edges in bold, cyclic blocks listed. */
+export function renderDsmPage(dsm) {
+  const { components: comps, matrix } = dsm;
+  const n = comps.length;
+  const back = dsm.back_edges.reduce((s, e) => s + e.count, 0);
+  return [
+    '# Dependency structure matrix',
+    '',
+    '_Generated by Unknot from the codebase knowledge graph. Regenerate rather than edit by hand._',
+    '',
+    `The components of the C4 component view${n ? `, read from ${BASIS[dsm.basis]}` : ''}. The cell in row i, column j counts the imports from component i into component j. Components are ordered by level (level 0 depends on no other component), so a layered system has every count below the diagonal. A count above the diagonal, in bold, is a back edge inside a cyclic block.`,
+    '',
+    ...(n ? [
+      `| # | Component | Level | Modules | ${comps.map((_, j) => j + 1).join(' | ')} |`,
+      `|---:|---|---:|---:|${comps.map(() => '---:').join('|')}|`,
+      ...comps.map((c, i) => `| ${i + 1} | ${cell(c.name)}${c.cyclic ? ' (cycle)' : ''} | ${c.level} | ${c.modules} | ${matrix[i].map((x, j) => (i === j ? '-' : !x ? '' : j > i ? `**${x}**` : x)).join(' | ')} |`),
+    ] : ['No components in scope.']),
+    '',
+    `${pl(dsm.total, 'import')} cross components; ${back} of them ${back === 1 ? 'sits' : 'sit'} above the diagonal.`,
+    '',
+    '## Cyclic blocks',
+    '',
+    ...(dsm.cyclic_blocks.length ? dsm.cyclic_blocks.map((b) => `- ${b.map(cell).join(', ')}`) : ['None: the components form a layered order.']),
+    '',
+    '## Back edges',
+    '',
+    ...(dsm.back_edges.length ? dsm.back_edges.map((e) => `- ${cell(e.from)} imports ${cell(e.to)}: ${pl(e.count, 'import')}`) : ['None.']),
     '',
   ].join('\n');
 }
