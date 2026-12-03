@@ -29,6 +29,7 @@ const { verifySlice } = await import('../../runtime/verify/verify.mjs');
 const { startRun } = await import('../../runtime/state/runs.mjs');
 const { stringifyYAML } = await import('../../runtime/core/yaml.mjs');
 const { head } = await import('../../runtime/apply/git.mjs');
+const { findingResolved } = await import('../../runtime/verify/finding-resolved.mjs');
 
 const steps = (v, from, n) => Array.from({ length: n }, (_, i) => `  ${v} += ${from + i};`).join('\n');
 const LONG = (v) => `export function total(xs) {\n  let ${v} = 0;\n${steps(v, 0, 90)}\n  return ${v} + xs.length;\n}\n`;
@@ -99,4 +100,103 @@ test('finding-resolved: a rename fails with the measurement before and after; a 
   assert.equal(r.verdict, 'pass', r.detail);
   assert.match(r.detail, /code\.long-function no longer fires: function\.lines 94 → 3/);
   assert.notEqual(v.state, 'VERIFICATION_FAILED', JSON.stringify(v.results, null, 1));
+});
+
+// Review fixes (#548): each scenario plans one slice from one finding of a fresh project, patches it once, and verifies.
+const SHORT = (name) => `export function ${name}(xs) {\n  return xs.length;\n}\n`;
+const LONG_AS = (name) => LONG('acc').replace('function total', `function ${name}`);
+const DEAD = (name) => `function ${name}() {\n  return '${name}';\n}\n`;
+
+async function scenario({ files, kind, edit, afterApproval = () => {} }) {
+  const who = `bob${++scenario.n}`;
+  const dir = mkTmp(join(tmpdir(), 'uk-proj-'));
+  mkdirSync(join(dir, 'src'));
+  for (const [p, text] of Object.entries(files)) writeFileSync(join(dir, p), text);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey(who, 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'assist', protected_paths: [], commands: {}, approvers: { [who]: { roles: ['code-owner', 'affected-owner'], public_key: pub } } }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'unknot config');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const config = cfg.config;
+  await mapRepository(ctx, { config, configDigest: cfg.digest });
+  const findings = (await diagnose(ctx, { config, only: ['local'] })).findings;
+  const finding = findings.find((f) => f.kind === kind);
+  assert.ok(finding, `${kind} is reported`);
+  const { slices } = createCampaign(ctx, { config, actor: 'model:main', objective: 'Resolve the finding', findings: [finding.id] });
+  const sliceId = slices[0].id;
+  let slice = loadSlice(ctx, sliceId);
+  const key = loadApproverKey(who, 'correct horse battery');
+  for (const role of slice.body.approvals) recordApproval(ctx, { config, slice, binding: currentBinding(ctx, slice, 'plan', { cfg, commit: head(dir) }), role, approver: who, privateKey: key });
+  afterApproval(ctx, finding, findings);
+  const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: sliceId, config, configDigest: cfg.digest });
+  await startApply(ctx, { cfg, run, sliceId, actor: 'model:main' });
+  slice = loadSlice(ctx, sliceId);
+  edit(slice.worktree);
+  await finishApply(ctx, { cfg, run, sliceId, actor: 'model:main' });
+  const v = await verifySlice(ctx, { cfg, run, sliceId, actor: 'model:main' });
+  return { slice, finding, v, result: v.results.find((x) => x.kind === 'finding-resolved') };
+}
+scenario.n = 0;
+
+test('finding-resolved: the long function renamed to the name of an existing short one still fires', { timeout: 180_000 }, async () => {
+  const { result } = await scenario({
+    files: { 'src/total.mjs': `${LONG_AS('total')}\n${SHORT('count')}` },
+    kind: 'code.long-function',
+    edit: (wt) => writeFileSync(join(wt, 'src/total.mjs'), `${SHORT('total')}\n${LONG_AS('count')}`),
+  });
+  assert.equal(result.verdict, 'fail', result.detail);
+  assert.match(result.detail, /still fires \(moved: count is 94 lines long/);
+});
+
+test('finding-resolved: the long function moved unchanged to a new file still fires', { timeout: 180_000 }, async () => {
+  const { result } = await scenario({
+    files: { 'src/total.mjs': `${LONG_AS('total')}\n${SHORT('count')}` },
+    kind: 'code.long-function',
+    edit: (wt) => {
+      writeFileSync(join(wt, 'src/total.mjs'), `export { total } from './moved.mjs';\n\n${SHORT('count')}`);
+      writeFileSync(join(wt, 'src/moved.mjs'), LONG_AS('total'));
+    },
+  });
+  assert.equal(result.verdict, 'fail', result.detail);
+  assert.match(result.detail, /still fires \(moved: total is 94 lines long/);
+});
+
+test('finding-resolved: what to look for comes from the approved plan, not the findings row', { timeout: 180_000 }, async () => {
+  const { slice, finding, result } = await scenario({
+    files: { 'src/total.mjs': `${LONG_AS('total')}\n${DEAD('deadHelper')}` },
+    kind: 'code.long-function',
+    // After approval the long-function row is rewritten to point at the dead-code finding the patch then removes.
+    afterApproval: (ctx, f, findings) => {
+      const dead = findings.find((x) => x.kind === 'code.dead-code');
+      ctx.store.run('UPDATE findings SET body = ? WHERE id = ?', JSON.stringify({ ...f, kind: dead.kind, fingerprint: dead.fingerprint, scope: dead.scope }), f.id);
+    },
+    edit: (wt) => writeFileSync(join(wt, 'src/total.mjs'), LONG_AS('total')),
+  });
+  assert.deepEqual(slice.body.source_findings, [{ id: finding.id, kind: 'code.long-function', fingerprint: finding.fingerprint, scope: finding.scope }]);
+  assert.equal(result.verdict, 'fail', result.detail);
+  assert.match(result.detail, /code\.long-function still fires: function\.lines 94 → 94/);
+});
+
+test('finding-resolved: a dead-code slice that removes some members and keeps the rest goes to a person; one that adds a member fails', { timeout: 300_000 }, async () => {
+  const files = { 'src/util.mjs': `export const x = 1;\n\n${DEAD('alpha')}\n${DEAD('beta')}\n${DEAD('gamma')}` };
+  const kept = await scenario({ files, kind: 'code.dead-code', edit: (wt) => writeFileSync(join(wt, 'src/util.mjs'), `export const x = 1;\n\n${DEAD('gamma')}`) });
+  assert.equal(kept.result.verdict, 'inconclusive', kept.result.detail);
+  assert.ok(kept.v.waiting_for_human.some((o) => o.kind === 'finding-resolved'), 'the obligation waits for a person');
+  assert.match(kept.result.detail, /2 of 3 removed, still reported for gamma; a person confirms/);
+  const swapped = await scenario({ files, kind: 'code.dead-code', edit: (wt) => writeFileSync(join(wt, 'src/util.mjs'), `export const x = 1;\n\n${DEAD('gamma')}\n${DEAD('delta')}`) });
+  assert.equal(swapped.result.verdict, 'fail', swapped.result.detail);
+  assert.match(swapped.result.detail, /code\.dead-code still fires/);
+});
+
+test('finding-resolved: a slice planned before its plan recorded the finding goes to a person', async () => {
+  const r = await findingResolved({ ctx: null, slice: { body: { sources: ['F-0001'] } }, config: {}, pair: null, changes: [] });
+  assert.equal(r.verdict, 'inconclusive');
+  assert.equal(r.needsHuman, true);
+  assert.match(r.detail, /F-0001 finding: the approved plan does not record what it measured; a person confirms/);
 });
