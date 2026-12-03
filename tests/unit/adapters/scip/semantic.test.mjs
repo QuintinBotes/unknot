@@ -359,6 +359,25 @@ test("a member scip-dotnet files under <invalid-global-code> is not reported unu
   assert.ok(titles.some((t) => /OrderService/.test(t)), titles.join('; '));
 });
 
+test('a member used in code the indexer did not bind is not reported unused; a use bound elsewhere still is (#514)', async () => {
+  // Place() reads Notifier, but the index (like scip-dotnet on code it could not bind) has no occurrence for it there.
+  const files = { ...FILES, 'Shop/OrderService.cs': ORDERS.replace('public void Place() { }', 'public void Place() { Notifier.Send(); }') };
+  const p = K.makeProject({ files });
+  S.writeIndex(join(p.dir, 'index.scip'), indexBytes());
+  await map(p);
+  assert.ok(!importEdge(p, 'Shop/OrderService.cs', 'Shop/Mailer.cs').declared_only, 'the unbound read in Place() keeps Notifier in use');
+  // The index bound that token to another type's Notifier: it saw the line, so OrderService.Notifier stays unused.
+  S.writeIndex(join(p.dir, 'index.scip'), indexBytes({ orders: [{ range: [5, 30, 38], symbol: sy.reportsNotifier, roles: S.ROLE.ReadAccess }] }));
+  await map(p);
+  assert.equal(importEdge(p, 'Shop/OrderService.cs', 'Shop/Mailer.cs').declared_only, true);
+  // Names in comments, strings and namespace paths are not uses.
+  const quiet = { ...FILES, 'Shop/OrderService.cs': ORDERS.replace('namespace Shop', 'namespace Shop.Notifier').replace('public void Place() { }', 'public void Place() { Log("Notifier"); } // Notifier') };
+  const q = K.makeProject({ files: quiet });
+  S.writeIndex(join(q.dir, 'index.scip'), indexBytes());
+  await map(q);
+  assert.equal(importEdge(q, 'Shop/OrderService.cs', 'Shop/Mailer.cs').declared_only, true);
+});
+
 // --- any language: the decision comes from the index alone --------------------------------------------------
 
 const TS_MAILER = "export class Mailer {\n  send(): void {}\n}\n";
