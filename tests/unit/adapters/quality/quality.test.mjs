@@ -2,12 +2,17 @@
 // fixture files with a planted renamed duplicate and an unrelated file.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
+import generic from '../../../../adapters/language/generic/index.mjs';
+import javascript from '../../../../adapters/language/javascript/index.mjs';
 import adapter, { fingerprint, tokenize } from '../../../../adapters/quality/index.mjs';
+import local from '../../../../runtime/diagnose/detectors/local.mjs';
 import { assertFact } from '../../../../runtime/graph/facts.mjs';
 import { Graph } from '../../../../runtime/graph/graph.mjs';
+import { mkTmp } from '../../../helpers/tmp.mjs';
 
 const DIR = new URL('../../../fixtures/detectors/clones/', import.meta.url);
 const read = (name) => readFileSync(new URL(name, DIR), 'utf8');
@@ -26,7 +31,7 @@ function run(kinds = {}) {
 
 test('descriptor', () => {
   assert.equal(adapter.id, 'quality');
-  assert.equal(adapter.version, '0.1.3');
+  assert.equal(adapter.version, '0.1.4');
   assert.equal(adapter.kind, 'language');
   assert.deepEqual(adapter.capabilities.executes, []);
   assert.equal(adapter.capabilities.network, false);
@@ -154,4 +159,55 @@ test('two classes that share only their header and injected-constructor shape ar
   }
   const clones = adapter.link({ files, factsByFile, options: {} }).flatMap((f) => f.attrs.clones ?? []);
   assert.ok(clones.every((c) => c.lines < 20), `header and constructor shape counted as ${Math.max(0, ...clones.map((c) => c.lines))} duplicated lines`);
+});
+
+// The real path from source to finding (#524): extract (quality and the language adapter), link
+// over files on disk, then the duplicated-code detector with its default thresholds.
+async function duplicatedCode(sources) {
+  const root = mkTmp('unknot-clones-');
+  const factsByFile = new Map();
+  const files = new Map();
+  const all = [];
+  for (const [path, text] of Object.entries(sources)) {
+    writeFileSync(join(root, path), text);
+    const entry = { path, kind: 'source' };
+    files.set(path, entry);
+    factsByFile.set(path, adapter.extract(entry, text, {}));
+    all.push(...await (path.endsWith('.cs') ? generic : javascript).extract(entry, text, { options: {} }));
+  }
+  const linked = adapter.link({ root, files, factsByFile, options: {} });
+  const detector = local.find((d) => d.id === 'local.duplicated-code');
+  return detector.detect({ graph: Graph.fromFacts([...all, ...linked]), options: {} });
+}
+
+test('interface bodies and abstract signatures are not fingerprinted; bodies and Python names stay', async () => {
+  const { tokenize, dropBoilerplate } = await import('../../../../adapters/quality/index.mjs');
+  const kept = (t, f = 'c') => dropBoilerplate(tokenize(t, f), f).map((x) => x.t).join(' ');
+  assert.equal(kept('interface IFoo<T> : IBar where T : new() { Task<int> A(int x); int P { get; } }\nclass B { void F() { g(); } }'), 'class I { void I ( ) { I ( ) ; } }');
+  assert.equal(kept('abstract class S { abstract Task<X> Get(int id); void Run() { x = 1; } }'), 'abstract class I { void I ( ) { I = L ; } }');
+  // Braces and defaults inside a TypeScript generic are not the body.
+  for (const head of ['interface Foo<T extends {a:1}>', 'interface Foo extends Bar<{x:1}>', 'interface Foo<T = {}, F extends () => void = () => void>']) {
+    assert.equal(kept(`${head} { m(): void; n: T }\nclass B { f() { g(); } }`, 'javascript'), 'class I { I ( ) { I ( ) ; } }', head);
+  }
+  assert.equal(kept('interface = 3\nd = { "a": 1 }', 'python'), 'interface = L I = { L : L }');
+  assert.equal(kept('\uFEFFusing System.Linq;\nclass A {}'), 'class I { }'); // a byte-order mark is not part of the first word
+});
+
+test('two interfaces with identical doc comments and different members are no clone', async () => {
+  const doc = '    /// <summary>\n    /// Gets the item for the given key\n    /// </summary>\n    /// <param name="key">The key</param>\n    /// <param name="ct">A cancellation token</param>\n    /// <returns>A task that completes with the result</returns>\n';
+  const iface = (name, verbs) => `namespace Shop;\n\npublic interface ${name}\n{\n${verbs.map((v) => `${doc}    Task<bool> ${v}Async(string key, int ct);\n`).join('\n')}}\n`;
+  const out = await duplicatedCode({
+    'IFileProvider.cs': iface('IFileProvider', ['Read', 'Write', 'Delete', 'Exists', 'Copy', 'Move', 'Touch', 'Lock', 'Unlock', 'Hash']),
+    'IImportManager.cs': iface('IImportManager', ['Import', 'Export', 'Validate', 'Queue', 'Cancel', 'Resume', 'Retry', 'Archive', 'Restore', 'Purge']),
+  });
+  assert.deepEqual(out.map((d) => d.title), []);
+});
+
+test('two functions differing in one literal: the finding names both and the literal as a parameter candidate', async () => {
+  const body = (name, limit) => `export function ${name}(items, taxRate) {\n  let subtotal = 0;\n  for (const item of items) {\n    if (item.quantity <= 0) {\n      continue;\n    }\n    const line = item.price * item.quantity;\n    if (item.taxable) {\n      subtotal += line + line * taxRate;\n    } else {\n      subtotal += line;\n    }\n  }\n  if (subtotal > ${limit}) {\n    subtotal = subtotal - 5;\n  }\n  if (subtotal < 0) {\n    subtotal = 0;\n  }\n  // rounded to cents\n  return Math.round(subtotal * 100) / 100;\n}\n`;
+  const [d, ...rest] = await duplicatedCode({ 'orders.js': body('orderTotal', 10), 'invoices.js': body('invoiceTotal', 20) });
+  assert.equal(rest.length, 0);
+  assert.equal(d.smallest_simplification, 'Merge invoiceTotal (invoices.js) and orderTotal (orders.js) into one function taking `20`/`10` as parameters.');
+  assert.match(d.evidence[0].summary, /cloned code: invoiceTotal ~ orderTotal; differs in `20` vs `10` \(parameter candidate\)$/);
+  assert.match(d.verification.join(' '), /listed differences/);
 });
