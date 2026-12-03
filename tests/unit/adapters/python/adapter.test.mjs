@@ -21,7 +21,7 @@ for (const mode of MODES) {
 
   test(`[${mode.name}] adapter descriptor and fact validity`, { skip }, async () => {
     assert.equal(adapter.id, 'python');
-    assert.equal(adapter.version, '0.1.18');
+    assert.equal(adapter.version, '0.1.19');
     assert.equal(adapter.capabilities.statement_flow, true);
     assert.equal(adapter.kind, 'language');
     assert.deepEqual(adapter.capabilities.executes, ['python3']);
@@ -106,6 +106,25 @@ for (const mode of MODES) {
     assert.equal(ep.provenance.source_type, 'inference');
     assert.equal(ep.provenance.confidence, mode.quality === 'ast' ? 'medium' : 'low');
     assert.ok(edges(facts, 'EXPOSES').some((e) => e.from === 'function:auth/routes.py#me' && e.to === ep.id));
+  });
+
+  test(`[${mode.name}] unittest.mock @patch("a.b.c") is not a PATCH route; router and app verbs are (#554)`, { skip }, async () => {
+    const items = [
+      { file: { path: 'test_mocks.py' }, text: [
+        'from unittest.mock import patch', 'from unittest import mock', '',
+        '@patch("a.b.c")', 'def test_a(x):', '    return x', '',
+        '@mock.patch("a.b.d")', 'def test_b(x):', '    return x', '',
+        '@patch("/looks/like/a/path")', 'def test_c(x):', '    return x', '',
+      ].join('\n') },
+      { file: { path: 'random_data.py' }, text: ['@patch("saleor.plugins.manager.PluginsManager.notify")', 'def create():', '    return 1', ''].join('\n') },
+      { file: { path: 'api.py' }, text: [
+        'from fastapi import APIRouter', 'from flask import Flask', 'router = APIRouter()', 'app = Flask(__name__)', '',
+        '@router.patch("/items/{id}")', 'def update(id):', '    return id', '',
+        '@app.patch("/x")', 'def x():', '    return 1', '',
+      ].join('\n') },
+    ];
+    const facts = all(await adapter.extractBatch(items, { exec: mode.exec, options: {} }));
+    assert.deepEqual(nodes(facts, 'endpoint').map((n) => n.id).sort(), ['endpoint:PATCH /items/:id', 'endpoint:PATCH /x']);
   });
 
   test(`[${mode.name}] SQLAlchemy models become tables owned by their module`, { skip }, async () => {

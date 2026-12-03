@@ -15,6 +15,9 @@ const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'op
 const lastSeg = (name) => name.slice(name.lastIndexOf('.') + 1);
 const recvOf = (name) => (name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : '');
 const lit = (v) => (typeof v === 'string' ? v : null);
+// `@patch("pkg.mod.name")` from unittest.mock: a dotted Python name is never a URL path (#554).
+const MOCK_MODULE = /^(?:unittest\.)?mock(?:\.|$)/;
+const DOTTED_NAME = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/;
 const strings = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
 const PYTHON_EXTENSIONS = extensionsFor([LANGUAGE_IDS.PYTHON]);
 const withoutPythonExtension = (path) => {
@@ -180,6 +183,7 @@ export function frameworkFacts({ path, raw, text = '', moduleId, symbols, pv, pv
       const verb = lastSeg(d.name);
       const recv = recvOf(d.name);
       const route = lit(d.args[0]) ?? lit(d.kwargs.path) ?? lit(d.kwargs.rule);
+      if (MOCK_MODULE.test(imported(d.name)?.hint ?? '') || (route !== null && DOTTED_NAME.test(route))) continue;
       if (client) {
         const ops = operations(LANGUAGE_IDS.PYTHON, [{ name: d.name, args: { route } }], { base: classBase(owner.rec), client: true, norm: normalizeRoute });
         for (const o of ops) {
