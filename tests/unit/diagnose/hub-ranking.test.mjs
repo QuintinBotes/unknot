@@ -10,9 +10,11 @@ import { priority } from '../../../runtime/diagnose/engine.mjs';
 import { changeFrequency, impactRank } from '../../../runtime/diagnose/impact.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
+import { sharedKernelSuggestions } from '../../../runtime/graph/shared-kernel.mjs';
+import { Store } from '../../../runtime/state/store.mjs';
 
 const P = prov({ source_type: 'ast', source_ref: 't.py:1', extractor: 'test@0.0.1', confidence: 'high' });
-const HISTORY = { window_measured: true };
+const HISTORY = { window_measured: true, co_change_pairs: 0 };
 const mod = (path, attrs = {}) => nodeFact('module', path, { name: path, path, attrs: { language: 'python', loc: 400, sloc: 350, is_test: false, parse_quality: 'ast', churn_commits: 5, ...attrs } }, P);
 const cls = (path, name) => nodeFact('class', `${path}#${name}`, { name, path, attrs: { start_line: 1, end_line: 50, lines: 50 } }, P);
 const edge = (type, from, to) => edgeFact(type, from, to, {}, P);
@@ -35,9 +37,10 @@ function ranked(d, graph) {
   f.measurements = { ...d.measurements, ...changeFrequency(d.scope, graph, HISTORY) };
   return f;
 }
+const detectHub = (graph, history = HISTORY) => module_.find((x) => x.id === 'module.hub-module').detect({ graph, options: {}, history });
 const hub = (coChange) => {
   const g = hubGraph(coChange);
-  const [d] = module_.find((x) => x.id === 'module.hub-module').detect({ graph: g, options: {} });
+  const [d] = detectHub(g);
   return ranked(d, g);
 };
 
@@ -76,7 +79,49 @@ test('a hub whose history is unmeasured is not called stable', () => {
     facts.push(mod(`app/m${i}.py`, { churn_commits: undefined }), cls(`app/m${i}.py`, `M${i}`), edge('IMPORTS', `module:app/m${i}.py`, 'module:core/base.py'), edge('EXTENDS', `class:app/m${i}.py#M${i}`, 'class:core/base.py#Base'));
     facts.push(mod(`util/u${i}.py`), edge('IMPORTS', 'module:core/base.py', `module:util/u${i}.py`));
   }
-  const [d] = module_.find((x) => x.id === 'module.hub-module').detect({ graph: Graph.fromFacts(facts), options: {} });
+  const [d] = detectHub(Graph.fromFacts(facts));
   assert.equal(d.measurements['module.base_dependents'], 15);
   assert.equal(d.measurements['module.stable_abstraction'], false);
+});
+
+test('a hub whose co-change is unmeasured is not called stable: no co-change edges are not no co-change', () => {
+  const g = hubGraph(0);
+  assert.equal(detectHub(g)[0].measurements['module.stable_abstraction'], true);
+  for (const history of [{ window_measured: false, co_change_pairs: null, unmeasured: 'the history is shallow' }, null]) {
+    const [d] = detectHub(g, history);
+    assert.equal(d.measurements['module.base_dependents'], 500);
+    assert.equal(d.measurements['module.stable_abstraction'], false, JSON.stringify(history));
+  }
+});
+
+/** core/api.ts imported by 15 modules, none implementing it; it declares an interface and `extra` declarations. */
+function interfaceHub(extra) {
+  const facts = [mod('core/api.ts'), nodeFact('interface', 'core/api.ts#Api', { name: 'Api', path: 'core/api.ts', attrs: { start_line: 1 } }, P),
+    edge('CONTAINS', 'module:core/api.ts', 'interface:core/api.ts#Api')];
+  for (const [type, name] of extra) facts.push(nodeFact(type, `core/api.ts#${name}`, { name, path: 'core/api.ts', attrs: { start_line: 5 } }, P), edge('CONTAINS', 'module:core/api.ts', `${type}:core/api.ts#${name}`));
+  for (let i = 0; i < 15; i++) facts.push(mod(`app/m${i}.ts`), edge('IMPORTS', `module:app/m${i}.ts`, 'module:core/api.ts'), mod(`util/u${i}.ts`), edge('IMPORTS', 'module:core/api.ts', `module:util/u${i}.ts`));
+  return detectHub(Graph.fromFacts(facts))[0].measurements;
+}
+
+test('only a file of interfaces and type aliases counts every importer as a base user', () => {
+  const pure = interfaceHub([['type', 'Id']]);
+  assert.equal(pure['module.base_dependents'], 15);
+  assert.equal(pure['module.stable_abstraction'], true);
+  const mixed = interfaceHub([['function', 'makeApi']]);
+  assert.equal(mixed['module.base_dependents'], 0);
+  assert.equal(mixed['module.stable_abstraction'], false);
+});
+
+test('shared-kernel suggestions put stable hubs first, then the rest by priority', () => {
+  const store = new Store(':memory:');
+  const add = (id, path, priority, stable) => store.run(
+    `INSERT INTO findings (id, fingerprint, schema_version, kind, category, status, priority, body, created_at, updated_at)
+     VALUES (?, ?, '1', 'module.hub-module', 'module', 'open', ?, ?, 'now', 'now')`,
+    id, id, priority, JSON.stringify({ scope: [path], measurements: stable === undefined ? {} : { 'module.stable_abstraction': stable } }));
+  add('F-1', 'a.py', 0.09, false);
+  add('F-2', 'b.py', 0.017, true);
+  add('F-3', 'c.py', 0.05, undefined);
+  add('F-4', 'd.py', 0.02, true);
+  const eligible = new Set(['a.py', 'b.py', 'c.py', 'd.py'].map((p) => `module:${p}`));
+  assert.deepEqual(sharedKernelSuggestions(store, eligible), ['module:d.py', 'module:b.py', 'module:a.py', 'module:c.py']);
 });
