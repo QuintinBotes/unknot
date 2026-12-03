@@ -36,6 +36,26 @@ export const DELEGATION_DEFAULTS = Object.freeze({ kinds: ['deletion', 'refactor
 
 const forbidden = (config) => config.approvals?.delegation === false;
 
+/**
+ * The role a delegation signs as: the one a change approval needs for a slice at or under its
+ * max risk (`coverageProblems` covers a slice only when the roles match), so another role would
+ * record a delegation that covers nothing. Defaults to the max-risk level's role when the approver holds it.
+ */
+export function delegationRole(config, held, { role = null, maxRisk = DELEGATION_DEFAULTS.max_risk } = {}) {
+  if (!DELEGATION_RISKS.includes(maxRisk)) return role; // draftDelegation refuses the risk itself
+  const neededAt = (risk) => requiredApprovals({ risk, specialists: [], proven: false }, config);
+  const top = neededAt(maxRisk);
+  // laneProblems never covers a slice that needs several roles or approvers.
+  if (top.roles.length !== 1 || top.min_approvers > 1) throw new UnknotError('UK_CONFIG_INVALID', `approvals.${maxRisk} needs ${top.roles.join(' and ') || 'no role'}; a delegation signs as one role and so cannot cover ${maxRisk}-risk slices here (use --max-risk low)`);
+  const needed = [...new Set(DELEGATION_RISKS.filter((r) => riskRank(r) <= riskRank(maxRisk)).map((r) => neededAt(r).roles[0]))];
+  if (role) {
+    if (needed.includes(role)) return role;
+    throw new UnknotError('UK_CONFIG_INVALID', `a delegation up to ${maxRisk} risk must sign as ${needed.join(' or ')} (the role a change approval needs at that risk), not ${role}`);
+  }
+  if (held.includes(top.roles[0])) return top.roles[0];
+  throw new UnknotError('UK_POLICY_DENIED', `a delegation up to ${maxRisk} risk signs as ${top.roles[0]}, which this approver does not hold (holds ${held.join(', ') || 'none'})`);
+}
+
 /** The delegation a person would sign, checked against the config; throws on bad bounds. */
 export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId = null, kinds = DELEGATION_DEFAULTS.kinds, maxRisk = DELEGATION_DEFAULTS.max_risk, maxFiles = DELEGATION_DEFAULTS.max_changed_files, maxLines = DELEGATION_DEFAULTS.max_diff_lines, expiry = DELEGATION_DEFAULTS.expiry, role }) {
   const config = cfg.config;
