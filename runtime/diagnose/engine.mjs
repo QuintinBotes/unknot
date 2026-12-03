@@ -278,7 +278,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
-      const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope, historyChanges: () => mappedHistoryChanges(ctx, history) }) ?? [];
+      const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope, history, historyChanges: () => mappedHistoryChanges(ctx, history) }) ?? [];
       // A detector run for named kinds keeps only those.
       for (const draft of out) if (!d.onlyKinds || d.onlyKinds.includes(draft.kind)) drafts.push({ draft, detector: d });
     } catch (err) {

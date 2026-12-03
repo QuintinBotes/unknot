@@ -439,9 +439,11 @@ const hubModule = define({
   name: 'hub-module',
   kinds: ['module.hub-module'],
   defaults: { fan_in: 15, fan_out: 15 },
-  run(graph, o) {
+  run(graph, o, _raw, ctx) {
     const out = [];
     graph = collapseBarrels(graph);
+    // No CO_CHANGES edges means none only when the map measured co-change: a shallow cut or a too-short history leaves it null.
+    const coChangeMeasured = ctx?.history?.co_change_pairs != null;
     const mods = sourceModules(graph).filter((m) => !m.attrs.barrel);
     const ids = new Set(mods.map((m) => m.id));
     const groupOf = partialModuleGroups(graph, ids);
@@ -452,8 +454,8 @@ const hubModule = define({
       const to = graph.node(e.to)?.path;
       if (from && to && from !== to) (subtypers.get(`module:${to}`) ?? subtypers.set(`module:${to}`, new Set()).get(`module:${to}`)).add(`module:${from}`);
     }
-    const classes = new Set(graph.nodes('class').map((n) => `module:${n.path}`));
-    const interfaceOnly = new Set(graph.nodes('interface').map((n) => `module:${n.path}`).filter((id) => !classes.has(id)));
+    // A file whose top-level declarations are all interfaces or type aliases: its importers can only use its types.
+    const interfaceOnly = (id) => { const kids = graph.children(id); return kids.some((n) => n.type === 'interface') && kids.every((n) => n.type === 'interface' || n.type === 'type'); };
     const done = new Set();
     for (const m of mods) {
       const g = groupOf.get(m.id);
@@ -470,11 +472,11 @@ const hubModule = define({
       const churn = [...own].map((id) => graph.node(id)?.attrs?.churn_commits).filter((c) => c != null);
       const fiSet = new Set(fi);
       // Dependents that use the hub as a base or interface: they subclass or implement one of its types, or it declares only interfaces.
-      const bases = [...own].some((id) => interfaceOnly.has(id)) ? fi.length : new Set([...own].flatMap((id) => [...(subtypers.get(id) ?? [])]).filter((f) => fiSet.has(f))).size;
+      const bases = [...own].every(interfaceOnly) ? fi.length : new Set([...own].flatMap((id) => [...(subtypers.get(id) ?? [])]).filter((f) => fiSet.has(f))).size;
       const coChanging = new Set([...own].flatMap((id) => [...graph.out(id, 'CO_CHANGES').map((e) => e.to), ...graph.in(id, 'CO_CHANGES').map((e) => e.from)]).filter((f) => fiSet.has(f))).size;
       // Mostly used as an abstraction and never edited together with its dependents: a hub by design, essential rather than accidental.
-      // Unmeasured history (no churn on its files) cannot show that, so such a hub is not called stable.
-      const stable = churn.length > 0 && bases * 2 >= fi.length && coChanging === 0;
+      // Unmeasured history (no churn on its files, or co-change unmeasured) cannot show that, so such a hub is not called stable.
+      const stable = coChangeMeasured && churn.length > 0 && bases * 2 >= fi.length && coChanging === 0;
       out.push(draft({
         kind: 'module.hub-module',
         title: g ? `${g.name}, a partial type in ${paths.length} files, is a hub: ${fi.length} modules import it and it imports ${fo.length}` : `${m.path} is a hub: ${fi.length} modules import it and it imports ${fo.length}`,
