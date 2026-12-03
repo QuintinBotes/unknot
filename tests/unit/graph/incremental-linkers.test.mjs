@@ -124,6 +124,8 @@ test('editing only a literal in one clone side re-lists the other side\'s differ
   await mapRepository(full.ctx, { config, configDigest: 'd', history: false, full: true });
   assert.deepEqual(clonesOf(p.ctx), clonesOf(full.ctx));
   assert.ok(clonesOf(p.ctx)[0][1][0].diffs.some((d) => d.a === '10' && d.b === '30'));
+});
+
 test('a re-map after a registering C# file changes its usings resolves its registrations as a cold map does (#547)', async () => {
   const widget = (ns) => `namespace ${ns};\npublic class Widget : IWidget\n{\n}\n`;
   const startup = (using) => `using ${using};\nnamespace App;\npublic class Startup\n{\n    void Register(IServiceCollection services) { services.AddScoped<IWidget, Widget>(); }\n}\n`;
