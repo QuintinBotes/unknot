@@ -88,9 +88,8 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
     throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}; ${next}`, { slice_id: sliceId });
   }
   // Nothing runs in the worktree, and nothing is measured against the baseline, until git confirms both (#505).
-  const { delegationOfSlice } = await import('../policy/delegations.mjs');
-  const delegated = delegationOfSlice(ctx, sliceId);
-  const anchorNotes = assertAnchors(ctx, slice, 'verify', delegated ? { baseBranch: delegated.body.base_branch ?? null } : { config });
+  const { anchorOptions } = await import('../policy/delegations.mjs');
+  const anchorNotes = assertAnchors(ctx, slice, 'verify', anchorOptions(ctx, slice, config));
   const staged = stagePatch(slice.worktree, slice.baseline_commit);
   if (staged.diff_hash !== slice.diff_hash) {
     throw new UnknotError('UK_STATE_CONFLICT', `the worktree changed after apply finish (diff ${staged.diff_hash.slice(0, 19)}… ≠ ${slice.diff_hash.slice(0, 19)}…); re-run \`unknot apply ${sliceId} finish\``, { slice_id: sliceId });

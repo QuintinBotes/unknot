@@ -44,9 +44,9 @@ export async function run({ positional, flags }) {
 
   // The worktree, branch and baseline are the ones git and the ledger show (#505), and what is pushed
   // is exactly the verified diff: a tree that changed after verification is refused, never pushed.
-  const { delegationOfSlice } = await import('../../policy/delegations.mjs');
+  const { anchorOptions, delegationOfSlice } = await import('../../policy/delegations.mjs');
   const delegation = delegationOfSlice(ctx, slice.id);
-  assertAnchors(ctx, slice, 'pr', delegation ? { baseBranch: delegation.body.base_branch ?? null } : { config: cfg.config });
+  assertAnchors(ctx, slice, 'pr', anchorOptions(ctx, slice, cfg.config));
   const { diff_hash: current } = stagePatch(slice.worktree, slice.baseline_commit);
   const verified = JSON.parse(readFileSync(join(dir, 'verification.json'), 'utf8')).diff_hash;
   if (!VERIFIED.has(slice.state) || current !== verified || current !== slice.diff_hash) {

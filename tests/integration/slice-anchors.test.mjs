@@ -136,3 +136,79 @@ test('a fake local branch and a forged apply.started event do not anchor a rewri
   await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /apply finish refused.*ledger is broken/);
   t.end();
 });
+
+// Round two of the #507 review: the agent cannot pick the branch a slice's baseline is measured against.
+async function laneProject(name, extra = {}) {
+  const dir = mkTmp(join(tmpdir(), `uk-anchor-${name}-`));
+  for (const d of ['src', 'test', 'db']) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, 'src/util.mjs'), `${UTIL}\nfunction unused() {\n  return 1;\n}\n`);
+  writeFileSync(join(dir, 'db/schema.sql'), 'create table orders (id int);\n');
+  writeFileSync(join(dir, 'test/util.test.mjs'), "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { total } from '../src/util.mjs';\ntest('t', () => assert.equal(total([{ price: 2 }]), 2));\n");
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey(name, 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'assist', protected_paths: ['db/**'], commands: { test_unit: ['node', '--test'] }, approvers: { [name]: { roles: ['code-owner'], public_key: pub } }, ...extra }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'cfg');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const { campaign, slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Remove unused code', proposal: { slices: [{ objective: 'Remove the unused helper', kind: 'code', scope: { include: ['src/util.mjs'] } }] } });
+  const key = loadApproverKey(name, 'correct horse battery');
+  const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: slices[0].id, config: cfg.config, configDigest: cfg.digest });
+  return { dir, ctx, cfg, key, run, name, campaignId: campaign.id, sid: slices[0].id };
+}
+
+test('poc11: a lane slice started from a branch the agent made is refused; the lane\'s signed base decides', { timeout: 180_000 }, async () => {
+  const t = await laneProject('lanebase');
+  const L = await import('../../runtime/policy/lanes.mjs');
+  const main = g(t.dir, 'symbolic-ref', '--short', 'HEAD').trim();
+  const { lane } = L.draftLane(t.ctx, { cfg: t.cfg, campaignId: t.campaignId, kinds: ['deletion'] });
+  assert.equal(lane.base_branch, main, 'the lane signs the branch the checkout is on');
+  L.recordLane(t.ctx, { config: t.cfg.config, lane, approver: t.name, privateKey: t.key });
+  // The agent's own branch, holding a protected-path change, checked out at apply start.
+  g(t.dir, 'checkout', '-q', '-b', 'tmp');
+  writeFileSync(join(t.dir, 'db/schema.sql'), 'drop table orders;\n');
+  g(t.dir, 'commit', '-qam', 'wip');
+  await assert.rejects(startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), (e) => e.details?.policy === 'slice.start_branch' && new RegExp(`not in the history of ${main}, the base branch lane`).test(e.message));
+  // A detached checkout is refused for a lane slice even at a commit in the base.
+  g(t.dir, 'checkout', '-q', main);
+  g(t.dir, 'checkout', '-q', '--detach');
+  await assert.rejects(startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /checkout is detached/);
+  g(t.dir, 'checkout', '-q', main);
+  await startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  assert.equal(loadSlice(t.ctx, t.sid).state, 'PATCHING', 'from the signed base it starts');
+  assert.throws(() => L.draftLane(t.ctx, { cfg: t.cfg, campaignId: t.campaignId, kinds: ['deletion'], baseBranch: 'unknot/UK-0001' }), /slice branch/);
+  endRun(t.ctx, t.run.id);
+});
+
+test('a lane signed before lanes named a base branch covers nothing new: re-sign it', { timeout: 120_000 }, async () => {
+  const t = await laneProject('oldlane');
+  const L = await import('../../runtime/policy/lanes.mjs');
+  const { lane } = L.draftLane(t.ctx, { cfg: t.cfg, campaignId: t.campaignId, kinds: ['deletion'] });
+  delete lane.base_branch; // as signed by an earlier release
+  L.recordLane(t.ctx, { config: t.cfg.config, lane, approver: t.name, privateKey: t.key });
+  const { lane: covering, reasons } = L.laneFor(t.ctx, { cfg: t.cfg, slice: loadSlice(t.ctx, t.sid) });
+  assert.equal(covering, null);
+  assert.match(reasons.join(' '), /re-sign the lane/);
+  await assert.rejects(startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), (e) => e.code === 'UK_APPROVAL_REQUIRED' && /re-sign the lane/.test(e.message));
+  endRun(t.ctx, t.run.id);
+});
+
+test('a configured base branch is required for every non-delegated slice, not one choice among others', { timeout: 120_000 }, async () => {
+  const t = await laneProject('cfgbase', { approvals: { forge: { base: 'release' } } });
+  // release holds only the first commit; the checkout (and the person's approval) is on a later one.
+  g(t.dir, 'branch', 'release', 'HEAD~1');
+  const slice = loadSlice(t.ctx, t.sid);
+  const headCommit = g(t.dir, 'rev-parse', 'HEAD').trim();
+  recordApproval(t.ctx, { config: t.cfg.config, slice, binding: currentBinding(t.ctx, slice, 'plan', { cfg: t.cfg, commit: headCommit }), role: 'code-owner', approver: t.name, privateKey: t.key });
+  await assert.rejects(startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /is not in the history of release \(approvals.forge.base\)/);
+  // Once release holds the commit, the slice starts; the anchors then require release, not just the start branch.
+  g(t.dir, 'branch', '-f', 'release', 'HEAD');
+  await startApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  g(t.dir, 'branch', '-f', 'release', 'HEAD~1');
+  assert.match(anchorProblems(t.ctx, loadSlice(t.ctx, t.sid), { config: t.cfg.config }).join(' '), /not in the history of release \(the configured base branch/);
+  endRun(t.ctx, t.run.id);
+});

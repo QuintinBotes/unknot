@@ -17,8 +17,7 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
-import { git } from '../apply/git.mjs';
-import { anchorProblems, baseBranchProblem } from '../apply/anchors.mjs';
+import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { appendEvent, ledgerProblems } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
@@ -26,7 +25,7 @@ import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
 import { riskRank } from './defaults.mjs';
 import { CHANGE_KINDS, diffKinds, plannedKinds, refusedKinds } from './kinds.mjs';
-import { laneProblems } from './lanes.mjs';
+import { laneOfSlice, laneProblems } from './lanes.mjs';
 import { provenDeletion } from './proven.mjs';
 import { classifyRisk, requiredApprovals } from './risk.mjs';
 import { machineProven } from '../verify/evidence-valid.mjs';
@@ -51,9 +50,7 @@ export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId
   if (!role) throw new UnknotError('UK_CONFIG_INVALID', 'a delegation needs the role it signs as (--role)');
   if (campaignId && !ctx.store.get('SELECT id FROM campaigns WHERE id = ?', campaignId)) throw new UnknotError('UK_NOT_FOUND', `no campaign ${campaignId}`);
   // The base branch is the signed trust line slice baselines must come from; never a detached HEAD or a slice branch.
-  const base = baseBranch ?? (git(ctx.root, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim() || null);
-  const baseBad = baseBranchProblem(ctx.root, base);
-  if (baseBad) throw new UnknotError('UK_CONFIG_INVALID', `a delegation names the base branch slices start from: ${baseBad}${baseBranch ? '' : ' (the checkout is detached or on a slice branch; name it with --base <branch>)'}`);
+  const base = signedBaseBranch(ctx.root, baseBranch, 'a delegation');
   return {
     purpose: 'unknot-delegation-v1',
     scope: [...new Set(scope.map((g) => g.trim()))].sort(),
@@ -199,8 +196,20 @@ export function delegatedSlices(ctx) {
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v));
 }
 
+/**
+ * The anchor options for a slice, from the cover it started under: a delegation's signed base branch
+ * (the only anchor), a lane's signed base branch, or (a person's plan approval) the recorded start branch.
+ * A lane signed before lanes named a base branch adds none.
+ */
+export function anchorOptions(ctx, slice, config) {
+  const d = delegationOfSlice(ctx, slice.id);
+  if (d) return { baseBranch: d.body.base_branch ?? null, delegated: true, config };
+  const lane = laneOfSlice(ctx, slice.id);
+  return lane?.body.base_branch ? { baseBranch: lane.body.base_branch, config } : { config };
+}
+
 /** The slice's anchors from git, with the delegation's signed base branch as the only anchor for its baseline. */
-export const delegatedAnchorProblems = (ctx, slice, d) => anchorProblems(ctx, slice, { baseBranch: d.body.base_branch ?? null });
+export const delegatedAnchorProblems = (ctx, slice, d) => anchorProblems(ctx, slice, { baseBranch: d.body.base_branch ?? null, delegated: true });
 
 /** The diff in the slice worktree, re-read from git: never a stat a stored row reports. */
 export function worktreeDiff(slice) {

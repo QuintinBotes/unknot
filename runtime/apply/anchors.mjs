@@ -21,14 +21,37 @@ export function baseBranchProblem(root, name) {
   return null;
 }
 
-const contains = (root, base, branch) => git(root, ['merge-base', '--is-ancestor', base, `refs/heads/${branch}`], { check: false }).status === 0;
+/**
+ * The base branch a person signs into a lane or delegation: `given`, else the branch the checkout is
+ * on. Refused on a detached HEAD or a slice branch without `--base`, or for a branch that does not exist.
+ */
+export function signedBaseBranch(root, given, what) {
+  const base = given ?? (git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim() || null);
+  const bad = baseBranchProblem(root, base);
+  if (bad) throw new UnknotError('UK_CONFIG_INVALID', `${what} names the base branch slices start from: ${bad}${given ? '' : ' (the checkout is detached or on a slice branch; name it with --base <branch>)'}`);
+  return base;
+}
+
+/** Whether `base` is in the history of the local branch `branch`. */
+export const inBranch = (root, base, branch) => git(root, ['merge-base', '--is-ancestor', base, `refs/heads/${branch}`], { check: false }).status === 0;
+
+/** Why `base` is not in `branch` (a base branch that must hold it), as one problem or none. */
+const mustHold = (root, base, branch, label) => {
+  const bad = baseBranchProblem(root, branch);
+  if (bad) return [`the ${label} cannot anchor the baseline: ${bad}`];
+  return inBranch(root, base, branch) ? [] : [`the baseline is not in the history of ${branch} (the ${label})`];
+};
 
 /**
  * Why the baseline is not one Unknot recorded and a base branch contains (empty when it is). The
- * ledger is verified first, since the recorded baseline and start branch come from it. Notes say
- * when a weaker rule applied (a slice started before the start branch was recorded, or detached).
+ * ledger is verified first, since the recorded baseline and start branch come from it.
+ * - `baseBranch`: the base a lane or delegation signed; it must hold the baseline.
+ * - `approvals.forge.base` from `config`: when set, required too, for every slice but a delegated one.
+ * - Neither: the branch the main checkout was on at apply start. Only a person's plan approval, which
+ *   binds the exact commit, covers such a slice, so the recorded branch is enough there; a slice started
+ *   before it was recorded, or detached, falls back to any local non-slice branch, with a note.
  */
-function baselineProblems(ctx, slice, { baseBranch, config }, notes) {
+function baselineProblems(ctx, slice, { baseBranch, delegated = false, config }, notes) {
   const ledger = ledgerProblems(ctx);
   if (ledger.length) return ledger;
   const problems = [];
@@ -38,23 +61,13 @@ function baselineProblems(ctx, slice, { baseBranch, config }, notes) {
   const started = row ? JSON.parse(row.payload) : null;
   const recorded = started?.baseline ?? null;
   if (recorded !== base) problems.push(`the baseline ${base.slice(0, 12)} is not the commit the slice started from (${recorded ? recorded.slice(0, 12) : 'no apply.started event'})`);
-  if (baseBranch !== undefined) {
-    // A delegation's signed base branch, as a local branch: no remote-tracking ref or checkout state.
-    const bad = baseBranchProblem(ctx.root, baseBranch);
-    if (bad) problems.push(`the base branch cannot anchor the baseline: ${bad}`);
-    else if (!contains(ctx.root, base, baseBranch)) problems.push(`the baseline is not in the history of ${baseBranch}`);
-    return problems;
-  }
-  // The branch the main checkout was on at apply start, or the configured pull request base.
-  const anchors = [started?.base_branch, config?.approvals?.forge?.base].filter((b) => b && !baseBranchProblem(ctx.root, b));
-  if (anchors.length) {
-    if (!anchors.some((b) => contains(ctx.root, base, b))) problems.push(`the baseline is not in the history of ${[...new Set(anchors)].join(' or ')}`);
-    return problems;
-  }
-  if (started && started.base_branch !== undefined && started.base_branch !== null) problems.push(`the branch the slice started from cannot anchor the baseline: ${baseBranchProblem(ctx.root, started.base_branch)}`);
+  if (baseBranch !== undefined) problems.push(...mustHold(ctx.root, base, baseBranch, 'signed base branch'));
+  const configured = delegated ? null : config?.approvals?.forge?.base;
+  if (configured) problems.push(...mustHold(ctx.root, base, configured, 'configured base branch (approvals.forge.base)'));
+  if (baseBranch !== undefined || configured) return problems;
+  if (started?.base_branch) problems.push(...mustHold(ctx.root, base, started.base_branch, 'branch the slice started from'));
   else {
-    // Started before the start branch was recorded, or from a detached checkout: any local non-slice branch.
-    notes.push(`${slice.id}: no start branch recorded${started?.base_branch === null ? ' (the checkout was detached at apply start)' : ' (started before it was recorded)'}; the baseline was checked against every local branch`);
+    notes.push(`${slice.id}: no start branch recorded${started && started.base_branch === null ? ' (the checkout was detached at apply start)' : ' (started before it was recorded)'}; the baseline was checked against every local branch`);
     const holders = git(ctx.root, ['for-each-ref', '--contains', base, '--format=%(refname)', 'refs/heads']).stdout.split('\n').filter((r) => r && !r.startsWith('refs/heads/unknot/'));
     if (!holders.length) problems.push(`the baseline ${base.slice(0, 12)} is in the history of no local branch other than slice branches`);
   }
@@ -70,10 +83,10 @@ function baselineProblems(ctx, slice, { baseBranch, config }, notes) {
  * main checkout's history; a person may have committed in, or removed, the worktree by then).
  * Anything that cannot be checked is a problem.
  */
-export function anchorProblems(ctx, slice, { baseBranch, config, worktree = 'required', notes = [] } = {}) {
+export function anchorProblems(ctx, slice, { baseBranch, delegated = false, config, worktree = 'required', notes = [] } = {}) {
   const problems = [];
   try {
-    if (worktree === 'skip') return baselineProblems(ctx, slice, { baseBranch, config }, notes);
+    if (worktree === 'skip') return baselineProblems(ctx, slice, { baseBranch, delegated, config }, notes);
     const derived = worktreePath(ctx, slice.id);
     const real = (p) => realpathSync(p);
     const wt = real(slice.worktree);
@@ -92,7 +105,7 @@ export function anchorProblems(ctx, slice, { baseBranch, config, worktree = 'req
       const accepted = slice.state === 'ACCEPTED' && parent === base && git(wt, ['rev-list', '--count', `${base}..HEAD`]).stdout.trim() === '1';
       if (head !== base && !accepted) problems.push('the slice worktree has commits on top of its baseline');
     }
-    problems.push(...baselineProblems(ctx, slice, { baseBranch, config }, notes));
+    problems.push(...baselineProblems(ctx, slice, { baseBranch, delegated, config }, notes));
   } catch (e) {
     problems.push(`the slice worktree cannot be checked (${e.message})`);
   }

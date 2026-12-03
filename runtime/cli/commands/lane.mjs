@@ -1,4 +1,4 @@
-// `unknot lane approve <CMP-id> --as <approver> [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]`
+// `unknot lane approve <CMP-id> --as <approver> [--base <branch>] [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]`
 // `unknot lane status [LN-id|CMP-id]`, `unknot lane review <LN-id>`, `unknot lane revoke <LN-id> --reason "..."`
 // A lane is one signed plan approval for the low-risk slices of a campaign (see policy/lanes.mjs).
 // Approving and revoking are a person's, in a terminal; status and review are read-only.
@@ -22,7 +22,7 @@ async function approve(positional, flags) {
   requireHumanTTY('approving a lane');
   const campaignId = positional[1];
   const approver = flags.as;
-  if (!campaignId || !approver) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot lane approve <CMP-id> --as <approver> [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]');
+  if (!campaignId || !approver) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot lane approve <CMP-id> --as <approver> [--base <branch>] [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]');
   const { ctx, cfg } = open(flags);
   const { lane, excluded } = draftLane(ctx, {
     cfg,
@@ -30,6 +30,7 @@ async function approve(positional, flags) {
     kinds: flags.kinds ? String(flags.kinds).split(',').map((k) => k.trim()) : undefined,
     maxFiles: int(flags.max_files ?? flags['max-files'], 'max-files'),
     maxLines: int(flags.max_lines ?? flags['max-lines'], 'max-lines'),
+    baseBranch: flags.base ?? null,
     expiry: flags.expires ?? cfg.config.approvals.expiry ?? LANE_DEFAULTS.expiry,
   });
   const covered = Object.keys(lane.slices);
@@ -44,6 +45,7 @@ async function approve(positional, flags) {
     covered.length ? table(rows, ['id', 'objective', 'scope', 'obligations']) : 'No slice fits a lane.',
     ...(excluded.length ? ['', 'Not in the lane (they need their own approval):', ...excluded.map((e) => `  ${e.id}: ${e.problems.join('; ')}`)] : []),
     '',
+    `Base branch: ${lane.base_branch} (each slice must start from a commit in its history)`,
     `Policy digest: ${lane.policy_digest}`,
     `Expires: ${lane.expires_at}`,
   ].join('\n'));
@@ -65,10 +67,10 @@ function status(positional, flags) {
   const rows = lanes.map((l) => {
     const problems = laneValidity(l, cfg, ctx);
     const slices = Object.keys(l.body.slices).map((id) => `${id}:${ctx.store.get('SELECT state FROM slices WHERE id = ?', id)?.state ?? '?'}`);
-    return { id: l.id, campaign: l.campaign_id, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', kinds: l.body.kinds.join(','), caps: `${l.body.max_changed_files}f/${l.body.max_diff_lines}l`, expires: l.body.expires_at, slices: slices.join(' ') };
+    return { id: l.id, campaign: l.campaign_id, valid: problems.length ? `no (${problems.join('; ')})` : 'yes', base: l.body.base_branch ?? '— (re-sign)', kinds: l.body.kinds.join(','), caps: `${l.body.max_changed_files}f/${l.body.max_diff_lines}l`, expires: l.body.expires_at, slices: slices.join(' ') };
   });
   if (flags.json) return output(rows, { json: true });
-  output(rows.length ? table(rows, ['id', 'campaign', 'valid', 'kinds', 'caps', 'expires', 'slices']) : 'No lanes.');
+  output(rows.length ? table(rows, ['id', 'campaign', 'valid', 'base', 'kinds', 'caps', 'expires', 'slices']) : 'No lanes.');
 }
 
 function review(positional, flags) {
