@@ -2,7 +2,9 @@
 // is read into a surface (a map from a named element to its type, required-ness and direction):
 // operations, servers, packages, channels, RPCs, messages, fields, parameters and enum values. A removed
 // element and a changed type break consumers; so does an element a client sends ('in') made required or
-// added as required, and one a client receives ('out') made optional. With no known direction, both.
+// added as required, and one a client receives ('out') made optional. With no known direction, both. A
+// constraint (maxLength, minimum, pattern, enum and the like) breaks when narrowed on what a client sends
+// and when widened on what it receives; with no known direction (a shared component) only narrowing does (#571).
 
 import { posix } from 'node:path';
 import { parseYAML } from '../../runtime/core/yaml.mjs';
@@ -38,15 +40,22 @@ function declaredFormat(path, text) {
   return key ? (key === 'asyncapi' ? 'asyncapi' : 'openapi') : null;
 }
 
-/** A schema split out of a contract to be `$ref`'d from it: a top-level JSON Schema shape. */
-function schemaShaped(path, text) {
+/** A schema or a path item split out of a contract to be `$ref`'d from it: a top-level JSON Schema shape, or operations. */
+function partShaped(path, text) {
   const d = parseDoc(path, text);
-  return isObj(d) && (['properties', 'allOf', 'oneOf', 'anyOf', 'items', 'enum'].some((k) => k in d) || JSON_TYPES.includes(d.type));
+  return isObj(d) && (['properties', 'allOf', 'oneOf', 'anyOf', 'items', 'enum'].some((k) => k in d) || JSON_TYPES.includes(d.type) || METHODS.some((m) => isObj(d[m])));
 }
 
 /**
+ * `git grep` arguments naming the documents directly in `dir` (at `rev`, else in the working tree) that may
+ * declare a contract: found by content, so a directory of thousands of split files is neither listed nor read one by one (#571).
+ */
+export const declaringIn = (dir, rev) => ['grep', '-l', '-z', '-I', '-E', '-e', `(openapi|swagger|asyncapi)["']?[[:space:]]*:`, ...(rev ? [rev] : ['--untracked']), '--',
+  ...['yaml', 'yml', 'json'].map((x) => `:(glob)${dir ? `${dir.replace(/[*?[\\]/g, '\\$&')}/` : ''}*.${x}`)];
+
+/**
  * 'openapi' | 'asyncapi' | 'proto' | 'graphql' | null. Documents are told by content: `read(p)` returns the
- * text of a repository path, `list(dir)` the repository paths in a directory ('' is the root).
+ * text of a repository path, `list(dir)` the repository paths in a directory ('' is the root) that may declare a contract.
  */
 export function contractFormat(path, read = () => null, list = () => []) {
   if (path.endsWith('.proto')) return 'proto';
@@ -54,8 +63,8 @@ export function contractFormat(path, read = () => null, list = () => []) {
   if (!DOC.test(path)) return null;
   const text = read(path);
   const own = declaredFormat(path, text);
-  if (own || !text || !schemaShaped(path, text)) return own;
-  // A schema-shaped file anywhere under a directory that holds a contract is taken as part of it.
+  if (own || !text || !partShaped(path, text)) return own;
+  // A schema or path item anywhere under a directory that holds a contract is taken as part of it.
   for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
     for (const p of list(dir === '.' ? '' : dir)) {
       const f = p !== path && DOC.test(p) ? declaredFormat(p, read(p)) : null;
@@ -71,6 +80,33 @@ const typeOf = (s) => (!isObj(s) ? '' : s.$ref ?? [s.type, s.format].flat().filt
 const DIRECTION = { responses: 'out', requestBody: 'in', requestBodies: 'in', parameters: 'in' };
 const directionAt = (at) => DIRECTION[at.find((seg, i) => at[i - 1] !== 'properties' && DIRECTION[seg])];
 
+// A bound narrows what a schema accepts as it rises (+1, a minimum) or falls (-1, a maximum).
+const BOUNDS = { minLength: 1, minimum: 1, exclusiveMinimum: 1, minItems: 1, minProperties: 1, maxLength: -1, maximum: -1, exclusiveMaximum: -1, maxItems: -1, maxProperties: -1 };
+
+/** The constraints of a schema that limit the values it accepts; undefined for a node that is no typed or constrained schema. */
+function limitsOf(s) {
+  const out = {};
+  for (const k of Object.keys(BOUNDS)) if (typeof s[k] === 'number' || typeof s[k] === 'boolean') out[k] = s[k];
+  if (typeof s.pattern === 'string') out.pattern = s.pattern;
+  if (Array.isArray(s.enum)) out.enum = s.enum;
+  return Object.keys(out).length || typeof s.type === 'string' || Array.isArray(s.type) ? out : undefined;
+}
+
+/** The constraints that accept fewer values in `a` than in `b`. */
+function narrowed(b, a) {
+  const out = [];
+  for (const [k, sign] of Object.entries(BOUNDS)) {
+    if (a[k] === undefined || a[k] === b[k]) continue;
+    // A boolean exclusive bound (OpenAPI 3.0) narrows when it is set.
+    if (typeof a[k] === 'number' && typeof b[k] === 'number' ? (a[k] - b[k]) * sign > 0 : a[k] !== false) out.push(k);
+  }
+  // Whether one pattern accepts less than another is not decidable here: a new or changed pattern narrows.
+  if (a.pattern !== undefined && a.pattern !== b.pattern) out.push('pattern');
+  const kept = new Set(a.enum?.map((v) => JSON.stringify(v)));
+  if (a.enum && (!b.enum || b.enum.some((v) => !kept.has(JSON.stringify(v))))) out.push('enum');
+  return out;
+}
+
 function documentSurface(path, text) {
   const doc = path.endsWith('.json') ? JSON.parse(text.replace(/^\uFEFF/, '')) : parseYAML(text, { filename: path });
   const out = new Map();
@@ -79,17 +115,22 @@ function documentSurface(path, text) {
   const servers = Array.isArray(doc.servers) ? doc.servers : isObj(doc.servers) ? Object.values(doc.servers) : [];
   for (const s of servers) if (isObj(s)) out.set(`server ${s.url ?? `${s.host ?? ''}${s.pathname ?? ''}`}`, {});
   if (typeof doc.basePath === 'string') out.set(`basePath ${doc.basePath}`, {});
-  for (const [p, item] of Object.entries(isObj(doc.paths) ? doc.paths : {})) {
+  // A path item split into its own file holds its operations at the top level (#571).
+  const paths = isObj(doc.paths) ? doc.paths : METHODS.some((m) => isObj(doc[m])) ? { '': doc } : {};
+  for (const [p, item] of Object.entries(paths)) {
+    if (typeof item?.$ref === 'string') out.set(`path ${p}`, {}); // its operations are diffed in the file it names
     // A path parameter is positional on the wire, so it is named by its place in the template.
     const slots = p.match(/\{[^}]*\}/g) ?? [];
     for (const m of METHODS) {
       if (!isObj(item?.[m])) continue;
-      const op = `${m.toUpperCase()} ${p}`;
+      const op = p ? `${m.toUpperCase()} ${p}` : m.toUpperCase();
       out.set(op, {});
       for (const prm of [...asArray(item.parameters), ...asArray(item[m].parameters)]) {
         if (!isObj(prm) || !prm.name) continue;
         const slot = prm.in === 'path' ? slots.indexOf(`{${prm.name}}`) : -1;
-        out.set(`${op} parameter ${slot >= 0 ? `path #${slot + 1}` : `${prm.in}.${prm.name}`}`, { type: typeOf(prm.schema ?? prm), required: prm.required === true, dir: 'in' });
+        const name = `${op} parameter ${slot >= 0 ? `path #${slot + 1}` : `${prm.in}.${prm.name}`}`;
+        out.set(name, { type: typeOf(prm.schema ?? prm), required: prm.required === true, dir: 'in' });
+        out.set(`${name} constraints`, { limits: limitsOf(isObj(prm.schema) ? prm.schema : prm) ?? {}, dir: 'in' });
       }
     }
   }
@@ -100,12 +141,14 @@ function documentSurface(path, text) {
     if (depth > 64) return;
     if (Array.isArray(node)) return node.forEach((x, i) => walk(x, [...at, i], depth + 1));
     if (!isObj(node)) return;
+    const dir = directionAt(at);
     if (isObj(node.properties)) {
       const req = asArray(node.required);
-      const dir = directionAt(at);
       for (const [name, s] of Object.entries(node.properties)) out.set([...at, 'properties', name].join('.'), { type: typeOf(s), required: req.includes(name), dir });
     }
-    if (Array.isArray(node.enum)) for (const v of node.enum) out.set(`${at.join('.')} enum ${JSON.stringify(v)}`, {});
+    // An operation's parameters sit in a list, so theirs are named with the parameter above.
+    const limits = !at.some((s, i) => typeof s === 'number' && at[i - 1] === 'parameters') && limitsOf(node);
+    if (limits) out.set(`${at.join('.')} constraints`, { limits, dir });
     for (const [k, v] of Object.entries(node)) walk(v, [...at, k], depth + 1);
   };
   walk(doc, [], 0);
@@ -195,9 +238,16 @@ export function breakingChanges(before, after) {
   const out = [];
   const was = byPath(before);
   const now = byPath(after);
+  const show = (v) => (v === undefined ? '(none)' : JSON.stringify(v));
+  // What a client sends may accept no less; what it receives may promise no more.
+  const limits = (k, dir, b, a) => {
+    for (const c of dir === 'out' ? narrowed(a, b) : narrowed(b, a)) out.push(`${k}: ${c} ${show(b[c])} → ${show(a[c])}`);
+  };
   for (const [n, [k, b]] of was) {
     const a = now.get(n)?.[1];
-    if (!a) out.push(`removed ${k}`);
+    // A schema's constraints are compared while it stays; a new or removed one is judged by its element.
+    if (b.limits) { if (a) limits(k, b.dir, b.limits, a.limits); }
+    else if (!a) out.push(`removed ${k}`);
     else {
       if (b.type && a.type !== b.type) out.push(`${k}: type ${b.type} → ${a.type || '(none)'}`);
       if (b.dir !== 'out' && !b.required && a.required) out.push(`${k}: optional → required`);
