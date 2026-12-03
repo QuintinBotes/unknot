@@ -105,3 +105,23 @@ test('a re-map that reads only the files a change reached stores what a cold map
     }
   }
 });
+
+test('editing only a literal in one clone side re-lists the other side\'s differences, as a full map does (#524)', async () => {
+  // A clone long and similar enough to list its differences. Identifiers and literals do not
+  // change fingerprints, so only the stored diffs, read from both files' text, can go stale.
+  const fn = (name, limit) => `export function ${name}(items, taxRate) {\n  let subtotal = 0;\n  for (const item of items) {\n    if (item.quantity <= 0) {\n      continue;\n    }\n    const line = item.price * item.quantity;\n    if (item.taxable) {\n      subtotal += line + line * taxRate;\n    } else {\n      subtotal += line;\n    }\n  }\n  if (subtotal > ${limit}) {\n    subtotal = subtotal - 5;\n  }\n  if (subtotal < 0) {\n    subtotal = 0;\n  }\n  // rounded to cents\n  return Math.round(subtotal * 100) / 100;\n}\n`;
+  const clonesOf = (ctx) => ctx.store.all("SELECT id AS path, attrs FROM nodes WHERE id LIKE 'module:%' ORDER BY id")
+    .map((row) => [row.path, JSON.parse(row.attrs).clones]).filter(([, c]) => c);
+  const other = `export function gamma(rows) {\n${Array.from({ length: 12 }, (_, k) => `  rows.push(rows.length * ${k} - rows[${k}]);`).join('\n')}\n  return rows.filter(Boolean).map(String).join(',');\n}\n`;
+  const p = K.makeProject({ files: { 'src/a.js': fn('alpha', 10), 'src/b.js': fn('beta', 20), 'src/c.js': other } });
+  await map(p);
+  assert.ok(clonesOf(p.ctx)[0][1][0].diffs.some((d) => d.a === '10' && d.b === '20'), 'the first map lists the literal difference');
+  writeFileSync(join(p.dir, 'src/b.js'), fn('beta', 30));
+  K.git(p.dir, 'commit', '-q', '-am', 'literal');
+  const got = await map(p);
+  assert.deepEqual(got.link.quality, { relinked: 2, modules: 3 }, 'b changed and a, its clone partner, re-linked; c kept');
+  const full = K.makeProject({ files: { 'src/a.js': fn('alpha', 10), 'src/b.js': fn('beta', 30), 'src/c.js': other } });
+  await mapRepository(full.ctx, { config, configDigest: 'd', history: false, full: true });
+  assert.deepEqual(clonesOf(p.ctx), clonesOf(full.ctx));
+  assert.ok(clonesOf(p.ctx)[0][1][0].diffs.some((d) => d.a === '10' && d.b === '30'));
+});

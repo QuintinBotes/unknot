@@ -162,8 +162,12 @@ export function dropBoilerplate(toks, family) {
     // Declaration-only bodies say what a type offers, not how: two unrelated interfaces matched
     // on their `Task I(I I);` member shape (#524). An interface body and an abstract signature go.
     if (t.t === 'interface' && family !== QUALITY_FAMILIES.PYTHON && family !== QUALITY_FAMILIES.RUBY) {
+      // `{`, `}` or `=` inside a generic (`<T extends {a: 1}>`, `<T = {}>`) is not the body; `=>` is no close.
       let k = i + 1;
-      while (k < toks.length && !'{;=}'.includes(toks[k].t)) k++;
+      for (let angle = 0; k < toks.length && (angle > 0 || !'{;=}'.includes(toks[k].t)); k++) {
+        if (toks[k].t === '<') angle++;
+        else if (toks[k].t === '>' && toks[k - 1].t !== '=') angle--;
+      }
       if (toks[k]?.t === '{') { i = skipGroup(k, '{', '}'); continue; }
     }
     if (t.t === 'abstract') {

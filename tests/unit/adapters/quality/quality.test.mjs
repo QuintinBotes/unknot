@@ -185,6 +185,10 @@ test('interface bodies and abstract signatures are not fingerprinted; bodies and
   const kept = (t, f = 'c') => dropBoilerplate(tokenize(t, f), f).map((x) => x.t).join(' ');
   assert.equal(kept('interface IFoo<T> : IBar where T : new() { Task<int> A(int x); int P { get; } }\nclass B { void F() { g(); } }'), 'class I { void I ( ) { I ( ) ; } }');
   assert.equal(kept('abstract class S { abstract Task<X> Get(int id); void Run() { x = 1; } }'), 'abstract class I { void I ( ) { I = L ; } }');
+  // Braces and defaults inside a TypeScript generic are not the body.
+  for (const head of ['interface Foo<T extends {a:1}>', 'interface Foo extends Bar<{x:1}>', 'interface Foo<T = {}, F extends () => void = () => void>']) {
+    assert.equal(kept(`${head} { m(): void; n: T }\nclass B { f() { g(); } }`, 'javascript'), 'class I { I ( ) { I ( ) ; } }', head);
+  }
   assert.equal(kept('interface = 3\nd = { "a": 1 }', 'python'), 'interface = L I = { L : L }');
   assert.equal(kept('\uFEFFusing System.Linq;\nclass A {}'), 'class I { }'); // a byte-order mark is not part of the first word
 });
