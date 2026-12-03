@@ -40,5 +40,5 @@ removal_recipe:
   - 'Reintroduce references only if revived'
   - 'Add a test that documents the revived use'
 recipes:
-  - { command: recipe_remove_dead_code, languages: [javascript, typescript, python], arguments: '<file> <name>...: delete each named top-level function or class and the comment directly above it; with no name, delete the file. Refuses a name the file still mentions.' }
+  - { command: recipe_remove_dead_code, languages: [javascript, typescript, python], arguments: '<file> <name>...: delete each named top-level function or class and the comment directly above it (never a licence or top-of-file header); with no name, delete the file. Refuses a name the file still uses in code or, in Python, in an f-string or a string that is the name or a dotted path to it.' }
 version: 1.1.0

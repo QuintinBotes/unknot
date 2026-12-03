@@ -2,7 +2,9 @@
 // classes from one JavaScript, TypeScript or Python file, or the whole file when no name is given.
 // It reads the file with Unknot's own adapters (no dependencies) and refuses, exit 2, whatever it
 // cannot remove exactly: a name it cannot find once, a declaration sharing a line with other code,
-// a multi-binding declaration, or a name the file still mentions after the removal.
+// a multi-binding declaration, or a name the file still uses after the removal (in code or, in Python,
+// an f-string or a string that is the name or a dotted path to it). A licence, copyright or
+// top-of-file comment header always stays.
 //
 //   node remove-dead-code.mjs <file> [name ...]
 
@@ -10,12 +12,14 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tokenize } from '../../adapters/language/javascript/tokenizer.mjs';
 import { buildMatch } from '../../adapters/language/javascript/tokutil.mjs';
 import { analyze } from '../../adapters/language/javascript/structure.mjs';
-import { lexicalAnalyze } from '../../adapters/language/python/lexical.mjs';
+import { lexicalAnalyze, scan } from '../../adapters/language/python/lexical.mjs';
 import { LANGUAGE_IDS, languageForPath } from '../graph/languages.mjs';
 
 class Refused extends Error {}
 const refuse = (message) => { throw new Refused(message); };
 const MODIFIERS = new Set(['export', 'default', 'declare', 'abstract', 'async']);
+// A Python string that is the name, or a dotted path through it, looks it up (`__all__`, `getattr`, "pkg.mod.name").
+const pathTo = (name) => new RegExp(`^(?:\\w+[.:])*${name}(?:[.:]\\w+)*$`);
 
 /** Line ranges [first, last] (1-based, inclusive) of each named declaration in a JS/TS file. */
 function jsRanges(path, text, names) {
@@ -78,11 +82,16 @@ function pyRanges(path, text, names) {
     if (!/^(?:@|def\s|async\s+def\s|class\s)/.test(lines[first - 1])) refuse(`${path}:${first}: ${name} is not a top-level declaration`);
     return { name, first, last: d.end_line, floor: 0, comment: /^#(?!!)/ };
   });
-  lines.forEach((line, k) => {
-    const inside = ranges.some((r) => k + 1 >= r.first && k + 1 <= r.last);
-    const code = line.replace(/#.*$/, '');
-    for (const name of names) if (!inside && new RegExp(`(?<![\\w.])${name}\\b`).test(code)) refuse(`${path}:${k + 1}: ${name} is still referenced`);
-  });
+  // Logical lines from the adapter's scanner: comments dropped and string contents blanked, so a `#`
+  // inside a string cannot hide the code after it. An f-string runs code, and a string naming it is a
+  // lookup: both count as references.
+  for (const l of scan(text).lines) {
+    if (ranges.some((r) => l.line >= r.first && l.line <= r.last)) continue;
+    for (const name of names) {
+      const word = new RegExp(`(?<![\\w.])${name}\\b`);
+      if (word.test(l.code) || l.strings.some((s) => pathTo(name).test(s.value) || (s.f && word.test(s.value)))) refuse(`${path}:${l.line}: ${name} is still referenced`);
+    }
+  }
   return ranges;
 }
 
@@ -93,6 +102,9 @@ export function removeRanges(text, ranges) {
   for (const { first, last, floor, comment } of ranges) {
     let top = first;
     while (top - 1 > floor && comment.test(lines[top - 2]) && !drop.has(top - 1)) top--;
+    // A file header (licence, copyright, encoding) stays even when it sits directly on the declaration.
+    const header = top === 1 || /^#!/.test(lines[top - 2] ?? '') || lines.slice(top - 1, first - 1).some((l) => /SPDX|copyright|licen[cs]e|\(c\)/i.test(l));
+    if (top < first && header) top = first;
     for (let k = top; k <= last; k++) drop.add(k);
     // Keep the wider of the blank runs around the removal, not both (none at the top of the file).
     let above = 0;
