@@ -28,7 +28,7 @@ import { digest } from '../core/canonical.mjs';
 import { planTransform } from '../apply/transform.mjs';
 import { upgradeDrafts } from './upgrade.mjs';
 import { coveragePrerequisite } from './coverage.mjs';
-import { generateObligations } from './obligations.mjs';
+import { findingSources, generateObligations } from './obligations.mjs';
 
 const RECOVERY_BY_TREATMENT = { T3: 'roll_forward', T6: 'roll_forward', T7: 'revert' };
 
@@ -47,6 +47,15 @@ function persistCampaignFile(ctx, body) {
 export function persistRevision(ctx, slice, campaign) {
   persistSliceFile(ctx, slice);
   persistCampaignFile(ctx, campaign);
+}
+
+/** Kind, fingerprint and scope of each source finding that has a row (a missing one leaves verify to a person). */
+function sourceFindings(ctx, ids) {
+  return ids.flatMap((id) => {
+    const row = ctx.store.get('SELECT kind, fingerprint, body FROM findings WHERE id = ?', id);
+    if (!row) return [];
+    return [{ id, kind: row.kind, fingerprint: row.fingerprint, scope: JSON.parse(row.body).scope ?? [] }];
+  });
 }
 
 /** Turn a draft (from any source) into a validated, stored slice in AWAITING_APPROVAL. */
@@ -81,6 +90,8 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     approvals: [],
     proposed_by: proposedBy,
     sources: draft.sources ?? [],
+    // What each source finding measured, bound into the approved plan: verify reads these, not the mutable findings row (#525).
+    ...(findingSources(draft).length && { source_findings: sourceFindings(ctx, findingSources(draft)) }),
     patterns: draft.patterns ?? [],
     ...(draft.treatment ? { treatment: draft.treatment } : {}),
     ...(draft.transform !== undefined && { transform: planTransform(ctx.root, config, draft.transform) }),
