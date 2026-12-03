@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../helpers/kernel.mjs';
+import { appendEvent } from '../../runtime/state/ledger.mjs';
 import { createCampaign } from '../../runtime/plan/campaign.mjs';
 import { createWorktree, stagePatch } from '../../runtime/apply/worktree.mjs';
 import { detectSandbox } from '../../runtime/broker/sandbox.mjs';
@@ -31,7 +32,9 @@ for (const covered of [true, false]) {
     writeFileSync(join(wt, 'hits.info'), 'SF:src/math.mjs\nDA:5,99\nend_of_record\n');
     p.ctx.store.meta('coverage_report', JSON.stringify({ files: [{ path: 'src/math.mjs', executable: [5], covered: [5] }] }));
     const { diff_hash } = stagePatch(wt, p.commit);
-    p.ctx.store.run("UPDATE slices SET state='VERIFYING', worktree=?, baseline_commit=?, diff_hash=? WHERE id=?", wt, p.commit, diff_hash, s.id);
+    // As apply start and finish leave it: the row and the ledger's apply.started baseline (#505 checks both against git).
+    p.ctx.store.run("UPDATE slices SET state='VERIFYING', worktree=?, branch=?, baseline_commit=?, diff_hash=? WHERE id=?", wt, 'unknot/' + s.id, p.commit, diff_hash, s.id);
+    appendEvent(p.ctx, { type: 'apply.started', slice_id: s.id, actor: 'runtime:test', payload: { worktree: wt, baseline: p.commit } });
     const row = K.loadSlice(p.ctx, s.id);
     assert.match(ciPlan(p.ctx, row).find((o) => o.kind === 'characterization').not_run, /built-in/);
     const { run } = K.startTestRun(p, { command: 'verify', slice_id: s.id });

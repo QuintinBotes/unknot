@@ -17,17 +17,15 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
-import { realpathSync } from 'node:fs';
-import { git } from '../apply/git.mjs';
-import { branchName, stagePatch, stagedStat, worktreePath } from '../apply/worktree.mjs';
-import { auditPublicKeyPem } from '../core/keys.mjs';
-import { appendEvent, verifyLedger } from '../state/ledger.mjs';
+import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
+import { stagePatch, stagedStat } from '../apply/worktree.mjs';
+import { appendEvent, ledgerProblems } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
 import { riskRank } from './defaults.mjs';
 import { CHANGE_KINDS, diffKinds, plannedKinds, refusedKinds } from './kinds.mjs';
-import { laneProblems } from './lanes.mjs';
+import { laneOfSlice, laneProblems } from './lanes.mjs';
 import { provenDeletion } from './proven.mjs';
 import { classifyRisk, requiredApprovals } from './risk.mjs';
 import { machineProven } from '../verify/evidence-valid.mjs';
@@ -52,9 +50,7 @@ export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId
   if (!role) throw new UnknotError('UK_CONFIG_INVALID', 'a delegation needs the role it signs as (--role)');
   if (campaignId && !ctx.store.get('SELECT id FROM campaigns WHERE id = ?', campaignId)) throw new UnknotError('UK_NOT_FOUND', `no campaign ${campaignId}`);
   // The base branch is the signed trust line slice baselines must come from; never a detached HEAD or a slice branch.
-  const base = baseBranch ?? (git(ctx.root, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim() || null);
-  const baseBad = baseProblem(ctx, base);
-  if (baseBad) throw new UnknotError('UK_CONFIG_INVALID', `a delegation names the base branch slices start from: ${baseBad}${baseBranch ? '' : ' (the checkout is detached or on a slice branch; name it with --base <branch>)'}`);
+  const base = signedBaseBranch(ctx.root, baseBranch, 'a delegation');
   return {
     purpose: 'unknot-delegation-v1',
     scope: [...new Set(scope.map((g) => g.trim()))].sort(),
@@ -138,27 +134,6 @@ export function plannedRisk(ctx, slice) {
   return risk;
 }
 
-/** Why the ledger cannot be trusted (empty when its hash chain and signatures verify against the audit key in UNKNOT_HOME). */
-export function ledgerProblems(ctx) {
-  let pub;
-  try {
-    pub = auditPublicKeyPem(ctx.projectId);
-  } catch {
-    return ['the ledger cannot be verified: no audit key for this project in UNKNOT_HOME'];
-  }
-  const r = verifyLedger(ctx.store, pub);
-  return r.ok ? [] : [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
-}
-
-/** Whether `name` can be a delegation's base branch: a local branch that exists, never an unknot/* slice branch. */
-const baseProblem = (ctx, name) => {
-  if (!name) return 'no base branch';
-  if (/^unknot\//.test(name)) return `${name} is a slice branch, not a base branch`;
-  if (git(ctx.root, ['check-ref-format', '--branch', name], { check: false }).status !== 0) return `${name} is not a branch name`;
-  if (git(ctx.root, ['rev-parse', '-q', '--verify', `refs/heads/${name}^{commit}`], { check: false }).status !== 0) return `refs/heads/${name} does not exist`;
-  return null;
-};
-
 /** Why this delegation's bounds do not cover the slice's plan (empty when they do). */
 export function coverageProblems(ctx, d, slice, config) {
   const b = d.body;
@@ -222,45 +197,19 @@ export function delegatedSlices(ctx) {
 }
 
 /**
- * Why the slice's worktree, branch and baseline, as git shows them, are not the ones Unknot made
- * (empty when they are). The slice row's `worktree`, `branch` and `baseline_commit` are only
- * claims: the worktree must be the linked worktree Unknot derives for this slice, on its branch,
- * with no commit of its own on top of the baseline (one, Unknot's acceptance commit, once ACCEPTED),
- * and the baseline must be the commit the slice started from, in the history of the signed base branch.
- * Anything that cannot be checked fails.
+ * The anchor options for a slice, from the cover it started under: a delegation's signed base branch
+ * (the only anchor), a lane's signed base branch, or (a person's plan approval) the recorded start branch.
+ * A lane signed before lanes named a base branch adds none.
  */
-export function anchorProblems(ctx, slice, d) {
-  const problems = [];
-  try {
-    const real = (p) => realpathSync(p);
-    const wt = real(slice.worktree);
-    if (wt !== real(worktreePath(ctx, slice.id))) problems.push(`the slice worktree is not ${worktreePath(ctx, slice.id)}`);
-    if (wt === real(ctx.root)) problems.push('the slice worktree is the main checkout');
-    const gitDir = real(git(wt, ['rev-parse', '--absolute-git-dir']).stdout.trim());
-    const common = real(git(ctx.root, ['rev-parse', '--absolute-git-dir']).stdout.trim());
-    if (gitDir === common || real(git(wt, ['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim()) !== common) problems.push('the slice worktree is not a linked worktree of this repository');
-    const branch = git(wt, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim();
-    if (branch !== branchName(slice.id) || slice.branch !== branch) problems.push(`the slice worktree is on ${branch || 'a detached HEAD'}, not ${branchName(slice.id)}`);
-    const head = git(wt, ['rev-parse', 'HEAD']).stdout.trim();
-    const base = git(ctx.root, ['rev-parse', '--verify', '-q', `${slice.baseline_commit}^{commit}`], { check: false }).stdout.trim();
-    if (!base) problems.push('the baseline is not a commit');
-    else {
-      const parent = git(wt, ['rev-parse', '-q', '--verify', 'HEAD^1'], { check: false }).stdout.trim();
-      const accepted = slice.state === 'ACCEPTED' && parent === base && git(wt, ['rev-list', '--count', `${base}..HEAD`]).stdout.trim() === '1';
-      if (head !== base && !accepted) problems.push('the slice worktree has commits on top of its baseline');
-      // The anchor is the base branch the person signed, as a local branch: no remote-tracking ref or checkout state.
-      const bad = baseProblem(ctx, d.body.base_branch);
-      if (bad) problems.push(`the delegation's base branch cannot anchor the baseline: ${bad}`);
-      else if (git(ctx.root, ['merge-base', '--is-ancestor', base, `refs/heads/${d.body.base_branch}`], { check: false }).status !== 0) problems.push(`the baseline is not in the history of ${d.body.base_branch}`);
-      // And it is the commit the slice started from, as the ledger recorded it.
-      const started = ctx.store.get("SELECT payload FROM events WHERE type = 'apply.started' AND slice_id = ? ORDER BY seq DESC LIMIT 1", slice.id);
-      if (!started || JSON.parse(started.payload).baseline !== base) problems.push('the baseline is not the commit the slice started from');
-    }
-  } catch (e) {
-    problems.push(`the slice worktree cannot be checked (${e.message})`);
-  }
-  return problems;
+export function anchorOptions(ctx, slice, config) {
+  const d = delegationOfSlice(ctx, slice.id);
+  if (d) return { baseBranch: d.body.base_branch ?? null, delegated: true, config };
+  const lane = laneOfSlice(ctx, slice.id);
+  return lane?.body.base_branch ? { baseBranch: lane.body.base_branch, config } : { config };
 }
+
+/** The slice's anchors from git, with the delegation's signed base branch as the only anchor for its baseline. */
+export const delegatedAnchorProblems = (ctx, slice, d) => anchorProblems(ctx, slice, { baseBranch: d.body.base_branch ?? null, delegated: true });
 
 /** The diff in the slice worktree, re-read from git: never a stat a stored row reports. */
 export function worktreeDiff(slice) {
@@ -294,7 +243,7 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
   if (delegationOfSlice(ctx, slice.id)?.id !== d.id) reasons.push(`${slice.id} was not started under ${d.id}`);
   reasons.push(...coverageProblems(ctx, d, slice, cfg.config));
   // The diff is read only from a worktree whose anchors git confirms.
-  const anchors = anchorProblems(ctx, slice, d);
+  const anchors = delegatedAnchorProblems(ctx, slice, d);
   reasons.push(...anchors);
   const diff = anchors.length ? null : worktreeDiff(slice);
   if (!anchors.length && !diff) reasons.push('the patch cannot be re-read from the slice worktree');

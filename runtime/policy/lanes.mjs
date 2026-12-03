@@ -16,6 +16,7 @@ import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesAny } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 import { isTestCode } from '../graph/census.mjs';
+import { signedBaseBranch } from '../apply/anchors.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
 import { riskRank } from './defaults.mjs';
@@ -82,7 +83,7 @@ export const laneLine = (st) => (st.lane.eligible ? 'lane: eligible' : `lane: no
 export const provenLine = (st) => (st.proven_deletion ? (st.proven_deletion.qualifies ? `proven deletion: yes (${st.proven_deletion.reasons.join('; ')})` : `proven deletion: no (${st.proven_deletion.problems.join('; ')})`) : '');
 
 /** The lane a person would sign for a campaign, with the slices it covers and those it leaves out. */
-export function draftLane(ctx, { cfg, campaignId, kinds = LANE_DEFAULTS.kinds, maxFiles = LANE_DEFAULTS.max_changed_files, maxLines = LANE_DEFAULTS.max_diff_lines, expiry = LANE_DEFAULTS.expiry }) {
+export function draftLane(ctx, { cfg, campaignId, baseBranch = null, kinds = LANE_DEFAULTS.kinds, maxFiles = LANE_DEFAULTS.max_changed_files, maxLines = LANE_DEFAULTS.max_diff_lines, expiry = LANE_DEFAULTS.expiry }) {
   const bad = kinds.filter((k) => !LANE_KINDS.includes(k));
   if (!kinds.length || bad.length) throw new UnknotError('UK_CONFIG_INVALID', `lane kinds must be some of ${LANE_KINDS.join(', ')}${bad.length ? `; got ${bad.join(', ')}` : ''}`);
   const caps = [maxFiles, maxLines];
@@ -112,6 +113,8 @@ export function draftLane(ctx, { cfg, campaignId, kinds = LANE_DEFAULTS.kinds, m
   const lane = {
     purpose: 'unknot-lane-v1',
     campaign_id: campaignId,
+    // The signed trust line its slices' baselines must come from (#505), as for delegations.
+    base_branch: signedBaseBranch(ctx.root, baseBranch, 'a lane'),
     kinds: [...new Set(kinds)].sort(),
     max_changed_files: maxFiles,
     max_diff_lines: maxLines,
@@ -189,6 +192,7 @@ export function laneFor(ctx, { cfg, slice }) {
   const reasons = [];
   for (const lane of lanesFor(ctx, slice.campaign_id).reverse()) {
     const why = laneValidity(lane, cfg, ctx);
+    if (!lane.body.base_branch) why.push('it was signed before lanes named a base branch; re-sign the lane');
     const signed = lane.body.slices[slice.id];
     if (!signed) why.push(`${slice.id} is not in it`);
     else if (signed !== sliceDigest(slice.body)) why.push(`${slice.id} changed since it was approved`);

@@ -1,6 +1,6 @@
 // `unknot pr <slice>` (#151) end to end with a fake gh on PATH that records its argv and a bare
-// repository as the remote: a verified slice is pushed and opened as a draft, a re-patched one is
-// pushed again without force and its body marked stale, and gh is never asked to merge or approve.
+// repository as the remote: a verified slice is pushed and opened as a draft to its derived branch,
+// a tree that changed after verification is refused, and gh is never asked to merge or approve.
 
 import '../helpers/git-env.mjs';
 import assert from 'node:assert/strict';
@@ -176,16 +176,25 @@ test('unknot pr: draft pull request for a verified slice, updated without force 
   assert.match(readFileSync(body, 'utf8'), /## Ran and passed/);
   assert.doesNotMatch(readFileSync(body, 'utf8'), /stale/);
 
-  // Scenario 4: re-patched after the PR exists: a new commit on top, no force, body marked stale.
-  transitionSlice(ctx, { slice: loadSlice(ctx, sliceId), to: 'PATCHING', actor: 'model:main', reason: 'test: re-patch' });
-  writeFileSync(join(slice.worktree, 'src/classify.mjs'), `${FLAT}// re-patched\n`);
+  // Scenario 4 (#505 review): the row's branch is never the push target, and a tree that changed after
+  // verification is refused rather than pushed.
+  g(dir, 'push', '-q', 'origin', 'HEAD:refs/heads/master');
+  const master = g(remote, 'rev-parse', 'refs/heads/master');
+  ctx.store.run("UPDATE slices SET branch = 'master' WHERE id = ?", sliceId);
+  await assert.rejects(runPr(dir, sliceId, { env: { PATH } }), (e) => e.code === 'UK_STATE_CONFLICT' && /pr refused/.test(e.message) && /names branch master/.test(e.message));
+  assert.equal(g(remote, 'rev-parse', 'refs/heads/master'), master, 'the remote master did not move');
+  ctx.store.run('UPDATE slices SET branch = ? WHERE id = ?', `unknot/${sliceId}`, sliceId);
   out = await runPr(dir, sliceId, { env: { PATH } });
   assert.match(out, /Updated pull request https:\/\/github.com\/o\/r\/pull\/7/);
-  assert.match(out, /verification is stale/);
-  const second = g(remote, 'rev-parse', `refs/heads/unknot/${sliceId}`);
-  assert.equal(g(remote, 'rev-parse', `${second}^`), first, 'fast-forward: the earlier commit is kept');
-  assert.match(readFileSync(body, 'utf8'), /stale until `unknot verify/);
-  assert.equal(calls()[1], `pr edit unknot/${sliceId} --body-file ${body}`);
+  assert.equal(calls()[1], `pr edit unknot/${sliceId} --body-file ${body}`, 'gh is pointed at the derived branch');
+  writeFileSync(join(slice.worktree, 'src/classify.mjs'), `${FLAT}// edited after verification\n`);
+  await assert.rejects(runPr(dir, sliceId, { env: { PATH } }), (e) => e.code === 'UK_STATE_CONFLICT' && /is not the verified diff/.test(e.message) && /nothing pushed/.test(e.message));
+  assert.equal(g(remote, 'rev-parse', 'refs/heads/master'), master, 'the remote master did not move');
+  assert.equal(g(remote, 'rev-parse', `refs/heads/unknot/${sliceId}`), first, 'nothing new was pushed');
+  // A re-patched slice (back in PATCHING) gets no push until it is verified again.
+  transitionSlice(ctx, { slice: loadSlice(ctx, sliceId), to: 'PATCHING', actor: 'model:main', reason: 'test: re-patch' });
+  await assert.rejects(runPr(dir, sliceId, { env: { PATH } }), (e) => e.code === 'UK_STATE_CONFLICT');
+  assert.equal(calls().length, 2);
 
   // SC-002: gh only ever creates a draft or edits.
   for (const c of calls()) assert.match(c, /^pr (create --draft|edit) /);

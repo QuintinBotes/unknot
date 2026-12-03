@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../helpers/kernel.mjs';
+import { appendEvent } from '../../runtime/state/ledger.mjs';
 import { createCampaign } from '../../runtime/plan/campaign.mjs';
 import { createWorktree } from '../../runtime/apply/worktree.mjs';
 import { finishApply } from '../../runtime/apply/apply.mjs';
@@ -30,7 +31,9 @@ for (const action of ['remove', 'add', 'enlarge baseline']) {
     if (action === 'enlarge baseline') {
       writeFileSync(join(wt, BASELINE_PATH), JSON.stringify(baselineFor([...existing, violation('d')])));
     }
-    p.ctx.store.run("UPDATE slices SET state='PATCHING', worktree=?, baseline_commit=? WHERE id=?", wt, p.commit, s.id);
+    // As apply start leaves it: the row and the ledger's apply.started baseline (#505 checks both against git).
+    p.ctx.store.run("UPDATE slices SET state='PATCHING', worktree=?, branch=?, baseline_commit=? WHERE id=?", wt, 'unknot/' + s.id, p.commit, s.id);
+    appendEvent(p.ctx, { type: 'apply.started', slice_id: s.id, actor: 'runtime:test', payload: { worktree: wt, baseline: p.commit } });
     const { run } = K.startTestRun(p, { command: 'verify', slice_id: s.id });
     await finishApply(p.ctx, { cfg, run, sliceId: s.id, actor: 'runtime:test' });
     const result = await verifySlice(p.ctx, { cfg, run, sliceId: s.id, actor: 'runtime:test' });

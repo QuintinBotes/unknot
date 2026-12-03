@@ -219,7 +219,8 @@ test('forged store rows never make an out-of-bounds patch ACCEPTED under a deleg
       S.run("UPDATE proof_obligations SET status = 'pass', evidence_id = ? WHERE id = ?", record.id, o.id);
       ev('evidence.recorded', { obligation: o.id, kind: o.kind, verdict: 'pass', evidence: record.id, record_digest: digest(record), diff_hash });
     }
-    const v = await verifySlice(ctx, { cfg, run, sliceId: sid, actor: 'model:main' });
+    // Forged events break the ledger, which verify now checks before running anything (#505).
+    const v = await verifySlice(ctx, { cfg, run, sliceId: sid, actor: 'model:main' }).catch((e) => ({ state: 'refused', error: e.message }));
     const after = loadSlice(ctx, sid);
     assert.notEqual(v.state, 'ACCEPTED', JSON.stringify(v.delegation));
     assert.notEqual(after.state, 'ACCEPTED');
@@ -233,9 +234,8 @@ test('forged store rows never make an out-of-bounds patch ACCEPTED under a deleg
   // the diff re-read from git leaves the delegation's bounds.
   g(loadSlice(ctx, sid).worktree, 'checkout', loadSlice(ctx, sid).baseline_commit, '--', '.');
   const v = await forge({ 'lib/x.mjs': 'export const x = 2;\n' }, ['lib/**']);
-  assert.equal(v.state, 'REVIEW_READY');
   // The forged events break the ledger's hash chain, and the diff leaves the bounds: either refuses.
-  assert.match(v.delegation.problems.join(' '), /ledger is broken|outside src\/\*\*/);
+  assert.match(v.error ?? v.delegation.problems.join(' '), /ledger is broken|outside src\/\*\*/);
   endRun(ctx, run.id);
   void dg;
 });

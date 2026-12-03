@@ -12,6 +12,7 @@ import { UnknotError } from '../core/errors.mjs';
 import { forbiddenCommand, guidanceForScope, loadGuidance } from '../core/guidance.mjs';
 import { brokerExec } from '../broker/broker.mjs';
 import { approvalStatus, currentBinding, loadSlice } from '../apply/apply.mjs';
+import { assertAnchors } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { provenDeletion, settleProven } from '../policy/proven.mjs';
 import { classifyRisk, derivedSurfaces } from '../policy/risk.mjs';
@@ -86,6 +87,9 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
     }[slice.state] ?? 'only a VERIFYING slice can be verified';
     throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}; ${next}`, { slice_id: sliceId });
   }
+  // Nothing runs in the worktree, and nothing is measured against the baseline, until git confirms both (#505).
+  const { anchorOptions } = await import('../policy/delegations.mjs');
+  const anchorNotes = assertAnchors(ctx, slice, 'verify', anchorOptions(ctx, slice, config));
   const staged = stagePatch(slice.worktree, slice.baseline_commit);
   if (staged.diff_hash !== slice.diff_hash) {
     throw new UnknotError('UK_STATE_CONFLICT', `the worktree changed after apply finish (diff ${staged.diff_hash.slice(0, 19)}… ≠ ${slice.diff_hash.slice(0, 19)}…); re-run \`unknot apply ${sliceId} finish\``, { slice_id: sliceId });
@@ -102,7 +106,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
-  const checkNotes = [];
+  const checkNotes = [...anchorNotes];
   const guide = guidanceForScope(ctx.root, slice.body.scope.include, loadGuidance(ctx.root));
   // Hook checks run on what the slice changed, so a violation elsewhere does not block it (#137).
   // Deleted paths are left out; changedPaths has no renames, so a renamed file is under its new name.

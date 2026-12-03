@@ -15,7 +15,7 @@ import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
 import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
-import { anchorProblems, checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
+import { anchorOptions, checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
 import { assertEvidence } from '../policy/evidence.mjs';
@@ -28,7 +28,8 @@ import { transitionSlice } from '../state/machine.mjs';
 import { digest } from '../core/canonical.mjs';
 import { applyTransform } from './transform.mjs';
 import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
-import { head } from './git.mjs';
+import { assertAnchors, inBranch } from './anchors.mjs';
+import { git, head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
 function assertSharedDecision(slice) {
@@ -165,6 +166,19 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
   if (!guard().ok) {
     throw new UnknotError('UK_APPROVAL_REQUIRED', guard().detail, { slice_id: sliceId, details: { missing_roles: approvals.missing_roles, stale: approvals.stale, needed: approvals.needed, lanes: lane.reasons, delegations: delegation.reasons } });
   }
+  // Where the slice starts from (#505). A person's plan approval binds this exact commit. A lane or a
+  // delegation binds a base branch instead: the commit must be in its history, and never a detached checkout.
+  const startBranch = git(ctx.root, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim() || null;
+  if (!approvals.satisfied) {
+    const cover = lane.lane ?? delegation.delegation;
+    const signed = cover.body.base_branch;
+    const what = lane.lane ? `lane ${cover.id}` : `delegation ${cover.id}`;
+    if (!startBranch) throw new UnknotError('UK_POLICY_DENIED', `the checkout is detached; a slice covered by ${what} starts only from a branch (a person's plan approval binds an exact commit instead)`, { slice_id: sliceId, details: { policy: 'slice.start_branch' } });
+    if (!signed) throw new UnknotError('UK_POLICY_DENIED', `${what} names no base branch; re-sign it`, { slice_id: sliceId });
+    if (!inBranch(ctx.root, commit, signed)) throw new UnknotError('UK_POLICY_DENIED', `${commit.slice(0, 12)} (the checkout, on ${startBranch}) is not in the history of ${signed}, the base branch ${what} signed`, { slice_id: sliceId, details: { policy: 'slice.start_branch' } });
+  }
+  const configuredBase = delegation.delegation ? null : config.approvals?.forge?.base;
+  if (configuredBase && !inBranch(ctx.root, commit, configuredBase)) throw new UnknotError('UK_POLICY_DENIED', `${commit.slice(0, 12)} is not in the history of ${configuredBase} (approvals.forge.base)`, { slice_id: sliceId, details: { policy: 'slice.start_branch' } });
   const protectedTouched = protectedScope(ctx, slice.body.scope.include, config);
   if (protectedTouched.length && !['high', 'critical'].includes(slice.risk)) {
     throw new UnknotError('UK_POLICY_DENIED', `scope includes protected paths (${protectedTouched.join(', ')}) but the slice is ${slice.risk} risk`, { slice_id: sliceId });
@@ -193,7 +207,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
     if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
       record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
-  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
+  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, base_branch: startBranch, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null, delegation_id: delegation.delegation?.id ?? null } });
   return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };
@@ -227,10 +241,10 @@ export async function assertPatchKinds(ctx, { config, slice, stat = stagedStat(s
 export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   let slice = loadSlice(ctx, sliceId);
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
-  // Under a delegation the worktree, branch and baseline are confirmed from git before anything is staged.
+  // The worktree, branch and baseline are confirmed from git before anything is staged (#505);
+  // under a delegation the baseline must be in its signed base branch.
   const delegated = delegationOfSlice(ctx, sliceId);
-  const anchors = delegated ? anchorProblems(ctx, slice, delegated) : [];
-  if (anchors.length) throw new UnknotError('UK_POLICY_DENIED', `${sliceId} cannot be finished under delegation ${delegated.id}: ${anchors.join('; ')}`, { slice_id: sliceId, details: { policy: 'delegation.anchors', problems: anchors } });
+  assertAnchors(ctx, slice, delegated ? `apply finish under delegation ${delegated.id}` : 'apply finish', anchorOptions(ctx, slice, cfg.config));
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
   let provenance = null;

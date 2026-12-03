@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
-import { auditPrivateKey, signText, verifyText } from '../core/keys.mjs';
+import { auditPrivateKey, auditPublicKeyPem, signText, verifyText } from '../core/keys.mjs';
 
 export const EVENT_SCHEMA_VERSION = '1.0';
 export const GENESIS = 'sha256:genesis';
@@ -157,4 +157,16 @@ export function verifyAgainstAnchor(store, anchor) {
   const at = anchor.count === 0 ? GENESIS : store.get('SELECT hash FROM events ORDER BY seq LIMIT 1 OFFSET ?', anchor.count - 1).hash;
   if (at !== anchor.head) return fail('rewritten', `event ${anchor.count} is not the anchored head`);
   return { ok: true, count: r.count, head: r.head, anchored: { count: anchor.count, head: anchor.head } };
+}
+
+/** Why the ledger cannot be trusted (empty when its hash chain and signatures verify against the audit key in UNKNOT_HOME). */
+export function ledgerProblems(ctx) {
+  let pub;
+  try {
+    pub = auditPublicKeyPem(ctx.projectId);
+  } catch {
+    return ['the ledger cannot be verified: no audit key for this project in UNKNOT_HOME'];
+  }
+  const r = verifyLedger(ctx.store, pub);
+  return r.ok ? [] : [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
 }
