@@ -2,7 +2,7 @@
 // the checkout that will execute it, including configured script and recipe files.
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { brokerExec, transformExecutable } from '../broker/broker.mjs';
+import { brokerExec, transformCommand, transformExecutable } from '../broker/broker.mjs';
 import { digest } from '../core/canonical.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { globToRegExp, matchAny } from '../core/glob.mjs';
@@ -13,8 +13,8 @@ import { hasUnstagedChanges, linkDependencies, stagedPatch, stagedStat, stagePat
 
 function capture(root, config, { command, args = [], scope }) {
   if (typeof command !== 'string' || !/^[a-z][a-z0-9_]*$/.test(command)) throw new UnknotError('UK_SCHEMA_INVALID', 'invalid transform command name');
-  const configured = Object.hasOwn(config.commands ?? {}, command) && config.commands[command];
-  if (!Array.isArray(configured) || !configured.length) throw new UnknotError('UK_CONFIG_INVALID', 'transform requires a named configured command');
+  const configured = transformCommand(config, command);
+  if (!Array.isArray(configured) || !configured.length) throw new UnknotError('UK_CONFIG_INVALID', 'transform requires a named configured command or built-in recipe');
   if (typeof scope !== 'string' || !scope || !Array.isArray(args) || !args.every((a) => typeof a === 'string' && !a.includes('\0'))) {
     throw new UnknotError('UK_SCHEMA_INVALID', 'transform requires a scope glob and string arguments');
   }
