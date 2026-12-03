@@ -19,6 +19,8 @@ export const THRESHOLD_FOR = Object.freeze({
   'local.large-class': { option: 'methods', metric: 'class.methods' },
   'local.feature-envy': { option: 'foreign', metric: 'method.foreign_fields' },
   'local.data-clump': { option: 'functions', metric: 'clump.functions' },
+  'local.data-class': { option: 'users', metric: 'class.foreign_users' },
+  'local.repeated-switch': { option: 'places', metric: 'switch.places' },
   'local.large-module': { option: 'sloc', metric: 'module.loc' },
   'local.duplicated-code': { option: 'min_similarity', metric: 'duplication.similarity' },
 });

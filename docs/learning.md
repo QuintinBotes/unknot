@@ -83,6 +83,8 @@ Only the local-code detectors with a numeric threshold take part:
 | `local.large-class` | `methods` |
 | `local.feature-envy` | `foreign` |
 | `local.data-clump` | `functions` |
+| `local.data-class` | `users` |
+| `local.repeated-switch` | `places` |
 | `local.large-module` | `sloc` |
 | `local.duplicated-code` | `min_similarity` |
 

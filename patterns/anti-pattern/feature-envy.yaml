@@ -9,6 +9,7 @@ forces:
 applicability_signals:
   - { id: foreign-access, description: 'A method reads many fields of another class', predicate: { metric: module.fan_out, op: '>=', value: 5 } }
   - { id: foreign-fields, description: 'A method reads several fields of one other class and few of its own', predicate: { metric: method.foreign_fields, op: '>=', value: 4 } }
+  - { id: data-class, description: 'A class without behaviour whose fields methods of other classes work on', predicate: { metric: class.foreign_users, op: '>=', value: 3 } }
   - { id: violations, description: 'Layer rules are crossed for data', predicate: { metric: layer.violations, op: '>=', value: 1 } }
 required_evidence: ['dependency graph', 'git history', 'owner map']
 preconditions:

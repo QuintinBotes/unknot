@@ -472,7 +472,7 @@ const largeClass = define({
 // dto-mapper and visitor contraindications).
 const MAPPER_CLASS = /(Mapper|Serializer|Converter|Transformer|Presenter|Formatter|Builder|Factory|Type|Resolver|Mutation|Query|Admin|Form|View|ViewSet|Schema|Dto|DTO|Visitor|Filter|Validator)$/;
 // Targets that carry data across a boundary (DTOs, inputs, payloads): behaviour does not belong on them.
-const DATA_CARRIER = /(Dto|DTO|Input|Output|Request|Response|Command|Query|Event|Message|Options|Settings|Args|Params|Payload|Data|Info)(_[\d_]+)?$/;
+const DATA_CARRIER = /(Dto|DTO|Input|Output|Request|Response|Command|Query|Event|Message|Options|Settings|Args|Params|Parameters|Model|Payload|Data|Info)(_[\d_]+)?$/;
 const MAPPER_METHOD = /^(_*(to|from|map|serialize|deserialize|convert|transform|format|render|resolve|build|create|make|clean|validate|visit)([A-Z_]|$))/;
 
 /**
@@ -617,6 +617,151 @@ const dataClump = define({
       });
     }
     return out;
+  },
+});
+
+// Types that are data by declaration: records, structs, enums, dataclasses, schema and settings types.
+const DECLARED_DATA = /^(record|struct|enum|interface)/;
+const DATA_DECORATOR = /^(dataclass|dataclasses\.dataclass|attr\.s|attrs|define|frozen|pydantic.*)$/;
+const DATA_BASE = /(BaseModel|TypedDict|NamedTuple|Enum|IntEnum|StrEnum|Schema|ObjectType|InputObjectType|Settings|Options)$/;
+
+const dataClass = define({
+  name: 'data-class',
+  kinds: ['code.data-class'],
+  // fields: distinct fields other classes use; users: methods of other classes that use them; methods: most behaviour methods.
+  defaults: { fields: 5, users: 3, methods: 1 },
+  run(graph, o) {
+    const byName = new Map();
+    for (const c of graph.nodes('class')) (byName.get(shortName(c)) ?? byName.set(shortName(c), []).get(shortName(c))).push(c);
+    // Who uses each class's fields: methods of other classes, through a parameter typed with it (member_access.foreign).
+    const users = new Map();
+    for (const n of codeSymbols(graph, ['method'])) {
+      const foreign = n.attrs.member_access?.foreign;
+      if (!foreign || CONSTRUCTOR.test(shortName(n)) || MAPPER_METHOD.test(shortName(n))) continue;
+      const home = graph.parent(n.id);
+      if (!home || home.type !== 'class' || MAPPER_CLASS.test(shortName(home))) continue;
+      for (const [type, fields] of Object.entries(foreign)) {
+        const target = classNamed(graph, byName, type, n);
+        if (!target || target.id === home.id) continue;
+        const u = users.get(target.id) ?? users.set(target.id, { target, fields: new Set(), methods: [], classes: new Set() }).get(target.id);
+        for (const f of fields) u.fields.add(f);
+        u.methods.push(n);
+        u.classes.add(home.id);
+      }
+    }
+    const out = [];
+    for (const { target: c, fields, methods, classes } of [...users.values()].sort((a, b) => (a.target.id < b.target.id ? -1 : 1))) {
+      if (fields.size < o.fields || methods.length < o.users || classes.size < 2) continue;
+      const a = c.attrs ?? {};
+      if (isTestModule(moduleOf(graph, c)) || DATA_CARRIER.test(shortName(c)) || DECLARED_DATA.test(a.type_kind ?? '') || a.abstract
+        || (a.decorators ?? []).some((d) => DATA_DECORATOR.test(d)) || [a.extends, ...(a.bases ?? [])].some((b) => typeof b === 'string' && DATA_BASE.test(b))) continue;
+      // Behaviour: methods other than constructors, dunders and the C# constructor named after the class.
+      const behaviour = graph.children(c.id, 'method').filter((m) => !CONSTRUCTOR.test(shortName(m)) && !/^__\w+__$/.test(shortName(m)) && shortName(m) !== shortName(c));
+      if (behaviour.length > o.methods) continue;
+      const used = [...fields].sort();
+      const d = base(graph, c, {
+        kind: 'code.data-class',
+        title: `${nameOf(c)} holds data that ${methods.length} methods in ${classes.size} other classes work on; it has ${behaviour.length} method${behaviour.length === 1 ? '' : 's'} of its own`,
+        summary: `${methods.length} methods of ${classes.size} other classes use ${listed(used, 8)}; own methods: ${behaviour.length ? listed(behaviour.map(shortName)) : 'none'}`,
+        measurements: { 'class.methods': behaviour.length, 'class.used_fields': used.length, 'class.foreign_users': methods.length },
+        thresholds: { fields: o.fields, users: o.users, methods: o.methods, note: 'heuristic: uses through parameters typed with the class; records, structs, dataclasses and data carriers are data by design' },
+        benefit: 1 + methods.length / o.users,
+        cost: 3,
+        uncertain: 2,
+      });
+      const sorted = [...methods].sort((x, y) => (x.id < y.id ? -1 : 1));
+      for (const m of sorted.slice(0, 10)) d.evidence.push({ ref: m.id, label: 'observed', summary: `${qualifiedName(graph, m)} uses ${listed(m.attrs.member_access.foreign[shortName(c)] ?? [], 6)}`, source_ref: srcRef(m) });
+      d.scope = [...new Set([...d.scope, ...sorted.map((m) => m.path).filter(Boolean)])].sort().slice(0, 20);
+      out.push({
+        ...d,
+        why_accidental: `${nameOf(c)} only carries fields while the decisions about them live in other classes, so every rule about its data is repeated or scattered wherever it is used.`,
+        essential_considerations: ['An ORM entity, view model or message kept anemic on purpose (a transaction-script design) is data by design.', 'Behaviour that needs services the class must not depend on belongs outside it.'],
+        smallest_simplification: `Move the logic that ${listed(sorted.map((m) => qualifiedName(graph, m)), 3)} run on ${listed(used, 5)} onto ${nameOf(c)} (${c.path}), one method at a time, and call it from there.`,
+        risks: ['Behaviour moved onto a persisted or serialized type can change what is loaded or serialized.', 'Callers that build the class by hand may need the new methods stubbed.'],
+        alternatives: [
+          { id: 'retain', summary: 'Keep it when the class is a deliberate data carrier (an entity in a transaction-script design, a message or a view model).' },
+          { id: 'move-method', summary: `Move the methods that envy ${nameOf(c)} onto it.` },
+          { id: 'encapsulate', summary: 'Hide the fields behind methods that state the rules, then move callers to them.' },
+        ],
+        patterns: ['anti-pattern.feature-envy', 'domain.domain-model'],
+      });
+    }
+    return out;
+  },
+});
+
+/** The innermost function or method of `mod` around `line`, or null. */
+function enclosingAt(graph, mod, line) {
+  let best = null;
+  const visit = (id) => {
+    for (const ch of graph.children(id)) {
+      const a = ch.attrs ?? {};
+      if (!['class', 'interface', 'function', 'method'].includes(ch.type) || !(a.start_line <= line && line <= a.end_line)) continue;
+      if (ch.type === 'function' || ch.type === 'method') best = ch;
+      visit(ch.id);
+    }
+  };
+  visit(mod.id);
+  return best;
+}
+
+const repeatedSwitch = define({
+  name: 'repeated-switch',
+  kinds: ['code.repeated-switch'],
+  // labels: cases a switch needs; places: functions that switch on the same type code.
+  defaults: { labels: 3, places: 3 },
+  run(graph, o) {
+    // The same tag: the enum the labels qualify, or (literal labels) the same label set.
+    const groups = new Map();
+    for (const mod of [...graph.nodes('module')].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+      if (isTestModule(mod) || !Array.isArray(mod.attrs?.switches)) continue;
+      for (const s of mod.attrs.switches) {
+        if (s.labels.length < o.labels) continue;
+        const key = s.on ? `type:${s.on}` : `labels:${s.labels.join('|')}`;
+        const at = enclosingAt(graph, mod, s.line);
+        const g = groups.get(key) ?? groups.set(key, new Map()).get(key);
+        const place = at?.id ?? `${mod.id}:${s.line}`;
+        if (!g.has(place)) g.set(place, { mod, at, s });
+      }
+    }
+    const out = [];
+    for (const [key, g] of groups) {
+      if (g.size < o.places) continue;
+      const places = [...g.values()];
+      const [first] = places;
+      const { on } = first.s;
+      const labels = [...new Set(places.flatMap((p) => p.s.labels))].sort();
+      const what = on ?? `the labels ${listed(labels, 4)}`;
+      const name = (p) => (p.at ? qualifiedName(graph, p.at) : `${p.mod.path}:${p.s.line}`);
+      const d = base(graph, first.at ?? first.mod, {
+        kind: 'code.repeated-switch',
+        title: `${g.size} functions switch on ${what}`,
+        summary: `${listed(places.map(name), 4)} each switch on ${what} (${labels.length} cases in all)`,
+        measurements: { 'switch.places': g.size, 'switch.labels': labels.length },
+        thresholds: { labels: o.labels, places: o.places, note: 'heuristic: switch statements and C# switch expressions whose case labels name the same enum, or literal labels with the same set' },
+        benefit: 1 + g.size / o.places,
+        cost: g.size > 6 ? 4 : 3,
+        uncertain: 2,
+        tests: places.reduce((t, p) => t + testsPresent(graph, p.at ?? p.mod), 0),
+      });
+      out.push({
+        ...d,
+        key: `repeated-switch:${key}`,
+        scope: [...new Set(places.map((p) => p.mod.path).filter(Boolean))].sort().slice(0, 20),
+        evidence: places.slice(0, 20).map((p) => ({ ref: (p.at ?? p.mod).id, label: 'observed', summary: `${name(p)} switches on ${p.s.on ?? 'a tag'}: ${listed(p.s.labels, 6)}`, source_ref: `${p.mod.path}:${p.s.line}` })),
+        why_accidental: `Each new kind of ${on ?? 'the tag'} means finding and editing every one of these switches; missing one is a silent bug.`,
+        essential_considerations: ['A switch that only maps each case to a constant (a label, a resource key) is a lookup table, not behaviour.', 'An enum owned by a library or a wire format cannot carry behaviour; one place that maps it into the domain still can.'],
+        smallest_simplification: `Give each kind of ${on ?? 'the tag'} its own type (or a strategy looked up once) and move the branches of ${listed(places.map(name), 3)} into it, one switch at a time.`,
+        risks: ['A case one switch handles and another falls through to default must keep its behaviour.', 'Persisted or serialized values of the tag still have to map to the new types.'],
+        alternatives: [
+          { id: 'retain', summary: 'Keep the switches when the set of kinds is closed and small, or each switch is a plain lookup.' },
+          { id: 'lookup-table', summary: 'Replace mapping-only switches with one table keyed by the tag.' },
+          { id: 'polymorphism', summary: 'Replace the type code with a type per kind and move each branch into it.' },
+        ],
+        patterns: ['code.replace-conditional-with-polymorphism', 'code.strategy'],
+      });
+    }
+    return out.sort((a, b) => (a.key < b.key ? -1 : 1));
   },
 });
 
@@ -1288,6 +1433,8 @@ export default [
   largeClass,
   featureEnvy,
   dataClump,
+  dataClass,
+  repeatedSwitch,
   largeModule,
   deadCode,
   unusedInjectedMember,
