@@ -110,3 +110,71 @@ test('GraphQL: an output may gain a non-null but not lose one; a dropped interfa
   assert.deepEqual(diff('graphql', 's.graphql', G, G.replace('id: ID!\n  name', 'id: ID\n  name')), ['Pet.id: required → optional']);
   assert.deepEqual(diff('graphql', 's.graphql', G, G.replace(' implements Node', '')), ['removed Pet implements Node']);
 });
+
+// One schema sent in a request body and the same schema received in a response (#571).
+const LIMITS = `openapi: 3.0.3
+info: { title: Users, version: '1' }
+paths:
+  /users:
+    post:
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 100 }
+                age: { type: integer, minimum: 0 }
+                kind: { type: string, enum: [a, b] }
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string, maxLength: 100 }
+                  age: { type: integer, minimum: 0 }
+                  kind: { type: string, enum: [a, b] }
+`;
+
+test('OpenAPI: narrowing a constraint breaks a request and widening one breaks a response, never the other way round', () => {
+  const d = (to) => diff('openapi', 'o.yaml', LIMITS, to);
+  const [req, res] = LIMITS.split("'200'");
+  const inRequest = (from, to) => d(`${req.replace(from, to)}'200'${res}`);
+  const inResponse = (from, to) => d(`${req}'200'${res.replace(from, to)}`);
+  const body = 'paths./users.post.requestBody.content.application/json.schema.properties';
+  const reply = 'paths./users.post.responses.200.content.application/json.schema.properties';
+  const narrowings = [['maxLength: 100', 'maxLength: 10'], ['minimum: 0', 'minimum: 18'], ['maxLength: 100', 'maxLength: 100, pattern: "^[a-z]+$"'], ['enum: [a, b]', 'enum: [a]']];
+  assert.deepEqual(narrowings.map(([from, to]) => inRequest(from, to)), [
+    [`${body}.name constraints: maxLength 100 → 10`],
+    [`${body}.age constraints: minimum 0 → 18`],
+    [`${body}.name constraints: pattern (none) → "^[a-z]+$"`],
+    [`${body}.kind constraints: enum ["a","b"] → ["a"]`],
+  ]);
+  assert.deepEqual(d(LIMITS.replace('minimum: 1', 'minimum: 5')), ['POST /users parameter query.page constraints: minimum 1 → 5']);
+  // The same narrowing on what a client receives breaks nothing; nor does widening what it sends.
+  assert.deepEqual(narrowings.map(([from, to]) => inResponse(from, to)), [[], [], [], []]);
+  assert.deepEqual(inRequest('enum: [a, b]', 'enum: [a, b, c]'), []);
+  assert.deepEqual(inRequest('maxLength: 100', 'maxLength: 200'), []);
+  assert.deepEqual(inResponse('enum: [a, b]', 'enum: [a, b, c]'), [`${reply}.kind constraints: enum ["a","b"] → ["a","b","c"]`]);
+  assert.deepEqual(inResponse('type: string, maxLength: 100', 'type: string'), [`${reply}.name constraints: maxLength 100 → (none)`]);
+  // A new property brings its constraints with it.
+  assert.deepEqual(inRequest('kind: { type: string, enum: [a, b] }', 'kind: { type: string, enum: [a, b] }\n                nick: { type: string, maxLength: 5 }'), []);
+});
+
+test('OpenAPI: a path item split into its own file is a contract, and removing its operation breaks', () => {
+  const files = {
+    'api/openapi.yaml': "openapi: 3.0.0\npaths:\n  /u: { $ref: './paths/u.yaml' }\n",
+    'api/paths/u.yaml': 'get:\n  responses: { "200": { description: ok } }\npost:\n  responses: { "200": { description: ok } }\n',
+  };
+  const read = (p) => files[p] ?? null;
+  const list = (dir) => Object.keys(files).filter((p) => p.slice(0, p.lastIndexOf('/') + 1) === (dir ? `${dir}/` : ''));
+  assert.equal(contractFormat('api/paths/u.yaml', read, list), 'openapi');
+  assert.deepEqual(diff('openapi', 'api/paths/u.yaml', files['api/paths/u.yaml'], 'get:\n  responses: { "200": { description: ok } }\n'), ['removed POST']);
+  // Dropping the reference drops every operation behind it.
+  assert.deepEqual(diff('openapi', 'api/openapi.yaml', files['api/openapi.yaml'], 'openapi: 3.0.0\npaths: {}\n'), ['removed path /u']);
+});

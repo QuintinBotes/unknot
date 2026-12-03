@@ -39,6 +39,7 @@ const PUB = generateApproverKey('alice', PASS);
 const OPENAPI = `openapi: 3.0.3
 info: { title: Pets, version: '1' }
 paths:
+  /pets: { $ref: './paths/pets.yaml' }
   /pets/{id}:
     get:
       parameters:
@@ -76,6 +77,8 @@ async function project(commands = {}) {
   writeFileSync(join(dir, 'api/notes.md'), '# Notes\n');
   mkdirSync(join(dir, 'api/schemas'));
   writeFileSync(join(dir, 'api/schemas/pet.yaml'), 'type: object\nproperties:\n  owner: { type: string }\n');
+  mkdirSync(join(dir, 'api/paths'));
+  writeFileSync(join(dir, 'api/paths/pets.yaml'), "get:\n  responses: { '200': { description: all pets } }\npost:\n  responses: { '201': { description: added } }\n");
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
   g(dir, 'init', '-q');
   g(dir, 'add', '-A');
@@ -133,6 +136,13 @@ test('a schema split out of a contract is a contract too: removing its property 
   assert.equal(obligation.builtin, 'contract-breaking');
   assert.equal(result.verdict, 'fail');
   assert.match(result.detail, /api\/schemas\/pet\.yaml: removed properties\.owner/);
+});
+
+test('a path item $ref\'d into its own file is a contract too: removing its operation fails (#571)', async () => {
+  const { obligation, result } = await verifyContract(['api/paths/pets.yaml'], edit('api/paths/pets.yaml', /post:\n.*\n/, ''));
+  assert.equal(obligation.builtin, 'contract-breaking');
+  assert.equal(result.verdict, 'fail');
+  assert.match(result.detail, /api\/paths\/pets\.yaml: removed POST/);
 });
 
 test('removing or renaming a proto field fails the obligation and names the field', async () => {

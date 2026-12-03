@@ -14,7 +14,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { loadAdapters } from '../../adapters/registry.mjs';
-import { breakingChanges, contractFormat, contractSurface } from '../../adapters/contracts/breaking.mjs';
+import { breakingChanges, contractFormat, contractSurface, declaringIn } from '../../adapters/contracts/breaking.mjs';
 import { brokerExec } from '../broker/broker.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { guidanceFor, loadGuidance, protectedByGuidance } from '../core/guidance.mjs';
@@ -37,7 +37,7 @@ const showAt = (worktree, rev, p) => {
 
 /** The contract format of `path` as it is at `rev` (#535): its own content, or a contract in a directory above it. */
 export const contractFormatAt = (worktree, rev, path) => contractFormat(path, (p) => showAt(worktree, rev, p),
-  (dir) => git(worktree, ['ls-tree', '-z', '--name-only', rev, '--', dir ? `${dir}/` : '.'], { check: false }).stdout.split('\0').filter(Boolean));
+  (dir) => git(worktree, declaringIn(dir, rev), { check: false }).stdout.split('\0').filter(Boolean).map((p) => p.slice(rev.length + 1)));
 
 export function changedPaths(worktree, base) {
   const out = git(worktree, ['diff', '--cached', '--name-status', '-z', '--no-renames', base]).stdout.split('\0').filter(Boolean);

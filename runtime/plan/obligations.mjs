@@ -3,9 +3,10 @@
 // add to it. Executed obligations name a configured command or a built-in runtime check;
 // the rest require a human attestation and say so.
 
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { contractFormat } from '../../adapters/contracts/breaking.mjs';
+import { contractFormat, declaringIn } from '../../adapters/contracts/breaking.mjs';
+import { git } from '../apply/git.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { plannedDocsOnly } from '../policy/kinds.mjs';
 import { DEP_MANIFESTS } from '../policy/risk.mjs';
@@ -20,13 +21,7 @@ const touchesContracts = (slice, root) => [...(slice.changes ?? []).map((c) => c
   } catch {
     return null;
   }
-}, (dir) => {
-  try {
-    return root ? readdirSync(join(root, dir)).map((n) => (dir ? `${dir}/${n}` : n)) : [];
-  } catch {
-    return [];
-  }
-}));
+}, (dir) => (root ? git(root, declaringIn(dir), { check: false }).stdout.split('\0').filter(Boolean) : [])));
 
 /** The finding ids a slice was planned from (decomposition and other sources are not findings). */
 export const findingSources = (body) => (body.sources ?? []).filter((s) => /^F-\d+$/.test(s));
