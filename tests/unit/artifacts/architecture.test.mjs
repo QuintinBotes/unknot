@@ -5,7 +5,7 @@ import { architectureViews, renderDsmPage, renderStylesPage, renderViewPage } fr
 import { plain } from '../../../runtime/artifacts/mermaid.mjs';
 import { distributedMonolith, edge, eventDriven, imp, layeredMonolith, microservices, mod, node } from '../../fixtures/artifacts/systems.mjs';
 
-const VIEWS = ['landscape', 'context', 'containers', 'components', 'deployment', 'sequences', 'data_ownership', 'trust_boundaries', 'cycles', 'build_deploy_coupling'];
+const VIEWS = ['landscape', 'context', 'containers', 'components', 'deployment', 'sequences', 'data_ownership', 'trust_boundaries', 'cycles', 'build_deploy_coupling', 'team_ownership'];
 const styleOf = (r, name) => r.styles.find((s) => s.style === name);
 
 test('every view has mermaid, notes and the five evidence labels', () => {

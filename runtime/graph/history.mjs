@@ -5,7 +5,9 @@
 //
 // Privacy (spec §21.3): author identity is reduced to a sha256 of the lowercased email at
 // parse time. The email itself is never stored or returned, and nothing here ranks people;
-// ownership shares exist only so a caller can map hashes to teams.
+// ownership shares exist only so a caller can map hashes to teams. The one identity that
+// reaches a graph fact is a path's top window author, as `email:<16-hex sha256 prefix>`, the
+// pseudonym the ownership adapter gives e-mail owners: the team view's fallback owner (#533).
 
 import { createHash } from 'node:crypto';
 
@@ -227,12 +229,15 @@ export function ownershipShares(commits) {
   return out;
 }
 
-/** Summarize author shares while identities are in memory. Only aggregate counts reach graph facts. */
+/** Summarize author shares while identities are in memory: counts, plus the top author's pseudonym and share. */
 export function contributorCounts(commits) {
   const result = new Map();
   for (const [path, shares] of ownershipShares(commits)) {
     const squares = [...shares.values()].reduce((sum, share) => sum + share * share, 0);
-    result.set(path, { contributors: shares.size, effective_contributors: 1 / squares });
+    // Shares are sorted by hash, so a tie goes to the smaller hash.
+    const [top, share] = [...shares].reduce((best, s) => (s[1] > best[1] ? s : best));
+    result.set(path, { contributors: shares.size, effective_contributors: 1 / squares,
+      ...(top && { top_author: `email:${top.slice(0, 16)}`, top_author_share: +share.toFixed(3) }) });
   }
   return result;
 }

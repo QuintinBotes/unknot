@@ -11,6 +11,7 @@ import {
   appModules, dataAccess, dedupe, dirOf, edgesOf, isTestNode, moduleOf, publicEntries, riskyRole, scopedGraph, systemDeployables, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
 } from './model.mjs';
 import { classifyStyles } from './styles.mjs';
+import { teamOwnership } from './team-ownership.mjs';
 
 /** "1 container", "2 containers", "0 containers". */
 const pl = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -843,6 +844,7 @@ export function architectureViews(graph, { scope = [], maxNodes = 60, container 
     trust_boundaries: () => trustBoundaries(g, max),
     cycles: () => cycles(g),
     build_deploy_coupling: () => buildDeployCoupling(g, max),
+    team_ownership: () => teamOwnership(g, max),
   };
   const views = {};
   for (const [name, build] of Object.entries(builders)) views[name] = timed(name, build);
@@ -863,6 +865,7 @@ export const VIEW_TITLES = {
   trust_boundaries: 'Trust boundaries and privilege paths',
   cycles: 'Dependency cycles',
   build_deploy_coupling: 'Build and deployment coupling',
+  team_ownership: 'Team ownership and cross-team co-change',
 };
 
 const evidenceTable = (ev) => ['| Label | Elements |', '|---|---:|', ...Object.entries(ev).map(([k, v]) => `| ${k} | ${v} |`)].join('\n');
