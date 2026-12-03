@@ -56,6 +56,12 @@ export function checkoutState(root) {
   };
 }
 
+/** Paths under `root`, relative to it, whose working tree differs from HEAD (staged or not). */
+export function uncommittedPaths(root) {
+  const r = git(root, ['diff', '--relative', '--name-only', '-z', 'HEAD', '--', '.'], { check: false });
+  return r.status === 0 ? r.stdout.split('\0').filter(Boolean) : [];
+}
+
 /**
  * A notice when what was mapped may not be what the team works on: a branch other than the
  * default, one behind its upstream or the default, a detached HEAD, uncommitted changes. Null

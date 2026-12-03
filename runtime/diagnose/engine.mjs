@@ -3,10 +3,11 @@
 // mandatory `retain` alternative, pattern fit, required approvers, schema validation,
 // stable ids across runs, and suppression by human decisions.
 
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { resolveInside } from '../core/paths.mjs';
 import { validateArtifact } from '../core/schema.mjs';
 import { pathInScope, scopePredicate, unmatchedScopeWarning } from '../core/scope.mjs';
 import { head } from '../apply/git.mjs';
@@ -15,7 +16,7 @@ import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
-import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, impactOf, impactRank } from './impact.mjs';
+import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, describeHotspots, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { DETECTORS } from './detectors/index.mjs';
@@ -255,6 +256,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const commit = ctx.store.meta('mapped_commit') || null;
   // Co-change the map could not measure (#78) is not evidence that a coupling is gone: those findings stay as they are.
   const history = JSON.parse(ctx.store.meta('mapped_history') ?? 'null');
+  const uncommitted = new Set(JSON.parse(ctx.store.meta('mapped_uncommitted') ?? '[]'));
   const unmeasured = history?.unmeasured;
   if (!history?.window_measured) analysis.history_gap = history?.window_gap ?? unmeasured ?? 'windowed history unmeasured; rerun map';
   const heldKinds = new Set(unmeasured ? detectors.filter((d) => d.needs_history).flatMap((d) => d.kinds) : []);
@@ -286,7 +288,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     const f = finalize(draft, detector, { ...global, ...scopeSignals(g, subject) }, config, g);
     if (!inScope(f)) continue;
     if (Object.hasOwn(frozen, f.fingerprint)) f.baselined = true;
-    if (detector.category === 'local' || detector.category === 'module') Object.assign(f.measurements, changeFrequency(f.scope, g, history));
+    if (detector.category === 'local' || detector.category === 'module') Object.assign(f.measurements, changeFrequency(f.scope, g, history, detector.category === 'local' ? f.evidence?.[0]?.ref : null, uncommitted));
     const v = validateArtifact('finding', { ...f, id: 'F-0000' });
     if (!v.valid) {
       errors.push({ detector: detector.id, error: `invalid finding ${f.kind}: ${v.errors.slice(0, 2).map((e) => `${e.path} ${e.message}`).join('; ')}` });
@@ -360,7 +362,9 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const warning = unmatchedScopeWarning(g, scoped);
   return { findings: named?.findings ?? ranked, stats, errors, analysis, ...(warning && { warning }),
     ...(named && { objective: named.objective, hidden: named.hidden, hidden_kinds: named.hidden_kinds }),
-    ...(hotspots && { hotspots: churnHotspots(g.nodes('module'), scoped, history) }) };
+    ...(hotspots && { hotspots: describeHotspots(churnHotspots(g.nodes('module'), scoped, history), g, (path) => {
+      try { return readFileSync(resolveInside(ctx.root, path).real, 'utf8'); } catch { return null; }
+    }, uncommitted) }) };
 }
 
 /** Why a finding was rejected; mirrors the accuracy corpus labels (docs/accuracy.md). */

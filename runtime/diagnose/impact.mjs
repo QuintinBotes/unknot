@@ -1,14 +1,35 @@
 // What fixing a finding is worth, by kind (#76): the ranking reads this before any tie-breaker.
 // A kind with no row is measured by the distinct files in its scope. docs/concepts.md lists them.
 
+import { commitsTouching, indentComplexity } from '../graph/history.mjs';
+
 export const IMPACT = {
   'module.dependency-cycle': { measure: 'cycle.size + cycle.cut_edges: the files in the cycle and the edges that must go', of: (m) => (m['cycle.size'] ?? 0) + (m['cycle.cut_edges'] ?? 0) },
   'module.package-cycle': { measure: 'cycle.size: the packages in the cycle', of: (m) => m['cycle.size'] ?? 0 },
   'module.hub-module': { measure: 'module.fan_in × module.loc / 100: how many files a change can reach, times how much there is to change (in hundreds of lines, so it reads on the scale of a file count)', of: (m) => ((m['module.fan_in'] ?? 0) * (m['module.loc'] ?? 0)) / 100 },
 };
 
-/** The busiest file in a multi-file finding supplies its churn. A measured quiet file has zero commits. */
-export function changeFrequency(scope, graph, history) {
+const churnMultiplier = (commits) => 1 + Math.min(1, Math.log2(1 + commits) / 6);
+
+/**
+ * Window commits that changed a line of a function or method node, or null when unmeasured (#527).
+ * A file with uncommitted changes when mapped (`uncommitted`) is unmeasured: its function lines
+ * are the working tree's, its window ranges HEAD's.
+ */
+export function functionChurn(graph, node, uncommitted) {
+  if (!node?.path || (node.type !== 'function' && node.type !== 'method') || uncommitted?.has(node.path)) return null;
+  const start = node.attrs?.start_line;
+  const end = node.attrs?.end_line ?? (Number.isInteger(node.attrs?.lines) ? start + node.attrs.lines - 1 : undefined);
+  const lines = graph.node(`module:${node.path}`)?.attrs?.window_lines;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || !lines) return null;
+  return commitsTouching(lines, start, end);
+}
+
+/**
+ * The busiest file in a multi-file finding supplies its churn. A measured quiet file has zero commits.
+ * A finding about one function or method also gets that function's own churn (`ref`, #527), a second multiplier.
+ */
+export function changeFrequency(scope, graph, history, ref = null, uncommitted = undefined) {
   if (!history?.window_measured) return { 'module.churn': null, 'module.last_change': null, 'module.churn_basis': history?.window_gap ?? history?.unmeasured ?? 'history unmeasured; rerun map' };
   let commits = 0;
   let latest = null;
@@ -19,7 +40,9 @@ export function changeFrequency(scope, graph, history) {
       latest = attrs.window_last_change;
     }
   }
-  return { 'module.churn': commits, 'module.last_change': latest, 'module.churn_multiplier': 1 + Math.min(1, Math.log2(1 + commits) / 6) };
+  const fn = functionChurn(graph, ref && graph.node(ref), uncommitted);
+  return { 'module.churn': commits, 'module.last_change': latest, 'module.churn_multiplier': churnMultiplier(commits),
+    ...(fn !== null && { 'function.churn': fn, 'function.churn_multiplier': churnMultiplier(fn) }) };
 }
 
 /** Find the elbow of the descending, scoped file/commit curve. The elbow's entire
@@ -49,7 +72,35 @@ export function churnHotspots(modules, scoped, history) {
   return { measured: true, cutoff, files: cutoff === null ? [] : files.filter((f) => f.commits > cutoff) };
 }
 
-export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size) * (f.measurements?.['module.churn_multiplier'] ?? 1);
+/**
+ * Each hotspot file's indentation complexity now (in indents: four spaces or a tab, summed over its
+ * lines), its change over the window's commits, and the functions those commits changed most (#527).
+ * Hotspots then run by commits × complexity, CodeScene-style. `read` returns a file's text or null.
+ */
+export function describeHotspots(hot, graph, read, uncommitted = undefined) {
+  const paths = new Set(hot.files.map((f) => f.path));
+  const functions = new Map();
+  for (const type of ['function', 'method']) {
+    for (const n of graph.nodes(type)) {
+      if (!paths.has(n.path)) continue;
+      const commits = functionChurn(graph, n, uncommitted);
+      if (commits) (functions.get(n.path) ?? functions.set(n.path, []).get(n.path)).push({ name: n.name ?? n.id, line: n.attrs.start_line, commits });
+    }
+  }
+  const files = hot.files.map((f) => {
+    const text = read(f.path);
+    const delta = graph.node(`module:${f.path}`)?.attrs?.window_indent_delta;
+    const top = (functions.get(f.path) ?? []).sort((a, b) => b.commits - a.commits || a.line - b.line).slice(0, 3);
+    return { ...f, complexity: text === null ? null : Math.round(indentComplexity(text) / 4),
+      complexity_trend: Number.isFinite(delta) ? Math.round(delta / 4) : null, top_functions: top };
+  });
+  const weight = (f) => f.commits * Math.max(1, f.complexity ?? 1);
+  files.sort((a, b) => weight(b) - weight(a) || b.commits - a.commits || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { ...hot, files };
+}
+
+export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size)
+  * (f.measurements?.['module.churn_multiplier'] ?? 1) * (f.measurements?.['function.churn_multiplier'] ?? 1);
 
 /** The priority scaled by the square root of impact, so a large subject outranks a cheap small one. */
 export const impactRank = (f) => f.priority.score * Math.sqrt(1 + impactOf(f));
