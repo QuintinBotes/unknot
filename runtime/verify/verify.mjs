@@ -23,6 +23,8 @@ import { casPut } from '../state/cas.mjs';
 import { appendEvent, signCheckpoint } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
 import { CHECKS, changedPaths, graphPair } from './checks.mjs';
+import { contractFormat } from '../../adapters/contracts/breaking.mjs';
+import { git } from '../apply/git.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
 import { emitProofBundle } from './bundle.mjs';
 import { evidenceValid } from './evidence-valid.mjs';
@@ -65,6 +67,13 @@ function assertArchitecturePlan(planned, config) {
   }
 }
 
+/** A patch that changes a contract its plan did not name must still prove compatibility (#535). */
+function assertContractPlan(slice, planned, changes) {
+  if (slice.body.contract_break || planned.some((o) => o.body.builtin === 'contract-breaking')) return;
+  const hit = changes.find((c) => c.status !== 'A' && contractFormat(c.path, () => git(slice.worktree, ['show', `${slice.baseline_commit}:${c.path}`], { check: false }).stdout));
+  if (hit) throw new UnknotError('UK_STATE_CONFLICT', `The patch changes the contract ${hit.path}, which the approved plan did not name; replan the slice so its plan includes the contract compatibility obligation.`, { slice_id: slice.id });
+}
+
 /** A policy change between verification and approval must be covered by the evidence used for acceptance. */
 export function assertArchitectureEvidence(ctx, slice, config) {
   if (!Object.keys(config.architecture?.rules ?? {}).length) return;
@@ -99,6 +108,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   const changes = changedPaths(slice.worktree, slice.baseline_commit);
   const planned = obligationsOf(ctx, sliceId);
   assertArchitecturePlan(planned, config);
+  assertContractPlan(slice, planned, changes);
   replayObligation(slice, planned);
   // A slice a delegation may accept runs every obligation now: a pass recorded earlier is a stored row, which never counts for it.
   const obligations = planned.filter((o) => !o.requires_human && (runAll || o.status !== 'pass' ||

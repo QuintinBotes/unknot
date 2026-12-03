@@ -89,6 +89,7 @@ export function createSlice(ctx, { config, campaignId, draft, actor }, { persist
     ...(draft.infra ? { infra: draft.infra } : {}),
     ...(draft.declared_risk ? { declared_risk: draft.declared_risk } : {}),
     ...(draft.rationale ? { rationale: draft.rationale } : {}),
+    ...(draft.contract_break ? { contract_break: String(draft.contract_break) } : {}),
   };
   if (body.scope.include.length === 0) throw new UnknotError('UK_SCHEMA_INVALID', `slice "${draft.objective}" has no included scope; every slice declares what it may touch`);
   if (config.security.dependency_changes === 'forbidden' && body.changes.some((c) => matchAny(c.path, DEP_MANIFESTS))) {
