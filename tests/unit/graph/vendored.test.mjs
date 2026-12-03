@@ -38,3 +38,27 @@ test('census: vendored libraries are recognised by banner, header and directory'
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('census: vendor directories in any case, minified files, versioned library directories and committed bundles (#539)', () => {
+  const root = mkTmp(join(tmpdir(), 'unknot-census-'));
+  try {
+    const put = (p, c = 'var a = 1;\n') => {
+      mkdirSync(join(root, p.split('/').slice(0, -1).join('/') || '.'), { recursive: true });
+      writeFileSync(join(root, p), c);
+    };
+    const vendored = ['a/b/Vendor/x.js', 'vendors/y.js', 'lib/z.min.js', 'site/z.min.css', 'wwwroot/lib-1.2.3/q.js', 'web/static/js/font-awesome-4.7.0/fa.js'];
+    const generated = ['wwwroot/Scripts/bundle.js', 'wwwroot/Scripts/app.js'];
+    // A capitalised `Vendors/` in C# is the project's own namespace (nopCommerce's Nop.Services/Vendors).
+    const source = ['src/vendored_helpers.js', 'src/vendor.ts', 'src/lib-1.2.3/q.js', 'wwwroot/Scripts/own.js', 'wwwroot/Scripts/v1.2.3.js', 'src/Nop.Services/Vendors/VendorService.cs', 'src/Shop/Vendor/VendorModel.cs'];
+    for (const p of [...vendored, ...generated, ...source]) put(p);
+    put('wwwroot/Scripts/bundle.map', '{"version":3,"sources":["<anon>"]}');
+    put('wwwroot/Scripts/app.js.map', '{"version":3,"sources":["app.ts"]}');
+    const { files } = census(root, { config: {} });
+    const by = Object.fromEntries(files.map((f) => [f.path, f.kind]));
+    for (const p of vendored) assert.equal(by[p], 'vendored', p);
+    for (const p of generated) assert.equal(by[p], 'generated', p);
+    for (const p of source) assert.equal(by[p], 'source', p);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
