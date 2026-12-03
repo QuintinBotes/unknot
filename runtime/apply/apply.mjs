@@ -29,7 +29,7 @@ import { digest } from '../core/canonical.mjs';
 import { applyTransform } from './transform.mjs';
 import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
 import { assertAnchors } from './anchors.mjs';
-import { head } from './git.mjs';
+import { git, head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
 function assertSharedDecision(slice) {
@@ -194,7 +194,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
     if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
       record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
-  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
+  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, base_branch: git(ctx.root, ['symbolic-ref', '-q', '--short', 'HEAD'], { check: false }).stdout.trim() || null, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null, delegation_id: delegation.delegation?.id ?? null } });
   return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };
@@ -231,7 +231,7 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   // The worktree, branch and baseline are confirmed from git before anything is staged (#505);
   // under a delegation the baseline must be in its signed base branch.
   const delegated = delegationOfSlice(ctx, sliceId);
-  assertAnchors(ctx, slice, delegated ? `apply finish under delegation ${delegated.id}` : 'apply finish', delegated ? { baseBranch: delegated.body.base_branch ?? null } : {});
+  assertAnchors(ctx, slice, delegated ? `apply finish under delegation ${delegated.id}` : 'apply finish', delegated ? { baseBranch: delegated.body.base_branch ?? null } : { config: cfg.config });
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
   let provenance = null;

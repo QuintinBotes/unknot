@@ -20,8 +20,7 @@ import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.
 import { git } from '../apply/git.mjs';
 import { anchorProblems, baseBranchProblem } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
-import { auditPublicKeyPem } from '../core/keys.mjs';
-import { appendEvent, verifyLedger } from '../state/ledger.mjs';
+import { appendEvent, ledgerProblems } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
@@ -136,18 +135,6 @@ export function plannedRisk(ctx, slice) {
     if (riskRank(planned) > riskRank(risk)) risk = planned;
   }
   return risk;
-}
-
-/** Why the ledger cannot be trusted (empty when its hash chain and signatures verify against the audit key in UNKNOT_HOME). */
-export function ledgerProblems(ctx) {
-  let pub;
-  try {
-    pub = auditPublicKeyPem(ctx.projectId);
-  } catch {
-    return ['the ledger cannot be verified: no audit key for this project in UNKNOT_HOME'];
-  }
-  const r = verifyLedger(ctx.store, pub);
-  return r.ok ? [] : [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
 }
 
 /** Why this delegation's bounds do not cover the slice's plan (empty when they do). */

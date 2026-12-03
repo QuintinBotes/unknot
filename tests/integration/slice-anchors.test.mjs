@@ -86,7 +86,7 @@ test('a baseline rewritten to a commit made in the worktree is refused by apply 
   const x = g(t.wt, 'rev-parse', 'HEAD').trim();
   t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', x, t.sid);
   writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
-  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), (e) => /apply finish refused/.test(e.message) && /is not the commit the slice started from/.test(e.message) && /no local branch other than slice branches/.test(e.message));
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), (e) => /apply finish refused/.test(e.message) && /is not the commit the slice started from/.test(e.message) && /is not in the history of/.test(e.message));
   // Even with the slice moved on to VERIFYING by a row edit, verify refuses before running anything.
   t.ctx.store.run("UPDATE slices SET state = 'VERIFYING', diff_hash = 'sha256:x' WHERE id = ?", t.sid);
   await assert.rejects(verifySlice(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), (e) => /verify refused/.test(e.message) && /not the commit the slice started from/.test(e.message));
@@ -113,4 +113,26 @@ test('accept and rollback check the anchors too; a genuine slice is accepted', {
   t.end();
   t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', g(t.dir, 'rev-parse', 'HEAD~1').trim(), t.sid);
   await assert.rejects(rollback({ positional: [t.sid], flags: { cwd: t.dir } }), /rollback refused.*not the commit the slice started from/);
+});
+
+test('a fake local branch and a forged apply.started event do not anchor a rewritten baseline', { timeout: 180_000 }, async () => {
+  const t = await approvedSlice('forged');
+  const startBranch = JSON.parse(t.ctx.store.get("SELECT payload FROM events WHERE type = 'apply.started' AND slice_id = ?", t.sid).payload).base_branch;
+  assert.equal(startBranch, g(t.dir, 'symbolic-ref', '--short', 'HEAD').trim(), 'apply start records the branch the checkout was on');
+  writeFileSync(join(t.wt, 'db/schema.sql'), 'drop table orders;\n');
+  g(t.wt, 'add', '-A');
+  g(t.wt, 'commit', '-qm', 'wip');
+  const x = g(t.wt, 'rev-parse', 'HEAD').trim();
+  g(t.dir, 'branch', 'tmp', x);
+  t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', x, t.sid);
+  // Without a forged event: the baseline is not the recorded one, nor in the start branch (the fake branch does not count).
+  assert.match(anchorProblems(t.ctx, loadSlice(t.ctx, t.sid)).join(' '), new RegExp(`not the commit the slice started from.*not in the history of ${startBranch}`));
+  // With one: the ledger no longer verifies, so nothing it says is trusted.
+  const { canonicalJSON } = await import('../../runtime/core/canonical.mjs');
+  const { nowISO } = await import('../../runtime/core/clock.mjs');
+  const prev = JSON.parse(t.ctx.store.get("SELECT payload FROM events WHERE type = 'apply.started' AND slice_id = ?", t.sid).payload);
+  t.ctx.store.insert('events', { id: 'ev-forged1', schema_version: '1.0', type: 'apply.started', slice_id: t.sid, actor: 'runtime:x', payload: canonicalJSON({ ...prev, baseline: x, base_branch: 'tmp' }), at: nowISO(), prev_hash: 'sha256:x', hash: 'sha256:bogus', signature: null });
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /apply finish refused.*ledger is broken/);
+  t.end();
 });

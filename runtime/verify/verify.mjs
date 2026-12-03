@@ -90,7 +90,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   // Nothing runs in the worktree, and nothing is measured against the baseline, until git confirms both (#505).
   const { delegationOfSlice } = await import('../policy/delegations.mjs');
   const delegated = delegationOfSlice(ctx, sliceId);
-  assertAnchors(ctx, slice, 'verify', delegated ? { baseBranch: delegated.body.base_branch ?? null } : {});
+  const anchorNotes = assertAnchors(ctx, slice, 'verify', delegated ? { baseBranch: delegated.body.base_branch ?? null } : { config });
   const staged = stagePatch(slice.worktree, slice.baseline_commit);
   if (staged.diff_hash !== slice.diff_hash) {
     throw new UnknotError('UK_STATE_CONFLICT', `the worktree changed after apply finish (diff ${staged.diff_hash.slice(0, 19)}… ≠ ${slice.diff_hash.slice(0, 19)}…); re-run \`unknot apply ${sliceId} finish\``, { slice_id: sliceId });
@@ -107,7 +107,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
-  const checkNotes = [];
+  const checkNotes = [...anchorNotes];
   const guide = guidanceForScope(ctx.root, slice.body.scope.include, loadGuidance(ctx.root));
   // Hook checks run on what the slice changed, so a violation elsewhere does not block it (#137).
   // Deleted paths are left out; changedPaths has no renames, so a renamed file is under its new name.

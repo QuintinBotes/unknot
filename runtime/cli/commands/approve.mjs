@@ -29,7 +29,7 @@ export async function accept(ctx, cfg, slice, status, approver, { actor = `human
   const { assertAnchors } = await import('../../apply/anchors.mjs');
   const { delegationOfSlice } = await import('../../policy/delegations.mjs');
   const delegated = delegationOfSlice(ctx, slice.id);
-  assertAnchors(ctx, slice, 'accept', delegated ? { baseBranch: delegated.body.base_branch ?? null } : {});
+  assertAnchors(ctx, slice, 'accept', delegated ? { baseBranch: delegated.body.base_branch ?? null } : { config: cfg.config });
   // What is accepted must be what was reviewed: re-stage the worktree and compare the hash.
   const { stagePatch } = await import('../../apply/worktree.mjs');
   const now = stagePatch(slice.worktree, slice.baseline_commit).diff_hash;
