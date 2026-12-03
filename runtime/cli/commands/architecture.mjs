@@ -16,7 +16,7 @@ import { architectureViolations } from '../../graph/architecture-rules.mjs';
 import { BASELINE_PATH, baselineFor, writeBaseline } from '../../graph/architecture-baseline.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
-import { architectureViews, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
+import { architectureViews, renderDsmPage, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
 import { architectureDelta, computeDelta } from '../../artifacts/delta.mjs';
 import { plain } from '../../artifacts/mermaid.mjs';
 import { architectureMetrics, renderMetricsTable } from '../../artifacts/metrics.mjs';
@@ -140,6 +140,7 @@ export async function run({ positional, flags }) {
     const pages = new Map();
     for (const [name, v] of Object.entries(result.views)) pages.set(`unknot-${name.replace(/_/g, '-')}.md`, renderViewPage(name, v));
     pages.set('unknot-events.md', renderEventsPage(result.events));
+    pages.set('unknot-dsm.md', renderDsmPage(result.dsm));
     pages.set('styles.md', renderStylesPage(result.styles, result.labels));
     if (result.views.containers.structurizr) pages.set('workspace.dsl', `${result.views.containers.structurizr}\n`);
     if (flags.metrics) {
