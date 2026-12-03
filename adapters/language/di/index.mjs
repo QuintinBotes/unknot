@@ -4,19 +4,22 @@
 // class/interface nodes the language adapters emitted and states what the container
 // decides: the service type RESOLVES_TO its implementation, and the registering module
 // DEPENDS_ON the module holding that implementation (runtime wiring, so a registered
-// implementation nothing imports is not dead code). Resolution is by simple name: a type
-// declared in the registering file wins, otherwise the name must match exactly one type
-// in the repository. No match, or several, means unresolved and no edge for that side.
+// implementation nothing imports is not dead code). In a C# file a name resolves first through the
+// namespaces the file sees (its own, its `using`s and aliases, a qualifier such as `Admin.Foo`), as the
+// C# linker resolves type names (generic/csharp.mjs). Otherwise by simple name: a type declared in the
+// registering file wins, else the name must match exactly one type in the repository. No match, or
+// several, means unresolved and no edge for that side.
 // Where a SCIP index covers the registering file, the type the index names on the registration's
 // line wins over the name (so `Ns.B.Foo` is not confused with `Ns.A.Foo`); the name path is the fallback.
 
 import { assertFact, edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
-import { codeLanguageIds, globsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
+import { codeLanguageIds, globsFor, language, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { MAX_TEXT } from '../contract-scan.mjs';
-import { diCandidates, simpleTypeName } from '../di-ops.mjs';
+import { diCandidates, qualifiedTypeName, simpleTypeName } from '../di-ops.mjs';
+import { csharpScope, qualifiedType, visibleTypes } from '../generic/csharp.mjs';
 
 const ID = 'di';
-const VERSION = '0.1.2';
+const VERSION = '0.1.3';
 const EXTRACTOR = `${ID}@${VERSION}`;
 const MAX_FACTS = 5000;
 
@@ -33,17 +36,18 @@ function capFacts(facts) {
 const registers = (f) => f.kind === 'node' && f.type === 'module' && f.provenance?.extractor === EXTRACTOR && Boolean(f.attrs?.di_candidates);
 
 // Bump when what a file's entry in the kept type index holds changes.
-const STATE = 1;
+const STATE = 2;
 // The files changed since a kept index this version can build on; null: every file is read.
 const keptSince = (inc) => (inc?.changed && inc.previous?.v === STATE ? inc.changed : null);
 
-/** One file's class/interface nodes, in fact order, as [simple name, id, declaring path]. */
+/** One file's class/interface nodes, in fact order, as [simple name, id, declaring path, C# namespace if any]. */
 function typesOf(path, facts) {
   const out = [];
   for (const f of facts) {
     if (f.kind !== 'node' || (f.type !== 'class' && f.type !== 'interface')) continue;
     const simple = simpleTypeName(String(f.name ?? '').split('#').pop());
-    if (simple && /^[A-Za-z_$][\w$]*$/.test(simple)) out.push([simple, f.id, f.path ?? path]);
+    const ns = f.attrs?.cs_namespace;
+    if (simple && /^[A-Za-z_$][\w$]*$/.test(simple)) out.push([simple, f.id, f.path ?? path, ...(ns ? [ns] : [])]);
   }
   return out;
 }
@@ -64,20 +68,27 @@ function typeIndex(factsByFile, inc) {
   }
   const byName = new Map();
   const byFile = new Map();
+  // C# types by namespace, shaped as the C# linker reads them: simple name to [{ ns }], full name to declarations.
+  const byNs = new Map();
+  const full = new Map();
   const add = (map, key, entry) => {
     const list = map.get(key) ?? [];
     if (!list.some((e) => e.id === entry.id)) list.push(entry);
     map.set(key, list);
   };
   for (const path of Object.keys(types).sort()) {
-    for (const [simple, id, at] of types[path]) {
+    for (const [simple, id, at, ns] of types[path]) {
       const entry = { id, path: at };
       add(byName, simple, entry);
+      if (ns) {
+        add(byNs, simple, { ...entry, ns });
+        add(full, `${ns}.${simple}`, entry);
+      }
       if (!byFile.has(at)) byFile.set(at, new Map());
       add(byFile.get(at), simple, entry);
     }
   }
-  return { byName, byFile, types };
+  return { byName, byFile, byNs, full, types };
 }
 
 export default {
@@ -107,8 +118,16 @@ export default {
   linkInput: { gate: registers, reads: registers, changed: keptSince },
 
   link(ctx) {
-    const { byName, byFile, types } = typeIndex(ctx.factsByFile, ctx.incremental);
-    const resolve = (raw, registeringPath, line) => {
+    const { byName, byFile, byNs, full, types } = typeIndex(ctx.factsByFile, ctx.incremental);
+    // What a C# registering file's namespaces and usings make of a name: one declaration, or null.
+    const throughNamespaces = (raw, scope) => {
+      const q = qualifiedTypeName(raw);
+      if (!scope || !q) return null;
+      const al = scope.alias.get(q);
+      const hits = q.includes('.') ? qualifiedType(q, scope, full)?.hits : al ? full.get(al.spec) : visibleTypes(q, scope, byNs);
+      return hits?.length === 1 ? hits[0] : null;
+    };
+    const resolve = (raw, registeringPath, line, scope, qualified) => {
       const simple = simpleTypeName(raw);
       if (!simple || !/^[A-Za-z_$][\w$]*$/.test(simple)) return null;
       const named = (ctx.semantic?.get(registeringPath)?.types?.get(line) ?? []).filter((t) => t.name === simple);
@@ -116,6 +135,8 @@ export default {
         const hit = byFile.get(named[0].path)?.get(simple);
         if (hit?.length === 1) return { ...hit[0], semantic: true };
       }
+      const inScope = throughNamespaces(qualified ?? raw, scope);
+      if (inScope) return inScope;
       const local = byFile.get(registeringPath)?.get(simple);
       if (local?.length) return local.length === 1 ? local[0] : null;
       const all = byName.get(simple);
@@ -137,13 +158,18 @@ export default {
       const module = facts.find((f) => f.kind === 'node' && f.type === 'module'
         && f.provenance.extractor === EXTRACTOR && f.attrs?.di_candidates);
       if (!module) continue;
+      // The registering file's namespaces and usings, from the C# module fact the generic adapter states.
+      const cs = facts.find((f) => f.kind === 'node' && f.type === 'module' && Array.isArray(f.attrs?.namespaces)
+        && language(f.attrs.language)?.genericSyntax?.memberLinker === 'namespace');
+      // shortcut: another file's `global using` is not read, so a name only it imports falls to the simple-name rule; read them if that misses registrations.
+      const scope = cs ? csharpScope(cs.attrs) : null;
       const candidates = [...module.attrs.di_candidates].sort((a, b) => (a.index - b.index)
         || (a.service < b.service ? -1 : a.service > b.service ? 1 : 0)
         || (a.implementation < b.implementation ? -1 : a.implementation > b.implementation ? 1 : 0));
       for (const c of candidates) {
         registrations++;
-        const svc = resolve(c.service, path, c.line);
-        const impl = resolve(c.implementation, path, c.line);
+        const svc = resolve(c.service, path, c.line, scope, c.service_qualified);
+        const impl = resolve(c.implementation, path, c.line, scope, c.implementation_qualified);
         if (!svc || !impl) unresolved++;
         else if (svc.semantic || impl.semantic) semantic++;
         const pv = P(path, c.line, c.scanned ? 'low' : 'medium');

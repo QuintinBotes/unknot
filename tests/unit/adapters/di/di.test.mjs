@@ -278,7 +278,7 @@ for (const c of LINKS) {
     assert.equal(edge.attrs.lifetime, c.lifetime);
     assert.equal(edge.attrs.registered_in, c.registeredIn);
     assert.ok(Number.isInteger(edge.attrs.line));
-    assert.equal(edge.provenance.extractor, 'di@0.1.2');
+    assert.equal(edge.provenance.extractor, 'di@0.1.3');
     assert.equal(edge.provenance.source_type, 'inference');
     assert.equal(edge.provenance.confidence, c.confidence ?? 'medium');
     const depends = diLinked.filter((f) => f.kind === 'edge' && f.type === 'DEPENDS_ON');
@@ -335,6 +335,31 @@ test('a type declared in the registering file wins over a same-named type elsewh
   assert.deepEqual(diLinked.filter((f) => f.type === 'DEPENDS_ON'), []);
 });
 
+// Two namespaces each declaring Widget (#547): the registering file's usings, namespace and qualifier choose.
+const CS_WIDGETS = {
+  'Contracts/IWidget.cs': 'public interface IWidget\n{\n}\n',
+  'Shop/Widget.cs': 'namespace Shop;\npublic class Widget : IWidget\n{\n}\n',
+  'Admin/Widget.cs': 'namespace Admin;\npublic class Widget : IWidget\n{\n}\n',
+  'Web/Factories/Widget.cs': 'namespace Web.Factories;\npublic class Widget : IWidget\n{\n}\n',
+};
+const startup = (usings, ns, impl) => `${usings.map((u) => `using ${u};\n`).join('')}namespace ${ns};\npublic class Startup\n{\n    void Register(IServiceCollection services) { services.AddScoped<IWidget, ${impl}>(); }\n}\n`;
+
+for (const [name, usings, ns, raw, want] of [
+  ['a qualifier names the namespace whatever the usings import', ['Shop'], 'App', 'Admin.Widget', 'Admin/Widget.cs'],
+  ['a full name resolves as written', ['Shop'], 'App', 'global::Admin.Widget', 'Admin/Widget.cs'],
+  ['a qualifier resolves under the file\'s own namespace', ['Shop'], 'Web.Infrastructure', 'Factories.Widget', 'Web/Factories/Widget.cs'],
+  ['an unqualified name resolves through the one using that declares it', ['Shop', 'System'], 'App', 'Widget', 'Shop/Widget.cs'],
+  ['the file\'s own namespace wins over a using', ['Shop'], 'Admin', 'Widget', 'Admin/Widget.cs'],
+  ['an unqualified name two usings import stays unresolved', ['Shop', 'Admin'], 'App', 'Widget', null],
+]) {
+  test(`C# namespaces: ${name} (#547)`, async () => {
+    const { diLinked, stats } = await factsFor(L.CSHARP, { 'App/Startup.cs': startup(usings, ns, raw), ...CS_WIDGETS });
+    const resolves = diLinked.filter((f) => f.type === 'RESOLVES_TO').map((e) => [e.from, e.to]);
+    assert.deepEqual(resolves, want ? [[svc('Contracts/IWidget.cs', 'IWidget'), impl(want, 'Widget')]] : []);
+    assert.equal(stats.di.unresolved, want ? 0 : 1);
+  });
+}
+
 test('a self-binding gives DEPENDS_ON and no RESOLVES_TO', async () => {
   const { diLinked } = await factsFor(L.CSHARP, {
     'App/Program.cs': 'public class Program\n{\n    void Register(IServiceCollection services) { services.AddScoped<InvoiceService>(); }\n}\n',
@@ -379,7 +404,7 @@ test('the dead-code detector does not report an implementation module only a reg
 
 test('the di adapter is a framework adapter registered right after contracts', () => {
   assert.equal(diAdapter.id, 'di');
-  assert.equal(diAdapter.version, '0.1.2');
+  assert.equal(diAdapter.version, '0.1.3');
   assert.equal(diAdapter.kind, 'framework');
   assert.deepEqual(diAdapter.capabilities.executes, []);
   assert.equal(diAdapter.capabilities.network, false);

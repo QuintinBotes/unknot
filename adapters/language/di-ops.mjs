@@ -133,6 +133,20 @@ export function simpleTypeName(raw) {
   if (!s) return null;
   const lit = stringValue(s);
   if (lit !== null) return lit;
+  s = typeReference(s);
+  s = s.split(/::|\\|\./).filter(Boolean).pop() ?? s;
+  s = s.replace(/^[*&]+\s*/, '').trim();
+  return /^[A-Za-z_$][\w$]*$/.test(s) ? s : String(raw).trim();
+}
+
+/** A type reference with its qualifier kept (`Ns.Foo` for `typeof(Ns.Foo<T>)`, `global::` dropped), or null when it is not a dotted name. */
+export function qualifiedTypeName(raw) {
+  if (raw == null || stringValue(String(raw).trim()) !== null) return null;
+  const s = typeReference(String(raw).trim()).replace(/^global::/, '');
+  return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(s) ? s : null;
+}
+
+function typeReference(s) {
   let m = /^typeof\s*\(([\s\S]*)\)$/.exec(s);
   if (m) s = m[1].trim();
   m = /^new\s*\(([\s\S]*)\)$/.exec(s);
@@ -142,10 +156,7 @@ export function simpleTypeName(raw) {
   s = s.replace(/::class\.java\s*$/, '').replace(/::class\s*$/, '').replace(/\.class\s*$/, '');
   s = s.replace(/^[*&]+\s*/, '').replace(/\s*\[\]\s*$/, '');
   const lt = s.indexOf('<');
-  if (lt >= 0) s = s.slice(0, lt);
-  s = s.split(/::|\\|\./).filter(Boolean).pop() ?? s;
-  s = s.replace(/^[*&]+\s*/, '').trim();
-  return /^[A-Za-z_$][\w$]*$/.test(s) ? s : String(raw).trim();
+  return lt >= 0 ? s.slice(0, lt) : s;
 }
 
 const isSimple = (s) => typeof s === 'string' && /^[A-Za-z_$][\w$]*$/.test(s);
@@ -421,8 +432,14 @@ export function diCandidates(path, text, lang) {
     const key = `${row.container}|${service}|${implementation}|${lifetime}|${index}`;
     if (seen.has(key)) return;
     seen.add(key);
+    // The name as qualified in the source (`Admin.Foo`), when it is: the C# link resolves it through namespaces.
+    const qualified = (raw, simple) => { const q = qualifiedTypeName(raw); return q && q !== simple ? q : undefined; };
+    const serviceQ = qualified(serviceRaw, service);
+    const implementationQ = qualified(implRaw, implementation);
     out.push({
       container: row.container, service, implementation, lifetime,
+      ...(serviceQ && { service_qualified: serviceQ }),
+      ...(implementationQ && { implementation_qualified: implementationQ }),
       line: lx.lineOf(index), index,
       ...(row.scanned ? { scanned: true } : {}),
       ...(properties ? { properties } : {}),

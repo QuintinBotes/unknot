@@ -124,4 +124,24 @@ test('editing only a literal in one clone side re-lists the other side\'s differ
   await mapRepository(full.ctx, { config, configDigest: 'd', history: false, full: true });
   assert.deepEqual(clonesOf(p.ctx), clonesOf(full.ctx));
   assert.ok(clonesOf(p.ctx)[0][1][0].diffs.some((d) => d.a === '10' && d.b === '30'));
+test('a re-map after a registering C# file changes its usings resolves its registrations as a cold map does (#547)', async () => {
+  const widget = (ns) => `namespace ${ns};\npublic class Widget : IWidget\n{\n}\n`;
+  const startup = (using) => `using ${using};\nnamespace App;\npublic class Startup\n{\n    void Register(IServiceCollection services) { services.AddScoped<IWidget, Widget>(); }\n}\n`;
+  const files = { 'Contracts/IWidget.cs': 'public interface IWidget\n{\n}\n', 'Shop/Widget.cs': widget('Shop'), 'Admin/Widget.cs': widget('Admin'), 'App/Startup.cs': startup('Shop') };
+  const p = K.makeProject({ files });
+  await map(p);
+  const resolved = (ctx) => ctx.store.all("SELECT dst FROM edges WHERE type = 'RESOLVES_TO'").map((r) => r.dst);
+  assert.deepEqual(resolved(p.ctx), ['class:Shop/Widget.cs#Widget']);
+  // Only the registering file changes: its using imports the other Widget; then that Widget leaves the namespace.
+  for (const [path, text, want] of [['App/Startup.cs', startup('Admin'), ['class:Admin/Widget.cs#Widget']], ['Admin/Widget.cs', widget('Other'), []]]) {
+    files[path] = text;
+    writeFileSync(join(p.dir, path), text);
+    K.git(p.dir, 'add', '-A');
+    K.git(p.dir, 'commit', '-q', '-m', path);
+    await map(p);
+    const cold = K.makeProject({ files: { ...files } });
+    await map(cold);
+    assert.deepEqual(dump(p.ctx), dump(cold.ctx), `after ${path}: a re-map stores what a cold map stores`);
+    assert.deepEqual(resolved(p.ctx), want);
+  }
 });
