@@ -12,9 +12,10 @@
 // still verify, the slice must still be covered, the diff re-read from the worktree must fit and
 // every obligation must still be machine-proven.
 
-import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
+import { digest, randomId } from '../core/canonical.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { delegationStatement } from '../core/statements.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
@@ -66,7 +67,7 @@ export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId
   };
 }
 
-const statement = (delegation, approver) => canonicalJSON({ delegation, approver, purpose: 'unknot-delegation-approval-v1' });
+const statement = delegationStatement;
 
 /** Sign and store a delegation. The private key was unlocked with a passphrase on a TTY. */
 export function recordDelegation(ctx, { config, delegation, approver, privateKey, actor }) {

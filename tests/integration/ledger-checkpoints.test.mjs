@@ -113,11 +113,27 @@ test('deleting a checkpoint and re-signing is caught by the next person-signed h
   const tail = t.ctx.store.all('SELECT type FROM events ORDER BY seq DESC LIMIT 2').map((r) => r.type);
   assert.deepEqual(tail, ['ledger.checkpoint', 'delegation.revoked']);
   assert.deepEqual(ledgerProblems(t.ctx, t.cfg.config), []);
-  // Delete the first checkpoint and re-chain: the later checkpoint no longer matches the chain.
+  // Delete the first checkpoint and re-chain: the numbering now has a gap.
   rewriteAndResign(t.ctx, { drop: (row) => row.seq === first });
+  assert.match(ledgerProblems(t.ctx, t.cfg.config).join(' '), new RegExp(`event ${first} is missing`));
+  // Renumber to close the gap as well: the later checkpoint no longer matches the chain.
+  t.ctx.store.run('UPDATE events SET seq = seq + 1000000 WHERE seq > ?', first);
+  t.ctx.store.run('UPDATE events SET seq = seq - 1000001 WHERE seq > 1000000');
   assert.match(ledgerProblems(t.ctx, t.cfg.config).join(' '), /checkpoint .*no longer matches/);
   assert.equal(auditVerify(t.dir).status, 4);
   // A revocation without the person's key is refused at the command; with someone else's key it is refused here.
   generateApproverKey('mallory', 'mallory-passphrase');
   assert.throws(() => D.revokeDelegation(t.ctx, D.recordDelegation(t.ctx, { config: t.cfg.config, delegation: D.draftDelegation(t.ctx, { cfg: t.cfg, scope: ['src/**'], role: 'code-owner' }), approver: t.name, privateKey: t.key }).id, { reason: 'x', actor: 'human:mallory', approver: 'mallory', privateKey: loadApproverKey('mallory', 'mallory-passphrase'), config: t.cfg.config }), /not a registered approver/);
+});
+
+test('an unsigned junk row cannot block the ledger check; a deleted event shows as a gap', { timeout: 120_000 }, async () => {
+  const t = await project('junk');
+  D.recordDelegation(t.ctx, { config: t.cfg.config, delegation: D.draftDelegation(t.ctx, { cfg: t.cfg, scope: ['src/**'], role: 'code-owner' }), approver: t.name, privateKey: t.key });
+  t.ctx.store.insert('approvals', { id: 'AP-junk', slice_id: t.sid, stage: 'plan', role: 'code-owner', approver: t.name, key_fingerprint: 'x', binding: { ledger_head: { seq: 1, hash: 'sha256:junk' } }, binding_hash: 'x', signature: 'x', expires_at: '2000-01-01T00:00:00Z', created_at: '2000-01-01T00:00:00Z' });
+  t.ctx.store.insert('lanes', { id: 'LN-junk', campaign_id: 'CMP-1', body: { ledger_head: { seq: 1, hash: 'sha256:junk' } }, approver: 'nobody', key_fingerprint: 'x', signature: 'x', expires_at: '2000-01-01T00:00:00Z', created_at: '2000-01-01T00:00:00Z' });
+  assert.deepEqual(ledgerProblems(t.ctx, t.cfg.config), [], 'rows whose signature does not verify are not anchors');
+  // A naive deletion (no re-chain) leaves a gap in the numbering.
+  for (const tr of ['events_append_only_d']) t.ctx.store.run(`DROP TRIGGER IF EXISTS ${tr}`);
+  t.ctx.store.run('DELETE FROM events WHERE seq = 2');
+  assert.match(ledgerProblems(t.ctx, t.cfg.config).join(' '), /event 2 is missing/);
 });

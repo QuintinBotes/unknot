@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
+import { approvalStatement, delegationStatement, laneStatement } from '../core/statements.mjs';
 import { auditPrivateKey, auditPublicKeyPem, keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 
 export const EVENT_SCHEMA_VERSION = '1.0';
@@ -98,6 +99,8 @@ export function verifyLedger(store, publicKeyPem) {
   let prev = GENESIS;
   let count = 0;
   for (const row of store.iterate('SELECT * FROM events ORDER BY seq')) {
+    // Events are numbered without gaps: a deleted one shows even before the hashes are checked.
+    if (row.seq !== count + 1) return { ok: false, count, broken_at: row.seq, reason: `event ${count + 1} is missing (seq jumps to ${row.seq})` };
     const body = rowToBody(row);
     if (body.prev_hash !== prev) return { ok: false, count, broken_at: row.seq, reason: 'prev_hash does not link' };
     const hash = digest(body);
@@ -189,7 +192,7 @@ export function signCheckpoint(ctx, { approver, privateKey, actor }) {
  * signer is a registered approver and whose signature verifies against that approver's registered
  * key, and the head recorded in every approval, lane and delegation row, must name a hash the chain
  * still has at that seq. Checkpoints are found by scanning the events. A row whose recorded head an
- * agent edited no longer verifies against its own signature, so it approves nothing either way.
+ * agent edited no longer verifies against its own signature: such a row approves nothing and is skipped here.
  */
 export function humanAnchorProblems(store, config) {
   const hashes = new Map([[0, GENESIS]]);
@@ -203,8 +206,22 @@ export function humanAnchorProblems(store, config) {
     const key = config?.approvers?.[p.approver]?.public_key;
     if (key && typeof p.signature === 'string' && verifyText(key, checkpointStatement(p), p.signature)) check(`${p.approver}'s checkpoint (event ${row.seq})`, p);
   }
-  for (const r of store.all('SELECT id, binding FROM approvals')) check(`approval ${r.id}`, JSON.parse(r.binding).ledger_head);
-  for (const table of ['lanes', 'delegations']) for (const r of store.all(`SELECT id, body FROM ${table}`)) check(`${table === 'lanes' ? 'lane' : 'delegation'} ${r.id}`, JSON.parse(r.body).ledger_head);
+  // Only rows a registered approver's key signed: a row that does not verify approves nothing, and
+  // must not be able to block everything else with a junk head either.
+  const signed = (approver, text, signature) => {
+    const key = config?.approvers?.[approver]?.public_key;
+    return Boolean(key && typeof signature === 'string' && verifyText(key, text, signature));
+  };
+  for (const r of store.all('SELECT id, role, approver, binding, signature FROM approvals')) {
+    const binding = JSON.parse(r.binding);
+    if (binding.ledger_head && signed(r.approver, approvalStatement(binding, r.role, r.approver), r.signature)) check(`approval ${r.id}`, binding.ledger_head);
+  }
+  for (const [table, what, text] of [['lanes', 'lane', laneStatement], ['delegations', 'delegation', delegationStatement]]) {
+    for (const r of store.all(`SELECT id, approver, body, signature FROM ${table}`)) {
+      const body = JSON.parse(r.body);
+      if (body.ledger_head && signed(r.approver, text(body, r.approver), r.signature)) check(`${what} ${r.id}`, body.ledger_head);
+    }
+  }
   return problems;
 }
 

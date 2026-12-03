@@ -7,6 +7,7 @@ import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { approvalStatement } from '../core/statements.mjs';
 import { appendEvent, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
 
 /** The role a proven deletion needs by default: satisfied by any registered approver. */
@@ -43,9 +44,7 @@ export function bindingFor({ slice, stage, commit, policyDigest, diffHash = null
   };
 }
 
-function statement(binding, role, approver) {
-  return canonicalJSON({ binding, role, approver, purpose: 'unknot-approval-v1' });
-}
+const statement = approvalStatement;
 
 /** Refuse unless `privateKey` is the registered key of approver `approver`. */
 export function assertRegisteredKey(config, approver, privateKey) {

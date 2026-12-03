@@ -9,8 +9,9 @@
 // policy digest (any config change voids it), the applicable guidance of each slice (as approvals
 // bind it), the allowed patch kinds and caps, and an expiry.
 
-import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
+import { digest, randomId } from '../core/canonical.mjs';
 import { guidanceDigests } from '../core/guidance.mjs';
+import { laneStatement } from '../core/statements.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesAny } from '../core/glob.mjs';
@@ -127,7 +128,7 @@ export function draftLane(ctx, { cfg, campaignId, baseBranch = null, kinds = LAN
   return { lane, excluded };
 }
 
-const statement = (lane, approver) => canonicalJSON({ lane, approver, purpose: 'unknot-lane-approval-v1' });
+const statement = laneStatement;
 
 /** Sign and store a lane. The private key was unlocked with a passphrase on a TTY. */
 export function recordLane(ctx, { config, lane, approver, privateKey, actor }) {
