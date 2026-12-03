@@ -454,6 +454,11 @@
     },
     "rationale": {
       "type": "string"
+    },
+    "contract_break": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The new contract version under which this slice deliberately breaks a contract. Its contract obligation is then a person's to confirm instead of the built-in compatibility check (#535)."
     }
   },
   "required": [

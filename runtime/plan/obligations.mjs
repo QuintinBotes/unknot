@@ -3,12 +3,24 @@
 // add to it. Executed obligations name a configured command or a built-in runtime check;
 // the rest require a human attestation and say so.
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { contractFormat } from '../../adapters/contracts/breaking.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { plannedDocsOnly } from '../policy/kinds.mjs';
 import { DEP_MANIFESTS } from '../policy/risk.mjs';
 import { detectHookSystems, onPath } from './hooks.mjs';
 
 export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => matchAny(p, DEP_MANIFESTS));
+
+/** A planned path (or literal scope entry) is an OpenAPI, AsyncAPI, protobuf or GraphQL contract; documents are told by their content in `root`. */
+const touchesContracts = (slice, root) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => contractFormat(p, () => {
+  try {
+    return root ? readFileSync(join(root, p), 'utf8') : null;
+  } catch {
+    return null;
+  }
+}));
 
 export const TOUCHED_COVERAGE_DESCRIPTION = 'Baseline tests execute the touched lines and the tests pass after the change';
 export const MUTATION_DESCRIPTION = 'Baseline tests kill at least verify.mutation_floor of the mutants on the touched lines';
@@ -58,6 +70,10 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (changesContract && c.contract) out.push(ob('contract', 'Consumer contracts verify against the changed provider', { command: c.contract, command_name: 'contract' }));
     else if (changesContract) out.push(ob('contract', 'No contract test command is configured: a human confirms consumer compatibility', { requires_human: true }));
   }
+  // Whatever the treatment, a touched API or event contract must stay compatible (#535); a break
+  // the plan declares under a new version is for a person to confirm, never a machine pass.
+  if (slice.contract_break) out.push(ob('contract', `The slice declares a versioned contract break (${slice.contract_break}): a person confirms consumers move to it and the old version stays served until they have`, { requires_human: true }));
+  else if (touchesContracts(slice, root)) out.push(ob('contract', 'Touched API and event contracts stay backward compatible: no operation, field or enum value removed, no type changed, nothing optional made required', { builtin: 'contract-breaking' }));
   if (((slice.sources ?? []).length || (c.test_coverage && slice.kind === 'code' && !plannedDocsOnly(slice))) && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
     if (c.test_coverage) out.push(ob('characterization', TOUCHED_COVERAGE_DESCRIPTION,
       { command: c.test_coverage, command_name: 'test_coverage', builtin: 'touched-coverage' }));

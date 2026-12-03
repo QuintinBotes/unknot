@@ -9,9 +9,12 @@ import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './archi
 import { touchedCoverage } from './touched-coverage.mjs';
 import { touchedMutation } from './touched-mutation.mjs';
 import { modelled, removedLines, removedPublic } from './public-lines.mjs';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { loadAdapters } from '../../adapters/registry.mjs';
+import { breakingChanges, contractFormat, contractSurface } from '../../adapters/contracts/breaking.mjs';
+import { brokerExec } from '../broker/broker.mjs';
 import { matchAny } from '../core/glob.mjs';
 import { guidanceFor, loadGuidance, protectedByGuidance } from '../core/guidance.mjs';
 import { isSecretPath } from '../core/paths.mjs';
@@ -222,6 +225,64 @@ export const CHECKS = {
     }
     const lexical = unmodelled.size ? `; ${langs}: public surface not modelled, and no public declaration was removed or changed` : '';
     return { verdict: 'pass', detail: (note ? `only unused public members removed (${note})` : 'exports and endpoints of changed modules preserved') + lexical, data: unused.length ? { unused_public: unused, note } : {} };
+  },
+  // Each contract file the patch changes, at the baseline and as staged (#535): a configured
+  // `contract_breaking_<format>` command ({base}, {head}) decides when there is one, else the built-in diff.
+  async 'contract-breaking'({ ctx, slice, config, changes, run, obligation }) {
+    const show = (rev, p) => {
+      const r = git(slice.worktree, ['show', `${rev}:${p}`], { check: false });
+      return r.status === 0 ? r.stdout : null;
+    };
+    const breaking = [];
+    const checked = [];
+    const tools = [];
+    let unsure = null;
+    let scratch = null;
+    try {
+      for (const c of changes) {
+        const before = c.status === 'A' ? null : show(slice.baseline_commit, c.path);
+        const format = before === null ? null : contractFormat(c.path, () => before);
+        if (!format) continue; // a new contract breaks no consumer
+        checked.push(c.path);
+        const after = c.status === 'D' ? null : show('', c.path);
+        if (after === null) {
+          breaking.push(`${c.path}: contract removed`);
+          continue;
+        }
+        const argv = config.commands?.[`contract_breaking_${format}`];
+        if (argv) {
+          scratch ??= mkdtempSync(join(tmpdir(), 'unknot-contract-'));
+          const base = join(scratch, String(checked.length), basename(c.path));
+          mkdirSync(dirname(base), { recursive: true });
+          writeFileSync(base, before);
+          const sub = argv.map((a) => a.replaceAll('{base}', base).replaceAll('{head}', c.path));
+          // The tool reads the worktree but writes only to its scratch directory.
+          const { record } = await brokerExec(ctx, { argv: sub, cwd: slice.worktree, origin: 'configured', run, config, writable: [scratch], obligation, sliceId: slice.id, diffHash: slice.diff_hash, timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000 });
+          tools.push({ path: c.path, argv: sub, execution: record.id, verdict: record.verdict });
+          if (record.verdict === 'fail') breaking.push(`${c.path}: ${sub[0]} reports a breaking change (exit ${record.exit_code})`);
+          else if (record.verdict !== 'pass') unsure ??= `${c.path}: ${sub[0]} did not finish (${record.verdict})`;
+          continue;
+        }
+        let was;
+        try {
+          was = contractSurface(format, c.path, before);
+        } catch (err) {
+          unsure ??= `${c.path}: the baseline contract does not parse (${err.message})`;
+          continue;
+        }
+        try {
+          for (const b of breakingChanges(was, contractSurface(format, c.path, after))) breaking.push(`${c.path}: ${b}`);
+        } catch (err) {
+          breaking.push(`${c.path}: no longer parses (${err.message})`);
+        }
+      }
+    } finally {
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+    }
+    const data = { checked, breaking, ...(tools.length && { tools }) };
+    if (breaking.length) return { verdict: 'fail', detail: `breaking contract change: ${breaking.slice(0, 10).join('; ')}${breaking.length > 10 ? `; +${breaking.length - 10} more` : ''}`, data };
+    if (unsure) return { verdict: 'inconclusive', detail: unsure, data };
+    return { verdict: 'pass', detail: checked.length ? `${checked.length} contract file(s) changed compatibly` : 'no contract file existing at the baseline changed', data };
   },
   complexity({ pair, changes, config }) {
     const allowed = config.quality.max_complexity_increase ?? 0;
