@@ -26,6 +26,23 @@ A predicate whose metric was not measured yields `insufficient_evidence`, never 
 A true hard contraindication makes the card `contraindicated`. Conditions without a
 predicate are shown to the human as checklist items.
 
+## Sources and evidence (optional)
+
+`pattern-card.schema.json` is self-contained (no external `$ref`), so a consumer can
+vendor it with the cards alone. Cards may also carry:
+
+```yaml
+aliases: [BFF, { name: Backends for Frontends, source: Sam Newman }]   # plain or sourced
+references:
+  - { title: Pattern name, url: https://example.com/pattern, note: where it comes from }
+evidence:
+  fixtures: { positive: [path], misleading_negative: [], insufficient: [], hybrid: [], unseen_naming: [] }
+  held_out:
+    - { capability: detect, set: held-out-1, true_positives: 9, predicted: 10, precision: 0.9 }
+```
+
+The loader and `pattern_get` return these fields unchanged; nothing in Unknot reads them.
+
 ## Signal vocabulary
 
 Only these metric names may appear in predicates. Values are numbers; booleans are 0/1.

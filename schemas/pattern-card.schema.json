@@ -3,6 +3,7 @@
   "$id": "https://unknot.dev/schemas/pattern-card.schema.json",
   "title": "Pattern card",
   "description": "A versioned, machine-evaluable pattern knowledge card (spec 13).",
+  "$comment": "Self-contained so consumers can vendor this file alone: $defs treatment, proof_obligation_kind and recovery_type copy the enums in decomposition-recommendation, proof-obligation and slice; tests/unit/patterns/card-schema.test.mjs fails if they drift.",
   "type": "object",
   "properties": {
     "schema_version": {
@@ -19,8 +20,29 @@
     "aliases": {
       "type": "array",
       "items": {
-        "type": "string",
-        "minLength": 1
+        "anyOf": [
+          {
+            "type": "string",
+            "minLength": 1
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        ]
       }
     },
     "category": {
@@ -40,7 +62,7 @@
       ]
     },
     "treatment": {
-      "$ref": "decomposition-recommendation.schema.json#/$defs/treatment"
+      "$ref": "#/$defs/treatment"
     },
     "problem": {
       "type": "string",
@@ -109,13 +131,13 @@
     "proof_obligations": {
       "type": "array",
       "items": {
-        "$ref": "proof-obligation.schema.json#/$defs/kind"
+        "$ref": "#/$defs/proof_obligation_kind"
       }
     },
     "rollback_strategies": {
       "type": "array",
       "items": {
-        "$ref": "slice.schema.json#/$defs/recovery_type"
+        "$ref": "#/$defs/recovery_type"
       }
     },
     "composes_with": {
@@ -155,6 +177,93 @@
         "required": ["command", "languages", "arguments"],
         "additionalProperties": false
       }
+    },
+    "references": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "description": "Where the fixtures and held-out results behind this card live. Consumers may fill or override it.",
+      "properties": {
+        "fixtures": {
+          "type": "object",
+          "properties": {
+            "positive": {
+              "$ref": "#/$defs/paths"
+            },
+            "misleading_negative": {
+              "$ref": "#/$defs/paths"
+            },
+            "insufficient": {
+              "$ref": "#/$defs/paths"
+            },
+            "hybrid": {
+              "$ref": "#/$defs/paths"
+            },
+            "unseen_naming": {
+              "$ref": "#/$defs/paths"
+            }
+          },
+          "additionalProperties": false
+        },
+        "held_out": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "capability": {
+                "type": "string",
+                "minLength": 1
+              },
+              "set": {
+                "type": "string",
+                "minLength": 1
+              },
+              "true_positives": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "predicted": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "precision": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            "required": [
+              "set",
+              "true_positives",
+              "predicted"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "version": {
       "$ref": "#/$defs/semver"
@@ -264,6 +373,65 @@
         "description"
       ],
       "additionalProperties": false
+    },
+    "treatment": {
+      "enum": [
+        "T0",
+        "T1",
+        "T2",
+        "T3",
+        "T4",
+        "T5",
+        "T6",
+        "T7",
+        "T8",
+        "T9"
+      ]
+    },
+    "proof_obligation_kind": {
+      "enum": [
+        "characterization",
+        "parse",
+        "lint",
+        "typecheck",
+        "unit",
+        "integration",
+        "contract",
+        "architecture-fitness",
+        "architecture-rules",
+        "security-scan",
+        "secrets-scan",
+        "migration-rehearsal",
+        "reconciliation",
+        "infra-plan",
+        "performance",
+        "smoke",
+        "rollback-rehearsal",
+        "human-review",
+        "api-compatibility",
+        "no-new-cycles",
+        "diff-budget",
+        "scope-check",
+        "transform-reproducible",
+        "mutation"
+      ]
+    },
+    "recovery_type": {
+      "enum": [
+        "revert",
+        "roll_forward",
+        "restore",
+        "fail_over",
+        "recreate",
+        "compensate"
+      ]
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   }
 }
