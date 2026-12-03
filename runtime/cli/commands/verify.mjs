@@ -60,6 +60,8 @@ export async function run({ positional, flags }) {
   if (flags.json) return output(res, { json: true });
   const lines = [`${sliceId} → ${res.state}`, '', table(res.results.map((x) => ({ id: x.id, kind: x.kind, verdict: x.verdict, detail: x.detail })), ['id', 'kind', 'verdict', 'detail'])];
   for (const r of res.results.filter((x) => x.stderr)) lines.push('', `--- ${r.id} stderr (tail) ---`, r.stderr);
+  // The table cuts a detail at 60 characters; a check that did not pass is shown whole.
+  for (const r of res.results.filter((x) => !x.stderr && x.verdict !== 'pass' && String(x.detail ?? '').length > 60)) lines.push('', `--- ${r.id} ${r.kind} ---`, r.detail);
   if (res.waiting_for_human.length) lines.push('', `Waiting for human attestation: ${res.waiting_for_human.map((o) => `${o.id} (${o.kind})`).join(', ')} — a person runs: unknot attest <PO-id> --result pass|fail --note "..." --as <approver>`);
   if (res.notes.length) lines.push('', `Notes: ${res.notes.join('; ')}`);
   if (res.delegation?.accepted) lines.push('', `Accepted under delegation ${res.delegation.id}: every obligation passed by a machine verdict. ${res.delegation.message}`);

@@ -111,7 +111,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   // A slice a delegation may accept runs every obligation now: a pass recorded earlier is a stored row, which never counts for it.
   const obligations = planned.filter((o) => !o.requires_human && (runAll || o.status !== 'pass' ||
     ((o.kind === 'architecture-rules' || o.kind === 'transform-reproducible' || o.kind === 'mutation' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
-  const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
+  const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target', 'finding-resolved'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
   const checkNotes = [...anchorNotes];

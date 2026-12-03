@@ -8,6 +8,7 @@ import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
 import { touchedMutation } from './touched-mutation.mjs';
+import { findingResolved } from './finding-resolved.mjs';
 import { modelled, removedLines, removedPublic } from './public-lines.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -133,6 +134,7 @@ export const CHECKS = {
   'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
   'touched-mutation': touchedMutation,
+  'finding-resolved': findingResolved,
   'upgrade-target'({ slice, pair, changes }) {
     if (!slice.body.upgrade) return { verdict: 'fail', detail: 'The slice has no upgrade target.' };
     const { manifest, target } = slice.body.upgrade;

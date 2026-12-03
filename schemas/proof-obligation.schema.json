@@ -131,7 +131,8 @@
         "diff-budget",
         "scope-check",
         "transform-reproducible",
-        "mutation"
+        "mutation",
+        "finding-resolved"
       ]
     },
     "obligation": {
