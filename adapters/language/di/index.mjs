@@ -123,8 +123,10 @@ export default {
     const throughNamespaces = (raw, scope) => {
       const q = qualifiedTypeName(raw);
       if (!scope || !q) return null;
-      const al = scope.alias.get(q);
-      const hits = q.includes('.') ? qualifiedType(q, scope, full)?.hits : al ? full.get(al.spec) : visibleTypes(q, scope, byNs);
+      const dot = q.indexOf('.');
+      const al = scope.alias.get(dot < 0 ? q : q.slice(0, dot));
+      // `S.Widget` under `using S = Shop;`: the alias stands for the namespace it names.
+      const hits = dot >= 0 ? qualifiedType(al ? `${al.spec}${q.slice(dot)}` : q, scope, full)?.hits : al ? full.get(al.spec) : visibleTypes(q, scope, byNs);
       return hits?.length === 1 ? hits[0] : null;
     };
     const resolve = (raw, registeringPath, line, scope, qualified) => {
@@ -137,6 +139,10 @@ export default {
       }
       const inScope = throughNamespaces(qualified ?? raw, scope);
       if (inScope) return inScope;
+      // A C# qualifier that is not a type here (`ExternalLib.Widget`, a package's namespace) names a type outside
+      // the repository, never the repository's own same-named one; an outer class (`Outer.Widget`) keeps the name rule.
+      const segs = scope && qualifiedTypeName(qualified ?? raw)?.split('.');
+      if (segs?.length > 1 && !byName.has(segs.at(-2))) return null;
       const local = byFile.get(registeringPath)?.get(simple);
       if (local?.length) return local.length === 1 ? local[0] : null;
       const all = byName.get(simple);
