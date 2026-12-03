@@ -75,7 +75,7 @@
         "api",
         "complexity",
         "infra-plan",
-        "architecture-rules", "touched-coverage", "upgrade-target", "transform-reproducible"
+        "architecture-rules", "touched-coverage", "upgrade-target", "transform-reproducible", "contract-breaking"
       ],
       "description": "A runtime-executed check, when the obligation is not a configured command."
     },

@@ -6,7 +6,7 @@ import {
   P, isObj, asArray, uniqSorted, clean, capFacts, normalizePath, stripUserinfo, schemaNames, basename,
 } from './util.mjs';
 
-const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
+export const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
 
 /** Security scheme names an operation (or the document default) requires. */
 function securityNames(req) {

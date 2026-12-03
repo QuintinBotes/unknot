@@ -19,6 +19,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 // patterns, are scanned.
 const ALLOWLIST = new Map([
   ['adapters/contracts/idl.mjs', 'Parses GraphQL and Protocol Buffers IDL syntax.'],
+  ['adapters/contracts/breaking.mjs', 'Diffs OpenAPI, AsyncAPI, GraphQL and Protocol Buffers contracts by their file formats.'],
   ['adapters/contracts/index.mjs', 'Selects contract parsers from their source-file formats.'],
   ['adapters/database/index.mjs', 'Interprets database migration and ORM dialect labels.'],
   ['adapters/database/migrations.mjs', 'Parses migration formats and dialect-specific change syntax.'],
