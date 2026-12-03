@@ -93,6 +93,20 @@ test('event-driven: topics with publishers and subscribers', () => {
   assert.equal(styleOf(r, 'web-queue-worker'), undefined);
 });
 
+test('landscape: one counted writes edge per (deployable, database), not one per table (#516)', () => {
+  const facts = [node('service', 'a', { name: 'a' }), node('service', 'b', { name: 'b' }), node('database', 'main', { name: 'main' })];
+  for (let i = 0; i < 10; i++) {
+    facts.push(node('table', `t${i}`, { name: `t${i}` }), edge('CONTAINS', 'database:main', `table:t${i}`));
+    for (const s of ['a', 'b']) facts.push(edge('MUTATES', `service:${s}`, `table:t${i}`));
+  }
+  const lines = architectureViews(Graph.fromFacts(facts)).views.landscape.mermaid.split('\n');
+  const writes = lines.filter((l) => /writes/.test(l));
+  assert.equal(writes.length, 2);
+  for (const l of writes) assert.match(l, /-->\|"10 writes"\|/);
+  const edges = lines.filter((l) => l.includes('-->'));
+  assert.equal(new Set(edges).size, edges.length);
+});
+
 test('topics without a complete pair are only inferred', () => {
   const facts = [node('service', 'a', { name: 'a' }), node('topic', 't', { name: 't' }), edge('PUBLISHES', 'service:a', 'topic:t')];
   assert.equal(styleOf(architectureViews(Graph.fromFacts(facts)), 'event-driven').label, 'inferred');
