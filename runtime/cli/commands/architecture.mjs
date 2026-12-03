@@ -2,6 +2,7 @@
 // (spec §10). Writing documentation needs mode plan or above; in observe mode the pages are
 // printed instead, so a sensitive repository gets the analysis without a single file write.
 // --baseline <ref>: the delta page instead, modules, dependencies and cycles added or removed since <ref> (#518).
+// --metrics [--history N]: structure metrics of the whole graph, and of N commits sampled from history (#520).
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,7 +19,9 @@ import { modeRank } from '../../policy/defaults.mjs';
 import { architectureViews, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
 import { architectureDelta, computeDelta } from '../../artifacts/delta.mjs';
 import { plain } from '../../artifacts/mermaid.mjs';
+import { architectureMetrics, renderMetricsTable } from '../../artifacts/metrics.mjs';
 import { baseCommit, mapBase } from '../../diagnose/baseline.mjs';
+import { git } from '../../apply/git.mjs';
 import { output, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
@@ -86,6 +89,25 @@ async function baselineDelta({ ctx, cfg, config, actor }, flags, positional) {
   return output([...lines, `Mode ${res.mode} does not permit writing documentation (needs plan or above); printing instead.`, '', res.page].join('\n'));
 }
 
+const commitDate = (ctx, commit) => git(ctx.root, ['show', '-s', '--format=%cI', commit], { check: false }).stdout.trim() || null;
+
+/**
+ * Metrics of `count` commits spread evenly over the first-parent history before HEAD, newest
+ * first: from the stored graph when it was mapped at that commit, else mapped in a scratch worktree.
+ */
+async function metricsHistory({ ctx, cfg, config }, count) {
+  const commits = git(ctx.root, ['rev-list', '--first-parent', 'HEAD']).stdout.trim().split('\n').filter(Boolean).slice(1);
+  const n = Math.min(count, commits.length);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const commit = commits[Math.floor(((i + 1) * commits.length) / (n + 1))];
+    const stored = storedGraph(ctx, cfg, commit);
+    const graph = stored ?? await mapBase(ctx, { ref: commit, commit, config, configDigest: cfg.digest }, (base) => (base ? Graph.fromStore(base.store) : new Graph()));
+    out.push({ commit, date: commitDate(ctx, commit), graph: stored ? 'stored' : 'mapped', ...architectureMetrics(graph) });
+  }
+  return out;
+}
+
 export async function run({ positional, flags }) {
   const { ctx, cfg, config, actor } = open(flags);
   if (positional[0] === 'rules' && positional[1] === 'freeze') {
@@ -102,6 +124,10 @@ export async function run({ positional, flags }) {
     return output(flags.json ? result : `Wrote ${result.count} violation(s) to ${result.path}. Commit the file to freeze them.`, { json: flags.json });
   }
   if (flags.baseline !== undefined) return baselineDelta({ ctx, cfg, config, actor }, flags, positional);
+  if (flags.history !== undefined && !flags.metrics) throw new UnknotError('UK_SCHEMA_INVALID', '--history needs --metrics');
+  if (flags.metrics && positional.length) throw new UnknotError('UK_SCHEMA_INVALID', '--metrics measures the whole graph; drop the scope');
+  const history = flags.history === undefined ? 0 : Number(flags.history);
+  if (!Number.isSafeInteger(history) || history < 0) throw new UnknotError('UK_SCHEMA_INVALID', '--history needs a whole number of commits');
   const maxNodes = flags.max_nodes === undefined ? 60 : Number(flags.max_nodes);
   if (!Number.isSafeInteger(maxNodes) || maxNodes < 1) throw new UnknotError('UK_SCHEMA_INVALID', '--max-nodes needs a whole number of at least 1');
   const res = await withRun(ctx, cfg, 'architecture', { actor, scope: positional }, async () => {
@@ -116,6 +142,13 @@ export async function run({ positional, flags }) {
     pages.set('unknot-events.md', renderEventsPage(result.events));
     pages.set('styles.md', renderStylesPage(result.styles, result.labels));
     if (result.views.containers.structurizr) pages.set('workspace.dsl', `${result.views.containers.structurizr}\n`);
+    if (flags.metrics) {
+      const t0 = Date.now();
+      const commit = JSON.parse(ctx.store.meta('mapped_checkout') || 'null')?.commit ?? null;
+      const head = { commit, date: commit ? commitDate(ctx, commit) : null, graph: 'stored', ...architectureMetrics(graph) };
+      result.timings.metrics = Date.now() - t0;
+      result.metrics = { head, history: history ? await metricsHistory({ ctx, cfg, config }, history) : [] };
+    }
 
     const written = writePages(ctx, config, flags, pages);
     return { mode: config.mode, written: written ?? [], wrote: written !== null, ...result, pages };
@@ -128,6 +161,12 @@ export async function run({ positional, flags }) {
     `Styles: ${res.styles.map((s) => `${s.style} (${s.label})`).join(', ')}`,
     `Time per view: ${Object.entries(res.timings).map(([v, ms]) => `${v} ${ms} ms`).join(', ')}`,
   ];
+  if (res.metrics) {
+    const row = (label, m) => ({ label, date: m.date?.slice(0, 10), metrics: m });
+    const { head, history: past } = res.metrics;
+    lines.push('', 'Structure metrics (source modules, IMPORTS):', renderMetricsTable([row(head.commit ? head.commit.slice(0, 12) : 'graph', head), ...past.map((m) => row(m.commit.slice(0, 12), m))]));
+    if (head.propagation_method !== 'exact') lines.push(`Propagation cost: ${head.propagation_method}`);
+  }
   if (res.wrote) {
     lines.push('', `Wrote ${res.written.length} file(s):`, ...res.written.map((w) => `  ${w}`));
     return output(lines.join('\n'));
