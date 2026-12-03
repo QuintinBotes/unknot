@@ -627,8 +627,9 @@ test('verification without an index records no link failure (#184)', async () =>
 
 test('DI: an index resolves a registration to the type it names; without one the ambiguous name stays unresolved', async () => {
   const foo = (ns) => `namespace Ns.${ns}\n{\n    public class Foo { }\n}\n`;
-  const REG = 'public class Startup\n{\n    public void Configure(IServiceCollection services)\n    {\n        services.AddScoped<IFoo, Ns.B.Foo>();\n    }\n}\n';
-  const p = K.makeProject({ files: { 'A/Foo.cs': foo('A'), 'B/Foo.cs': foo('B'), 'IFoo.cs': 'public interface IFoo { }\n', 'Startup.cs': REG } });
+  // `Foo` is imported by another file's `global using`, which the name path does not read (#547).
+  const REG = 'public class Startup\n{\n    public void Configure(IServiceCollection services)\n    {\n        services.AddScoped<IFoo, Foo>();\n    }\n}\n';
+  const p = K.makeProject({ files: { 'A/Foo.cs': foo('A'), 'B/Foo.cs': foo('B'), 'IFoo.cs': 'public interface IFoo { }\n', 'Startup.cs': REG, 'Globals.cs': 'global using Ns.B;\n' } });
   const resolves = () => p.ctx.store.all("SELECT src, dst FROM edges WHERE type = 'RESOLVES_TO'");
   const r0 = await map(p);
   assert.deepEqual(resolves(), [], 'by name alone, two Foo classes are ambiguous');
