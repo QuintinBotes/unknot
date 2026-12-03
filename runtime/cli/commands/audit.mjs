@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { canonicalJSON } from '../../core/canonical.mjs';
-import { ledgerCheckpoint, readCheckpoint, readEvents, verifyAgainstAnchor, verifyLedger } from '../../state/ledger.mjs';
+import { humanAnchorProblems, ledgerCheckpoint, readCheckpoint, readEvents, verifyAgainstAnchor, verifyLedger } from '../../state/ledger.mjs';
 import { auditPublicKeyPem } from '../../core/keys.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { output } from '../util.mjs';
@@ -8,7 +8,7 @@ import { open } from './_shared.mjs';
 
 export async function run({ positional, flags }) {
   const sub = positional[0] ?? 'verify';
-  const { ctx } = open(flags, { sharedRecovery: sub === 'shared' && ['enroll', 'sync'].includes(positional[1]) });
+  const { ctx, cfg } = open(flags, { sharedRecovery: sub === 'shared' && ['enroll', 'sync'].includes(positional[1]) });
   if (sub === 'shared') return (await import('./shared-audit.mjs')).sharedAudit(ctx, positional.slice(1), flags);
   if (sub === 'verify' && flags.anchor !== undefined) {
     // An exported checkpoint is the trust root: neither the database nor UNKNOT_HOME is consulted for the key.
@@ -33,8 +33,11 @@ export async function run({ positional, flags }) {
       return 4;
     }
     if (!pub) anchor = 'none: no audit public key anywhere, so only the hash chain was checked (signatures unverified)';
-    const r = { ...verifyLedger(ctx.store, pub), anchor };
-    output(flags.json ? r : r.ok ? `ledger intact: ${r.count} events, head ${r.head} (verified against the ${anchor})` : `LEDGER BROKEN at event ${r.broken_at}: ${r.reason}`, { json: flags.json });
+    const chain = verifyLedger(ctx.store, pub);
+    // The chain must also still match every ledger head a person signed with their approver key (#506).
+    const human = chain.ok ? humanAnchorProblems(ctx.store, cfg?.config) : [];
+    const r = human.length ? { ok: false, count: chain.count, reason: 'a head a person signed no longer matches', human, anchor } : { ...chain, anchor };
+    output(flags.json ? r : r.ok ? `ledger intact: ${r.count} events, head ${r.head} (verified against the ${anchor} and every ledger head a person signed)` : r.human ? `LEDGER BROKEN: ${r.human.join('; ')}` : `LEDGER BROKEN at event ${r.broken_at}: ${r.reason}`, { json: flags.json });
     return r.ok ? 0 : 4;
   }
   if (sub === 'checkpoint') {

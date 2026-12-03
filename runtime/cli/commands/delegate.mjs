@@ -10,7 +10,7 @@ import { DELEGATION_DEFAULTS, allDelegations, coverageProblems, delegatedSlices,
 import { output, prompt, requireHumanTTY, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot delegate approve --scope <glob> --as <approver> [--role <role>] [--base <branch>] [--campaign <CMP-id>] [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h] | status [DG-id] | revoke <DG-id> --reason "..."';
+export const USAGE = 'usage: unknot delegate approve --scope <glob> --as <approver> [--role <role>] [--base <branch>] [--campaign <CMP-id>] [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h] | status [DG-id] | revoke <DG-id> --as <approver> [--reason "..."]';
 
 const int = (v, name) => {
   if (v === undefined) return undefined;
@@ -85,9 +85,13 @@ export async function run({ positional, flags }) {
   if (sub === 'status') return status(positional, flags);
   if (sub === 'revoke') {
     requireHumanTTY('revoking a delegation');
-    if (!positional[1]) throw new UnknotError('UK_CONFIG_INVALID', USAGE);
-    const { ctx, actor } = open(flags);
-    const d = revokeDelegation(ctx, positional[1], { reason: flags.reason ?? null, actor });
+    if (!positional[1] || !flags.as) throw new UnknotError('UK_CONFIG_INVALID', USAGE);
+    const { ctx, cfg, actor } = open(flags);
+    getDelegation(ctx, positional[1]);
+    // The revocation is signed into the ledger with the person's key, so it cannot be quietly undone (#506).
+    const key = loadApproverKey(flags.as, prompt(`Passphrase for ${flags.as}: `, { secret: true }));
+    process.stderr.write(`key unlocked for ${flags.as}\n`);
+    const d = revokeDelegation(ctx, positional[1], { reason: flags.reason ?? null, actor, approver: flags.as, privateKey: key, config: cfg.config });
     return output(`Revoked ${d.id}. Slices already started under it need a person's change approval; new ones need their own plan approval.`);
   }
   throw new UnknotError('UK_CONFIG_INVALID', USAGE);

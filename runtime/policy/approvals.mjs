@@ -7,7 +7,7 @@ import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
-import { appendEvent } from '../state/ledger.mjs';
+import { appendEvent, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
 
 /** The role a proven deletion needs by default: satisfied by any registered approver. */
 export const ANY_APPROVER = 'any-approver';
@@ -47,6 +47,13 @@ function statement(binding, role, approver) {
   return canonicalJSON({ binding, role, approver, purpose: 'unknot-approval-v1' });
 }
 
+/** Refuse unless `privateKey` is the registered key of approver `approver`. */
+export function assertRegisteredKey(config, approver, privateKey) {
+  const reg = config?.approvers?.[approver];
+  if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
+  if (keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+}
+
 /**
  * Record an approval. The private key comes from an approver key unlocked with a
  * passphrase on a TTY (see cli/approve); the runtime never sees the passphrase.
@@ -62,6 +69,8 @@ export function recordApproval(ctx, { config, slice, binding, role, approver, pr
   if (slice.body.proposed_by && slice.body.proposed_by === `human:${approver}` && ['high', 'critical'].includes(slice.risk)) {
     throw new UnknotError('UK_POLICY_DENIED', `${approver} proposed ${slice.id}; a ${slice.risk}-risk slice needs a different approver`);
   }
+  // The ledger head the person signs at (#506): a later rewrite of the chain up to it no longer matches.
+  binding.ledger_head = ledgerHead(ctx.store);
   const signature = signText(privateKey, statement(binding, role, approver));
   const row = {
     id: `AP-${randomId(5)}`,
@@ -86,6 +95,7 @@ export function recordApproval(ctx, { config, slice, binding, role, approver, pr
       payload: { approval_id: row.id, stage: binding.stage, role, binding_hash: row.binding_hash },
     });
   });
+  signCheckpoint(ctx, { approver, privateKey, actor });
   return row;
 }
 

@@ -17,8 +17,8 @@ import { matchAny, scopeReachesAny } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 import { isTestCode } from '../graph/census.mjs';
 import { signedBaseBranch } from '../apply/anchors.mjs';
-import { appendEvent } from '../state/ledger.mjs';
-import { conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
+import { appendEvent, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
+import { assertRegisteredKey, conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
 import { riskRank } from './defaults.mjs';
 import { modulePaths, weakEvidenceLine } from './evidence.mjs';
 import { planOnlyReason } from './kinds.mjs';
@@ -137,6 +137,7 @@ export function recordLane(ctx, { config, lane, approver, privateKey, actor }) {
   if (!holdsRole(reg, lane.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${lane.role}, which these slices need`);
   const pub = publicKeyOf(privateKey);
   if (keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+  lane.ledger_head = ledgerHead(ctx.store); // signed with the lane (#506)
   const row = {
     id: `LN-${randomId(5)}`,
     campaign_id: lane.campaign_id,
@@ -151,6 +152,7 @@ export function recordLane(ctx, { config, lane, approver, privateKey, actor }) {
     ctx.store.insert('lanes', row);
     appendEvent(ctx, { type: 'lane.approved', campaign_id: lane.campaign_id, actor: actor ?? `human:${approver}`, payload: { lane_id: row.id, slices: Object.keys(lane.slices), kinds: lane.kinds, caps: [lane.max_changed_files, lane.max_diff_lines], lane_hash: digest(lane) } });
   });
+  signCheckpoint(ctx, { approver, privateKey, actor });
   return row;
 }
 
@@ -234,12 +236,15 @@ export function laneSlices(ctx, laneId) {
   return ids.map((id) => ctx.store.get('SELECT id, state, risk, diff_hash, baseline_commit, worktree, branch, body FROM slices WHERE id = ?', id)).filter(Boolean).map((s) => ({ ...s, body: JSON.parse(s.body) }));
 }
 
-export function revokeLane(ctx, id, { reason, actor }) {
+/** Revoke a lane; with a person's unlocked key (the CLI's case) the ledger head after it is signed (#506). */
+export function revokeLane(ctx, id, { reason, actor, approver = null, privateKey = null, config = null }) {
   const lane = getLane(ctx, id);
   if (lane.revoked_at) return lane;
+  if (privateKey) assertRegisteredKey(config, approver, privateKey);
   ctx.store.tx(() => {
     ctx.store.run('UPDATE lanes SET revoked_at = ?, revoked_reason = ? WHERE id = ?', nowISO(), reason ?? null, id);
     appendEvent(ctx, { type: 'lane.revoked', campaign_id: lane.campaign_id, actor, payload: { lane_id: id, reason: reason ?? null } });
   });
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor });
   return getLane(ctx, id);
 }

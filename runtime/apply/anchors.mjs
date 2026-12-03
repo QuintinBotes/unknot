@@ -52,7 +52,7 @@ const mustHold = (root, base, branch, label) => {
  *   before it was recorded, or detached, falls back to any local non-slice branch, with a note.
  */
 function baselineProblems(ctx, slice, { baseBranch, delegated = false, config }, notes) {
-  const ledger = ledgerProblems(ctx);
+  const ledger = ledgerProblems(ctx, config);
   if (ledger.length) return ledger;
   const problems = [];
   const base = git(ctx.root, ['rev-parse', '--verify', '-q', `${slice.baseline_commit}^{commit}`], { check: false }).stdout.trim();

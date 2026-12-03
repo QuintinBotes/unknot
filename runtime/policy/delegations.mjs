@@ -19,8 +19,8 @@ import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
 import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
-import { appendEvent, ledgerProblems } from '../state/ledger.mjs';
-import { holdsRole } from './approvals.mjs';
+import { appendEvent, ledgerHead, ledgerProblems, signCheckpoint } from '../state/ledger.mjs';
+import { assertRegisteredKey, holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
 import { riskRank } from './defaults.mjs';
@@ -76,6 +76,7 @@ export function recordDelegation(ctx, { config, delegation, approver, privateKey
   if (!holdsRole(reg, delegation.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${delegation.role}`);
   const pub = publicKeyOf(privateKey);
   if (keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+  delegation.ledger_head = ledgerHead(ctx.store); // signed with the delegation (#506)
   const row = {
     id: `DG-${randomId(5)}`,
     body: delegation,
@@ -89,6 +90,7 @@ export function recordDelegation(ctx, { config, delegation, approver, privateKey
     ctx.store.insert('delegations', row);
     appendEvent(ctx, { type: 'delegation.approved', campaign_id: delegation.campaign_id, actor: actor ?? `human:${approver}`, payload: { delegation_id: row.id, delegation_hash: digest(delegation), scope: delegation.scope, kinds: delegation.kinds, max_risk: delegation.max_risk, caps: [delegation.max_changed_files, delegation.max_diff_lines] } });
   });
+  signCheckpoint(ctx, { approver, privateKey, actor });
   return row;
 }
 
@@ -209,7 +211,7 @@ export function anchorOptions(ctx, slice, config) {
 }
 
 /** The slice's anchors from git, with the delegation's signed base branch as the only anchor for its baseline. */
-export const delegatedAnchorProblems = (ctx, slice, d) => anchorProblems(ctx, slice, { baseBranch: d.body.base_branch ?? null, delegated: true });
+export const delegatedAnchorProblems = (ctx, slice, d, config) => anchorProblems(ctx, slice, { baseBranch: d.body.base_branch ?? null, delegated: true, config });
 
 /** The diff in the slice worktree, re-read from git: never a stat a stored row reports. */
 export function worktreeDiff(slice) {
@@ -230,7 +232,7 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
   if (binding.stage !== 'change') return ['a delegation approves only changes'];
   if (forgeVia(cfg.config) !== 'local') return ['with forge approvals the change approval is the pull request review'];
   // Everything below reads the ledger (the slice's start, its planned risk): it must verify first.
-  const ledger = ledgerProblems(ctx);
+  const ledger = ledgerProblems(ctx, cfg.config);
   if (ledger.length) return ledger;
   let d;
   try {
@@ -243,7 +245,7 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
   if (delegationOfSlice(ctx, slice.id)?.id !== d.id) reasons.push(`${slice.id} was not started under ${d.id}`);
   reasons.push(...coverageProblems(ctx, d, slice, cfg.config));
   // The diff is read only from a worktree whose anchors git confirms.
-  const anchors = delegatedAnchorProblems(ctx, slice, d);
+  const anchors = delegatedAnchorProblems(ctx, slice, d, cfg.config);
   reasons.push(...anchors);
   const diff = anchors.length ? null : worktreeDiff(slice);
   if (!anchors.length && !diff) reasons.push('the patch cannot be re-read from the slice worktree');
@@ -277,12 +279,15 @@ export function recordDelegatedApproval(ctx, { d, slice, binding }) {
   return row;
 }
 
-export function revokeDelegation(ctx, id, { reason, actor }) {
+/** Revoke a delegation; with a person's unlocked key (the CLI's case) the ledger head after it is signed (#506). */
+export function revokeDelegation(ctx, id, { reason, actor, approver = null, privateKey = null, config = null }) {
   const d = getDelegation(ctx, id);
   if (d.revoked_at) return d;
+  if (privateKey) assertRegisteredKey(config, approver, privateKey);
   ctx.store.tx(() => {
     ctx.store.run('UPDATE delegations SET revoked_at = ?, revoked_reason = ? WHERE id = ?', nowISO(), reason ?? null, id);
     appendEvent(ctx, { type: 'delegation.revoked', campaign_id: d.body.campaign_id, actor, payload: { delegation_id: id, reason: reason ?? null } });
   });
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor });
   return getDelegation(ctx, id);
 }
