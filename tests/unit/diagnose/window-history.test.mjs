@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../../helpers/kernel.mjs';
@@ -9,6 +9,7 @@ import { diagnose } from '../../../runtime/diagnose/engine.mjs';
 import { createCampaign } from '../../../runtime/plan/campaign.mjs';
 import { neededApprovals } from '../../../runtime/apply/apply.mjs';
 import { hashAuthor } from '../../../runtime/graph/history.mjs';
+import { Graph } from '../../../runtime/graph/graph.mjs';
 
 after(() => K.cleanup());
 
@@ -133,11 +134,66 @@ test('of two equally long functions in one file, the one changed in 10 commits r
   await map();
   assert.equal(JSON.parse(p.ctx.store.meta('mapped_history')).commits_read, 4);
   assert.deepEqual(await ranked(), [['hot', 11, 10], ['cold', 11, 1]]);
+  const windowLines = () => Graph.fromStore(p.ctx.store).node('module:src/two.js').attrs.window_lines;
+  const incremental = windowLines();
   const long = (await diagnose(p.ctx, { config: cfg })).findings.filter((f) => f.kind === 'code.long-function' && f.scope[0] === 'src/two.js');
   assert.ok(long[0].impact > long[1].impact);
   assert.ok(long[0].measurements['function.churn_multiplier'] > long[1].measurements['function.churn_multiplier']);
   // A cold map of the same history agrees with the incremental one.
-  p.ctx.store.run("DELETE FROM meta WHERE key IN ('history:cache', 'history:commits')");
-  await map();
+  p.ctx.store.run("DELETE FROM meta WHERE key IN ('history:cache', 'history:commits', 'map:last')");
+  assert.equal((await map()).history.commits_read, 12);
   assert.deepEqual(await ranked(), [['hot', 11, 10], ['cold', 11, 1]]);
+  assert.equal(incremental.length, 11);
+  assert.deepEqual(windowLines(), incremental);
+  // Uncommitted lines above both functions: the mapped function lines are the working tree's,
+  // the window ranges HEAD's, so function churn is unmeasured for that file until it is committed.
+  writeFileSync(join(p.dir, 'src/two.js'), `${'// draft\n'.repeat(40)}${source()}`);
+  await map();
+  assert.deepEqual((await ranked()).sort(), [['cold', 11, undefined], ['hot', 11, undefined]]);
+  K.git(p.dir, 'commit', '-qam', 'draft');
+  await map();
+  assert.deepEqual(await ranked(), [['hot', 12, 10], ['cold', 12, 1]]);
+});
+
+test('a commit whose patch is too large to read leaves function churn unmeasured for the files it changed, cold or incremental (#527)', async () => {
+  const body = () => Array.from({ length: 90 }, () => '  n += 1;\n');
+  const a = body();
+  const b = body();
+  let header = '// header\n';
+  const source = () => `${header}export function hot(n) {\n${a.join('')}  return n;\n}\n\nexport function cold(n) {\n${b.join('')}  return n;\n}\n`;
+  const p = K.makeProject({ files: { 'src/two.js': source(), 'src/x.js': 'export const x = 1;\n', 'src/y.js': 'export const y = 1;\n' } });
+  const cfg = K.cfg({ decomposition: { min_shared_commits: 2, max_changeset: 2 } });
+  const map = () => mapRepository(p.ctx, { config: cfg, configDigest: K.canonical.digest(cfg) });
+  const commit = () => {
+    writeFileSync(join(p.dir, 'src/two.js'), source());
+    K.git(p.dir, 'add', '-A');
+    K.git(p.dir, 'commit', '-qm', 'edit');
+  };
+  const ranked = async () => (await diagnose(p.ctx, { config: cfg })).findings
+    .filter((f) => f.kind === 'code.long-function' && f.scope[0] === 'src/two.js')
+    .map((f) => [f.title.match(/hot|cold/)[0], f.measurements['module.churn'], f.measurements['function.churn']]);
+  a[10] = '  n += 2;\n';
+  commit();
+  a[11] = '  n += 3;\n';
+  commit();
+  b[40] = '  n -= 1;\n';
+  commit();
+  await map();
+  assert.deepEqual(await ranked(), [['hot', 3, 2], ['cold', 3, 1]]);
+  // 120 lines above both functions, in one commit with a 900,000-line file of the same extension:
+  // its patch is estimated past one read's budget, so its hunks are not read and cannot move the
+  // earlier ranges. Read incrementally, the same commit must not count either.
+  header += '// note\n'.repeat(120);
+  mkdirSync(join(p.dir, 'vendor'));
+  writeFileSync(join(p.dir, 'vendor/big.js'), '\n'.repeat(900_000));
+  commit();
+  a[12] = '  n += 4;\n';
+  commit();
+  await map();
+  assert.equal(JSON.parse(p.ctx.store.meta('mapped_history')).commits_read, 2);
+  assert.deepEqual((await ranked()).sort(), [['cold', 5, undefined], ['hot', 5, undefined]]);
+  p.ctx.store.run("DELETE FROM meta WHERE key IN ('history:cache', 'history:commits', 'map:last')");
+  assert.equal((await map()).history.commits_read, 6);
+  assert.deepEqual((await ranked()).sort(), [['cold', 5, undefined], ['hot', 5, undefined]]);
+  assert.equal(Graph.fromStore(p.ctx.store).node('module:src/two.js').attrs.window_lines, undefined);
 });

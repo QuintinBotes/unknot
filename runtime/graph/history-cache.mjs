@@ -14,12 +14,12 @@ export function readHistorySnapshot(ctx, ref) {
 }
 
 // window_lines: per window commit, the [start, end, ...] line ranges it changed at HEAD's line numbers;
-// window_indent_delta: their net change of indentation complexity, in spaces (#527).
+// window_indent_delta: their net change of indentation complexity, in spaces (#527). Neither when unmeasured (lineTouches).
 function historyModule(path, c, w, contributors, t) {
   const attrs = {
     churn_commits: c.commits, churn_lines: c.added + c.deleted, last_change: new Date(c.last_time * 1000).toISOString(),
     ...(w && { window_commits: w.commits, window_last_change: new Date(w.last_time * 1000).toISOString() }),
-    ...(w && t && { window_lines: t.commits, window_indent_delta: t.indent }),
+    ...(w && t?.commits && { window_lines: t.commits, window_indent_delta: t.indent }),
     ...contributors,
   };
   return nodeFact('module', path, { path, attrs }, historyProvenance);

@@ -8,7 +8,7 @@
 import { edgeNameId, storePathId, textBind } from '../state/dictionary-keys.mjs';
 import { dropHistoryCache, historyPages, historyProvenance, packChurn, packTouches, publishHistoryChanges, readHistoryChangesCache, readHistoryCommits, readHistorySnapshot, saveHistoryCache, unpackChurn, unpackTouches } from './history-cache.mjs';
 import { projectCold } from './cold-projection.mjs';
-import { checkoutNotice, checkoutState } from './checkout.mjs';
+import { checkoutNotice, checkoutState, uncommittedPaths } from './checkout.mjs';
 import { compactPriorRuns, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
@@ -59,11 +59,11 @@ const COMMIT_CHUNK = 5000;
 const EXTRACTION_BATCH = 64;
 const STAGED_BATCH_BYTES = 8 * 1024 * 1024;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
-const FAST_VERSION = 6; // 6: history snapshots carry each file's changed line ranges (#527).
+const FAST_VERSION = 7; // 6: history snapshots carry each file's changed line ranges (#527); 7: or say they are unmeasured.
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
-// 3: each commit keeps its source hunks (`patch`, #527).
-const COMMITS_VERSION = 3;
+// 3: each commit keeps its source hunks (`patch`, #527). 4: a renamed file keeps its old path (`from`).
+const COMMITS_VERSION = 4;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
 const LINK_STATE_VERSION = 6; // Stores linked before #441 can hold stale reverse references.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
@@ -277,6 +277,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         const checkout = checkoutState(ctx.root);
         const stale = checkoutNotice(checkout, { expected: branchOk });
         if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
+        ctx.store.meta('mapped_uncommitted', JSON.stringify(checkout ? uncommittedPaths(ctx.root) : []));
         ctx.store.tx(() => {
           commitEvidence();
           ctx.store.meta('mapped_commit', commit ?? '');
@@ -934,6 +935,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     const stale = checkoutNotice(checkout, { expected: branchOk });
     if (stale) notes.push(stale);
     if (checkout) ctx.store.meta('mapped_checkout', JSON.stringify(checkout));
+    ctx.store.meta('mapped_uncommitted', JSON.stringify(checkout ? uncommittedPaths(ctx.root) : []));
     // A linker that failed left its facts' link-only attributes in place: every page is compared again then, and once it links again.
     const epoch = [linkKey, cleanFilePages, ...new Set(failures.filter((f) => f.path === '<link>').map((f) => f.adapter))].join(':');
     const projection = project(ctx, { epoch, sections: projectionSections() }, { commit, observedAt, staged, commitEvidence });
@@ -1278,12 +1280,10 @@ export function partialClone(root) {
 const PATCH_BATCH_BYTES = 64 * 1024 * 1024;
 
 /**
- * Attach each commit's source hunks (parsePatches) as `patch` (#527). Only files with a mapped
- * source extension (or name) are diffed, and commits are read in batches sized from their numstat
- * so a busy window never nears the output limit. A failed read leaves `patch` unset: function churn
- * is then unmeasured and diagnose falls back to file churn.
+ * Which hunks function churn reads (#527): files with a mapped source extension (or name), and no
+ * commit whose patch would exceed one batch. `keep(c)` is that commit's patch as a read would leave it.
  */
-function readPatches(root, commits, sourcePaths, maxBuffer) {
+function patchPlan(sourcePaths) {
   const exts = new Set();
   const names = new Set();
   for (const path of sourcePaths) {
@@ -1295,11 +1295,23 @@ function readPatches(root, commits, sourcePaths, maxBuffer) {
   const named = names.size <= 200 ? names : new Set();
   const wanted = (path) => exts.has(/\.[^./]+$/.exec(path)?.[0]) || named.has(path);
   const spec = ['--', ...[...exts].sort().map((e) => `:(glob)**/*${e.replace(/[*?[\]\\]/g, '\\$&')}`), ...[...named].sort().map((n) => `:(literal)${n}`)];
+  const size = (c) => c.files.reduce((n, f) => n + (wanted(f.path) ? 200 + 80 * (f.added + f.deleted) : 0), 0);
+  // shortcut: a commit too big for one batch (an import of a whole tree) is not read, so the files it
+  // changed get no function churn (lineTouches); read it alone if that loses too much.
+  const keep = (c) => (size(c) > PATCH_BATCH_BYTES ? [] : c.patch.filter(([path]) => wanted(path)));
+  return { exts, named, spec, size, keep };
+}
+
+/**
+ * Attach each commit's source hunks (parsePatches) as `patch` (#527), as patchPlan says, in batches
+ * sized from their numstat so a busy window never nears the output limit. A failed read leaves
+ * `patch` unset: function churn is then unmeasured and diagnose falls back to file churn.
+ */
+function readPatches(root, commits, { exts, named, spec, size: sizeOf }, maxBuffer) {
   const batches = [[]];
   let bytes = 0;
   for (const c of commits) {
-    const size = c.files.reduce((n, f) => n + (wanted(f.path) ? 200 + 80 * (f.added + f.deleted) : 0), 0);
-    // shortcut: a commit too big for one batch (an import of a whole tree) moves no earlier range; read it alone if that drifts.
+    const size = sizeOf(c);
     if (!size || size > PATCH_BATCH_BYTES) { c.patch = []; continue; }
     if (bytes + size > PATCH_BATCH_BYTES && batches.at(-1).length) { batches.push([]); bytes = 0; }
     batches.at(-1).push(c);
@@ -1406,7 +1418,10 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
   const windowActivity = churn(window, extension ? unpackChurn(previous.activity) : undefined, sourcePaths);
   const activity = windowGap ? new Map() : windowActivity;
   // Function churn (#527): the window's changed line ranges, carried to HEAD's line numbers.
-  if (!extension && !unreadable) readPatches(root, delta.filter((c) => !c.patch), sourcePaths, maxBuffer);
+  const plan = patchPlan(sourcePaths);
+  // An extension read every file's hunks: keep what a cold read keeps, so both carry the same ranges.
+  if (extension) for (const c of range.commits) c.patch = plan.keep(c);
+  else if (!unreadable) readPatches(root, delta.filter((c) => !c.patch), plan, maxBuffer);
   const touches = delta.every((c) => c.patch)
     ? lineTouches(delta.toReversed(), new Set(window.map((c) => c.sha)), extension ? unpackTouches(previous.touches) : undefined, sourcePaths)
     : null;

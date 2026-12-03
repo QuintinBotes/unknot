@@ -31,6 +31,10 @@ test('resolveRename: all numstat rename notations', () => {
   assert.equal(resolveRename('{ => lib}/c.mjs'), 'lib/c.mjs');
   assert.equal(resolveRename('src/{x => }/d.mjs'), 'src/d.mjs');
   assert.equal(resolveRename('{a => b}'), 'b');
+  assert.equal(resolveRename('old.mjs => new.mjs', true), 'old.mjs');
+  assert.equal(resolveRename('src/{old => new}/b.mjs', true), 'src/old/b.mjs');
+  assert.equal(resolveRename('{ => lib}/c.mjs', true), 'c.mjs');
+  assert.equal(resolveRename('{lib => }/c.mjs'), 'c.mjs');
 });
 
 test('parseGitLog: commits, binary files, renames, empty commit', () => {
@@ -41,10 +45,10 @@ test('parseGitLog: commits, binary files, renames, empty commit', () => {
   assert.deepEqual(commits[0].files, [
     { path: 'src/a.mjs', added: 3, deleted: 1 },
     { path: 'assets/logo.png', added: 0, deleted: 0 },
-    { path: 'src/new/b.mjs', added: 0, deleted: 5 },
-    { path: 'lib/c.mjs', added: 2, deleted: 0 },
-    { path: 'src/d.mjs', added: 1, deleted: 1 },
-    { path: 'docs/y.md', added: 4, deleted: 4 },
+    { path: 'src/new/b.mjs', added: 0, deleted: 5, from: 'src/old/b.mjs' },
+    { path: 'lib/c.mjs', added: 2, deleted: 0, from: 'c.mjs' },
+    { path: 'src/d.mjs', added: 1, deleted: 1, from: 'src/x/d.mjs' },
+    { path: 'docs/y.md', added: 4, deleted: 4, from: 'docs/x.md' },
   ]);
   assert.deepEqual(commits[2].files, []);
   assert.deepEqual(parseGitLog(''), []);
@@ -181,4 +185,33 @@ test('lineTouches carries earlier ranges to the newest line numbers and counts c
   assert.equal(commitsTouching(all.get('f.py').commits, 7, 13), 0);
   // An uncounted commit adds no ranges to a file no counted commit touched.
   assert.equal(lineTouches([commit(4, [['g.py', 0, 1, 1, 1, 0]])], counted).has('g.py'), false);
+});
+
+test('lineTouches: a file changed without hunks read, deleted or renamed away is unmeasured, not misplaced (#527)', () => {
+  const file = (path, added, deleted, from) => ({ path, added, deleted, ...(from && { from }) });
+  const commit = (n, files, patch) => ({ sha: sha(n), files, patch });
+  const commits = [
+    commit(1, [file('f.py', 3, 3), file('g.py', 1, 0), file('h.py', 1, 1), file('k.py', 2, 0)],
+      [['f.py', 0, 10, 3, 10, 3], ['g.py', 0, 5, 0, 5, 1], ['h.py', 0, 2, 1, 2, 1], ['k.py', 0, 1, 0, 1, 2]]),
+    // A commit whose patch was not read (too large): its 120 lines above f.py's range move nothing.
+    commit(2, [file('f.py', 120, 0)], []),
+    // g.py deleted (a deletion has no hunks), h.py renamed to i.py with an edit, k.py renamed unchanged to m.py.
+    commit(3, [file('g.py', 0, 6), file('i.py', 1, 1, 'h.py'), file('m.py', 0, 0, 'k.py')], [['i.py', 0, 4, 1, 4, 1]]),
+    // g.py and h.py come back, then each is changed again.
+    commit(4, [file('g.py', 6, 0), file('h.py', 2, 0)], [['g.py', 0, 1, 0, 1, 6], ['h.py', 0, 1, 0, 1, 2]]),
+    commit(5, [file('f.py', 1, 1), file('g.py', 1, 1), file('h.py', 1, 1)], [['f.py', 0, 1, 1, 1, 1], ['g.py', 0, 2, 1, 2, 1], ['h.py', 0, 1, 1, 1, 1]]),
+  ];
+  const counted = new Set(commits.map((c) => c.sha));
+  const all = lineTouches(commits, counted);
+  const gone = { indent: null, commits: null };
+  for (const path of ['f.py', 'g.py', 'h.py', 'k.py']) assert.deepEqual(all.get(path), gone, path);
+  // A renamed file starts measured from its rename; an unchanged rename has no lines to lose.
+  assert.deepEqual(all.get('i.py'), { indent: 0, commits: [[4, 4]] });
+  assert.equal(all.has('m.py'), false);
+  // Incremental from any point gives the same result.
+  for (let i = 1; i < commits.length; i++) {
+    assert.deepEqual(lineTouches(commits.slice(i), counted, lineTouches(commits.slice(0, i), counted)), all, `split at ${i}`);
+  }
+  // An uncounted commit not read leaves a file no counted commit touched alone.
+  assert.equal(lineTouches([commit(6, [file('n.py', 5, 0)], [])], counted).has('n.py'), false);
 });

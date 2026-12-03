@@ -11,9 +11,13 @@ export const IMPACT = {
 
 const churnMultiplier = (commits) => 1 + Math.min(1, Math.log2(1 + commits) / 6);
 
-/** Window commits that changed a line of a function or method node, or null when unmeasured (#527). */
-export function functionChurn(graph, node) {
-  if (!node?.path || (node.type !== 'function' && node.type !== 'method')) return null;
+/**
+ * Window commits that changed a line of a function or method node, or null when unmeasured (#527).
+ * A file with uncommitted changes when mapped (`uncommitted`) is unmeasured: its function lines
+ * are the working tree's, its window ranges HEAD's.
+ */
+export function functionChurn(graph, node, uncommitted) {
+  if (!node?.path || (node.type !== 'function' && node.type !== 'method') || uncommitted?.has(node.path)) return null;
   const start = node.attrs?.start_line;
   const end = node.attrs?.end_line ?? (Number.isInteger(node.attrs?.lines) ? start + node.attrs.lines - 1 : undefined);
   const lines = graph.node(`module:${node.path}`)?.attrs?.window_lines;
@@ -25,7 +29,7 @@ export function functionChurn(graph, node) {
  * The busiest file in a multi-file finding supplies its churn. A measured quiet file has zero commits.
  * A finding about one function or method also gets that function's own churn (`ref`, #527), a second multiplier.
  */
-export function changeFrequency(scope, graph, history, ref = null) {
+export function changeFrequency(scope, graph, history, ref = null, uncommitted = undefined) {
   if (!history?.window_measured) return { 'module.churn': null, 'module.last_change': null, 'module.churn_basis': history?.window_gap ?? history?.unmeasured ?? 'history unmeasured; rerun map' };
   let commits = 0;
   let latest = null;
@@ -36,7 +40,7 @@ export function changeFrequency(scope, graph, history, ref = null) {
       latest = attrs.window_last_change;
     }
   }
-  const fn = functionChurn(graph, ref && graph.node(ref));
+  const fn = functionChurn(graph, ref && graph.node(ref), uncommitted);
   return { 'module.churn': commits, 'module.last_change': latest, 'module.churn_multiplier': churnMultiplier(commits),
     ...(fn !== null && { 'function.churn': fn, 'function.churn_multiplier': churnMultiplier(fn) }) };
 }
@@ -73,13 +77,13 @@ export function churnHotspots(modules, scoped, history) {
  * lines), its change over the window's commits, and the functions those commits changed most (#527).
  * Hotspots then run by commits × complexity, CodeScene-style. `read` returns a file's text or null.
  */
-export function describeHotspots(hot, graph, read) {
+export function describeHotspots(hot, graph, read, uncommitted = undefined) {
   const paths = new Set(hot.files.map((f) => f.path));
   const functions = new Map();
   for (const type of ['function', 'method']) {
     for (const n of graph.nodes(type)) {
       if (!paths.has(n.path)) continue;
-      const commits = functionChurn(graph, n);
+      const commits = functionChurn(graph, n, uncommitted);
       if (commits) (functions.get(n.path) ?? functions.set(n.path, []).get(n.path)).push({ name: n.name ?? n.id, line: n.attrs.start_line, commits });
     }
   }

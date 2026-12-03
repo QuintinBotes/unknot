@@ -256,6 +256,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const commit = ctx.store.meta('mapped_commit') || null;
   // Co-change the map could not measure (#78) is not evidence that a coupling is gone: those findings stay as they are.
   const history = JSON.parse(ctx.store.meta('mapped_history') ?? 'null');
+  const uncommitted = new Set(JSON.parse(ctx.store.meta('mapped_uncommitted') ?? '[]'));
   const unmeasured = history?.unmeasured;
   if (!history?.window_measured) analysis.history_gap = history?.window_gap ?? unmeasured ?? 'windowed history unmeasured; rerun map';
   const heldKinds = new Set(unmeasured ? detectors.filter((d) => d.needs_history).flatMap((d) => d.kinds) : []);
@@ -287,7 +288,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     const f = finalize(draft, detector, { ...global, ...scopeSignals(g, subject) }, config, g);
     if (!inScope(f)) continue;
     if (Object.hasOwn(frozen, f.fingerprint)) f.baselined = true;
-    if (detector.category === 'local' || detector.category === 'module') Object.assign(f.measurements, changeFrequency(f.scope, g, history, detector.category === 'local' ? f.evidence?.[0]?.ref : null));
+    if (detector.category === 'local' || detector.category === 'module') Object.assign(f.measurements, changeFrequency(f.scope, g, history, detector.category === 'local' ? f.evidence?.[0]?.ref : null, uncommitted));
     const v = validateArtifact('finding', { ...f, id: 'F-0000' });
     if (!v.valid) {
       errors.push({ detector: detector.id, error: `invalid finding ${f.kind}: ${v.errors.slice(0, 2).map((e) => `${e.path} ${e.message}`).join('; ')}` });
@@ -363,7 +364,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     ...(named && { objective: named.objective, hidden: named.hidden, hidden_kinds: named.hidden_kinds }),
     ...(hotspots && { hotspots: describeHotspots(churnHotspots(g.nodes('module'), scoped, history), g, (path) => {
       try { return readFileSync(resolveInside(ctx.root, path).real, 'utf8'); } catch { return null; }
-    }) }) };
+    }, uncommitted) }) };
 }
 
 /** Why a finding was rejected; mirrors the accuracy corpus labels (docs/accuracy.md). */

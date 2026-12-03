@@ -32,20 +32,21 @@ export function hashAuthor(email) {
 }
 
 /**
- * Resolve numstat rename notation to the new path: `a => b`, `dir/{a => b}/c`,
- * `{ => b}/c` and `{a => }/c` (an empty side collapses its slash).
+ * Resolve numstat rename notation to the new path (or with `before`, the old one): `a => b`,
+ * `dir/{a => b}/c`, `{ => b}/c` and `{a => }/c` (an empty side collapses its slash).
  */
-export function resolveRename(raw) {
+export function resolveRename(raw, before = false) {
   const brace = raw.match(/^(.*)\{(.*?) => (.*?)\}(.*)$/);
-  if (brace) return `${brace[1]}${brace[3]}${brace[4]}`.replace(/\/{2,}/g, '/');
+  if (brace) return `${brace[1]}${brace[before ? 2 : 3]}${brace[4]}`.replace(/\/{2,}/g, '/').replace(/^\//, '');
   const plain = raw.indexOf(' => ');
-  return plain === -1 ? raw : raw.slice(plain + 4);
+  return plain === -1 ? raw : before ? raw.slice(0, plain) : raw.slice(plain + 4);
 }
 
 /**
  * Parse the output of `git ${GIT_LOG_ARGS}`. Binary files report `-` counts and are kept
  * with 0/0 lines (they still count as a touched file). Malformed lines are skipped.
- * @returns {{ sha:string, time:number, author?:string, files:{path:string, added:number, deleted:number}[] }[]}
+ * A renamed file also names its old path (`from`).
+ * @returns {{ sha:string, time:number, author?:string, files:{path:string, added:number, deleted:number, from?:string}[] }[]}
  */
 export function parseGitLog(text) {
   const commits = [];
@@ -59,7 +60,9 @@ export function parseGitLog(text) {
       if (lines[i].startsWith('diff --git ')) break; // a patch follows the numstat: its lines are content
       const m = lines[i].match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
       if (!m) continue;
-      files.push({ path: resolveRename(m[3]), added: m[1] === '-' ? 0 : Number(m[1]), deleted: m[2] === '-' ? 0 : Number(m[2]) });
+      const path = resolveRename(m[3]);
+      const from = resolveRename(m[3], true);
+      files.push({ path, added: m[1] === '-' ? 0 : Number(m[1]), deleted: m[2] === '-' ? 0 : Number(m[2]), ...(from !== path && { from }) });
     }
     commits.push({ sha: sha.trim(), time: Number(ct), ...(email && { author: hashAuthor(email) }), files });
   }
@@ -422,17 +425,25 @@ function shiftLine(x, hunks) {
  * run oldest first and carry `patch` (parsePatches); every commit moves the earlier ranges,
  * only the `counted` ones add theirs. `previous` (the same shape, up to an earlier newest
  * commit) makes this incremental: a later commit moves only the ranges of the files it touches.
+ * A file a commit changed (by its numstat `files`) without hunks to move its ranges by (a patch
+ * not read, a deletion), or renamed away, is unmeasured from then on: {indent: null, commits: null}.
  * shortcut: ranges do not follow renames, and a merged branch is replayed in log order rather
  * than on its own parent; replay each branch on its parent if function churn drifts.
- * @returns {Map<string, {indent:number, commits:number[][]}>} commits: flat [start, end, ...] per commit, oldest first
+ * @returns {Map<string, {indent:number|null, commits:number[][]|null}>} commits: flat [start, end, ...] per commit, oldest first
  */
 export function lineTouches(commits, counted, previous, paths) {
   const out = new Map(previous);
   for (const c of commits) {
+    const read = new Set((c.patch ?? []).map(([path]) => path));
+    for (const f of c.files ?? []) {
+      for (const path of [f.from, f.added + f.deleted > 0 && !read.has(f.path) && f.path]) {
+        if (path && (!paths || paths.has(path)) && (out.has(path) || counted.has(c.sha))) out.set(path, UNMEASURED);
+      }
+    }
     for (const [path, indent, ...hunks] of c.patch ?? []) {
       if (paths && !paths.has(path)) continue;
       const prior = out.get(path);
-      if (!prior && !counted.has(c.sha)) continue;
+      if ((!prior && !counted.has(c.sha)) || prior?.commits === null) continue;
       const t = { indent: prior?.indent ?? 0, commits: (prior?.commits ?? []).map((ranges) => {
         const moved = [];
         for (let i = 0; i < ranges.length; i += 2) {
@@ -455,6 +466,8 @@ export function lineTouches(commits, counted, previous, paths) {
   }
   return out;
 }
+
+const UNMEASURED = Object.freeze({ indent: null, commits: null });
 
 /** How many of a file's touching commits changed a line in [start, end]. */
 export function commitsTouching(touches, start, end) {
