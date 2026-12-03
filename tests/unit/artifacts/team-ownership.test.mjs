@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -33,19 +34,20 @@ function history(dir) {
 async function viewOf(p) {
   const config = K.cfg({ decomposition: { min_shared_commits: 2, history_min_commits: 0 } });
   await mapRepository(p.ctx, { config, configDigest: K.canonical.digest(config) });
-  return architectureViews(Graph.fromStore(p.ctx.store)).views.team_ownership;
+  const graph = Graph.fromStore(p.ctx.store);
+  return Object.assign(architectureViews(graph).views.team_ownership, { graph });
 }
 
-test('team view: CODEOWNERS owners per component, the cross-team co-change pair, history fallback without e-mails', async () => {
+test('team view: CODEOWNERS owners per component, the cross-team co-change pair, no owner from history', async () => {
   const p = K.makeProject({ files });
   history(p.dir);
-  const v = await viewOf(p);
-  const owner = Object.fromEntries(v.components.map((c) => [c.component, [c.owner, c.owner_source]]));
-  assert.deepEqual(owner.billing, ['@acme/payments', 'declared']);
-  assert.deepEqual(owner.shipping, ['@acme/logistics', 'declared']);
-  // No CODEOWNERS rule covers catalog: its top window author owns it, as a pseudonym.
-  assert.equal(owner.catalog[1], 'history');
-  assert.match(owner.catalog[0], /^email:[0-9a-f]{16}$/);
+  const { graph: _, ...v } = await viewOf(p);
+  const owner = Object.fromEntries(v.components.map((c) => [c.component, c.owner]));
+  assert.equal(owner.billing, '@acme/payments');
+  assert.equal(owner.shipping, '@acme/logistics');
+  // No CODEOWNERS rule covers catalog: it has no declared owner, whoever committed to it.
+  assert.equal(owner.catalog, null);
+  assert.match(renderViewPage('team_ownership', v), /Component catalog: owner no declared owner/);
   assert.deepEqual(v.cross_team_pairs.map(({ a, a_owner, b, b_owner }) => [a, a_owner, b, b_owner]),
     [['billing', '@acme/payments', 'shipping', '@acme/logistics']]);
   assert.ok(v.cross_team_pairs[0].weight >= 4);
@@ -58,7 +60,7 @@ test('team view: CODEOWNERS owners per component, the cross-team co-change pair,
   assert.ok(!out.includes('solo@example.test'));
 });
 
-test('team view: without CODEOWNERS every component falls back to its top window author', async () => {
+test('team view: without CODEOWNERS no component has an owner and no co-change is cross-team', async () => {
   const p = K.makeProject({ files });
   rmSync(join(p.dir, '.github/CODEOWNERS'));
   K.git(p.dir, 'commit', '-qam', 'drop owners');
@@ -66,7 +68,26 @@ test('team view: without CODEOWNERS every component falls back to its top window
   const v = await viewOf(p);
   const dirs = v.components.filter((c) => c.component !== '(root)');
   assert.deepEqual(dirs.map((c) => c.component).sort(), ['billing', 'catalog', 'shipping', 'src']);
-  assert.ok(dirs.every((c) => c.owner_source === 'history' && /^email:[0-9a-f]{16}$/.test(c.owner)));
+  assert.ok(v.components.every((c) => c.owner === null));
+  assert.deepEqual(v.cross_team_pairs, []);
+  // Knowledge loss is an aggregate share and stays measured.
+  assert.ok(dirs.every((c) => c.knowledge_loss?.files === 0));
+});
+
+test('team view: no module fact carries an author identifier (spec §21.3)', async () => {
+  const p = K.makeProject({ files });
+  rmSync(join(p.dir, '.github/CODEOWNERS'));
+  K.git(p.dir, 'commit', '-qam', 'drop owners');
+  history(p.dir);
+  const { graph } = await viewOf(p);
+  const mods = graph.nodes('module');
+  assert.ok(mods.some((m) => m.attrs?.contributors > 0), 'contributor history was measured');
+  const hashes = ['solo', 'dev0', 'dev1', 'dev2', 'dev3'].map((u) => createHash('sha256').update(`${u}@example.test`).digest('hex').slice(0, 16));
+  for (const m of mods) {
+    const attrs = JSON.stringify(m.attrs ?? {});
+    assert.doesNotMatch(attrs, /author|email|@example/i, m.id);
+    for (const h of hashes) assert.ok(!attrs.includes(h), `${m.id} carries an author hash`);
+  }
 });
 
 test('team view: a catalog entity owns the modules under its code root; in-component tests co-change for it; inactive authors are knowledge loss', () => {
