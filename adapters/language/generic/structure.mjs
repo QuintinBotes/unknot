@@ -841,7 +841,9 @@ export function analyze(lx, lang) {
           const f = headerFunc(code, pm, b, lang);
           if (f) {
             const hs = skipAnnotations(code, pm, headerStart(code, pm, b), lang);
-            pushFunc({ ...f, bodyStart: b, end: bm[b], start: Math.min(hs, f.nameOff), prefix: code.slice(Math.min(hs, f.nameOff), f.nameOff) });
+            // Modifiers are searched back from the name, not the body: a long parameter list would use up the search budget (#523).
+            const ps = skipAnnotations(code, pm, headerStart(code, pm, f.nameOff), lang);
+            pushFunc({ ...f, bodyStart: b, end: bm[b], start: Math.min(hs, f.nameOff), prefix: code.slice(Math.min(ps, f.nameOff), f.nameOff) });
             skipUntil = bm[b];
           }
         }

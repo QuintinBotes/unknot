@@ -39,7 +39,7 @@ const keys = (drafts) => drafts.map((d) => d.key).sort();
 // ---------------------------------------------------------------------------------------
 
 test('every detector declares id, version, category and kinds', () => {
-  const localIds = ['long-function', 'complex-function', 'deep-nesting', 'long-parameter-list', 'large-class', 'feature-envy', 'data-clump', 'large-module', 'dead-code', 'unused-injected-member', 'unreachable-code', 'one-implementation-interface', 'duplicated-code', 'speculative-generality'];
+  const localIds = ['long-function', 'complex-function', 'deep-nesting', 'long-parameter-list', 'constructor-over-injection', 'large-class', 'feature-envy', 'data-clump', 'large-module', 'dead-code', 'unused-injected-member', 'unreachable-code', 'one-implementation-interface', 'duplicated-code', 'speculative-generality'];
   const moduleIds = ['knowledge-concentration', 'dependency-cycle', 'unstable-dependency', 'hub-module', 'shotgun-surgery', 'implementation-leakage', 'oversized-api', 'low-cohesion-package', 'layer-bypass'];
   assert.deepEqual(local.map((d) => d.id), localIds.map((n) => `local.${n}`));
   assert.deepEqual(module_.map((d) => d.id), moduleIds.map((n) => `module.${n}`));
@@ -160,6 +160,40 @@ test('long-parameter-list: an interface with no member nodes (lexical C#) still 
   assert.equal(out[0].title, 'IClient.Create takes 8 parameters (threshold 6)');
   assert.deepEqual(out[0].evidence.map((e) => e.ref), ['method:src/a.cs#Create', 'method:src/b.cs#Create']);
   assert.deepEqual(out[0].scope, ['src/a.cs', 'src/b.cs']);
+});
+
+test('constructor-over-injection: a registered service\'s constructor is over-injection, not a long parameter list (#523)', () => {
+  const t = (path, name, kind) => sym(kind, path, name, { kind });
+  const ctor = (path, owner, params) => sym('method', path, `${owner}.${owner}`, { params, owner, exported: false });
+  const facts = [
+    mod('src/IProductService.cs'), mod('src/ProductService.cs'), mod('src/Ledger.cs'), mod('src/Plain.cs'), mod('src/Startup.cs'),
+    t('src/IProductService.cs', 'IProductService', 'interface'), t('src/ProductService.cs', 'ProductService', 'class'), t('src/Ledger.cs', 'Ledger', 'class'), t('src/Plain.cs', 'Plain', 'class'),
+    ctor('src/ProductService.cs', 'ProductService', 12), sym('method', 'src/ProductService.cs', 'ProductService.Search', { params: 12 }),
+    ctor('src/Ledger.cs', 'Ledger', 12), ctor('src/Plain.cs', 'Plain', 12),
+    edge('CONTAINS', 'class:src/ProductService.cs#ProductService', 'method:src/ProductService.cs#ProductService.ProductService'),
+    edge('CONTAINS', 'class:src/ProductService.cs#ProductService', 'method:src/ProductService.cs#ProductService.Search'),
+    edge('CONTAINS', 'class:src/Ledger.cs#Ledger', 'method:src/Ledger.cs#Ledger.Ledger'),
+    edge('CONTAINS', 'class:src/Plain.cs#Plain', 'method:src/Plain.cs#Plain.Plain'),
+    // A test fixture's registration comes first; the production one is the evidence cited.
+    mod('tests/Setup.cs', { is_test: true }), t('src/IProductService.cs', 'IProductReader', 'interface'),
+    edge('RESOLVES_TO', 'interface:src/IProductService.cs#IProductReader', 'class:src/ProductService.cs#ProductService', { via: 'container', container: 'microsoft', lifetime: 'scoped', registered_in: 'tests/Setup.cs', line: 3 }),
+    edge('RESOLVES_TO', 'interface:src/IProductService.cs#IProductService', 'class:src/ProductService.cs#ProductService', { via: 'container', container: 'microsoft', lifetime: 'scoped', registered_in: 'src/Startup.cs', line: 9 }),
+    // Registered as itself: no RESOLVES_TO, only the registering module's DEPENDS_ON naming it.
+    edge('DEPENDS_ON', 'module:src/Startup.cs', 'module:src/Ledger.cs', { via: 'container', container: 'microsoft', service: 'Ledger', implementation: 'Ledger', lifetime: 'scoped' }),
+  ];
+  const over = run('local.constructor-over-injection', facts);
+  assert.deepEqual(keys(over), ['method:src/Ledger.cs#Ledger.Ledger', 'method:src/ProductService.cs#ProductService.ProductService']);
+  const ps = over.find((d) => d.key.endsWith('ProductService.ProductService'));
+  assert.equal(ps.kind, 'code.constructor-over-injection');
+  assert.equal(ps.title, 'ProductService has 12 constructor-injected dependencies (threshold 8)');
+  assert.equal(ps.measurements['class.dependencies'], 12);
+  assert.ok(ps.patterns.includes('code.extract-class'));
+  assert.ok(ps.alternatives.some((a) => a.id === 'extract-class'));
+  assert.equal(ps.evidence.at(-1).source_ref, 'src/Startup.cs:9');
+  assert.doesNotMatch(JSON.stringify(ps), /private|parameter object|migrate the callers/i);
+  // A plain method of the same service, and the constructor of a class nothing registers, stay long parameter lists.
+  assert.deepEqual(keys(run('local.long-parameter-list', facts)), ['method:src/Plain.cs#Plain.Plain', 'method:src/ProductService.cs#ProductService.Search']);
+  assert.deepEqual(run('local.constructor-over-injection', facts, { dependencies: 12 }), []);
 });
 
 test('large-class counts methods or lines; large-module counts sloc and skips tests', () => {

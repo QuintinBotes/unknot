@@ -1,0 +1,42 @@
+schema_version: '1.0'
+id: code.extract-class
+name: 'Extract Class'
+category: code
+problem: 'One class does the work of several: groups of its methods use separate groups of fields or injected services.'
+forces:
+  - 'Constructor over-injection: the container hides the cost of each new dependency'
+  - 'Unrelated changes meet in one file'
+applicability_signals:
+  - { id: many-dependencies, description: 'The constructor takes many injected services', predicate: { metric: class.dependencies, op: '>', value: 8 } }
+  - { id: many-methods, description: 'Class has many methods', predicate: { metric: class.methods, op: '>=', value: 20 } }
+required_evidence: ['symbol reference graph', 'test coverage map']
+preconditions:
+  - { id: tests-characterized, description: 'Characterization tests pin current behaviour before the refactor', predicate: { metric: tests.characterization, op: '==', value: 1 } }
+contraindications:
+  - { id: shared-dependencies, description: 'Most methods use most of the dependencies, so no group separates cleanly' }
+  - { id: orchestrator, description: 'The class is a deliberate orchestrator or facade over its collaborators' }
+benefits:
+  - 'Smaller classes with one reason to change'
+  - 'Fewer dependencies per class, so each is easier to test'
+liabilities:
+  - 'Consumers of the moved methods depend on a new type'
+  - 'One more registration to keep in step'
+introduced_complexity:
+  - 'A new class and its registration'
+architecture_invariants:
+  - 'Every service the container resolves today still resolves, with the same lifetime'
+transformations:
+  - 'code.facade'
+proof_obligations: [characterization, unit, typecheck, lint, diff-budget]
+rollback_strategies: [revert]
+composes_with: [code.facade, code.extract-function]
+conflicts_with: []
+introduction_recipe:
+  - 'Map which methods use which fields and injected services'
+  - 'Move one group of methods, with the dependencies only they use, into a new class'
+  - 'Register the new class with the container and inject it where the moved methods are called'
+removal_recipe:
+  - 'Move the methods back into the original class'
+  - 'Restore their dependencies on its constructor'
+  - 'Delete the class and its registration'
+version: 1.0.0

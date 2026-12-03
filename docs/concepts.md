@@ -94,7 +94,7 @@ Ties go to the larger impact, then to the finding id, so the order is the same o
 
 ## Pattern fit
 
-Patterns are conditional tools. Each of the 265 pattern cards under `patterns/` is a YAML file with the problem it addresses, applicability signals, preconditions, contraindications, benefits, liabilities, the complexity it introduces, invariants, transformations, proof obligations, rollback strategies and a removal recipe. Conditions with a `predicate` over a named measurement (for example `boundary.shared_table_writers > 0`) are evaluated mechanically against what was measured:
+Patterns are conditional tools. Each of the 267 pattern cards under `patterns/` is a YAML file with the problem it addresses, applicability signals, preconditions, contraindications, benefits, liabilities, the complexity it introduces, invariants, transformations, proof obligations, rollback strategies and a removal recipe. Conditions with a `predicate` over a named measurement (for example `boundary.shared_table_writers > 0`) are evaluated mechanically against what was measured:
 
 | Fit | Meaning |
 |---|---|

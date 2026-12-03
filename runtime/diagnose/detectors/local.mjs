@@ -8,6 +8,7 @@ import { extractionRegion } from '../../graph/extraction-region.mjs';
 import { derivedFor } from '../../graph/derived.mjs';
 import { LANGUAGE_IDS, language, languageForPath, lexicalLanguageIds, scriptLanguageIds } from '../../graph/languages.mjs';
 import { inLibraryDir } from '../conventions.mjs';
+import { simpleTypeName } from '../../../adapters/language/di-ops.mjs';
 
 const SOURCE_NODE_TYPES = ['function', 'method'];
 const DI_DECORATORS = /^(Component|Injectable|Directive|Pipe|NgModule|Controller|Resolver|Module|Service|Repository|Entity|Gateway)$/;
@@ -306,6 +307,7 @@ const longParameterList = define({
         const cls = graph.parent(n.id);
         if ((cls?.attrs?.decorators ?? []).some((d) => DI_DECORATORS.test(String(d)))) continue;
       }
+      if (containerRegistration(graph, n)) continue; // the container is its only caller: constructor-over-injection reports it
       if (dataConstructor(graph, n)) continue;
       const required = Number.isInteger(n.attrs.params_required) ? n.attrs.params_required : total;
       if (typeof total !== 'number' || (required <= o.params && total < 2 * o.params + 1)) continue;
@@ -365,6 +367,68 @@ const longParameterList = define({
       for (const d of ds.slice(1)) out.splice(out.indexOf(d), 1);
     }
     for (const d of out) delete d.group;
+    return out;
+  },
+});
+
+/** Where a container registers the class whose constructor `n` is: { edge, at } (`path:line`, or the registering module's path), or null. */
+function containerRegistration(graph, n) {
+  const short = nameOf(n).split('.').pop();
+  if (short !== 'constructor' && short !== '__init__' && short !== n.attrs.owner) return null;
+  const cls = graph.parent(n.id);
+  if (!cls || cls.type !== 'class') return null;
+  const viaContainer = (e) => e.attrs?.via === 'container';
+  // A class registered as itself has no RESOLVES_TO edge, and a stored RESOLVES_TO keeps one registration's
+  // attributes only: the registering modules' DEPENDS_ON edges name the rest.
+  const regs = [
+    ...graph.in(cls.id, 'RESOLVES_TO').filter(viaContainer).map((edge) => ({ edge, at: edge.attrs.registered_in ? `${edge.attrs.registered_in}:${edge.attrs.line ?? 1}` : null })),
+    ...(cls.path ? graph.in(`module:${cls.path}`, 'DEPENDS_ON') : []).filter((e) => viaContainer(e) && simpleTypeName(e.attrs.implementation) === nameOf(cls)).map((edge) => ({ edge, at: edge.from.replace(/^module:/, '') })),
+  ];
+  // Cite a production registration over a test fixture's.
+  return regs.find((r) => r.at && !isTestModule(graph.node(`module:${r.at.replace(/:\d+$/, '')}`))) ?? regs[0] ?? null;
+}
+
+// Constructor over-injection (Seemann): the container supplies every argument, so no caller
+// can get the order wrong and there is nobody to migrate to a parameter object. What the count
+// shows is a class with many collaborators, usually more than one responsibility (#523).
+const constructorOverInjection = define({
+  name: 'constructor-over-injection',
+  kinds: ['code.constructor-over-injection'],
+  defaults: { dependencies: 8 },
+  run(graph, o) {
+    const out = [];
+    for (const n of codeSymbols(graph)) {
+      const p = n.attrs.params;
+      if (typeof p !== 'number' || p <= o.dependencies) continue;
+      const reg = containerRegistration(graph, n);
+      if (!reg) continue;
+      const cls = graph.parent(n.id);
+      const name = nameOf(cls);
+      const d = base(graph, n, {
+        kind: 'code.constructor-over-injection',
+        title: `${name} has ${p} constructor-injected dependencies (threshold ${o.dependencies})`,
+        summary: `${p} constructor parameters${Array.isArray(n.attrs.param_names) ? `: ${n.attrs.param_names.slice(0, 8).join(', ')}` : ''}`,
+        measurements: { 'class.dependencies': p, 'class.methods': methodCount(graph, cls) },
+        thresholds: { dependencies: o.dependencies, note: 'heuristic: many collaborators suggest more than one responsibility, but the limit is a convention' },
+        benefit: 1 + (p - o.dependencies) * 0.4,
+        cost: 3,
+      });
+      out.push({
+        ...d,
+        evidence: [...d.evidence, { ref: reg.edge.from, label: 'inferred', summary: `the ${reg.edge.attrs.container ?? 'DI'} container registers ${name}, so it is the constructor's only caller`, source_ref: reg.at }],
+        invariants: [d.invariants[0], 'Every service the container resolves today still resolves, with the same lifetime.'],
+        why_accidental: 'A class that needs this many collaborators usually does more than one job; the container hides the cost of each new dependency, so the list only grows.',
+        essential_considerations: ['An orchestrating service or facade may legitimately coordinate several collaborators; check whether its methods use disjoint groups of dependencies.'],
+        smallest_simplification: `Find the methods of ${name} that use a group of dependencies the rest do not, and move them with those dependencies into a new service registered with the container; or put dependencies that are always used together behind one facade service.`,
+        risks: ['Consumers that call the moved methods must resolve the new service instead.', 'The new service needs a registration with a compatible lifetime.'],
+        alternatives: [
+          { id: 'retain', summary: 'Keep it when the class is a deliberate orchestrator whose methods each need most of the dependencies.' },
+          { id: 'extract-class', summary: 'Split the class along the groups of dependencies its methods use.' },
+          { id: 'facade-service', summary: 'Introduce a facade (aggregate) service for dependencies that are always used together.' },
+        ],
+        patterns: ['code.extract-class', 'code.facade'],
+      });
+    }
     return out;
   },
 });
@@ -1347,6 +1411,7 @@ export default [
   complexFunction,
   deepNesting,
   longParameterList,
+  constructorOverInjection,
   largeClass,
   featureEnvy,
   dataClump,
