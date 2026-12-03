@@ -309,8 +309,10 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   }
   // Any previous verification described a different diff.
   ctx.store.run("UPDATE proof_obligations SET status = 'open', evidence_id = NULL, version = version + 1 WHERE slice_id = ? AND requires_human = 0", sliceId);
-  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref, ...provenance } });
-  return { diff_hash, files, stat, ...provenance, ...(proven.lost && { proven_deletion_lost: proven.problems }) };
+  const { settleRefactorReview } = await import('../verify/refactor-edits.mjs');
+  const edits = settleRefactorReview(ctx, slice, stat);
+  appendEvent(ctx, { type: 'apply.finished', run_id: run.id, slice_id: sliceId, actor, payload: { diff_hash, files, stat, patch_ref: ref, ...provenance, ...(edits.length && { non_refactoring_edits: edits }) } });
+  return { diff_hash, files, stat, ...provenance, ...(proven.lost && { proven_deletion_lost: proven.problems }), ...(edits.length && { non_refactoring_edits: edits }) };
 }
 
 export function replan(ctx, { run, sliceId, actor, reason }) {
