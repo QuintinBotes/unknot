@@ -10,6 +10,9 @@ argument-hint: '[scope] [--out <dir>]'
 drafts) from the graph; it does not touch source (spec §4.1: documentation write). Output goes
 to the configured docs directory unless `--out <dir>` is given. Other flags:
 `--container <name>` to focus one container, `--max_nodes N` to cap diagram size.
+`--baseline <ref>` (no scope) writes only the delta page instead: modules, module dependencies
+and import cycles added or removed since `<ref>`; use it when the user asks what a change,
+campaign or release did to the architecture.
 
 ## 1. Run it
 

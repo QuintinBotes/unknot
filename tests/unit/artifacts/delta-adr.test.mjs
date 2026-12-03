@@ -66,6 +66,12 @@ test('delta reports removed cycles and neutralises hostile names', () => {
   assert.ok(!/%%|\bclick\b|\bhref\b/.test(md));
 });
 
+test('delta counts the cycles graph cycles lists: imports inside one package close none', () => {
+  const intra = (a, b) => edge('IMPORTS', `module:${a}`, `module:${b}`, { intra_package: true });
+  const d = computeDelta(Graph.fromFacts([mod('p/a.ts'), mod('p/b.ts')]), Graph.fromFacts([mod('p/a.ts'), mod('p/b.ts'), intra('p/a.ts', 'p/b.ts'), intra('p/b.ts', 'p/a.ts')]));
+  assert.deepEqual(d.cycles, { introduced: [], removed: [] });
+});
+
 test('adrMarkdown: MADR structure', () => {
   const md = adrMarkdown({
     id: 'ADR-0007', title: 'Extract billing behind a strangler route', status: 'accepted',

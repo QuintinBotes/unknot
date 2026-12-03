@@ -3,6 +3,7 @@
 // Pure function of two graphs, so it works for a slice worktree against its baseline.
 
 import { stronglyConnected } from '../graph/algorithms.mjs';
+import { cycleView } from '../graph/derived.mjs';
 import { mermaidFence, plain } from './mermaid.mjs';
 import { appModules } from './model.mjs';
 
@@ -34,7 +35,8 @@ export function computeDelta(before, after) {
   for (const [id, e] of aEdges) if (!bEdges.has(id)) { (edgesBy[e.type] ??= { added: 0, removed: 0 }).added++; changedEdges.push({ e, change: 'added', g: after }); }
   for (const [id, e] of bEdges) if (!aEdges.has(id)) { (edgesBy[e.type] ??= { added: 0, removed: 0 }).removed++; changedEdges.push({ e, change: 'removed', g: before }); }
 
-  const cyc = (g) => new Map(stronglyConnected(g, { nodeTypes: ['module'] }).map((c) => [cycleKey(c), c]));
+  // The cycles `graph cycles` lists: import edges inside one package do not close a cycle.
+  const cyc = (g) => new Map(stronglyConnected(cycleView(g), { nodeTypes: ['module'] }).map((c) => [cycleKey(c), c]));
   const bc = cyc(before);
   const ac = cyc(after);
   const cycles = {
