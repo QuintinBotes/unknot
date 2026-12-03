@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { createWriteStream } from 'node:fs';
 import { edgeNameId, textBind } from '../../state/dictionary-keys.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { matchAny } from '../../core/glob.mjs';
@@ -7,13 +9,14 @@ import { MAX_CYCLES, cycleView, impossibleByBuild, impossibleWarning, lookupGrap
 
 const ALL_CYCLES = 5000;
 import { EDGE_TYPES } from '../../graph/facts.mjs';
+import { exportGraph, FORMATS, LEVELS } from '../../graph/export.mjs';
 import { storedHubs } from '../../graph/hubs.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { graphFromDocument, loadWorkspaceGraph } from '../../enterprise/workspace.mjs';
 import { output, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)';
+export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]  (--limit N)';
 
 const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 
@@ -301,6 +304,21 @@ export async function run({ positional, flags }) {
     const gap = !types.length && lexical.length && !rows.some((r) => r.type === 'CALLS') ? `\nNo CALLS edges: ${lexical.join(', ')} is read lexically here, so calls between files are not extracted (only imports and type references). The semantic tier adds them (docs/roadmap.md, item 1).` : '';
     return output(`${head}${counts ? ` (${counts})` : ''}${gap}\n${table(rows.slice(0, limit), ['type', 'from', 'to'])}${rows.length > limit ? `\n(${limit} of ${rows.length} edges; raise --limit or narrow with --type)` : ''}`);
   }
-  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]  (--limit N)');
+  if (sub === 'export') {
+    const format = flags.format ?? 'graphml';
+    if (!FORMATS.includes(format)) throw usage(`--format is ${FORMATS.join(', ')}`);
+    const level = flags.level ?? 'module';
+    if (!LEVELS.includes(level)) throw usage(`--level is ${LEVELS.join(' or ')}`);
+    if (flags.out === true) throw usage('--out needs a file');
+    const edgeTypes = edgeTypesOf(null, flags);
+    const stream = flags.out ? createWriteStream(String(flags.out)) : process.stdout;
+    if (flags.out) await once(stream, 'open');
+    const r = await exportGraph(ctx.store, stream, { format, level, edgeTypes, scope: positional.slice(1) });
+    if (flags.out) { stream.end(); await once(stream, 'finish'); }
+    for (const note of r.notes) process.stderr.write(`unknot: ${note}\n`);
+    process.stderr.write(`unknot: exported ${r.nodes} nodes and ${r.edges} edges (${level} level, ${format})${flags.out ? ` to ${flags.out}` : ''}\n`);
+    return 0;
+  }
+  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]  (--limit N)');
   return 2;
 }
