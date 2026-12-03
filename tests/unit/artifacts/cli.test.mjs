@@ -42,6 +42,7 @@ test('architecture writes view pages, styles.md and workspace.dsl in mode plan',
   const out = await capture(() => architecture.run({ positional: [], flags: { cwd: dir } }));
   const base = join(dir, '.unknot', 'docs', 'architecture');
   for (const f of ['unknot-landscape.md', 'unknot-context.md', 'unknot-containers.md', 'unknot-components.md', 'unknot-deployment.md', 'unknot-sequences.md', 'unknot-data-ownership.md', 'unknot-trust-boundaries.md', 'unknot-cycles.md', 'unknot-build-deploy-coupling.md', 'unknot-events.md', 'unknot-dsm.md', 'styles.md', 'workspace.dsl']) {
+  for (const f of ['unknot-landscape.md', 'unknot-context.md', 'unknot-containers.md', 'unknot-components.md', 'unknot-deployment.md', 'unknot-sequences.md', 'unknot-data-ownership.md', 'unknot-trust-boundaries.md', 'unknot-cycles.md', 'unknot-build-deploy-coupling.md', 'unknot-team-ownership.md', 'unknot-events.md', 'styles.md', 'workspace.dsl']) {
     assert.ok(existsSync(join(base, f)), f);
   }
   const page = readFileSync(join(base, 'unknot-containers.md'), 'utf8');
@@ -56,7 +57,7 @@ test('architecture writes view pages, styles.md and workspace.dsl in mode plan',
 test('architecture --json shape and custom --out', async () => {
   const { dir } = makeProject(layeredMonolith());
   const out = JSON.parse(await capture(() => architecture.run({ positional: [], flags: { cwd: dir, json: true, out: 'docs/arch' } })));
-  assert.deepEqual(Object.keys(out.views), ['landscape', 'context', 'containers', 'components', 'deployment', 'sequences', 'data_ownership', 'trust_boundaries', 'cycles', 'build_deploy_coupling']);
+  assert.deepEqual(Object.keys(out.views), ['landscape', 'context', 'containers', 'components', 'deployment', 'sequences', 'data_ownership', 'trust_boundaries', 'cycles', 'build_deploy_coupling', 'team_ownership']);
   assert.ok(Array.isArray(out.styles) && out.styles.some((s) => s.style === 'layered'));
   assert.equal(out.wrote, true);
   assert.ok(out.written.includes('docs/arch/unknot-landscape.md'));
