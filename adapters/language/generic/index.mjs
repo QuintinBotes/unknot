@@ -32,7 +32,7 @@ import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resol
 import { resolveFlatSiblingImport } from './imports.mjs';
 import { switchSites } from '../switches.mjs';
 
-const VERSION = '0.1.33';
+const VERSION = '0.1.34';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
