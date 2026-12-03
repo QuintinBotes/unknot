@@ -81,6 +81,8 @@ Only the local-code detectors with a numeric threshold take part:
 | `local.deep-nesting` | `max_nesting` |
 | `local.long-parameter-list` | `params` |
 | `local.large-class` | `methods` |
+| `local.feature-envy` | `foreign` |
+| `local.data-clump` | `functions` |
 | `local.large-module` | `sloc` |
 | `local.duplicated-code` | `min_similarity` |
 

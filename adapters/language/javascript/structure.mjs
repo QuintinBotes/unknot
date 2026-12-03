@@ -130,6 +130,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
       cls: o.cls ?? null,
       _seen: new Set(),
       _bodyStart: o.bodyStart,
+      _paramOpen: o.paramOpen,
     };
     rec.lines = rec.end_line - rec.start_line + 1;
     out.functions.push(rec);
@@ -594,7 +595,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
     if (nm) {
       newFn({
         qname: nm, kind: 'function', startTok, bodyStart: body, bodyClose, bodyEnd: bodyClose, async: startTok !== i,
-        generator: gen, paramNames: paramInfo(j), retType: retTypeText(c + 1, body), parent: t.own?.qname ?? null,
+        generator: gen, paramNames: paramInfo(j), paramOpen: j, retType: retTypeText(c + 1, body), parent: t.own?.qname ?? null,
         cls: hint?.cls ?? null,
       });
     } else anonBody(body, bodyClose);
@@ -826,7 +827,7 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
           else if (mods.has('set')) kind = 'setter';
           const rec = newFn({
             qname: full, kind, startTok: nameIdx, bodyStart: body, bodyClose, bodyEnd: bodyClose, async: mods.has('async'),
-            generator: gen, paramNames: paramInfo(k), retType: retTypeText(c + 1, body), parent: cls.qname, cls: cls.qname,
+            generator: gen, paramNames: paramInfo(k), paramOpen: k, retType: retTypeText(c + 1, body), parent: cls.qname, cls: cls.qname,
             decorators: decos,
           });
           rec.visibility = mods.has('private') || name.startsWith('#') ? 'private' : mods.has('protected') ? 'protected' : 'public';

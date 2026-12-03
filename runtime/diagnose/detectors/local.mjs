@@ -282,6 +282,9 @@ function declaringMember(graph, n, seen = new Set()) {
   return n;
 }
 
+/** A framework entry point (an exposed handler, a route, task or command): the framework injects its parameters. */
+const entryPoint = (graph, n) => graph.out(n.id, 'EXPOSES').length > 0 || (n.attrs.decorators ?? []).some((d) => /route|get|post|put|patch|delete|api|endpoint|task|command/i.test(d));
+
 const longParameterList = define({
   name: 'long-parameter-list',
   kinds: ['code.long-parameter-list'],
@@ -307,7 +310,7 @@ const longParameterList = define({
       const required = Number.isInteger(n.attrs.params_required) ? n.attrs.params_required : total;
       if (typeof total !== 'number' || (required <= o.params && total < 2 * o.params + 1)) continue;
       const p = required > o.params ? required : total;
-      if (graph.out(n.id, 'EXPOSES').length || (n.attrs.decorators ?? []).some((d) => /route|get|post|put|patch|delete|api|endpoint|task|command/i.test(d))) continue; // framework entry point: parameters are injected
+      if (entryPoint(graph, n)) continue;
       const decl = declaringMember(graph, n);
       const seenDraft = byDecl.get(decl.id);
       if (seenDraft) {
@@ -376,6 +379,47 @@ const methodCount = (graph, c) => Number.isInteger(c.attrs?.methods) && c.attrs.
   ? c.attrs.methods
   : graph.children(c.id, 'method').length;
 
+const shortName = (n) => nameOf(n).split('.').pop();
+const CONSTRUCTOR = /^(constructor|__init__|__new__|__post_init__)$/;
+
+/**
+ * Method groups of a class from the adapters' member-access facts: methods are joined when
+ * they touch the same own field or one uses the other (LCOM4 components). Constructors (they
+ * touch every field) and Python dunders (`__str__`) are left out. Only groups of two or more
+ * methods that share a field are returned, largest first; null when no method has the facts.
+ */
+function methodGroups(graph, c) {
+  const methods = graph.children(c.id, 'method').filter((m) => !CONSTRUCTOR.test(shortName(m)) && !/^__\w+__$/.test(shortName(m)));
+  if (!methods.some((m) => m.attrs?.member_access)) return null;
+  const names = new Set(methods.map(shortName));
+  const up = new Map([...names].map((n) => [n, n]));
+  const find = (x) => (up.get(x) === x ? x : (up.set(x, find(up.get(x))), up.get(x)));
+  const fieldsOf = new Map();
+  for (const m of methods) {
+    const own = new Set([...(m.attrs.member_access?.reads ?? []), ...(m.attrs.member_access?.writes ?? [])]);
+    for (const f of own) {
+      // A field is a node of its own (prefixed so it never collides with a method name).
+      const key = names.has(f) ? f : `.${f}`;
+      if (!up.has(key)) up.set(key, key);
+      up.set(find(shortName(m)), find(key));
+      if (!names.has(f)) (fieldsOf.get(shortName(m)) ?? fieldsOf.set(shortName(m), new Set()).get(shortName(m))).add(f);
+    }
+  }
+  const groups = new Map();
+  for (const n of [...names].sort()) {
+    const g = groups.get(find(n)) ?? groups.set(find(n), { methods: [], fields: new Set() }).get(find(n));
+    g.methods.push(n);
+    for (const f of fieldsOf.get(n) ?? []) g.fields.add(f);
+  }
+  return [...groups.values()]
+    .filter((g) => g.methods.length >= 2 && g.fields.size)
+    .map((g) => ({ methods: g.methods, fields: [...g.fields].sort() }))
+    .sort((a, b) => b.methods.length - a.methods.length || (a.methods[0] < b.methods[0] ? -1 : 1));
+}
+
+const listed = (xs, max = 6) => (xs.length > max ? `${xs.slice(0, max).join(', ')} and ${xs.length - max} more` : xs.join(', '));
+const groupText = (g) => `${listed(g.methods)} (fields ${listed(g.fields)})`;
+
 const largeClass = define({
   name: 'large-class',
   kinds: ['code.large-class'],
@@ -389,11 +433,16 @@ const largeClass = define({
       const lines = total - dataLines;
       if (methods <= o.methods && lines <= o.lines) continue;
       const dataNote = notableData(dataLines, total) ? `${total} lines, ${dataLines} of them data` : `${total} lines`;
+      const groups = methodGroups(graph, c);
+      const split = groups && groups.length >= 2;
       const d = base(graph, c, {
         kind: 'code.large-class',
         title: `${nameOf(c)} has ${methods} methods over ${dataNote} (thresholds ${o.methods} methods, ${o.lines} lines)`,
-        summary: `${methods} methods, ${dataNote}`,
-        measurements: { 'class.methods': methods, 'class.lines': total, ...(dataLines > 0 && { 'class.data_lines': dataLines }) },
+        summary: `${methods} methods, ${dataNote}${split ? `; ${groups.length} method groups share no field` : ''}`,
+        measurements: {
+          'class.methods': methods, 'class.lines': total, ...(dataLines > 0 && { 'class.data_lines': dataLines }),
+          ...(groups && { 'class.method_groups': groups.slice(0, 5) }),
+        },
         thresholds: { methods: o.methods, lines: o.lines, note: 'heuristic: size proxies for multiple responsibilities' },
         benefit: 2 + Math.max(methods / o.methods, lines / o.lines),
         cost: 4,
@@ -403,13 +452,168 @@ const largeClass = define({
         ...d,
         why_accidental: 'A class this size usually accumulates several responsibilities that change for different reasons.',
         essential_considerations: ['A facade or aggregate root may legitimately expose many methods over a small core.'],
-        smallest_simplification: `Move the group of ${nameOf(c)} methods that share the same fields into a new collaborator class and delegate to it.`,
+        smallest_simplification: split
+          ? `${nameOf(c)}'s methods fall into ${groups.length} groups that share no field: ${groups.slice(0, 3).map((g, i) => `(${i + 1}) ${groupText(g)}`).join('; ')}. Extract the second, ${groupText(groups[1])}, into a new class and delegate to it.`
+          : `Move the group of ${nameOf(c)} methods that share the same fields into a new collaborator class and delegate to it.${groups ? ' Member-access facts join every method with fields into one group, so no disjoint split is evident; look for a subset that uses its fields mostly together.' : ''}`,
         risks: ['Hidden coupling through shared mutable fields; subclasses overriding moved methods.'],
         alternatives: [
           { id: 'retain', summary: 'Keep it when the class is a deliberate facade or its methods are thin delegations over one cohesive state.' },
           { id: 'extract-class', summary: 'Split one cohesive responsibility into its own class.' },
         ],
         patterns: ['anti-pattern.god-object', 'code.extract-function'],
+      });
+    }
+    return out;
+  },
+});
+
+// Classes whose job is to read another class's data: mappers, serializers, GraphQL types and
+// resolvers, admin and form definitions, views. Their envy is the design (the pattern card's
+// dto-mapper and visitor contraindications).
+const MAPPER_CLASS = /(Mapper|Serializer|Converter|Transformer|Presenter|Formatter|Builder|Factory|Type|Resolver|Mutation|Query|Admin|Form|View|ViewSet|Schema|Dto|DTO|Visitor|Filter|Validator)$/;
+// Targets that carry data across a boundary (DTOs, inputs, payloads): behaviour does not belong on them.
+const DATA_CARRIER = /(Dto|DTO|Input|Output|Request|Response|Command|Query|Event|Message|Options|Settings|Args|Params|Payload|Data|Info)(_[\d_]+)?$/;
+const MAPPER_METHOD = /^(_*(to|from|map|serialize|deserialize|convert|transform|format|render|resolve|build|create|make|clean|validate|visit)([A-Z_]|$))/;
+
+/**
+ * The one class of that name in this method's module or a module it imports. A name that only
+ * matches elsewhere is someone else's class (a generated ORM type shadowing a DTO), not this one.
+ */
+function classNamed(graph, byName, name, n) {
+  const all = byName.get(name) ?? [];
+  const mod = moduleOf(graph, n);
+  const near = new Set([mod?.id, ...(mod ? graph.out(mod.id, 'IMPORTS').map((e) => e.to) : [])]);
+  const close = all.filter((c) => near.has(moduleOf(graph, c)?.id));
+  return close.length === 1 ? close[0] : null;
+}
+
+const featureEnvy = define({
+  name: 'feature-envy',
+  kinds: ['code.feature-envy'],
+  // foreign: distinct fields of one other class the method reads; own: most own members it may use.
+  defaults: { foreign: 4, own: 1 },
+  run(graph, o) {
+    const out = [];
+    const byName = new Map();
+    for (const c of graph.nodes('class')) (byName.get(shortName(c)) ?? byName.set(shortName(c), []).get(shortName(c))).push(c);
+    for (const n of codeSymbols(graph, ['method'])) {
+      const acc = n.attrs.member_access;
+      if (!acc?.foreign || CONSTRUCTOR.test(shortName(n)) || MAPPER_METHOD.test(shortName(n))) continue;
+      const home = graph.parent(n.id);
+      if (!home || home.type !== 'class' || MAPPER_CLASS.test(shortName(home))) continue;
+      const own = new Set([...(acc.reads ?? []), ...(acc.writes ?? [])]);
+      if (own.size > o.own) continue;
+      let best = null;
+      for (const [type, fields] of Object.entries(acc.foreign).sort(([a], [b]) => (a < b ? -1 : 1))) {
+        if (fields.length < o.foreign || (best && fields.length <= best.fields.length)) continue;
+        const target = classNamed(graph, byName, type, n);
+        if (!target || target.id === home.id || isTestModule(moduleOf(graph, target)) || DATA_CARRIER.test(shortName(target))) continue;
+        best = { target, fields };
+      }
+      if (!best) continue;
+      const { target, fields } = best;
+      const qn = qualifiedName(graph, n);
+      const d = base(graph, n, {
+        kind: 'code.feature-envy',
+        title: `${qn} uses ${fields.length} fields of ${nameOf(target)} and ${own.size} member${own.size === 1 ? '' : 's'} of its own class`,
+        summary: `uses ${listed(fields, 8)} of ${nameOf(target)}${own.size ? `; own: ${[...own].join(', ')}` : ''}`,
+        measurements: { 'method.foreign_fields': fields.length, 'method.own_members': own.size },
+        thresholds: { foreign: o.foreign, own: o.own, note: 'heuristic: counts parameters typed with a repository class; a deliberate mapper or visitor is not envy' },
+        benefit: 1 + fields.length / o.foreign,
+        cost: n.attrs.exported === false ? 2 : 3,
+        uncertain: 2,
+      });
+      d.scope = [...new Set([...d.scope, ...fileScope(target)])];
+      d.evidence.push({ ref: target.id, label: 'observed', summary: `${nameOf(target)} owns ${listed(fields, 8)}`, source_ref: srcRef(target) });
+      out.push({
+        ...d,
+        why_accidental: `The behaviour lives in ${nameOf(home)} but the data it works on lives in ${nameOf(target)}, so a change to either class drags the other along.`,
+        essential_considerations: ['A mapper, serializer, visitor or policy object reads another class by design.', 'Moving the method is wrong when it needs collaborators the target class must not depend on.'],
+        smallest_simplification: `Move ${qn}, or the part of it that uses ${listed(fields, 6)}, onto ${nameOf(target)} (${target.path}) and call it from ${nameOf(home)}.`,
+        risks: ['The moved method may pull its dependencies into the target class and create an import cycle.', 'Subclasses or callers that override or stub the method need the same move.'],
+        alternatives: [
+          { id: 'retain', summary: 'Keep it when the method is a deliberate mapper, policy or visitor over the other class.' },
+          { id: 'move-method', summary: `Move the method onto ${nameOf(target)} and leave a delegating call behind.` },
+          { id: 'extract-and-move', summary: 'Extract only the part that uses those fields into a method on the target class.' },
+        ],
+        patterns: ['anti-pattern.feature-envy', 'code.extract-function'],
+      });
+    }
+    return out;
+  },
+});
+
+// Parameters a framework or a convention supplies: travelling together is not a choice.
+const CONVENTIONAL_PARAM = /^(self|cls|this|_.*|\*.*|\{\}|\[\]|req|res|next|request|response|ctx|context|info|root|parent|args|kwargs|event|e|err|error|props|state|dispatch|t|i|j|k|n|x|y|key|value|index|callback|cb|done|scope|receive|send)$/;
+// `(root, info, …)`: a GraphQL resolver, whose remaining parameters are the field's arguments.
+const graphqlResolver = (n) => /^_?(root|parent|obj)$/.test(n.attrs.param_names[0] ?? '') && /^_?info$/.test(n.attrs.param_names[1] ?? '');
+const MAX_CLUMP_PARAMS = 8; // C(8,3) = 56 triples per function at most
+
+const dataClump = define({
+  name: 'data-clump',
+  kinds: ['code.data-clump'],
+  // params: names that travel together; functions: differently named functions that all take them.
+  defaults: { params: 3, functions: 4 },
+  run(graph, o) {
+    const size = Math.max(2, Math.round(o.params));
+    const fns = [];
+    for (const n of codeSymbols(graph)) {
+      if (!Array.isArray(n.attrs.param_names) || CONSTRUCTOR.test(shortName(n)) || entryPoint(graph, n) || graphqlResolver(n)) continue;
+      const names = [...new Set(n.attrs.param_names.map(String).filter((p) => !CONVENTIONAL_PARAM.test(p)))].sort();
+      if (names.length >= size && names.length <= MAX_CLUMP_PARAMS) fns.push({ n, names });
+    }
+    // Every `size`-subset of each signature, then the functions sharing it.
+    const bySubset = new Map();
+    const subsets = (xs, k, from = 0, acc = []) => (acc.length === k ? [acc] : xs.slice(from).flatMap((x, i) => subsets(xs, k, from + i + 1, [...acc, x])));
+    for (const f of fns) for (const s of subsets(f.names, size)) (bySubset.get(s.join(',')) ?? bySubset.set(s.join(','), []).get(s.join(','))).push(f);
+    // A clump is the full set of names its functions share; one per distinct set.
+    const clumps = new Map();
+    for (const members of bySubset.values()) {
+      // Implementations of one signature (same short name) count once.
+      if (new Set(members.map((f) => shortName(f.n))).size < o.functions) continue;
+      const shared = members.slice(1).reduce((acc, f) => acc.filter((p) => f.names.includes(p)), members[0].names);
+      const key = shared.join(',');
+      clumps.set(key, members); // every subset of one shared set has the same functions
+    }
+    // Overlapping sets are one concept: the most widely taken set is reported, and a set that
+    // shares all but one name with a reported set folds into it.
+    const order = [...clumps.keys()].sort((a, b) => clumps.get(b).length - clumps.get(a).length || a.split(',').length - b.split(',').length || (a < b ? -1 : 1));
+    const kept = [];
+    for (const k of order) {
+      const names = k.split(',');
+      if (kept.every((s) => s.split(',').filter((p) => names.includes(p)).length < size - 1)) kept.push(k);
+    }
+    const out = [];
+    for (const key of kept) {
+      const names = key.split(',');
+      const members = [...clumps.get(key)].sort((a, b) => (a.n.id < b.n.id ? -1 : 1));
+      const [first] = members;
+      const d = base(graph, first.n, {
+        kind: 'code.data-clump',
+        title: `${names.join(', ')} travel together through ${members.length} functions`,
+        summary: `${members.length} functions take ${names.join(', ')}`,
+        measurements: { 'clump.params': names.length, 'clump.functions': members.length },
+        thresholds: { params: size, functions: o.functions, note: 'heuristic: parameter names, not types; framework-supplied parameters are ignored' },
+        benefit: 1 + members.length / o.functions,
+        cost: members.length > 10 ? 4 : 3,
+        uncertain: 2,
+        tests: members.reduce((t, f) => t + testsPresent(graph, f.n), 0),
+      });
+      out.push({
+        ...d,
+        key: `data-clump:${key}`,
+        scope: [...new Set(members.map((f) => f.n.path).filter(Boolean))].sort().slice(0, 20),
+        evidence: members.slice(0, 20).map((f) => ({ ref: f.n.id, label: 'observed', summary: `${qualifiedName(graph, f.n)}(${f.n.attrs.param_names.join(', ')})`, source_ref: srcRef(f.n) })),
+        why_accidental: 'Values that always travel together are one concept without a name: every function restates them, and adding one more means editing every signature.',
+        essential_considerations: ['Parameters that only share a name (an `id` that means different things) are not one concept.', 'A framework signature the code must match cannot take a parameter object.'],
+        smallest_simplification: `Introduce one parameter object (or value type) for ${names.join(', ')} and pass it through ${listed(members.map((f) => qualifiedName(graph, f.n)), 4)}, one function at a time.`,
+        risks: ['Every caller changes; exported functions need a compatibility overload or a coordinated release.'],
+        alternatives: [
+          { id: 'retain', summary: 'Keep the separate parameters when the values merely share names or a framework fixes the signatures.' },
+          { id: 'parameter-object', summary: 'Introduce a parameter object for the clump.' },
+          { id: 'value-object', summary: 'Make the clump a value type with the behaviour that reads it.' },
+        ],
+        patterns: ['code.introduce-parameter-object', 'code.replace-primitive-with-value-object'],
       });
     }
     return out;
@@ -1082,6 +1286,8 @@ export default [
   deepNesting,
   longParameterList,
   largeClass,
+  featureEnvy,
+  dataClump,
   largeModule,
   deadCode,
   unusedInjectedMember,

@@ -13,6 +13,7 @@ import { extractionRegion } from '../../../runtime/graph/extraction-region.mjs';
 import { tokenize } from './tokenizer.mjs';
 import { detectMicroFrontends } from './mfe.mjs';
 import { findUnreachable } from './unreachable.mjs';
+import { memberAccess } from './member-access.mjs';
 import { buildMatch } from './tokutil.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { lex } from '../generic/lexer.mjs';
@@ -176,6 +177,7 @@ function codeFacts(file, text, as = {}) {
     classByQ.set(c.qname, id);
   }
   for (const f of analysis.functions) {
+    const access = f.cls && !degraded ? memberAccess(tokens, match, f) : null;
     const id = node(f.type, `${path}#${f.qname}`, {
       name: f.qname, path,
       attrs: {
@@ -185,6 +187,7 @@ function codeFacts(file, text, as = {}) {
         decorators: f.decorators.map((d) => d.name), visibility: f.visibility ?? null,
         ...(!degraded && f.lines >= 4 && { extraction_region: extractionRegion(statementFlow(tokens, match, f)) }),
         unreachable: unreachable.get(f) ?? [],
+        ...(access && { member_access: access }),
         name_occurrences: nameCount.get(f.qname.split('.').pop()) ?? 0,
         // Members of an object literal (`COMMANDS.check`) are reached by dispatch
         // (`COMMANDS[name]()`), which records no call: how often the owner is used stands in.

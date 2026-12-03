@@ -21,7 +21,7 @@ for (const mode of MODES) {
 
   test(`[${mode.name}] adapter descriptor and fact validity`, { skip }, async () => {
     assert.equal(adapter.id, 'python');
-    assert.equal(adapter.version, '0.1.18');
+    assert.equal(adapter.version, '0.1.19');
     assert.equal(adapter.capabilities.statement_flow, true);
     assert.equal(adapter.kind, 'language');
     assert.deepEqual(adapter.capabilities.executes, ['python3']);
