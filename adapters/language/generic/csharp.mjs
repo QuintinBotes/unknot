@@ -22,6 +22,52 @@ export function csharpRefs(lx, an) {
 }
 
 /**
+ * The namespaces C# file attributes `a` (namespaces, imports) make visible: its own namespaces with their
+ * ancestors (`ownNs`), what it imports by `using` after the `globals` (`usings`: spec to line), its aliases
+ * and its `using static`s.
+ */
+export function csharpScope(a, globals = []) {
+  const ownNs = new Set();
+  for (const ns of a.namespaces ?? []) {
+    const parts = ns.split('.');
+    for (let k = 1; k <= parts.length; k++) ownNs.add(parts.slice(0, k).join('.'));
+  }
+  const usings = new Map();
+  for (const g of globals) usings.set(g, 1);
+  const alias = new Map();
+  const statics = [];
+  for (const imp of a.imports ?? []) {
+    if (imp.kind === 'alias') alias.set(imp.alias, imp);
+    else if (imp.kind === 'static') statics.push(imp);
+    else usings.set(imp.spec, imp.line);
+  }
+  return { ownNs, usings, alias, statics };
+}
+
+/** The declarations of simple `name` in `byName` (name to [{ ns }]) a `scope` sees: in its own namespaces, else in those it imports. */
+export function visibleTypes(name, scope, byName, ok = () => true) {
+  const all = byName.get(name) ?? [];
+  const mine = all.filter((e) => scope.ownNs.has(e.ns) && ok(e));
+  return mine.length ? mine : all.filter((e) => scope.usings.has(e.ns) && ok(e));
+}
+
+/**
+ * What dotted `ref` names in `full` (full name to declarations) from `scope`: its longest leading part that is a
+ * full name as written or under a namespace the scope sees, as `{ spec, hits }`; null when none is.
+ */
+export function qualifiedType(ref, scope, full, ok = () => true) {
+  const segs = ref.split('.');
+  for (let k = segs.length; k >= 2; k--) {
+    const name = segs.slice(0, k).join('.');
+    for (const prefix of ['', ...[...scope.ownNs, ...scope.usings.keys()].map((n) => `${n}.`)]) {
+      const hits = full.get(`${prefix}${name}`)?.filter((p) => ok(p, name));
+      if (hits?.length) return { spec: `${prefix}${name}`, hits };
+    }
+  }
+  return null;
+}
+
+/**
  * Link-side resolver for every C# module. `mods` maps path to its module fact; the result
  * answers, per file, which other files it uses at type level. `semantic` (path to what a SCIP index
  * decided, see adapters/semantic/scip) replaces the name matching for the files it covers: whether an
@@ -98,24 +144,9 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
 
   return (path, a = mods.get(path).attrs) => {
     rec('cs.globals');
-    const ownNs = new Set();
-    for (const ns of a.namespaces ?? []) {
-      const parts = ns.split('.');
-      for (let k = 1; k <= parts.length; k++) ownNs.add(parts.slice(0, k).join('.'));
-    }
-    const usings = new Map();
-    for (const g of globals.keys()) usings.set(g, 1);
-    const alias = new Map();
-    const statics = [];
-    const externals = [];
-    for (const imp of a.imports ?? []) {
-      if (imp.kind === 'alias') alias.set(imp.alias, imp);
-      else if (imp.kind === 'static') statics.push(imp);
-      else {
-        usings.set(imp.spec, imp.line);
-        if (!known.has(imp.spec)) externals.push(imp);
-      }
-    }
+    const scope = csharpScope(a, globals.keys());
+    const { usings, alias, statics } = scope;
+    const externals = (a.imports ?? []).filter((imp) => imp.kind !== 'alias' && imp.kind !== 'static' && !known.has(imp.spec));
     // A global using in another file reaches this one: a test that relies on `global using Moq;` still uses Moq (#125).
     for (const [spec, imp] of globals) if (!known.has(spec)) externals.push({ ...imp, line: 1 }); // the edge is deduplicated: a file's own `using` of it wins
     const declOnly = a.decl_only ?? {};
@@ -136,25 +167,11 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
     };
     const ok = (to, spec) => allowed(path, to, spec.slice(spec.lastIndexOf('.') + 1));
     // Only a declaration the namespaces make visible is asked about, so a refusal counts an edge name matching would have drawn.
-    const lookup = (name) => {
-      const all = byName.get(name) ?? [];
-      const mine = all.filter((e) => ownNs.has(e.ns) && ok(e.path, name));
-      return mine.length ? mine : all.filter((e) => usings.has(e.ns) && ok(e.path, name));
-    };
+    const lookup = (name) => visibleTypes(name, scope, byName, (e) => ok(e.path, name));
     for (const ref of a.refs ?? []) {
       if (ref.includes('.')) {
-        const segs = ref.split('.');
-        let done = false;
-        for (let k = segs.length; k >= 2 && !done; k--) {
-          const name = segs.slice(0, k).join('.');
-          for (const prefix of ['', ...[...ownNs, ...usings.keys()].map((n) => `${n}.`)]) {
-            const ps = full.get(`${prefix}${name}`)?.filter((p) => ok(p, name));
-            if (!ps?.length) continue;
-            for (const p of ps) hit(p, `${prefix}${name}`, 1, false);
-            done = true;
-            break;
-          }
-        }
+        const q = qualifiedType(ref, scope, full, ok);
+        if (q) for (const p of q.hits) hit(p, q.spec, 1, false);
         continue;
       }
       const al = alias.get(ref);
