@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { UnknotError } from '../../core/errors.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
+import { patternOutcomes } from '../../learn/metrics.mjs';
 import { createCampaign } from '../../plan/campaign.mjs';
 import { humanCommand, output, table, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
@@ -33,7 +34,10 @@ export async function run({ positional, flags }) {
   );
   const { sliceStanding, laneLine, provenLine } = await import('../../policy/lanes.mjs');
   const standing = (body) => sliceStanding({ id: body.id, campaign_id: res.campaign.id, state: 'AWAITING_APPROVAL', risk: body.risk, body }, config, ctx);
-  if (flags.json) return output({ ...res, standing: Object.fromEntries(res.slices.map((s) => [s.id, standing(s)])) }, { json: true });
+  // Each slice's pattern cards with the success rate of past slices that applied them, once there are 3 (#529).
+  const outcomes = patternOutcomes(ctx);
+  const track = res.slices.flatMap((s) => (s.patterns ?? []).filter((p) => outcomes.get(p)?.slices >= 3).map((p) => ({ slice: s.id, pattern: p, ...outcomes.get(p) })));
+  if (flags.json) return output({ ...res, standing: Object.fromEntries(res.slices.map((s) => [s.id, standing(s)])), pattern_outcomes: track }, { json: true });
   output([
     `Created ${res.campaign.id}: ${res.campaign.objective}`,
     `Selected: ${res.campaign.selected}; alternatives considered: ${res.campaign.alternatives.filter((a) => a !== res.campaign.selected).join(', ')}`,
@@ -45,6 +49,7 @@ export async function run({ positional, flags }) {
       const st = standing(s);
       return `  ${s.id} ${s.risk}: ${st.risk_reasons.join('; ')}; ${st.plan_only ? `${st.plan_only}; ` : ''}${laneLine(st)}${st.proven_deletion ? `; ${provenLine(st)}` : ''}`;
     }),
+    ...(track.length ? ['', 'Pattern success from past slices (accepted without a replan or rollback):', ...track.map((t) => `  ${t.slice} ${t.pattern}: ${t.succeeded} of ${t.slices} (${t.rate})`)] : []),
     '',
     'Every slice is AWAITING_APPROVAL. A human approves the exact plan in a separate terminal window:',
     `  ${humanCommand(`approve ${res.slices[0].id} --role <role> --as <approver>`)}`,

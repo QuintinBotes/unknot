@@ -15,6 +15,7 @@ import { committedBaseline } from '../graph/architecture-baseline.mjs';
 import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
+import { findingTraits, ruleMatches } from '../learn/calibration.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
 import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, describeHotspots, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
@@ -274,13 +275,20 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   if ((!history?.window_measured || history.contributor_gap) && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
+  let excluded = 0;
   const sourceRefs = edgeSourceRefs(ctx);
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;
       const out = d.detect({ graph: g, sourceRefs, options: config.detectors?.[d.id] ?? {}, config, scope, history, historyChanges: () => mappedHistoryChanges(ctx, history) }) ?? [];
+      // Scoped exclusions a person accepted (detectors.<id>.exclude, proposed by `learn propose`; #529).
+      const rules = config.detectors?.[d.id]?.exclude ?? [];
       // A detector run for named kinds keeps only those.
-      for (const draft of out) if (!d.onlyKinds || d.onlyKinds.includes(draft.kind)) drafts.push({ draft, detector: d });
+      for (const draft of out) {
+        if (d.onlyKinds && !d.onlyKinds.includes(draft.kind)) continue;
+        if (rules.length && rules.some((r) => ruleMatches(r, findingTraits(g, draft)))) excluded++;
+        else drafts.push({ draft, detector: d });
+      }
     } catch (err) {
       errors.push({ detector: d.id, error: String(err?.message ?? err) });
     }
@@ -360,6 +368,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     open: ranked.length,
     suppressed: persisted.filter((f) => f.status === 'suppressed').length,
     accepted: persisted.filter((f) => f.status === 'accepted').length,
+    ...(excluded && { excluded }),
     by_category: Object.fromEntries([...new Set(ranked.map((f) => f.category))].map((c) => [c, ranked.filter((f) => f.category === c).length])),
     duration_ms: Date.now() - t0,
     objective,
