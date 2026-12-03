@@ -28,6 +28,15 @@ import { DEP_MANIFESTS } from '../policy/risk.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
 /** Paths changed between the baseline and the staged worktree, with their status. */
+const showAt = (worktree, rev, p) => {
+  const r = git(worktree, ['show', `${rev}:${p}`], { check: false });
+  return r.status === 0 ? r.stdout : null;
+};
+
+/** The contract format of `path` as it is at `rev` (#535): its own content, or a contract in a directory above it. */
+export const contractFormatAt = (worktree, rev, path) => contractFormat(path, (p) => showAt(worktree, rev, p),
+  (dir) => git(worktree, ['ls-tree', '-z', '--name-only', rev, '--', dir ? `${dir}/` : '.'], { check: false }).stdout.split('\0').filter(Boolean));
+
 export function changedPaths(worktree, base) {
   const out = git(worktree, ['diff', '--cached', '--name-status', '-z', '--no-renames', base]).stdout.split('\0').filter(Boolean);
   const changes = [];
@@ -227,10 +236,6 @@ export const CHECKS = {
   // Each contract file the patch changes, at the baseline and as staged (#535): a configured
   // `contract_breaking_<format>` command ({base}, {head}) decides when there is one, else the built-in diff.
   async 'contract-breaking'({ ctx, slice, config, changes, run, obligation }) {
-    const show = (rev, p) => {
-      const r = git(slice.worktree, ['show', `${rev}:${p}`], { check: false });
-      return r.status === 0 ? r.stdout : null;
-    };
     const breaking = [];
     const checked = [];
     const tools = [];
@@ -238,11 +243,11 @@ export const CHECKS = {
     let scratch = null;
     try {
       for (const c of changes) {
-        const before = c.status === 'A' ? null : show(slice.baseline_commit, c.path);
-        const format = before === null ? null : contractFormat(c.path, () => before);
+        const before = c.status === 'A' ? null : showAt(slice.worktree, slice.baseline_commit, c.path);
+        const format = before === null ? null : contractFormatAt(slice.worktree, slice.baseline_commit, c.path);
         if (!format) continue; // a new contract breaks no consumer
         checked.push(c.path);
-        const after = c.status === 'D' ? null : show('', c.path);
+        const after = c.status === 'D' ? null : showAt(slice.worktree, '', c.path);
         if (after === null) {
           breaking.push(`${c.path}: contract removed`);
           continue;
@@ -253,7 +258,7 @@ export const CHECKS = {
           const base = join(scratch, String(checked.length), basename(c.path));
           mkdirSync(dirname(base), { recursive: true });
           writeFileSync(base, before);
-          const sub = argv.map((a) => a.replaceAll('{base}', base).replaceAll('{head}', c.path));
+          const sub = argv.map((a) => a.replaceAll('{base}', base).replaceAll('{head}', `./${c.path}`));
           // The tool reads the worktree but writes only to its scratch directory.
           const { record } = await brokerExec(ctx, { argv: sub, cwd: slice.worktree, origin: 'configured', run, config, writable: [scratch], obligation, sliceId: slice.id, diffHash: slice.diff_hash, timeoutMs: (config.limits.max_runtime_minutes ?? 30) * 60_000 });
           tools.push({ path: c.path, argv: sub, execution: record.id, verdict: record.verdict });

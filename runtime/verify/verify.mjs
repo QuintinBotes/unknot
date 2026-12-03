@@ -22,9 +22,7 @@ import { generateObligations } from '../plan/obligations.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent, signCheckpoint } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
-import { CHECKS, changedPaths, graphPair } from './checks.mjs';
-import { contractFormat } from '../../adapters/contracts/breaking.mjs';
-import { git } from '../apply/git.mjs';
+import { CHECKS, changedPaths, contractFormatAt, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
 import { emitProofBundle } from './bundle.mjs';
 import { evidenceValid } from './evidence-valid.mjs';
@@ -70,7 +68,7 @@ function assertArchitecturePlan(planned, config) {
 /** A patch that changes a contract its plan did not name must still prove compatibility (#535). */
 function assertContractPlan(slice, planned, changes) {
   if (slice.body.contract_break || planned.some((o) => o.body.builtin === 'contract-breaking')) return;
-  const hit = changes.find((c) => c.status !== 'A' && contractFormat(c.path, () => git(slice.worktree, ['show', `${slice.baseline_commit}:${c.path}`], { check: false }).stdout));
+  const hit = changes.find((c) => c.status !== 'A' && contractFormatAt(slice.worktree, slice.baseline_commit, c.path));
   if (hit) throw new UnknotError('UK_STATE_CONFLICT', `The patch changes the contract ${hit.path}, which the approved plan did not name; replan the slice so its plan includes the contract compatibility obligation.`, { slice_id: slice.id });
 }
 

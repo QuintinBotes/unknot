@@ -142,7 +142,7 @@ A map from a lowercase name (`^[a-z][a-z0-9_]*$`) to an argument vector (list of
 | `lint`, `typecheck`, `build` | Matching obligations. |
 | `sast` | `security-scan` obligation, when `security.sast` requires it. |
 | `contract`, `performance` | Obligations for treatments T3, T5, T7, T9 (contract) and T3, T6, T7 (performance). |
-| `contract_breaking_openapi`, `_asyncapi`, `_proto`, `_graphql` | The breaking-change `contract` obligation of a slice that touches a contract of that format, instead of the built-in structural diff. `{base}` becomes a copy of the file at the baseline, `{head}` its path in the slice worktree (the working directory), e.g. `["oasdiff", "breaking", "{base}", "{head}"]`, `["buf", "breaking", "{head}", "--against", "{base}"]`, `["graphql-inspector", "diff", "{base}", "{head}"]`. A non-zero exit fails the obligation. |
+| `contract_breaking_openapi`, `_asyncapi`, `_proto`, `_graphql` | The breaking-change `contract` obligation of a slice that touches a contract of that format, instead of the built-in structural diff. `{base}` becomes a copy of the file at the baseline, `{head}` its path in the slice worktree (the working directory) as `./<path>`. The tool must exit non-zero when it finds a breaking change: a zero exit passes the obligation, a non-zero one fails it. oasdiff exits 0 on breaking changes unless told otherwise, so pass `--fail-on ERR`: `["oasdiff", "breaking", "--fail-on", "ERR", "{base}", "{head}"]`. `["buf", "breaking", "{head}", "--against", "{base}"]` and `["graphql-inspector", "diff", "{base}", "{head}"]` exit non-zero on a break by default. |
 | `migration_rehearsal` | `migration-rehearsal` obligation on database slices. |
 | `iac_validate` | IaC validation on infrastructure slices. |
 
