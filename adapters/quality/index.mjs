@@ -654,13 +654,19 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
     const [old, paths] = b[hash] ?? [0, []];
     const count = old + d;
     const unchanged = paths.filter((p) => !changed.has(p));
-    dirty.add(bucketOf(hash));
     if (count > MAX_POSTINGS) {
       // Newly boilerplate: the pairs it made are gone.
       for (const p of unchanged) affected.add(p);
       common.set(hash, count);
       delete b[hash];
-    } else if (count) b[hash] = [count, [...unchanged, ...(holders.get(hash) ?? [])].sort(cmp)];
+      dirty.add(bucketOf(hash));
+      continue;
+    }
+    const now = [...unchanged, ...(holders.get(hash) ?? [])].sort(cmp);
+    // A changed file that holds the hash as before leaves its bucket as it was: it is not written again (#567).
+    if (count === old && now.length === paths.length && now.every((p, i) => p === paths[i])) continue;
+    dirty.add(bucketOf(hash));
+    if (count) b[hash] = [count, now];
     else delete b[hash];
   }
   const peers = (hash) => (common.has(hash) ? [] : bucket(hash)[hash]?.[1] ?? []);
