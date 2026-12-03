@@ -14,6 +14,7 @@ import { tokenize } from './tokenizer.mjs';
 import { detectMicroFrontends } from './mfe.mjs';
 import { findUnreachable } from './unreachable.mjs';
 import { memberAccess } from './member-access.mjs';
+import { switchSites } from '../switches.mjs';
 import { buildMatch } from './tokutil.mjs';
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { lex } from '../generic/lexer.mjs';
@@ -323,6 +324,10 @@ function codeFacts(file, text, as = {}) {
     } catch {
       // Optional signal: a failure here only costs the unused-member analysis of this file.
     }
+  }
+  if (!degraded && /\bswitch\b/.test(text)) {
+    const switches = switchSites(lex(text, ts ? LANGUAGE_IDS.TYPESCRIPT : LANGUAGE_IDS.JAVASCRIPT));
+    if (switches.length) attrs.switches = switches;
   }
   if (degraded) attrs.parse_issues = tk.issues.concat(bad ? [`bracket mismatches: ${bad}`] : [], failed ? ['structure pass failed'] : []).slice(0, 10);
   if (truncated) attrs.truncated = true;

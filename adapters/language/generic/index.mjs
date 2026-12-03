@@ -30,6 +30,7 @@ import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, notedReach, withSemantic } from './members.mjs';
 import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
+import { switchSites } from '../switches.mjs';
 
 const VERSION = '0.1.33';
 const EXTRACTOR = `generic@${VERSION}`;
@@ -164,6 +165,8 @@ function extract(file, text, ctx) {
     if (uses) attrs.dotnet_api_uses = uses;
   }
   if (an.impls.length) attrs.impls = an.impls;
+  const switches = switchSites(lx);
+  if (switches.length) attrs.switches = switches;
   // Link-only inputs for type resolution and unused members; link() removes them so they are never persisted.
   if (MEMBER_SYNTAX[lang]) {
     const refs = syntax.memberLinker === 'namespace' ? csharpRefs(lx, an) : memberRefs(lx, memberTypes(an.types), MEMBER_SYNTAX[lang]);

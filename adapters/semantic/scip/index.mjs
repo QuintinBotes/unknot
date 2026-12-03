@@ -19,7 +19,7 @@ import { matcher } from '../../../runtime/core/glob.mjs';
 
 const MAX_TEMPLATE_BYTES = 1_000_000;
 
-const VERSION = '0.4.5';
+const VERSION = '0.4.6';
 const EXTRACTOR = `scip@${VERSION}`;
 const DEFAULT_MAX_BYTES = 2 * 1024 ** 3;
 const MAX_LISTED = 50;
@@ -433,6 +433,17 @@ async function link(ctx) {
     for (const f of fbf.get(path) ?? []) if (f.kind === 'node' && f.attrs?.di_candidates) lines = new Set(f.attrs.di_candidates.map((c) => c.line));
     return lines;
   };
+  // The methods of the generic adapter (C#, Java, Go...: the ones with an `owner`) whose member access the
+  // index works out (#562); constructors touch every field, so they are left out. JS/TS and Python
+  // methods carry their adapter's own facts.
+  const methodsOf = (path) => {
+    let list = null;
+    for (const f of fbf.get(path) ?? []) {
+      if (f.kind !== 'node' || f.type !== 'method' || !f.attrs?.owner || f.name === f.attrs.owner || !(f.attrs.end_line >= f.attrs.start_line)) continue;
+      (list ??= []).push({ key: f.id.slice('method:'.length), owner: f.attrs.owner, name: f.name, start: f.attrs.start_line, end: f.attrs.end_line });
+    }
+    return list;
+  };
   // One file's facts: its module, its types (made here only when no other adapter named them), the
   // inheritance of those types, and what it references and calls.
   const pageFacts = (r, tool) => {
@@ -471,6 +482,9 @@ async function link(ctx) {
       const { to } = relation;
       const toId = idsAt(to.path).get(to.name) ?? `${to.interface ? 'interface' : 'class'}:${to.path}#${to.name}`;
       out.push(edgeFact(relation.edge, idOf.get(relation.from.name), toId, { via: 'scip' }, pv(path, relation.from.line)));
+    }
+    for (const a of r.access ?? []) {
+      out.push(nodeFact('method', a.key, { name: a.name, path, attrs: { ...(a.member_access && { member_access: a.member_access }), ...(a.param_names && { param_names: a.param_names }) } }, pv(path, a.line)));
     }
     for (const relation of r.links) {
       if (relation.refs) out.push(edgeFact('REFERENCES', `module:${path}`, `module:${relation.to}`, { via: 'scip', count: relation.refs }, pv(path, relation.line)));
@@ -516,7 +530,7 @@ async function link(ctx) {
       try {
         const row = (path) => kept.get(path);
         const templateChanged = templates.key && prev.tkey === templates.key ? new Set() : changedTemplateDocuments(prev.tn, templates.names, included, row);
-        res = incrementalAnalysis(indexPaths, { root: ctx.root, docs: identity.docs, dependencies, included, was: new Set(prev.inc), staleTargets, wereStale: new Set(prev.stale), matches, changed, templateChanged, row, sites: sitesOf, templateNames: templates.names });
+        res = incrementalAnalysis(indexPaths, { root: ctx.root, docs: identity.docs, dependencies, included, was: new Set(prev.inc), staleTargets, wereStale: new Set(prev.stale), matches, changed, templateChanged, row, sites: sitesOf, methods: methodsOf, templateNames: templates.names });
       } catch (err) {
         res = { full: String(err?.message ?? err) };
       }
@@ -530,7 +544,7 @@ async function link(ctx) {
     }
   } else identity = null;
   if (!res) {
-    res = fullAnalysis(indexPaths, { root: ctx.root, place, stale: (path) => stale.has(path) && present(path), matches, sites: sitesOf, templateNames: templates.names, templateLanguages });
+    res = fullAnalysis(indexPaths, { root: ctx.root, place, stale: (path) => stale.has(path) && present(path), matches, sites: sitesOf, methods: methodsOf, templateNames: templates.names, templateLanguages });
     identity = { ...res.identity, entries: entries.map((e, f) => [e.rel, e.stamp, res.languages[f]]) };
     res.included = new Set(res.included);
     res.present = identity.docs.flatMap(([, , , path, , duplicate], i) => (path && !duplicate && present(path) ? [i] : []));

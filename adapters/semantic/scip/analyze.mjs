@@ -173,7 +173,7 @@ function staleDefinitions(order, statics, pathOf, matches) {
  * holds this document's contribution to those counts. `w` (its writes by a lone `=`) is read from the
  * text when not given; `local` false skips what only this document's own result reads.
  */
-function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = null, sites = null, local = true }) {
+function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = null, sites = null, methods = null, local = true }) {
   const occ = d.occurrences;
   // A method calling itself is not a use of it from outside: its own enclosing range is skipped.
   const own = new Map();
@@ -214,7 +214,7 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
     if (!o.symbol) continue;
     const x = def(o.symbol);
     if ((o.roles & ROLE.Definition) && x === undefined && (kindOf.get(o.symbol) === PARAMETER || (!isLocal(o.symbol) && descriptors(o.symbol)?.at(-1)?.suffix === 'param'))) {
-      pdefs.set(o.symbol, { key: o.symbol, box: boxOf(o), types: new Set(), other: 0, stores: new Set() });
+      pdefs.set(o.symbol, { key: o.symbol, box: boxOf(o), at: [o.range[0] ?? 0, o.range[1] ?? 0], types: new Set(), other: 0, stores: new Set() });
     }
     if (x === undefined) continue;
     if (x.k === KIND.type && (o.roles & ROLE.Definition) && o.enclosing?.length) bodies.push({ box: rangeOf(o.enclosing) });
@@ -270,11 +270,19 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
   const pairs = new Map(); // target document → { refs, calls, line, callLine, importLike, inMember, inParam }
   let retained = 0;
   const atSites = new Map(); // line → [{ f, name }]: the types named on lines a caller asked about (DI registrations)
+  // Member access (#562): each use of a repository member or method, [line, col, symbol, write, kind], and where
+  // a method's own parameter ends (`line:col` → parameter), so `order.Total` can be told from `_order.Total`.
+  const uses = local && methods?.length ? [] : null;
+  const paramEnd = new Map();
   for (let n = 0; n < occ.length; n++) {
     const o = occ[n];
     if (!o.symbol || (o.roles & (ROLE.Definition | ROLE.ForwardDefinition))) continue;
     const pd = pdefs.get(o.symbol);
     if (pd) {
+      if (uses && !isLocal(o.symbol)) {
+        const r = rangeOf(o.range);
+        paramEnd.set(`${r[2]}:${r[3]}`, o.symbol);
+      }
       // A parameter read on the line of a write to a member is stored there, not used.
       const line = o.range[0] ?? 0;
       const col = o.range[1] ?? 0;
@@ -286,6 +294,7 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
     }
     if (isLocal(o.symbol)) continue;
     const x = def(o.symbol);
+    if (uses && x && x.k !== KIND.type) uses.push([o.range[0] ?? 0, o.range[1] ?? 0, o.symbol, isWrite(o, n), x.k]);
     const target = x ?? staleDefs?.get(o.symbol);
     const k = hold ? hold(o.symbol) : 0;
     if (!target && !k) continue;
@@ -350,7 +359,40 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
       storedTypes.set(s, set);
     }
   }
-  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, unbound, memberLine, atSites };
+  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, unbound, memberLine, atSites, ...(uses && { access: methodUses(methods, uses, paramEnd, pdefs.values()) }) };
+  return out;
+}
+
+/** The method a parameter symbol belongs to (`T#M().(p)` → `T#M().`), and the parameter's name. */
+function paramOf(s) {
+  const k = s.lastIndexOf('(');
+  const name = descriptors(s)?.at(-1);
+  return k > 0 && name?.suffix === 'param' ? { method: classify(s.slice(0, k))?.name, name: name.name } : null;
+}
+
+/**
+ * Per method of `methods` (the language adapter's, 1-based lines), the uses inside it as
+ * [symbol, write, kind, through one of its own parameters], and its own parameters' names in order.
+ * A use belongs to the innermost method around its line; a parameter to the method its symbol names.
+ */
+function methodUses(methods, uses, paramEnd, params) {
+  const at = (line) => {
+    let best = null;
+    for (const m of methods) if (m.start <= line && line <= m.end && (!best || m.end - m.start < best.end - best.start)) best = m;
+    return best;
+  };
+  const out = new Map(methods.map((m) => [m, { uses: [], params: [] }]));
+  for (const [line, col, s, write, k] of uses) {
+    const m = at(line + 1);
+    if (!m) continue;
+    const p = paramEnd.get(`${line}:${col - 1}`) ?? paramEnd.get(`${line}:${col - 2}`); // `p.X` or `p?.X`
+    out.get(m).uses.push([s, write, k, Boolean(p && paramOf(p)?.method === m.name)]);
+  }
+  for (const pd of params) {
+    const p = !isLocal(pd.key) && paramOf(pd.key);
+    const m = p && at(pd.at[0] + 1);
+    if (m?.name === p.method) out.get(m).params.push([pd.at[0], pd.at[1], p.name]);
+  }
   return out;
 }
 
@@ -431,6 +473,11 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
   types.sort((a, b) => a.line - b.line);
   const sites = new Map([...local.atSites].map(([line, ts]) => [line, ts.map((t) => ({ path: pathOf(t.f), name: t.name }))]));
   const m = one.mine.get(i);
+  const access = [];
+  for (const [method, a] of local.access ?? []) {
+    const fact = memberAccess(method, a, m.typeDefs.find((t) => t.name === method.owner), supers);
+    if (fact) access.push(fact);
+  }
   return {
     path,
     language,
@@ -443,6 +490,47 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
     inherits,
     typeList: types,
     sites,
+    access,
+  };
+}
+
+const MAX_ACCESS = 60;
+const sortedList = (set) => [...set].sort().slice(0, MAX_ACCESS);
+
+/**
+ * A method's `member_access` and `param_names` in the shape the JS/TS and Python adapters give them:
+ * the own members it reads or writes (its type's or an inherited one's; a called own method counts as
+ * read), and per other type the fields it reads or writes through one of its parameters.
+ */
+function memberAccess(method, { uses, params }, type, supers) {
+  const mine = new Set();
+  for (const stack = type ? [type.s] : []; stack.length;) {
+    const u = stack.pop();
+    if (mine.has(u)) continue;
+    mine.add(u);
+    stack.push(...(supers.get(u) ?? []));
+  }
+  const reads = new Set();
+  const writes = new Set();
+  const foreign = new Map();
+  for (const [s, write, k, viaParam] of uses) {
+    const c = classify(s);
+    if (!c) continue;
+    if (type ? mine.has(s.slice(0, s.lastIndexOf('#') + 1)) : c.owner === method.owner) (write && k === KIND.member ? writes : reads).add(c.name);
+    else if (viaParam && k === KIND.member && c.owner) (foreign.get(c.owner) ?? foreign.set(c.owner, new Set()).get(c.owner)).add(c.name);
+  }
+  const names = params.sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((p) => p[2]);
+  if (!reads.size && !writes.size && !foreign.size && !names.length) return null;
+  return {
+    key: method.key,
+    name: method.name,
+    line: method.start,
+    ...((reads.size || writes.size || foreign.size) && { member_access: {
+      ...(reads.size && { reads: sortedList(reads) }),
+      ...(writes.size && { writes: sortedList(writes) }),
+      ...(foreign.size && { foreign: Object.fromEntries([...foreign].sort(([a], [b]) => (a < b ? -1 : 1)).map(([t, v]) => [t, sortedList(v)])) }),
+    } }),
+    ...(names.length && { param_names: names }),
   };
 }
 
@@ -456,10 +544,11 @@ const packCounts = (own, counts) => {
 /**
  * Every document of `indexPaths`. `place(prefix, rel)` is the mapped file a document resolves to now, or
  * null; a document's path (`docs[i][3]`) is the index's prefix joined to its relative path.
- * `sites(path)` the lines a caller asks about; `templateNames` language → names templates mention.
+ * `sites(path)` the lines a caller asks about; `methods(path)` the file's methods, whose member access
+ * is worked out (`[{ key, owner, name, start, end }]`, the language adapter's lines); `templateNames` language → names templates mention.
  * Returns the identity tables, the mapped documents' results, the stats and, per document path, its counts and writes.
  */
-export function fullAnalysis(indexPaths, { root, place, stale, matches, sites = () => null, templateNames = new Map(), templateLanguages = new Set() }) {
+export function fullAnalysis(indexPaths, { root, place, stale, matches, sites = () => null, methods = () => null, templateNames = new Map(), templateLanguages = new Set() }) {
   const t0 = Date.now();
   const docs = [];
   const tools = new Set();
@@ -616,7 +705,7 @@ export function fullAnalysis(indexPaths, { root, place, stale, matches, sites = 
     if (st.own.some((s) => typeof definers.get(s) !== 'number')) shared.push(i);
     if (!isIn.has(i)) return;
     const path = docs[i][3];
-    const r = passTwo(d, i, { root, path, language: st.language, def: (s) => one.def.get(s), staleDefs, hold, sites: sites(path) });
+    const r = passTwo(d, i, { root, path, language: st.language, def: (s) => one.def.get(s), staleDefs, hold, sites: sites(path), methods: methods(path) });
     for (const [s, c] of r.cnt) {
       const t = sum.get(s);
       if (t) for (let k = 0; k < 3; k++) t[k] += c[k];
@@ -664,7 +753,7 @@ export function fullAnalysis(indexPaths, { root, place, stale, matches, sites = 
  * Returns the results of the documents worked out again and the rows to write, or `{ full: reason }`
  * when only fullAnalysis gives the answer.
  */
-export function incrementalAnalysis(indexPaths, { root, docs, dependencies, included, was, staleTargets, wereStale, matches, changed, templateChanged, row, sites = () => null, templateNames = new Map() }) {
+export function incrementalAnalysis(indexPaths, { root, docs, dependencies, included, was, staleTargets, wereStale, matches, changed, templateChanged, row, sites = () => null, methods = () => null, templateNames = new Map() }) {
   const t0 = Date.now();
   const pathOf = (i) => docs[i][3];
   const flipped = new Set();
@@ -802,7 +891,7 @@ export function incrementalAnalysis(indexPaths, { root, docs, dependencies, incl
       const noRoles = !d.occurrences.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
       const w = newWrites.get(e) ?? rowOf(e)?.w;
       if (noRoles && !w) return { full: `no kept SCIP writes for ${pathOf(e)}` };
-      const r = passTwo(d, e, { root, path: pathOf(e), language: st.language, def: (s) => one.def.get(s), staleDefs, w: w && new Set(w), sites: sites(pathOf(e)) });
+      const r = passTwo(d, e, { root, path: pathOf(e), language: st.language, def: (s) => one.def.get(s), staleDefs, w: w && new Set(w), sites: sites(pathOf(e)), methods: methods(pathOf(e)) });
       results.set(e, finishOne(e, r.local, { one, counts, pathOf, language: st.language, templateNames }));
       if (!rows.has(pathOf(e))) rows.set(pathOf(e), { ...(rowOf(e) ?? {}) });
     }

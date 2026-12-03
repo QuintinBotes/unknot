@@ -8,6 +8,7 @@ forces:
   - 'Same switch repeated in several places'
 applicability_signals:
   - { id: repeated-switch, description: 'The same type switch appears in several places', predicate: { metric: duplication.instances, op: '>=', value: 3 } }
+  - { id: switch-places, description: 'Several functions switch on the same enum or label set', predicate: { metric: switch.places, op: '>=', value: 3 } }
   - { id: branchy, description: 'Method has many type-dependent branches', predicate: { metric: function.cyclomatic, op: '>', value: 15 } }
 required_evidence: ['symbol reference graph', 'test coverage map']
 preconditions:
