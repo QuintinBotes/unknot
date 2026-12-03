@@ -5,6 +5,7 @@
 // compares fingerprints across files and reports clone ranges. It never reads files or
 // runs anything; output is deterministic.
 
+import { readEntry } from '../../runtime/graph/census.mjs';
 import { nodeFact, prov } from '../../runtime/graph/facts.mjs';
 import { QUALITY_FAMILIES, languageForPath, qualityGlobs } from '../../runtime/graph/languages.mjs';
 
@@ -35,17 +36,19 @@ const isIdStart = (ch) => /[A-Za-z_$\u0080-￿]/.test(ch);
 const isIdPart = (ch) => /[A-Za-z0-9_$\u0080-￿]/.test(ch);
 
 /**
- * Tokenise to [{ t, line }]. `t` is `I`, `L`, a keyword or a single punctuation character.
+ * Tokenise to [{ t, line }]. `t` is `I`, `L`, a keyword or a single punctuation character;
+ * with `raw`, each token also carries its source text as `v`.
  * Deliberately forgiving: an unterminated string or comment just runs to end of input.
  */
-export function tokenize(text, family) {
+export function tokenize(text, family, raw = false) {
   const toks = [];
   const n = text.length;
   let i = 0;
   let line = 1;
   const slashSlash = family !== QUALITY_FAMILIES.PYTHON && family !== QUALITY_FAMILIES.RUBY;
   const hashComment = family === QUALITY_FAMILIES.PYTHON || family === QUALITY_FAMILIES.RUBY || family === QUALITY_FAMILIES.PHP;
-  const push = (t, ln) => toks.push({ t, line: ln });
+  let start = 0;
+  const push = (t, ln) => toks.push(raw ? { t, line: ln, v: text.slice(start, i) } : { t, line: ln });
   const skipTo = (end) => {
     // Consume up to and including `end`, counting newlines; end of input if not found.
     const at = text.indexOf(end, i);
@@ -54,9 +57,10 @@ export function tokenize(text, family) {
     i = stop;
   };
   while (i < n) {
+    start = i;
     const ch = text[i];
     if (ch === '\n') { line++; i++; continue; }
-    if (ch === ' ' || ch === '\t' || ch === '\r') { i++; continue; }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\uFEFF') { i++; continue; }
     if (slashSlash && ch === '/' && text[i + 1] === '/') { while (i < n && text[i] !== '\n') i++; continue; }
     if (slashSlash && ch === '/' && text[i + 1] === '*') { i += 2; skipTo('*/'); continue; }
     if (hashComment && ch === '#' && !(family === QUALITY_FAMILIES.PHP && text[i + 1] === '[')) { while (i < n && text[i] !== '\n') i++; continue; }
@@ -85,7 +89,8 @@ export function tokenize(text, family) {
     if (ch === "'") {
       // Rust: a char literal is 'x' or '\x..'; anything else is a lifetime and just punctuation.
       const m = /^'(\\.[^']*|[^\\'])'/.exec(text.slice(i, i + 12));
-      if (m) { push('L', line); i += m[0].length; } else { push("'", line); i++; }
+      i += m ? m[0].length : 1;
+      push(m ? 'L' : "'", line);
       continue;
     }
     if (ch >= '0' && ch <= '9') {
@@ -100,8 +105,8 @@ export function tokenize(text, family) {
       push(KEYWORDS.has(word) ? word : 'I', line);
       continue;
     }
-    push(ch, line);
     i++;
+    push(ch, line);
   }
   return toks;
 }
@@ -115,11 +120,11 @@ export function tokenize(text, family) {
 export function dropBoilerplate(toks, family) {
   const out = [];
   let i = 0;
-  const skipGroup = (k) => {
+  const skipGroup = (k, open = '(', close = ')') => {
     let depth = 0;
     for (; k < toks.length; k++) {
-      if (toks[k].t === '(') depth++;
-      else if (toks[k].t === ')' && --depth === 0) return k + 1;
+      if (toks[k].t === open) depth++;
+      else if (toks[k].t === close && --depth === 0) return k + 1;
     }
     return k;
   };
@@ -154,6 +159,18 @@ export function dropBoilerplate(toks, family) {
         continue;
       }
     }
+    // Declaration-only bodies say what a type offers, not how: two unrelated interfaces matched
+    // on their `Task I(I I);` member shape (#524). An interface body and an abstract signature go.
+    if (t.t === 'interface' && family !== QUALITY_FAMILIES.PYTHON && family !== QUALITY_FAMILIES.RUBY) {
+      let k = i + 1;
+      while (k < toks.length && !'{;=}'.includes(toks[k].t)) k++;
+      if (toks[k]?.t === '{') { i = skipGroup(k, '{', '}'); continue; }
+    }
+    if (t.t === 'abstract') {
+      let k = i + 1;
+      while (k < toks.length && !'{;}'.includes(toks[k].t)) k++;
+      if (toks[k]?.t === ';') { i = k + 1; continue; }
+    }
     if (t.t === '@' && toks[i + 1]?.t === 'I') {
       let k = i + 2;
       while (toks[k]?.t === '.' && toks[k + 1]?.t === 'I') k += 2;
@@ -177,9 +194,20 @@ const BASE = 1000003;
 
 const DATA_TOKENS = new Set(['I', 'L', ':', ',', '{', '}', '[', ']', '.', ';', '=', 'private', 'public', 'protected', 'readonly', 'const', 'let', 'var', 'val']);
 
-/** Winnowed k-gram fingerprints: [[hash, startLine, endLine], ...] in position order. */
+/** Lines without a token (blank, comment-only, dropped plumbing) up to the last token, as [start, end, ...] runs. */
+function gapRuns(tokens) {
+  const runs = [];
+  let next = 1;
+  for (const { line } of tokens) {
+    if (line > next) runs.push(next, line - 1);
+    next = Math.max(next, line + 1);
+  }
+  return runs;
+}
+
+/** Winnowed k-gram fingerprints: [[hash, startLine, endLine], ...] in position order, and the token-less `gaps`. */
 export function fingerprint(tokens, k = K, window = WINDOW) {
-  if (tokens.length < k) return { fingerprints: [], lines: tokens.length ? tokens[tokens.length - 1].line : 0 };
+  if (tokens.length < k) return { fingerprints: [], lines: tokens.length ? tokens[tokens.length - 1].line : 0, gaps: [] };
   const ids = tokens.map((x) => hashString(x.t));
   let pow = 1;
   for (let i = 0; i < k - 1; i++) pow = Math.imul(pow, BASE);
@@ -208,16 +236,25 @@ export function fingerprint(tokens, k = K, window = WINDOW) {
   return {
     fingerprints: picked.filter((p) => !isData(p)).map((p) => [hashes[p], tokens[p].line, tokens[p + k - 1].line]),
     lines: tokens[tokens.length - 1].line,
+    gaps: gapRuns(tokens),
   };
 }
 
 const isTestPath = (p) => /(^|\/)(tests?|__tests__|spec|specs)\/|(\.|_)(test|spec)\.[a-z]+$|(^|\/)test_[^/]*$/.test(p);
 
-function covered(ranges) {
+/** Lines the ranges cover, less the module's token-less lines: comments and blank lines are not clone length (#524). */
+function covered(ranges, gaps) {
   const set = new Set();
   for (const [s, e] of ranges) for (let l = s; l <= e; l++) set.add(l);
+  for (let g = 0; g < gaps.length; g += 2) for (let l = gaps[g]; l <= gaps[g + 1]; l++) set.delete(l);
   return set.size;
 }
+
+const gapLines = (gaps) => {
+  let n = 0;
+  for (let g = 0; g < gaps.length; g += 2) n += gaps[g + 1] - gaps[g] + 1;
+  return n;
+};
 
 /** Merge k-gram matches [sa, ea, sb, eb] into maximal clone ranges. */
 function mergeMatches(matches) {
@@ -238,7 +275,12 @@ function mergeMatches(matches) {
 }
 
 function dropFingerprints(path, facts) {
-  for (const x of facts) if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) delete x.attrs.fingerprints;
+  for (const x of facts) {
+    if (x.kind === 'node' && x.provenance?.extractor === EXTRACTOR && x.attrs?.fingerprints) {
+      delete x.attrs.fingerprints;
+      delete x.attrs.fp_gaps;
+    }
+  }
 }
 
 // What a re-map reads instead of every file's fingerprints (#145): one row per file holding its
@@ -258,7 +300,8 @@ function moduleOf(ctx, path, facts) {
   if (!f || !f.attrs.fingerprints.length) return null;
   const kind = ctx.files?.get?.(path)?.kind;
   if (kind === 'generated' || kind === 'vendored') return null;
-  return { path, fps: f.attrs.fingerprints, count: f.attrs.fingerprints.length, lines: f.attrs.fp_lines ?? 0, test: kind === 'test' || (kind == null && isTestPath(path)) };
+  const gaps = f.attrs.fp_gaps ?? [];
+  return { path, fps: f.attrs.fingerprints, count: f.attrs.fingerprints.length, lines: (f.attrs.fp_lines ?? 0) - gapLines(gaps), gaps, test: kind === 'test' || (kind == null && isTestPath(path)) };
 }
 
 /** The clone entries of modules `a` and `b` (a's path first) from their matching fingerprints [sa, ea, sb, eb], or null. */
@@ -267,16 +310,86 @@ function clonePair(a, b, matches) {
   if (matches.length < MIN_SHARED && !(matches.length >= 3 && matches.length >= MIN_SHARED_RATIO * smaller)) return null;
   const ranges = mergeMatches(matches);
   if (!ranges.length) return null;
-  const covA = covered(ranges.map((r) => [r[0], r[1]]));
-  const covB = covered(ranges.map((r) => [r[2], r[3]]));
+  const covA = covered(ranges.map((r) => [r[0], r[1]]), a.gaps);
+  const covB = covered(ranges.map((r) => [r[2], r[3]]), b.gaps);
   const denom = Math.max(1, Math.min(a.lines, b.lines));
   const similarity = Math.min(1, +(Math.min(covA, covB) / denom).toFixed(3));
   return [{ other: b.path, similarity, lines: covA, ranges }, { other: a.path, similarity, lines: covB, ranges: ranges.map((r) => [r[2], r[3], r[0], r[1]]) }];
 }
 
+// Where two cloned ranges differ (#524): single names or literals in the same place are what one
+// shared function would take as parameters (Tsantalis et al., "Assessing the Refactorability of
+// Software Clones", TSE 2015); a span where the code itself differs is not.
+const MAX_DIFFS = 12;
+const SYNC = 4; // tokens that must agree again after a differing span
+const MAX_SKIP = 40;
+const TOKEN_CACHE = 256;
+// shortcut: differences are listed only for clones at the duplicated-code detector's default
+// thresholds (each reads both files; doing it for every clone added ~15 s of link on a 4k-file repository); lower them and the
+// extra findings say to diff by hand. Upgrade if teams lower the thresholds routinely.
+const DIFF_MIN_LINES = 20;
+const DIFF_MIN_SIMILARITY = 0.5;
+const tokenCaches = new WeakMap(); // link ctx -> path -> raw tokens
+
+function rawTokens(ctx, path) {
+  let cache = tokenCaches.get(ctx);
+  if (!cache) tokenCaches.set(ctx, (cache = new Map()));
+  if (cache.has(path)) return cache.get(path);
+  let toks = null;
+  try {
+    const entry = ctx.files?.get?.(path);
+    const text = ctx.root && entry ? readEntry(ctx.root, entry) : null;
+    if (text != null) toks = dropBoilerplate(tokenize(text, familyOf(path), true), familyOf(path));
+  } catch { /* unreadable now: the clone lists no differences */ }
+  if (cache.size >= TOKEN_CACHE) cache.delete(cache.keys().next().value);
+  cache.set(path, toks);
+  return toks;
+}
+
+const spanText = (toks) => { const s = toks.map((x) => x.v).join(' '); return s.length > 60 ? `${s.slice(0, 57)}...` : s; };
+
+/** The differences between this module's and `other`'s cloned ranges, or undefined when either file cannot be read. */
+function cloneDiffs(ctx, path, entry) {
+  const mine = rawTokens(ctx, path);
+  const theirs = mine && rawTokens(ctx, entry.other);
+  if (!theirs) return undefined;
+  const out = [];
+  const seen = new Set();
+  const add = (a, b, line, otherLine, param) => {
+    const key = `${a}\0${b}`;
+    if (out.length < MAX_DIFFS && !seen.has(key)) out.push({ a, b, line, other_line: otherLine, param }), seen.add(key);
+  };
+  for (const [sa, ea, sb, eb] of entry.ranges) {
+    const ta = mine.filter((x) => x.line >= sa && x.line <= ea);
+    const tb = theirs.filter((x) => x.line >= sb && x.line <= eb);
+    const agree = (x, y) => { for (let d = 0; d < SYNC; d++) if (ta[x + d]?.t !== tb[y + d]?.t) return false; return true; };
+    let i = 0;
+    let j = 0;
+    while (i < ta.length && j < tb.length) {
+      if (ta[i].t === tb[j].t) {
+        if (ta[i].v !== tb[j].v) add(ta[i].v, tb[j].v, ta[i].line, tb[j].line, true);
+        i++;
+        j++;
+        continue;
+      }
+      let skip = null;
+      for (let d = 1; d <= MAX_SKIP && !skip; d++) for (let x = 0; x <= d && !skip; x++) if (agree(i + x, j + d - x)) skip = [x, d - x];
+      const [x, y] = skip ?? [ta.length - i, tb.length - j];
+      add(spanText(ta.slice(i, i + x)), spanText(tb.slice(j, j + y)), (ta[i] ?? tb[j]).line, (tb[j] ?? ta[i]).line, false);
+      i += x;
+      j += y;
+    }
+  }
+  return out;
+}
+
 const compareClones = (x, y) => y.lines - x.lines || cmp(x.other, y.other);
-function cloneFact(path, entries) {
+function cloneFact(path, entries, ctx) {
   const list = entries.sort(compareClones).slice(0, MAX_CLONES);
+  for (const entry of list) {
+    const diffs = ctx && entry.lines >= DIFF_MIN_LINES && entry.similarity >= DIFF_MIN_SIMILARITY && cloneDiffs(ctx, path, entry);
+    if (diffs) entry.diffs = diffs;
+  }
   return nodeFact('module', path, { name: path, path, attrs: { clones: list } }, prov({
     source_type: 'inference', source_ref: `${path}:${list[0].ranges[0][0]}`, extractor: EXTRACTOR, confidence: 'medium',
   }));
@@ -364,7 +477,7 @@ function linkStaged(ctx) {
         matches.push(mi < peer ? [r.sa, r.ea, r.sb, r.eb] : [r.sb, r.eb, r.sa, r.ea]);
       }
       finish();
-      if (clones.length) kept.set(a.path, cloneFact(a.path, clones));
+      if (clones.length) kept.set(a.path, cloneFact(a.path, clones, ctx));
     }
 
     // Write one bucket at a time even when every hash is rare.
@@ -482,7 +595,7 @@ function linkAll(ctx, inc, prior) {
       if (Object.hasOwn(before, m.path)) out.push((kept[m.path] = before[m.path]));
       continue;
     }
-    if (clones.has(idx)) out.push((kept[m.path] = cloneFact(m.path, clones.get(idx))));
+    if (clones.has(idx)) out.push((kept[m.path] = cloneFact(m.path, clones.get(idx), ctx)));
   }
   // What the next map reads instead of these files' fingerprints.
   const rows = new Map(mods.map((m) => [m.path, m.fps.map(([hash]) => hash)]));
@@ -586,7 +699,7 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
       else order.push(path);
     }
     for (const [path, entries] of clones) {
-      updates.set(path, cloneFact(path, entries));
+      updates.set(path, cloneFact(path, entries, ctx));
       order.push(path);
     }
     order.sort(cmp);
@@ -599,7 +712,7 @@ function linkChanged(ctx, inc, prior, kept, stagedClones) {
   }
   const result = new Map();
   for (const [path, fact] of before) if (!affected.has(path) && !changed.has(path)) result.set(path, fact);
-  for (const [path, entries] of clones) result.set(path, cloneFact(path, entries));
+  for (const [path, entries] of clones) result.set(path, cloneFact(path, entries, ctx));
   const order = [...result.keys()].sort(cmp);
   return { out: order.map((p) => result.get(p)), kept: Object.fromEntries(order.map((p) => [p, result.get(p)])), common, rows, relinked: affected.size, modules: null };
 }
@@ -608,7 +721,7 @@ class Stale extends Error {}
 
 export default {
   id: 'quality',
-  version: '0.1.3',
+  version: '0.1.4',
   kind: 'language',
   capabilities: {
     get files() { return qualityGlobs(); },
@@ -620,9 +733,10 @@ export default {
     if (file.kind === 'generated' || file.kind === 'vendored' || file.kind === 'binary') return [];
     const family = familyOf(file.path);
     if (!family) return [];
-    const { fingerprints, lines } = fingerprint(dropBoilerplate(tokenize(text, family), family));
+    const { fingerprints, lines, gaps } = fingerprint(dropBoilerplate(tokenize(text, family), family));
     const truncated = fingerprints.length > MAX_FINGERPRINTS;
     const attrs = { fingerprints: fingerprints.slice(0, MAX_FINGERPRINTS), fp_lines: lines };
+    if (gaps.length) attrs.fp_gaps = gaps;
     if (truncated) attrs.fp_truncated = { dropped: fingerprints.length - MAX_FINGERPRINTS, cap: MAX_FINGERPRINTS };
     return [nodeFact('module', file.path, { name: file.path, path: file.path, attrs }, prov({
       source_type: 'ast', source_ref: `${file.path}:1`, extractor: EXTRACTOR, confidence: 'medium',

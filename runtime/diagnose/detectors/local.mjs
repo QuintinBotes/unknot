@@ -1103,6 +1103,43 @@ const oneImplementationInterface = define({
 // Barrel and package-init files are mostly import/export lists; their "clones" are
 // boilerplate, not copied logic.
 const BARREL = /(^|\/)(__init__\.py|index\.(js|mjs|cjs|ts|tsx|jsx)|mod\.rs|lib\.rs)$/;
+const TYPE_NODE_TYPES = ['class', 'struct', 'record', 'interface'];
+const MAX_NAMED = 4;
+
+/** Symbols of `types` by path, for naming the code a clone range covers. */
+function symbolsByPath(graph, types) {
+  const by = new Map();
+  for (const type of types) {
+    for (const n of graph.nodes(type)) {
+      if (!n.path || !(n.attrs?.start_line > 0)) continue;
+      (by.get(n.path) ?? by.set(n.path, []).get(n.path)).push(n);
+    }
+  }
+  return by;
+}
+
+/** The functions (else the types) a clone's ranges cover by at least three lines, in source order (#524). */
+function clonedCode(index, path, ranges) {
+  for (const by of index) {
+    const hit = (by.get(path) ?? []).filter((n) => {
+      const s = n.attrs.start_line;
+      const e = n.attrs.end_line ?? s;
+      return ranges.some(([rs, re]) => Math.min(e, re) - Math.max(s, rs) + 1 >= Math.min(3, e - s + 1));
+    });
+    if (hit.length) return [...new Set(hit.sort((x, y) => x.attrs.start_line - y.attrs.start_line || (x.id < y.id ? -1 : 1)).map(nameOf))];
+  }
+  return [];
+}
+
+const listNames = (names) => (names.length > MAX_NAMED ? `${names.slice(0, MAX_NAMED).join(', ')} and ${names.length - MAX_NAMED} more` : names.join(', '));
+const quote = (s) => `\`${s || '(nothing)'}\``;
+
+/** One line on where two copies differ, or null when the map could not read them. */
+function describeDiffs(diffs) {
+  if (!diffs) return null;
+  if (!diffs.length) return 'the copies are identical apart from layout and comments';
+  return `differs in ${diffs.slice(0, 6).map((d) => `${quote(d.a)} vs ${quote(d.b)} (${d.param ? 'parameter candidate' : 'different code'})`).join(', ')}${diffs.length > 6 ? ` and ${diffs.length - 6} more` : ''}`;
+}
 
 const duplicatedCode = define({
   name: 'duplicated-code',
@@ -1114,6 +1151,7 @@ const duplicatedCode = define({
     // modules: twelve copies of one block are one problem, not sixty-six.
     const pairs = [];
     const seen = new Set();
+    let index = null;
     for (const m of [...graph.nodes('module')].sort((a, b) => (a.id < b.id ? -1 : 1))) {
       if (isTestModule(m) || BARREL.test(m.path ?? '')) continue;
       for (const c of m.attrs.clones ?? []) {
@@ -1126,8 +1164,19 @@ const duplicatedCode = define({
         // Migrations repeat the same scaffolding by convention and are never refactored.
         if (MIGRATION_PATH.test(a) && MIGRATION_PATH.test(b)) continue;
         seen.add(key);
-        const r0 = (c.ranges ?? [])[0] ?? [1, 1, 1, 1];
-        pairs.push({ a, b, lines: c.lines, similarity: c.similarity ?? 0, lineA: m.path === a ? r0[0] : r0[2], lineB: m.path === a ? r0[2] : r0[0] });
+        // Ranges and differences as seen from `a`.
+        const ranges = (c.ranges ?? []).map((r) => (m.path === a ? r : [r[2], r[3], r[0], r[1]]));
+        const diffs = c.diffs && (m.path === a ? c.diffs : c.diffs.map((d) => ({ ...d, a: d.b, b: d.a, line: d.other_line, other_line: d.line })));
+        const r0 = ranges[0] ?? [1, 1, 1, 1];
+        index ??= [symbolsByPath(graph, SOURCE_NODE_TYPES), symbolsByPath(graph, TYPE_NODE_TYPES)];
+        const codeA = clonedCode(index, a, ranges.map((r) => [r[0], r[1]]));
+        const codeB = clonedCode(index, b, ranges.map((r) => [r[2], r[3]]));
+        // The copies' own names differ by definition; merging them is the point, not a parameter.
+        const own = new Set([...codeA, ...codeB].map((x) => x.split('.').pop()));
+        pairs.push({
+          a, b, lines: c.lines, similarity: c.similarity ?? 0, lineA: r0[0], lineB: r0[2], codeA, codeB,
+          diffs: diffs?.filter((d) => !(d.param && own.has(d.a) && own.has(d.b))),
+        });
       }
     }
     const parent = new Map();
@@ -1152,20 +1201,33 @@ const duplicatedCode = define({
       const pct = Math.round(sim * 100);
       const tests = members.reduce((n, x) => n + graph.in(`module:${x}`, 'TESTS').length, 0);
       const title = members.length === 2 ? `${lines} duplicated lines (${pct}% similarity) between ${members[0]} and ${members[1]}` : `A ${lines}-line block is duplicated across ${members.length} modules (up to ${pct}% similarity)`;
+      // The largest pair speaks for the group: which code to merge and what would become parameters.
+      const top = list.reduce((x, y) => (y.lines > x.lines ? y : x));
+      const named = top.codeA.length && top.codeB.length ? `${listNames(top.codeA)} (${top.a}) and ${listNames(top.codeB)} (${top.b})` : null;
+      const params = [...new Map((top.diffs ?? []).filter((d) => d.param).map((d) => [`${d.a}\0${d.b}`, `${quote(d.a)}/${quote(d.b)}`])).values()].slice(0, 6);
+      const structural = (top.diffs ?? []).filter((d) => !d.param).length;
+      const extract = named
+        ? `Merge ${named} into ${top.codeA.length === 1 && top.codeB.length === 1 ? 'one function' : 'shared functions'}${params.length ? ` taking ${params.join(', ')} as parameters` : ''}${structural ? `; ${structural} span${structural === 1 ? '' : 's'} of differing code must stay at the call sites or become a callback` : ''}.`
+        : null;
       out.push({
         kind: 'code.duplicated-code',
         title,
         scope: members,
         key: `clone:${members.join('|')}`,
-        evidence: list.slice(0, 8).map((p) => ({ ref: `module:${p.a}`, label: 'observed', summary: `${p.lines} lines shared with ${p.b} (${Math.round(p.similarity * 100)}%)`, source_ref: `${p.a}:${p.lineA}` })),
+        evidence: list.slice(0, 8).map((p) => ({
+          ref: `module:${p.a}`, label: 'observed', source_ref: `${p.a}:${p.lineA}`,
+          summary: [`${p.lines} lines shared with ${p.b} (${Math.round(p.similarity * 100)}%)`,
+            p.codeA.length || p.codeB.length ? `cloned code: ${listNames(p.codeA) || 'module-level code'} ~ ${listNames(p.codeB) || 'module-level code'}` : null,
+            describeDiffs(p.diffs)].filter(Boolean).join('; '),
+        })),
         measurements: { 'duplication.similarity': sim, 'duplication.instances': members.length, 'tests.present': tests },
         thresholds: { min_lines: o.min_lines, min_similarity: o.min_similarity, note: 'heuristic: token-fingerprint clones ignore identifier names and literals, so near-misses are included' },
         why_accidental: 'The same logic exists more than once, so a fix applied to one copy silently misses the others.',
         essential_considerations: ['The copies may be intentionally independent (different services, different release cadence) or may diverge soon.'],
-        smallest_simplification: members.length === 2 ? `Extract the shared ${lines}-line block into one function used by both modules.` : `Extract the shared block into one function and replace the ${members.length} copies one at a time.`,
+        smallest_simplification: extract ?? (members.length === 2 ? `Extract the shared ${lines}-line block into one function used by both modules.` : `Extract the shared block into one function and replace the ${members.length} copies one at a time.`),
         invariants: ['Observable behaviour of every call site is unchanged.', 'Public signatures of the modules are unchanged.'],
         risks: ['The copies may differ in a subtle way the fingerprint ignores (names, literals).', 'A shared helper creates a new dependency between the modules.'],
-        verification: verificationFor(tests, ['Diff the cloned ranges by hand to confirm they are equivalent before merging them.']),
+        verification: verificationFor(tests, [top.diffs ? 'Confirm the listed differences are the only ones between the copies, and that each parameter candidate has no side effects, before merging them.' : 'Diff the cloned ranges by hand to confirm they are equivalent before merging them.']),
         recovery: { type: 'revert', notes: 'A single reviewable commit per copy replaced.' },
         quality_impacts: { changeability: 'medium', reliability: 'medium', security: 'low' },
         blast_radius: members.length > 3 ? 'moderate' : 'bounded',
