@@ -99,7 +99,19 @@ A proposal is made for a detector when all of these hold:
 
 For the example above, the findings rejected as wrong had 85, 90, 95 and 100 lines and the one accepted had 180, so the proposal is `lines: 100`.
 
-`unknot learn propose` writes the proposals into `.unknot/config.proposed.yaml` (a copy of your current `config.yaml` with `detectors.<id>.<option>` set), records a `config.proposed` ledger event, and prints each change with its reason. It replaces an existing proposal file, so accept or discard a pending proposal first.
+### Scoped exclusions
+
+When the findings rejected as `wrong` share a structural reason, a threshold is the wrong tool: raising it would also hide the findings nobody rejected. So when at least 5 findings of one detector rejected as `wrong` share a trait, `unknot learn propose` offers a scoped exclusion instead: `detectors.<id>.exclude` gains one rule naming every trait those findings share, and that detector's threshold proposal is dropped. The traits are read from the graph:
+
+| Trait | Holds when |
+|---|---|
+| `member_kind: constructor` | the subject is a constructor (`constructor`, `__init__`, or a method named after its class) |
+| `di_registered: true` | the subject's class is resolved by a DI container registration (a `RESOLVES_TO` edge from the DI adapter) |
+| `decorators: [...]` | the subject or its class carries every listed decorator |
+
+No rule is proposed that a finding you accepted from that detector matches, or that the configuration already has. The proposal says how many open findings the rule would hide. For example, five long-parameter-list findings on registered service constructors rejected as wrong give `local.long-parameter-list.exclude: + {"member_kind":"constructor","di_registered":true}`. Path globs are not proposed (use `scope.exclude`), and generated code is kept out of the map already (`generated_paths`). A self-registration (`AddScoped<Foo>()`) has no `RESOLVES_TO` edge, so its class does not count as registered.
+
+`unknot learn propose` writes the proposals into `.unknot/config.proposed.yaml` (a copy of your current `config.yaml` with `detectors.<id>.<option>` set, or a rule added to `detectors.<id>.exclude`), records a `config.proposed` ledger event, and prints each change with its reason. It replaces an existing proposal file, so accept or discard a pending proposal first.
 
 ## Human acceptance
 
@@ -118,6 +130,10 @@ Until `config accept`, the new thresholds do nothing. This is the same path as e
 - The loop knows nothing about findings you never looked at.
 - Thresholds only move up (fewer findings). Unknot does not propose lowering one.
 - Detectors outside the seven above are re-ranked but get no threshold proposals.
+
+## Pattern success in plans
+
+`unknot plan` lists, for each new slice's pattern card, how past slices that applied the same card turned out, once at least 3 have settled: `UK-0006 code.introduce-parameter-object: 2 of 3 (0.667)`. A past slice counts once it was accepted, rolled back or sent to replan, and succeeds when it was accepted without a replan or rollback. `--json` gives the same as `pattern_outcomes`. The rate is shown for the reviewer; it does not change the slice's risk.
 
 ## Campaign effort estimates
 

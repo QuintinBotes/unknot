@@ -823,7 +823,23 @@
     "detectors": {
       "type": "object",
       "additionalProperties": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "exclude": {
+            "description": "Scoped exclusions: the detector reports nothing on a subject with every trait a rule names (#529).",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "member_kind": { "enum": ["constructor"] },
+                "di_registered": { "const": true },
+                "decorators": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+              }
+            }
+          }
+        }
       }
     },
     "diagnose": {

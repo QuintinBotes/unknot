@@ -79,3 +79,30 @@ export function outcomeSnapshot(ctx, graph, { stronglyConnected }) {
   }
   return { current: snap, previous: history.length > 1 ? history.at(-2) : null };
 }
+
+/**
+ * Per pattern card, how past slices that applied it turned out (#529). A slice counts once it was
+ * accepted, rolled back or sent to replan; it succeeded when accepted without either.
+ * @returns {Map<string, {slices: number, succeeded: number, rate: number}>}
+ */
+export function patternOutcomes(ctx) {
+  const reached = new Map();
+  for (const e of ctx.store.all("SELECT slice_id, json_extract(payload, '$.to') AS target FROM events WHERE type = 'state.transition' AND slice_id IS NOT NULL")) {
+    if (!reached.has(e.slice_id)) reached.set(e.slice_id, new Set());
+    reached.get(e.slice_id).add(e.target);
+  }
+  const out = new Map();
+  for (const s of ctx.store.all('SELECT id, body FROM slices')) {
+    const r = reached.get(s.id);
+    if (!r || !['ACCEPTED', 'ROLLED_BACK', 'NEEDS_REPLAN'].some((t) => r.has(t))) continue;
+    const ok = r.has('ACCEPTED') && !r.has('ROLLED_BACK') && !r.has('NEEDS_REPLAN');
+    for (const p of new Set(JSON.parse(s.body).patterns ?? [])) {
+      const e = out.get(p) ?? { slices: 0, succeeded: 0 };
+      e.slices++;
+      if (ok) e.succeeded++;
+      e.rate = rate(e.succeeded, e.slices);
+      out.set(p, e);
+    }
+  }
+  return out;
+}
