@@ -4,7 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../helpers/kernel.mjs';
-import { appendEvent } from '../../runtime/state/ledger.mjs';
+import { appendEvent, readEvents } from '../../runtime/state/ledger.mjs';
 import { createCampaign } from '../../runtime/plan/campaign.mjs';
 import { createWorktree } from '../../runtime/apply/worktree.mjs';
 import { finishApply } from '../../runtime/apply/apply.mjs';
@@ -86,6 +86,8 @@ test('rules propose writes a levelized rule set to the proposal; frozen, it gate
   assert.deepEqual(proposal.architecture.rules, out.rules);
   assert.equal(proposal.version, 1);
   assert.ok(!existsSync(join(p.ctx.paths.base, 'config.yaml')));
+  const [event, ...more] = readEvents(p.ctx.store, { type: 'config.proposed' });
+  assert.deepEqual([event?.payload, more.length], [{ architecture: 'rules propose', rules: ['component-levels', 'component-cycles'], skipped: [] }, 0]);
 
   // The fixture stands in for `unknot config accept`, which only a person runs.
   const config = JSON.stringify({ version: 1, architecture: proposal.architecture });

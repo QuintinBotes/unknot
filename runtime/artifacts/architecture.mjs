@@ -5,6 +5,7 @@
 
 import { shortestCycle, stronglyConnected, stronglyConnectedIds } from '../graph/algorithms.mjs';
 import { leiden, modularity } from '../graph/community.mjs';
+import { ruleDependencies, selected } from '../graph/architecture-rules.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { IdMap, mermaidFence, plain } from './mermaid.mjs';
 import {
@@ -479,32 +480,51 @@ function aggregate(groupOf, imports) {
   return { agg, counted };
 }
 
+// A directory such as Next.js `app/[id]` would read as glob syntax (or `ns:`/`seed:` as a prefix); a one-character class matches it literally.
+const literal = (dir) => dir.replace(/[*?[\]{}]/g, '[$&]').replace(/^(ns|seed):/, (m) => `[${m[0]}]${m.slice(1)}`);
+
 /**
  * A levelized rule set inferred from the graph (#521). The components are those of the
  * component view over every application module, read from projects or directories (never a
- * partition, so each one has a path selector), and levelled as in the DSM. `component-levels`
+ * partition, so each one has a path selector), and levelled as in the DSM over the same
+ * dependencies the rules check, so the proposal holds for the code as it is. `component-levels`
  * lists the levels top first: a component may depend on its own level and the levels below.
  * `component-cycles` keeps the components free of new cycles, with each cyclic block of the DSM
- * as one slice. A component without a selector that picks out only its own modules is left out
- * of both and listed under `skipped`.
+ * as one slice. A component whose selector, read back, does not select exactly its own
+ * application modules is left out of both and listed under `skipped`.
  */
 export function proposeRules(graph) {
   const mods = appModules(graph);
+  const appIds = new Set(mods.map((m) => m.id));
   const { basis, groups } = componentGroups(graph, {}, mods, graph.edges('IMPORTS'), { selectable: true });
-  const groupOf = new Map(groups.flatMap((g) => g.modules.map((m) => [m.id, g.id])));
-  const dsm = levelizedDsm(groups, aggregate(groupOf, graph.edges('IMPORTS')).agg, basis);
-  const all = mods.map((m) => ({ group: groupOf.get(m.id), path: m.path ?? m.id.replace(/^module:/, '') }));
-  const selectorOf = (c) => {
-    const dirs = c.members.map(dirOf);
+  const groupOfApp = new Map(groups.flatMap((g) => g.modules.map((m) => [m.id, g.id])));
+  const pathOf = (m) => m.path ?? m.id.replace(/^module:/, '');
+  const selectorOf = (g) => {
+    const dirs = g.modules.map((m) => dirOf(pathOf(m)));
     let common = dirs[0].split('/');
     for (const d of dirs) { const parts = d.split('/'); let i = 0; while (i < common.length && parts[i] === common[i]) i++; common = common.slice(0, i); }
     const dir = common.join('/');
-    const others = all.filter((m) => m.group !== c.name);
-    if (dir && !others.some((m) => m.path.startsWith(`${dir}/`))) return dir;
-    if (dirs.every((d) => d === dir) && !others.some((m) => dirOf(m.path) === dir)) return dir ? `${dir}/*` : '*';
+    const others = mods.filter((m) => groupOfApp.get(m.id) !== g.id).map(pathOf);
+    const lit = literal(dir);
+    if (dir && !others.some((p) => p.startsWith(`${dir}/`))) return lit === dir ? dir : `${lit}/**`;
+    if (dirs.every((d) => d === dir) && !others.some((p) => dirOf(p) === dir)) return dir ? `${lit}/*` : '*';
     return null;
   };
-  const comps = dsm.components.map((c) => ({ name: c.name, selector: selectorOf(c), level: c.level, cyclic: c.cyclic, modules: c.modules }));
+  // Read each selector back as the rules will: it must select this component's application modules and no other.
+  const selection = new Map();
+  for (const g of groups) {
+    const sel = selectorOf(g);
+    let ids = null;
+    try { ids = sel && selected(graph, sel); } catch { /* a glob the engine refuses (too long) selects nothing */ }
+    const apps = ids ? [...ids].filter((id) => appIds.has(id)) : [];
+    if (apps.length === g.modules.length && apps.every((id) => groupOfApp.get(id) === g.id)) selection.set(g.id, { sel, ids });
+  }
+  // A module a kept selector reaches (a test beside the code) counts for that component, as it will under the rule.
+  const groupOf = new Map(groupOfApp);
+  for (const [id, { ids }] of selection) for (const m of ids) groupOf.set(m, id);
+  const deps = ruleDependencies(graph).map((d) => ({ from: d.from, to: d.to, attrs: d.edge.attrs }));
+  const dsm = levelizedDsm(groups, aggregate(groupOf, deps).agg, basis);
+  const comps = dsm.components.map((c) => ({ name: c.name, selector: selection.get(c.name)?.sel ?? null, level: c.level, cyclic: c.cyclic, modules: c.modules }));
   const kept = comps.filter((c) => c.selector);
   const levels = [...new Set(kept.map((c) => c.level))].sort((a, b) => b - a)
     .map((l) => kept.filter((c) => c.level === l).map((c) => c.selector).sort())

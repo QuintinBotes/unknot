@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Graph } from '../../../runtime/graph/graph.mjs';
-import { architectureViews, renderDsmPage, renderStylesPage, renderViewPage } from '../../../runtime/artifacts/architecture.mjs';
+import { architectureViews, proposeRules, renderDsmPage, renderStylesPage, renderViewPage } from '../../../runtime/artifacts/architecture.mjs';
+import { architectureViolations, selected } from '../../../runtime/graph/architecture-rules.mjs';
 import { plain } from '../../../runtime/artifacts/mermaid.mjs';
 import { distributedMonolith, edge, eventDriven, imp, layeredMonolith, microservices, mod, node } from '../../fixtures/artifacts/systems.mjs';
 
@@ -349,4 +350,34 @@ test('views do not rescan a hub node\'s in-edges per edge (#157)', () => {
   assert.equal(Object.keys(r.timings).length, VIEWS.length + 1);
   // Linear work is a few passes over the edges; the old per-edge scan of the hub was n * n per view.
   assert.ok(scanned < 10 * g.size.edges, `scanned ${scanned} in-edges for ${g.size.edges} edges`);
+});
+
+test('rules propose: a directory with glob syntax or a scope prefix in its name gets a selector that selects exactly it (#521)', () => {
+  const file = { 'app/[id]': 'page', 'app/i': 'x', 'app/d': 'y', 'app/ns:legacy': 'z', 'app/{a,b}': 'w', 'app/a': 'v' };
+  const facts = Object.entries(file).map(([dir, name]) => mod(`${dir}/${name}.ts`));
+  facts.push(imp('app/[id]/page.ts', 'app/i/x.ts'), imp('app/ns:legacy/z.ts', 'app/d/y.ts'), imp('app/{a,b}/w.ts', 'app/a/v.ts'));
+  const graph = Graph.fromFacts(facts);
+  const { components, skipped, rules } = proposeRules(graph);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(Object.fromEntries(components.map((c) => [c.name, c.selector])),
+    { 'app/[id]': 'app/[[]id[]]/**', 'app/i': 'app/i', 'app/d': 'app/d', 'app/ns:legacy': 'app/ns:legacy', 'app/{a,b}': 'app/[{]a,b[}]/**', 'app/a': 'app/a' });
+  for (const c of components) assert.deepEqual([...selected(graph, c.selector)], [`module:${c.name}/${file[c.name]}.ts`], c.selector);
+  assert.deepEqual(architectureViolations(graph, rules), []);
+  // A top-level directory named like a scope prefix is not read as one.
+  const top = Graph.fromFacts([mod('ns:x/a.ts'), mod('seed:y/b.ts'), imp('ns:x/a.ts', 'seed:y/b.ts')]);
+  const sels = proposeRules(top).components.map((c) => c.selector).sort();
+  assert.deepEqual(sels, ['[n]s:x/**', '[s]eed:y/**']);
+  assert.deepEqual(sels.map((s) => [...selected(top, s)]), [['module:ns:x/a.ts'], ['module:seed:y/b.ts']]);
+});
+
+test('rules propose: levels come from every dependency the rules check, so the code as it is breaks none (#521)', () => {
+  // b imports a and a calls b: from imports alone a sits below b, and the call breaks both rules.
+  const facts = [mod('a/x.ts'), mod('b/y.ts'), mod('c/z.ts'), imp('b/y.ts', 'a/x.ts'), edge('CALLS', 'module:a/x.ts', 'module:b/y.ts'), imp('c/z.ts', 'b/y.ts')];
+  // A test beside the code is selected with its directory, so its imports count for that component.
+  facts.push(mod('d/w.ts'), mod('d/w.test.ts'), imp('d/w.test.ts', 'c/z.ts'));
+  const graph = Graph.fromFacts(facts);
+  const { rules } = proposeRules(graph);
+  assert.deepEqual(rules['component-levels'].layers, ['d', 'c', ['a', 'b']]);
+  assert.deepEqual(rules['component-cycles']['cycles-free'].map((s) => [s].flat().sort()), [['a', 'b'], ['c'], ['d']]);
+  assert.deepEqual(architectureViolations(graph, rules), []);
 });
