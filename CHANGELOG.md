@@ -100,6 +100,7 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- A slice planned from a long-parameter-list, one-implementation-interface or unused-injected-member finding includes the files that name the subject (calls, references, implementations, named imports, container registrations) in its scope, so the advised change passes the scope check without a replan. When those files exceed `limits.max_changed_files`, the plan holds ordered dependent parts whose scopes together cover them (#526).
 - The MCP tool `graph_query` answers its listings (counts by type, the nodes of a type, the edges of a type) from the store, as `unknot graph stats|nodes|edges` do, instead of loading the whole graph: the first `{"type":"module","limit":2}` on a 1.25M-edge repository went from 5.3 s to 15 ms with the same result (#481).
 - The MCP `graph_hubs` tool ranks hubs from the store, as `unknot graph hubs` does, instead of loading the whole graph: its first call on a 1.25M-edge repository went from 12.8 s to milliseconds with a ranking already saved, about 3 s without, with the same result (#472).
 - `scripts/bench.mjs --gate` bounds the synthetic tiers' store at 8 KiB per mapped file (`SYNTHETIC_GATES`) and reports the store against the tree without gating it: tiny synthetic files kept that ratio near 14 at every tier, so the gate always failed. `scripts/bench-map.mjs` keeps the 3× store bound on a real repository (#467).
