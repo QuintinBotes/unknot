@@ -1335,13 +1335,9 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
     if (quiet.size) {
       try {
         const active = git(root, ['log', `--since-as-filter=${new Date(start).toISOString()}`, '--format=%ae'], { maxBuffer }).stdout;
-        // Limit the diff to quiet paths. Git's --stdin path list is line-based, so fall back
-        // to the unfiltered NUL-delimited log when a filename cannot be represented there.
-        const names = [...quiet];
-        const input = names.some((p) => /[\r\n]/.test(p) || p.startsWith('"')) ? undefined : ['--', ...names, ''].join('\n');
-        const args = ['--literal-pathspecs', 'log', '--full-history', '--no-merges', '--no-renames', '--format=%x00author:%ae', '--name-only', '-z'];
-        if (input) args.push('--stdin');
-        const paths = git(root, args, { input, maxBuffer }).stdout;
+        // The whole log, filtered to quiet paths in inactiveContributorCounts: a pathspec of every
+        // quiet path makes git match each one against each commit, minutes on a large full clone (#509).
+        const paths = git(root, ['log', '--no-merges', '--no-renames', '--format=%x00author:%ae', '--name-only', '-z'], { maxBuffer }).stdout;
         for (const [path, count] of inactiveContributorCounts(active, paths, quiet)) {
           preface.push(nodeFact('module', path, { path, attrs: { inactive_contributors: count, contributor_window_days: d.history_days } }, pv));
         }
