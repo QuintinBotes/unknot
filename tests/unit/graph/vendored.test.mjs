@@ -46,13 +46,19 @@ test('census: vendor directories in any case, minified files, versioned library 
       mkdirSync(join(root, p.split('/').slice(0, -1).join('/') || '.'), { recursive: true });
       writeFileSync(join(root, p), c);
     };
-    const vendored = ['a/b/Vendor/x.js', 'vendors/y.js', 'lib/z.min.js', 'site/z.min.css', 'wwwroot/lib-1.2.3/q.js', 'web/static/js/font-awesome-4.7.0/fa.js'];
-    const generated = ['wwwroot/Scripts/bundle.js', 'wwwroot/Scripts/app.js'];
-    // A capitalised `Vendors/` in C# is the project's own namespace (nopCommerce's Nop.Services/Vendors).
-    const source = ['src/vendored_helpers.js', 'src/vendor.ts', 'src/lib-1.2.3/q.js', 'wwwroot/Scripts/own.js', 'wwwroot/Scripts/v1.2.3.js', 'src/Nop.Services/Vendors/VendorService.cs', 'src/Shop/Vendor/VendorModel.cs'];
+    const vendored = ['a/b/vendor/x.js', 'src/web/wwwroot/Vendor/popper-1.16.1/popper.js', 'Assets/Vendor/x.css', 'vendors/y.js', 'lib/z.min.js', 'site/z.min.css', 'wwwroot/lib-1.2.3/q.js', 'public/font-awesome-4.7.0/fa.js', 'web/static/js/lib/jquery-3.1.0/jquery.js'];
+    // A source map with `mappings` mid-file (after `sourcesContent`) and `version` at the end, as OrchardCore's are.
+    const generated = ['wwwroot/Scripts/bundle.js', 'wwwroot/Scripts/app.js', 'wwwroot/Scripts/late.js'];
+    // A capitalised `Vendors/` in C# is the project's own namespace (nopCommerce's Nop.Services/Vendors), and
+    // outside a static-assets root it is the project's own folder; so is a versioned folder deeper in one.
+    // A `.map` that is not a JSON source map (a game level, a linker map) says nothing about its namesake.
+    const source = ['src/vendored_helpers.js', 'src/vendor.ts', 'src/lib-1.2.3/q.js', 'wwwroot/Scripts/own.js', 'wwwroot/Scripts/v1.2.3.js', 'src/Nop.Services/Vendors/VendorService.cs', 'src/Shop/Vendor/VendorModel.cs', 'c/d/Vendor/x.js', 'ClientApp/src/pages/Vendors/List.js', 'wwwroot/js/admin/Vendor/list.js', 'public/releases/app-2.0.0/main.js', 'web/static/js/app-2.0.0/main.js', 'game/levels.js', 'game/linker.js'];
     for (const p of [...vendored, ...generated, ...source]) put(p);
-    put('wwwroot/Scripts/bundle.map', '{"version":3,"sources":["<anon>"]}');
-    put('wwwroot/Scripts/app.js.map', '{"version":3,"sources":["app.ts"]}');
+    put('wwwroot/Scripts/bundle.map', '{"version":3,"sources":["<anon>"],"mappings":"AAAA"}');
+    put('wwwroot/Scripts/app.js.map', '{"version":3,"sources":["app.ts"],"names":[],"mappings":"AAAA"}');
+    put('wwwroot/Scripts/late.js.map', `{"mappings":"${'AAAA,'.repeat(3000)}","sources":["late.ts"],"names":[],"version":3,"file":"late.js"}`);
+    put('game/levels.map', '{"version":3,"tiles":[[0,1],[1,0]],"spawn":{"x":1,"y":2}}');
+    put('game/linker.map', 'Archive member included to satisfy reference by file (symbol)\n.text 0x0000 main.o\n');
     const { files } = census(root, { config: {} });
     const by = Object.fromEntries(files.map((f) => [f.path, f.kind]));
     for (const p of vendored) assert.equal(by[p], 'vendored', p);
