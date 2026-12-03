@@ -13,3 +13,13 @@ test('config files name modules by path; Meteor package manifests and the meteor
   const edges = wiring.link({ files, factsByFile: new Map([['hooks/hooks.json', wiring.extract({ path: 'hooks/hooks.json' }, '{"c":"node ${CLAUDE_PLUGIN_ROOT}/hooks/post.mjs"}')]]) });
   assert.deepEqual(edges.map((e) => [e.type, e.from, e.to]), [['REFERENCES', 'file:hooks/hooks.json', 'module:hooks/post.mjs']]);
 });
+
+test('#522: a template loads a script by its web path and records the names it calls', () => {
+  const view = 'Views/Cart.cshtml';
+  const [fact] = wiring.extract({ path: view }, '<script src="~/js/cart.js"></script>\n<button onclick="openWindow(1)">Go</button>\n<script>$(d).on("change", toggle);</script>');
+  assert.deepEqual(fact.attrs.mentions, ['js/cart.js']);
+  for (const name of ['openWindow', 'toggle']) assert.ok(fact.attrs.template_calls.includes(name), name);
+  const files = new Map([[view, {}], ['web/wwwroot/js/cart.js', {}], ['other/cart.js', {}]]);
+  const edges = wiring.link({ files, factsByFile: new Map([[view, [fact]]]) });
+  assert.deepEqual(edges.map((e) => e.to), ['module:web/wwwroot/js/cart.js']);
+});
