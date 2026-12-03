@@ -111,3 +111,21 @@ test('an incremental Python link stores what a cold map stores, linking again on
   const missing = await step('missing link_refs link every module again', (f) => { f['lib/f1.py'] += '\n\ndef again():\n    return 1\n'; });
   assert.equal(missing.relinked, missing.files);
 });
+
+test('framework evidence reads every module but links again only what a change reaches (#567)', async () => {
+  // An ORM model is framework evidence: every module is read, and the kept links of the others are reused.
+  const files = { ...tree, 'shop/models.py': 'from django.db import models\n\n\nclass Order(models.Model):\n    name = models.CharField(max_length=10)\n' };
+  const p = K.makeProject({ files });
+  const total = (await map(p)).link.python.files;
+  for (let i = 0; i < 10; i++) files[`lib/f${i * 4}.py`] += `\n\ndef touched${i}():\n    return ${i}\n`;
+  for (const [path, body] of Object.entries(files)) write(p.dir, path, body);
+  K.git(p.dir, 'add', '-A');
+  K.git(p.dir, 'commit', '-q', '-m', 'ten modules edited');
+  const { python } = (await map(p)).link;
+  assert.equal(python.relinked, 20, `ten edits link their callers again, not all ${total} modules (${JSON.stringify(python)})`);
+  const cold = K.makeProject({ files });
+  await map(cold);
+  const a = dump(p.ctx);
+  const b = dump(cold.ctx);
+  for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${k} match a cold map`);
+});

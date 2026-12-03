@@ -119,3 +119,20 @@ test('kept rows of another publication link every file again', () => {
   assert.deepEqual(got.out, full.out);
   assert.deepEqual([...state.rows].sort(), [...fresh.rows].sort());
 });
+
+test('a changed file with the fingerprints it had writes no posting bucket again (#567)', () => {
+  const rnd = prng(7);
+  const tree = {};
+  for (let i = 0; i < 30; i++) tree[`m${i}.js`] = fpsOf(rnd, 3, 10);
+  const first = stateFrom(null, new Map(), null);
+  link(tree, first);
+  // A comment edit: the file is linked again, its hashes and their files are as they were.
+  const state = stateFrom(first.data, first.rows, new Set(['m4.js']));
+  let written;
+  const save = state.saveFiles;
+  state.saveFiles = function (entries) { written = [...entries.keys()]; save.call(this, entries); };
+  const got = link(tree, state);
+  assert.deepEqual(written, ['m4.js']);
+  assert.deepEqual(got.out, link(tree, stateFrom(null, new Map(), null)).out);
+  assert.deepEqual([...state.rows].sort(), [...first.rows].sort());
+});
