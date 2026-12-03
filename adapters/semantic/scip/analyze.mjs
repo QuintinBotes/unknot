@@ -359,8 +359,26 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
       storedTypes.set(s, set);
     }
   }
-  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, unbound, memberLine, atSites, ...(uses && { access: methodUses(methods, uses, paramEnd, pdefs.values()) }) };
+  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, unbound, memberLine, atSites, ...(uses && { access: methodUses(methods, uses, paramEnd, pdefs.values(), () => source().split('\n')) }) };
   return out;
+}
+
+/**
+ * Where the expression a member at (line, col) is accessed on ends (`line:col`), from the source lines:
+ * `p.X`, `p?.X` and a chained `p\n    .X`; null when no `.` or `?.` comes before the member.
+ */
+function receiverEnd(lines, line, col) {
+  let dot = false;
+  for (let l = line, c = col; l >= 0 && l < lines.length; c = lines[--l]?.length) {
+    const before = lines[l].slice(0, c).trimEnd();
+    const m = !dot && /\??\.$/.exec(before);
+    if (m) {
+      dot = true;
+      const rest = before.slice(0, -m[0].length).trimEnd();
+      if (rest) return `${l}:${rest.length}`;
+    } else if (before) return dot ? `${l}:${before.length}` : null;
+  }
+  return null;
 }
 
 /** The method a parameter symbol belongs to (`T#M().(p)` → `T#M().`), and the parameter's name. */
@@ -375,7 +393,8 @@ function paramOf(s) {
  * [symbol, write, kind, through one of its own parameters], and its own parameters' names in order.
  * A use belongs to the innermost method around its line; a parameter to the method its symbol names.
  */
-function methodUses(methods, uses, paramEnd, params) {
+function methodUses(methods, uses, paramEnd, params, sourceLines) {
+  let lines = null;
   const at = (line) => {
     let best = null;
     for (const m of methods) if (m.start <= line && line <= m.end && (!best || m.end - m.start < best.end - best.start)) best = m;
@@ -385,7 +404,7 @@ function methodUses(methods, uses, paramEnd, params) {
   for (const [line, col, s, write, k] of uses) {
     const m = at(line + 1);
     if (!m) continue;
-    const p = paramEnd.get(`${line}:${col - 1}`) ?? paramEnd.get(`${line}:${col - 2}`); // `p.X` or `p?.X`
+    const p = paramEnd.size ? paramEnd.get(receiverEnd((lines ??= sourceLines()), line, col)) : null;
     out.get(m).uses.push([s, write, k, Boolean(p && paramOf(p)?.method === m.name)]);
   }
   for (const pd of params) {

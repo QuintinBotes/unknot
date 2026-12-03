@@ -92,10 +92,10 @@ export function switchSites({ code, text, lineOf }) {
         if (arrow >= 0 && arrow < b) texts.push(text.slice(a, arrow));
       }
     } else {
-      // `case <label>:` at the top level of the body (a nested switch's cases sit inside its braces).
+      // `case <label>:` (or Java's `case <label> ->`) at the top level of the body (a nested switch's cases sit inside its braces).
       const caseRe = /\bcase\b/y;
       for (const [a, b] of topLevel(code, open + 1, close, caseRe).slice(1)) {
-        const colon = topLevel(code, a, b, /:(?!:)/y)[0][1];
+        const colon = topLevel(code, a, b, /:(?!:)|->/y)[0][1];
         texts.push(text.slice(a, colon));
       }
     }
