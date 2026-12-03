@@ -4,7 +4,7 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system temp directory) and removed
@@ -363,7 +363,7 @@ export async function verifyIncremental(ctx, options, work) {
 }
 
 /** Child mode: build one fixture, time cold, unchanged and changed maps, print JSON on stdout. */
-async function runOne(label, count, work, vacuum, budget, staged, verify, verifyEdited, csharpScip, touchFiles, full) {
+async function runOne(label, count, work, vacuum, budget, staged, verify, verifyEdited, csharpScip, touchFiles, full, repeat = 1) {
   const home = mkdtempSync(join(work, 'uk-bench-home-'));
   process.env.UNKNOT_HOME = home;
   if (csharpScip) {
@@ -419,24 +419,34 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
     if (verify) cold.graph_digests = await graphDigests(ctx, cfg.config);
     const rebuilt = full ? await stage('full map on the populated store', covered, true) : undefined;
     if (verify && rebuilt) rebuilt.graph_digests = await graphDigests(ctx, cfg.config);
-    const unchanged = await stage('re-map, no change');
+    // A 10k re-map takes a few hundred ms, so one sample is at the mercy of the machine: repeated
+    // runs report the median one (#483).
+    const median = (runs) => ({ ...[...runs].sort((a, b) => a.wall_ms - b.wall_ms)[(runs.length - 1) >> 1], samples_ms: runs.map((r) => r.wall_ms) });
+    const unchangedRuns = [];
+    for (let i = 0; i < repeat; i++) unchangedRuns.push(await stage('re-map, no change'));
+    const unchanged = repeat > 1 ? median(unchangedRuns) : unchangedRuns[0];
 
     // Leave the SCIP edit in the working tree so only the edited file goes lexical.
     const rnd = prng(shape.seed + 1);
     const editable = csharpScip ? paths.filter((p) => p.endsWith('.cs') && !p.endsWith('Tests.cs')) : paths;
-    const touched = new Set();
     const edits = touchFiles ?? shape.incrementalTouchedFiles;
     if (edits > editable.length) throw new Error(`only ${editable.length} fixture files can be edited`);
-    while (touched.size < edits) touched.add(editable[Math.floor(rnd() * editable.length)]);
-    for (const rel of touched) {
-      const abs = join(dir, rel);
-      writeFileSync(abs, touch(rel, readFileSync(abs, 'utf8')));
+    const changedRuns = [];
+    // The SCIP fixture leaves its edits in the working tree, so its expected coverage allows one round.
+    for (let i = 0; i < (csharpScip ? 1 : repeat); i++) {
+      const touched = new Set();
+      while (touched.size < edits) touched.add(editable[Math.floor(rnd() * editable.length)]);
+      for (const rel of touched) {
+        const abs = join(dir, rel);
+        writeFileSync(abs, touch(rel, readFileSync(abs, 'utf8')));
+      }
+      if (!csharpScip) {
+        g(dir, 'add', '-A');
+        g(dir, 'commit', '-qm', 'small change');
+      }
+      changedRuns.push(await stage(`re-map, ${edits} files changed`, csharpScip ? covered - edits : covered));
     }
-    if (!csharpScip) {
-      g(dir, 'add', '-A');
-      g(dir, 'commit', '-qm', 'small change');
-    }
-    const changed = await stage(`re-map, ${edits} files changed`, csharpScip ? covered - edits : covered);
+    const changed = changedRuns.length > 1 ? median(changedRuns) : changedRuns[0];
     const storeBytes = dirSize(join(dir, '.unknot'));
     if (verifyEdited) {
       if (changed.status !== 'complete' || changed.failures) throw new Error('incremental map was incomplete');
@@ -549,13 +559,16 @@ async function main() {
   const budget = flag('--max-map-rss-mb') ? Number(opt('--max-map-rss-mb')) : null;
   const touchFiles = flag('--touch-files') ? Number(opt('--touch-files')) : null;
   if (touchFiles !== null && (!Number.isSafeInteger(touchFiles) || touchFiles < 1)) throw new Error('--touch-files needs a positive integer');
+  // A gated run takes the median of three re-maps of each kind unless told otherwise (#483).
+  const repeat = flag('--repeat') ? Number(opt('--repeat')) : flag('--gate') || flag('--release-gate') ? 3 : 1;
+  if (!Number.isSafeInteger(repeat) || repeat < 1) throw new Error('--repeat needs a positive integer');
   if (budget !== null && (!Number.isFinite(budget) || budget < 0)) throw new Error('--max-map-rss-mb needs a nonnegative number');
   if (flag('--staged') && flag('--ordinary')) throw new Error('choose either --staged or --ordinary');
   const staged = flag('--staged') ? true : flag('--ordinary') ? false : undefined;
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip'), touchFiles, flag('--full')))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip'), touchFiles, flag('--full'), repeat))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -576,6 +589,7 @@ async function main() {
       fileURLToPath(import.meta.url), '--child', label, '--work', work,
       ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip', '--full'].filter(flag),
       ...(touchFiles !== null ? ['--touch-files', String(touchFiles)] : []),
+      '--repeat', String(repeat),
       ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : []),
     ];
     const child = spawnSync(process.execPath, childArgs, {

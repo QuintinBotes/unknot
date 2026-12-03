@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -62,7 +62,10 @@ adapters, history length) will move them.
   per mapped file. The synthetic files are a few hundred bytes, so the store is about 14 times
   the source tree at every tier; that ratio (`store_vs_tree`, against `tree_bytes`, the fixture
   without `.git` and `.unknot`) is reported, not gated. With `--gate` the script exits 1 and names
-  each ratio over its bound. `scripts/bench-map.mjs --gate` checks the #88 ratios (`GATES`),
+  each ratio over its bound. A gated run (`--gate`, `--release-gate`) times three no-change and three
+  changed re-maps, each changed one after its own commit, and reports the median of each (`--repeat <n>`
+  sets the count; the samples are in `samples_ms`): a 10k re-map takes a few hundred ms, so one sample
+  is at the mercy of the machine (#483). `scripts/bench-map.mjs --gate` checks the #88 ratios (`GATES`),
   including the store at most 3 times the tree, on a pinned public repository, with one edited
   file as the change. Ratios rather than
   times keep the bounds the same on every machine, but a machine whose file opens are slow
