@@ -39,4 +39,6 @@ removal_recipe:
   - 'Restore the deleted code from version control'
   - 'Reintroduce references only if revived'
   - 'Add a test that documents the revived use'
-version: 1.0.0
+recipes:
+  - { command: recipe_remove_dead_code, languages: [javascript, typescript, python], arguments: '<file> <name>...: delete each named top-level function or class and the comment directly above it; with no name, delete the file. Refuses a name the file still mentions.' }
+version: 1.1.0

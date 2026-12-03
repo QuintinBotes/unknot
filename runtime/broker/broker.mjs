@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve as resolvePath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -209,6 +210,19 @@ export function which(file, pathEnv = process.env.PATH ?? '') {
   return null;
 }
 
+// Transform recipes Unknot ships (#530): a pattern card names them in `recipes`. Like a configured
+// command they are pinned (Node and the script's digest) and run only under an approved plan.
+// shortcut: the adapter modules a recipe imports are not pinned, only replayed; pin them if recipes ever load project code.
+const RECIPES = {
+  recipe_remove_dead_code: [process.execPath, fileURLToPath(new URL('../recipes/remove-dead-code.mjs', import.meta.url))],
+};
+
+/** The argument vector a transform's named command starts with: a built-in recipe, else the accepted config's command. */
+export function transformCommand(config, command) {
+  if (Object.hasOwn(RECIPES, command)) return RECIPES[command];
+  return Object.hasOwn(config?.commands ?? {}, command) ? config.commands[command] : null;
+}
+
 /** Resolve a pinned program exactly as a child in this worktree would, including relative PATH entries. */
 export function transformExecutable(cwd, name) {
   if (name.includes('/')) return which(resolvePath(cwd, name));
@@ -287,7 +301,7 @@ export async function brokerExec(ctx, req) {
     throw new UnknotError('UK_POLICY_DENIED', 'transforms require a pinned executable in an isolated offline worktree');
   }
   if (transform) {
-    const named = config?.commands?.[req.transform.command];
+    const named = transformCommand(config, req.transform.command);
     if (!Array.isArray(named) || !Array.isArray(req.transform.args) || canonicalJSON([...named, ...req.transform.args]) !== canonicalJSON(argv)) {
       throw new UnknotError('UK_POLICY_DENIED', 'transform arguments must match the named configured command and approved arguments');
     }
