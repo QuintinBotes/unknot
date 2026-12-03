@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { mkTmp } from '../helpers/tmp.mjs';
 
@@ -39,11 +39,13 @@ const FILES = {
   'src/other.ts': 'export const other = 1;\n',
 };
 
-async function project(limits = {}) {
+const STORE = (f) => f.kind === 'code.one-implementation-interface' && /^Store /.test(f.title);
+async function project(limits = {}, files = { ...FILES, 'package.json': JSON.stringify({ name: 'demo', type: 'module' }) }, pick = STORE, scope = ['src/store.ts']) {
   const dir = mkTmp(join(tmpdir(), 'uk-refs-'));
-  mkdirSync(join(dir, 'src'));
-  for (const [p, text] of Object.entries(FILES)) writeFileSync(join(dir, p), text);
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  for (const [p, text] of Object.entries(files)) {
+    mkdirSync(join(dir, dirname(p)), { recursive: true });
+    writeFileSync(join(dir, p), text);
+  }
   g(dir, 'init', '-q');
   g(dir, 'add', '-A');
   g(dir, 'commit', '-qm', 'init');
@@ -58,9 +60,9 @@ async function project(limits = {}) {
   const cfg = loadConfig(ctx);
   await mapRepository(ctx, { config: cfg.config, configDigest: cfg.digest, history: false });
   const diag = await diagnose(ctx, { config: cfg.config, only: ['local'] });
-  const finding = diag.findings.find((f) => f.kind === 'code.one-implementation-interface' && /^Store /.test(f.title));
-  assert.ok(finding, `a one-implementation-interface finding on Store: ${diag.findings.map((f) => f.title).join('; ')}`);
-  assert.deepEqual(finding.scope, ['src/store.ts']);
+  const finding = diag.findings.find(pick);
+  assert.ok(finding, `the finding under test: ${diag.findings.map((f) => f.title).join('; ')}`);
+  assert.deepEqual(finding.scope, scope);
   return { dir, ctx, cfg, finding, key: loadApproverKey('alice', 'correct horse battery') };
 }
 
@@ -120,4 +122,56 @@ test('references over max_changed_files become ordered parts whose union covers 
   ctx.store.run("UPDATE slices SET state = 'ACCEPTED' WHERE id = ?", first.id);
   const after = selectNext(ctx, { campaign: first.campaign_id, config: cfg.config });
   assert.equal(after.next?.id, second.id);
+});
+
+test("when the finding's own files already reach max_changed_files, the plan is one slice on its scope with a note, not parts that cannot pass", { timeout: 180_000 }, async () => {
+  const { ctx, cfg, finding } = await project({ max_changed_files: 1 });
+  const { campaign, slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Collapse the Store interface', findings: [finding.id] });
+  assert.equal(slices.length, 1);
+  const slice = loadSlice(ctx, slices[0].id);
+  assert.deepEqual(slice.body.scope.include, ['src/store.ts']);
+  assert.match(slice.body.rationale, /4 file\(s\) outside its scope name the subject, but its own 1 file\(s\) already reach max_changed_files 1/);
+  assert.match(campaign.rationale, /already reach max_changed_files 1/);
+});
+
+// Java and C# record no INSTANTIATES edge and no imported names: a caller in the same package or
+// namespace reaches the constructor's class only through a type dependency on its file.
+const CTOR = {
+  java: {
+    files: {
+      'src/main/java/app/Widget.java': 'package app;\n\npublic class Widget {\n  private int a;\n  public Widget(int a, int b, int c, int d, int e, int f, int g) {\n    this.a = a + b + c + d + e + f + g;\n  }\n  public int get() { return a; }\n}\n',
+      'src/main/java/app/Maker.java': 'package app;\n\npublic class Maker {\n  public Widget make() {\n    return new Widget(1, 2, 3, 4, 5, 6, 7);\n  }\n}\n',
+      'src/main/java/app/Other.java': 'package app;\n\npublic class Other {\n  public int x() { return 1; }\n}\n',
+    },
+    own: 'src/main/java/app/Widget.java', caller: 'src/main/java/app/Maker.java',
+  },
+  csharp: {
+    files: {
+      'App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n',
+      'App/Widget.cs': 'namespace App;\n\npublic class Widget\n{\n    private int a;\n    public Widget(int a, int b, int c, int d, int e, int f, int g)\n    {\n        this.a = a + b + c + d + e + f + g;\n    }\n    public int Get() { return a; }\n}\n',
+      'App/Maker.cs': 'namespace App;\n\npublic class Maker\n{\n    public Widget Make()\n    {\n        return new Widget(1, 2, 3, 4, 5, 6, 7);\n    }\n}\n',
+      'App/Other.cs': 'namespace App;\n\npublic class Other\n{\n    public int X() { return 1; }\n}\n',
+    },
+    own: 'App/Widget.cs', caller: 'App/Maker.cs',
+  },
+};
+for (const [lang, { files, own, caller }] of Object.entries(CTOR)) {
+  test(`${lang}: a long constructor's plan has the file that instantiates its class in scope, with no import naming the class`, { timeout: 180_000 }, async () => {
+    const { ctx, cfg, finding } = await project({}, files, (f) => f.kind === 'code.long-parameter-list' && /^Widget\.Widget /.test(f.title), [own]);
+    const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Introduce a Widget parameter object', findings: [finding.id] });
+    assert.equal(slices.length, 1);
+    assert.deepEqual(loadSlice(ctx, slices[0].id).body.scope.include, [own, caller]);
+  });
+}
+
+test('a JavaScript constructor reaches the file that instantiates its class without importing it by name', { timeout: 180_000 }, async () => {
+  const files = {
+    'package.json': JSON.stringify({ name: 'demo', type: 'module' }),
+    'src/widget.js': 'export class Widget {\n  constructor(a, b, c, d, e, f, g) {\n    this.a = a + b + c + d + e + f + g;\n  }\n}\n',
+    'src/maker.js': "import * as w from './widget.js';\n\nexport function make() {\n  return new w.Widget(1, 2, 3, 4, 5, 6, 7);\n}\n",
+    'src/other.js': 'export const other = 1;\n',
+  };
+  const { ctx, cfg, finding } = await project({}, files, (f) => f.kind === 'code.long-parameter-list' && /Widget/.test(f.title), ['src/widget.js']);
+  const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Introduce a Widget parameter object', findings: [finding.id] });
+  assert.deepEqual(loadSlice(ctx, slices[0].id).body.scope.include, ['src/widget.js', 'src/maker.js']);
 });

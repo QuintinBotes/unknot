@@ -230,17 +230,24 @@ function referencingFiles(ctx, f) {
     for (const e of f.evidence ?? []) if (e.source_ref) files.add(e.source_ref.replace(/:\d+$/, ''));
   } else {
     const subjects = [...new Set((f.evidence ?? []).map((e) => e.ref).filter((r) => typeof r === 'string' && r.includes('#')))];
+    // `new C(...)` and `C(...)` point at the class, not its constructor: a constructor's callers name the class.
+    const classes = subjects.filter((s) => {
+      const [cls, m] = s.slice(s.indexOf('#') + 1).split('.').slice(-2);
+      return m === 'constructor' || m === '__init__' || m === cls;
+    }).flatMap((s) => ctx.store.all(`SELECT src FROM edges WHERE type = 'CONTAINS' AND dst = ?`, s).map((r) => r.src));
     const rows = ctx.store.all(`SELECT DISTINCT n.path FROM edges e JOIN nodes n ON n.id = e.src
       WHERE e.type IN (${NAMING_EDGES.map(() => '?').join(', ')}) AND (e.dst IN (SELECT value FROM json_each(?))
         OR e.dst IN (SELECT c.dst FROM edges c WHERE c.type = 'CONTAINS' AND c.src IN (SELECT value FROM json_each(?))))`,
-    ...NAMING_EDGES, JSON.stringify(subjects), JSON.stringify(subjects));
+    ...NAMING_EDGES, JSON.stringify([...subjects, ...classes]), JSON.stringify(subjects));
     for (const r of rows) files.add(r.path);
     // A file that imports the subject by name names it too (type references are not edges in every language).
+    // An import without names (Java, Go, C# by namespace or package) depends on the module as a whole, so it counts.
     for (const s of subjects) {
       const name = s.slice(s.indexOf('#') + 1).split('.')[0];
       const mod = `module:${s.slice(s.indexOf(':') + 1, s.indexOf('#'))}`;
       for (const r of ctx.store.all(`SELECT n.path, e.attrs FROM edges e JOIN nodes n ON n.id = e.src WHERE e.type = 'IMPORTS' AND e.dst = ?`, mod)) {
-        if (JSON.parse(r.attrs ?? '{}').names?.includes(name)) files.add(r.path);
+        const a = JSON.parse(r.attrs ?? '{}');
+        if (a.via === 'type' || !a.names?.length || a.names.includes(name)) files.add(r.path);
       }
     }
   }
@@ -248,6 +255,7 @@ function referencingFiles(ctx, f) {
 }
 
 function draftsFromFindings(ctx, ids, config) {
+  const warnings = [];
   const drafts = ids.flatMap((id) => {
     const f = getFinding(ctx, id);
     const draft = {
@@ -266,7 +274,13 @@ function draftsFromFindings(ctx, ids, config) {
     // Over the file limit, one slice could not pass: ordered parts, each with the subject's own files
     // and its share of the references. Earlier parts keep the old form working for the rest.
     const limit = sliceDiffLimits(config.limits, draft).max_changed_files;
-    const room = limit == null ? refs.length : Math.max(1, limit - f.scope.length);
+    if (limit != null && f.scope.length >= limit) {
+      // No part could hold the subject's files and a reference under the limit: one slice on the finding's scope, as before.
+      const note = `${f.id}: ${refs.length} file(s) outside its scope name the subject, but its own ${f.scope.length} file(s) already reach max_changed_files ${limit}, so they are not in scope; raise the limit or plan the callers separately.`;
+      warnings.push(note);
+      return [{ ...draft, rationale: `${draft.rationale ?? ''}${draft.rationale ? ' ' : ''}${note}` }];
+    }
+    const room = limit == null ? refs.length : limit - f.scope.length;
     const parts = [];
     for (let i = 0; i < refs.length; i += room) parts.push(refs.slice(i, i + room));
     const why = `${refs.length} file(s) outside ${f.scope.join(', ')} name the subject in the graph (calls, references, implementations, named imports or registrations), so the scope includes them`;
@@ -278,7 +292,7 @@ function draftsFromFindings(ctx, ids, config) {
       rationale: `${draft.rationale ?? ''}${draft.rationale ? ' ' : ''}${why}${parts.length > 1 ? `; over max_changed_files ${limit}, split into ${parts.length} ordered parts` : ''}.`,
     }));
   });
-  return { drafts, alternatives: ['retain_and_document', 'address_findings'], selected: 'address_findings', drivers: [] };
+  return { drafts, alternatives: ['retain_and_document', 'address_findings'], selected: 'address_findings', drivers: [], ...(warnings.length && { advice: warnings.join(' ') }) };
 }
 
 /**
