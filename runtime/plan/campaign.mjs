@@ -217,10 +217,48 @@ function draftsFromDecomposition(ctx, decId) {
   return { drafts, characterizationPlanned: steps.includes('characterization'), alternatives: ['retain_and_document', ...rec.rejected_treatments.map((r) => r.treatment), rec.treatment].filter((v, i, a) => a.indexOf(v) === i), selected: rec.treatment, drivers: rec.driver, advice };
 }
 
-function draftsFromFindings(ctx, ids) {
-  const drafts = ids.map((id) => {
+// Kinds whose remedy edits the code that names the subject: callers migrate to the new signature,
+// references retarget to the concrete type, a registration goes with its member (#526).
+const REFERENCE_KINDS = new Set(['code.long-parameter-list', 'code.one-implementation-interface', 'code.unused-injected-member']);
+const NAMING_EDGES = ['CALLS', 'REFERENCES', 'INSTANTIATES', 'EXTENDS', 'IMPLEMENTS'];
+
+/** Files outside the finding's scope that its remedy edits, from the graph (sorted). */
+function referencingFiles(ctx, f) {
+  const files = new Set();
+  if (f.kind === 'code.unused-injected-member') {
+    // The evidence cites the member's file and any container registration that injects it.
+    for (const e of f.evidence ?? []) if (e.source_ref) files.add(e.source_ref.replace(/:\d+$/, ''));
+  } else {
+    const subjects = [...new Set((f.evidence ?? []).map((e) => e.ref).filter((r) => typeof r === 'string' && r.includes('#')))];
+    // `new C(...)` and `C(...)` point at the class, not its constructor: a constructor's callers name the class.
+    const classes = subjects.filter((s) => {
+      const [cls, m] = s.slice(s.indexOf('#') + 1).split('.').slice(-2);
+      return m === 'constructor' || m === '__init__' || m === cls;
+    }).flatMap((s) => ctx.store.all(`SELECT src FROM edges WHERE type = 'CONTAINS' AND dst = ?`, s).map((r) => r.src));
+    const rows = ctx.store.all(`SELECT DISTINCT n.path FROM edges e JOIN nodes n ON n.id = e.src
+      WHERE e.type IN (${NAMING_EDGES.map(() => '?').join(', ')}) AND (e.dst IN (SELECT value FROM json_each(?))
+        OR e.dst IN (SELECT c.dst FROM edges c WHERE c.type = 'CONTAINS' AND c.src IN (SELECT value FROM json_each(?))))`,
+    ...NAMING_EDGES, JSON.stringify([...subjects, ...classes]), JSON.stringify(subjects));
+    for (const r of rows) files.add(r.path);
+    // A file that imports the subject by name names it too (type references are not edges in every language).
+    // An import without names (Java, Go, C# by namespace or package) depends on the module as a whole, so it counts.
+    for (const s of subjects) {
+      const name = s.slice(s.indexOf('#') + 1).split('.')[0];
+      const mod = `module:${s.slice(s.indexOf(':') + 1, s.indexOf('#'))}`;
+      for (const r of ctx.store.all(`SELECT n.path, e.attrs FROM edges e JOIN nodes n ON n.id = e.src WHERE e.type = 'IMPORTS' AND e.dst = ?`, mod)) {
+        const a = JSON.parse(r.attrs ?? '{}');
+        if (a.via === 'type' || !a.names?.length || a.names.includes(name)) files.add(r.path);
+      }
+    }
+  }
+  return [...files].filter((p) => p && !f.scope.includes(p)).sort();
+}
+
+function draftsFromFindings(ctx, ids, config) {
+  const warnings = [];
+  const drafts = ids.flatMap((id) => {
     const f = getFinding(ctx, id);
-    return {
+    const draft = {
       objective: f.smallest_simplification || `Address ${f.id}: ${f.title}`,
       kind: f.category === 'database' ? 'database' : f.category === 'infrastructure' ? 'infrastructure' : 'code',
       scope: { include: f.scope, exclude: [] },
@@ -231,8 +269,30 @@ function draftsFromFindings(ctx, ids) {
       patterns: f.patterns.filter((p) => p.fit === 'fits').map((p) => p.id),
       rationale: f.why_accidental,
     };
+    const refs = REFERENCE_KINDS.has(f.kind) ? referencingFiles(ctx, f) : [];
+    if (!refs.length) return [draft];
+    // Over the file limit, one slice could not pass: ordered parts, each with the subject's own files
+    // and its share of the references. Earlier parts keep the old form working for the rest.
+    const limit = sliceDiffLimits(config.limits, draft).max_changed_files;
+    if (limit != null && f.scope.length >= limit) {
+      // No part could hold the subject's files and a reference under the limit: one slice on the finding's scope, as before.
+      const note = `${f.id}: ${refs.length} file(s) outside its scope name the subject, but its own ${f.scope.length} file(s) already reach max_changed_files ${limit}, so they are not in scope; raise the limit or plan the callers separately.`;
+      warnings.push(note);
+      return [{ ...draft, rationale: `${draft.rationale ?? ''}${draft.rationale ? ' ' : ''}${note}` }];
+    }
+    const room = limit == null ? refs.length : limit - f.scope.length;
+    const parts = [];
+    for (let i = 0; i < refs.length; i += room) parts.push(refs.slice(i, i + room));
+    const why = `${refs.length} file(s) outside ${f.scope.join(', ')} name the subject in the graph (calls, references, implementations, named imports or registrations), so the scope includes them`;
+    return parts.map((chunk, i) => ({
+      ...draft,
+      ...(parts.length > 1 && { objective: `${draft.objective} (part ${i + 1} of ${parts.length}: ${chunk.length} referencing file(s))` }),
+      scope: { include: [...f.scope, ...chunk], exclude: [] },
+      ...(i < parts.length - 1 && { invariants: [...(draft.invariants ?? []), 'Code outside this part still compiles and behaves as before: keep the old form until the last part removes it.'] }),
+      rationale: `${draft.rationale ?? ''}${draft.rationale ? ' ' : ''}${why}${parts.length > 1 ? `; over max_changed_files ${limit}, split into ${parts.length} ordered parts` : ''}.`,
+    }));
   });
-  return { drafts, alternatives: ['retain_and_document', 'address_findings'], selected: 'address_findings', drivers: [] };
+  return { drafts, alternatives: ['retain_and_document', 'address_findings'], selected: 'address_findings', drivers: [], ...(warnings.length && { advice: warnings.join(' ') }) };
 }
 
 /**
@@ -254,7 +314,7 @@ function storeCampaign(ctx, { config, actor, objective, scope = [], constraints 
     objective ||= 'Upgrade assessed projects to ' + upgrade.target;
     plan = { drafts: upgrade.drafts, alternatives: ['retain_and_document', 'retarget_projects'], selected: 'retarget_projects' };
   } else if (decomposition) plan = draftsFromDecomposition(ctx, decomposition);
-  else if (findings?.length) plan = draftsFromFindings(ctx, findings);
+  else if (findings?.length) plan = draftsFromFindings(ctx, findings, config);
   else if (proposal) {
     if (!Array.isArray(proposal.slices) || !proposal.slices.length) throw new UnknotError('UK_SCHEMA_INVALID', 'proposal.slices must be a non-empty array');
     plan = { drafts: proposal.slices, alternatives: ['retain_and_document', ...(proposal.alternatives ?? [])], selected: proposal.selected ?? null, drivers: proposal.drivers ?? [] };
