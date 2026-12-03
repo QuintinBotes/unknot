@@ -3,7 +3,7 @@
 // add to it. Executed obligations name a configured command or a built-in runtime check;
 // the rest require a human attestation and say so.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { contractFormat } from '../../adapters/contracts/breaking.mjs';
 import { matchAny } from '../core/glob.mjs';
@@ -14,11 +14,17 @@ import { detectHookSystems, onPath } from './hooks.mjs';
 export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => matchAny(p, DEP_MANIFESTS));
 
 /** A planned path (or literal scope entry) is an OpenAPI, AsyncAPI, protobuf or GraphQL contract; documents are told by their content in `root`. */
-const touchesContracts = (slice, root) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => contractFormat(p, () => {
+const touchesContracts = (slice, root) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => contractFormat(p, (f) => {
   try {
-    return root ? readFileSync(join(root, p), 'utf8') : null;
+    return root ? readFileSync(join(root, f), 'utf8') : null;
   } catch {
     return null;
+  }
+}, (dir) => {
+  try {
+    return root ? readdirSync(join(root, dir)).map((n) => (dir ? `${dir}/${n}` : n)) : [];
+  } catch {
+    return [];
   }
 }));
 

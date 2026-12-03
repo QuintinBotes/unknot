@@ -13,9 +13,10 @@ import { mkTmp } from '../helpers/tmp.mjs';
 process.env.UNKNOT_HOME = mkTmp(join(tmpdir(), 'uk-home-'));
 delete process.env.CLAUDECODE;
 
-// A stand-in for oasdiff: `breaking <base> <head>` fails when the head lost the `owner` property.
+// A stand-in for oasdiff: `breaking <base> <head>` fails when the head lost the `owner` property. It
+// also fails unless the head comes as ./<path>, so a file name starting with '-' cannot read as an option.
 const bin = mkTmp(join(tmpdir(), 'uk-contract-bin-'));
-writeFileSync(join(bin, 'fake-oasdiff'), '#!/bin/sh\nif grep -q owner "$2" && ! grep -q owner "$3"; then echo "removed owner" >&2; exit 1; fi\n');
+writeFileSync(join(bin, 'fake-oasdiff'), '#!/bin/sh\ncase "$3" in ./*) ;; *) echo "head is not ./<path>" >&2; exit 3;; esac\nif grep -q owner "$2" && ! grep -q owner "$3"; then echo "removed owner" >&2; exit 1; fi\n');
 chmodSync(join(bin, 'fake-oasdiff'), 0o755);
 process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
 
@@ -42,6 +43,7 @@ paths:
     get:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
       responses:
         '200':
           description: one pet
@@ -72,6 +74,8 @@ async function project(commands = {}) {
   writeFileSync(join(dir, 'api/openapi.yaml'), OPENAPI);
   writeFileSync(join(dir, 'api/pets.proto'), PROTO);
   writeFileSync(join(dir, 'api/notes.md'), '# Notes\n');
+  mkdirSync(join(dir, 'api/schemas'));
+  writeFileSync(join(dir, 'api/schemas/pet.yaml'), 'type: object\nproperties:\n  owner: { type: string }\n');
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
   g(dir, 'init', '-q');
   g(dir, 'add', '-A');
@@ -112,13 +116,23 @@ test('removing an OpenAPI response property fails the obligation and names the p
   assert.equal(state, 'VERIFICATION_FAILED');
 });
 
-test('adding an optional OpenAPI property passes; making one required fails', async () => {
+test('adding an optional OpenAPI property passes; requiring a request parameter fails, requiring a response property does not', async () => {
   const added = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'owner: { type: string }', 'owner: { type: string }\n                  name: { type: string }'));
   assert.equal(added.result.verdict, 'pass', added.result.detail);
   assert.equal(added.result.detail, '1 contract file(s) changed compatibly');
-  const required = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'required: [id]', 'required: [id, owner]'));
+  const required = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'in: query,', 'in: query, required: true,'));
   assert.equal(required.result.verdict, 'fail');
-  assert.match(required.result.detail, /properties\.owner: optional → required/);
+  assert.match(required.result.detail, /GET \/pets\/\{id\} parameter query\.tag: optional → required/);
+  // A response that promises a property every time breaks no client.
+  const promised = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'required: [id]', 'required: [id, owner]'));
+  assert.equal(promised.result.verdict, 'pass', promised.result.detail);
+});
+
+test('a schema split out of a contract is a contract too: removing its property fails', async () => {
+  const { obligation, result } = await verifyContract(['api/schemas/pet.yaml'], edit('api/schemas/pet.yaml', '  owner: { type: string }\n', ''));
+  assert.equal(obligation.builtin, 'contract-breaking');
+  assert.equal(result.verdict, 'fail');
+  assert.match(result.detail, /api\/schemas\/pet\.yaml: removed properties\.owner/);
 });
 
 test('removing or renaming a proto field fails the obligation and names the field', async () => {
@@ -148,7 +162,7 @@ test('a configured contract_breaking_<format> command decides instead of the bui
   assert.equal(removed.result.verdict, 'fail');
   assert.match(removed.result.detail, /api\/openapi\.yaml: fake-oasdiff reports a breaking change \(exit 1\)/);
   // The tool is the judge: a change the built-in diff would flag passes when the tool accepts it.
-  const required = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'required: [id]', 'required: [id, owner]'), { commands });
+  const required = await verifyContract(['api/openapi.yaml'], edit('api/openapi.yaml', 'in: query,', 'in: query, required: true,'), { commands });
   assert.equal(required.result.verdict, 'pass', required.result.detail);
 });
 
