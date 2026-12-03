@@ -274,6 +274,31 @@ test('components: a layered DSM has every count below the diagonal and no cyclic
   assert.match(renderDsmPage(dsm), /None: the components form a layered order/);
 });
 
+test('components: a small container keeps its directories when one holds most of the modules (#519)', () => {
+  // 8 of the 12 modules of svc in src/, every module importing every other: the old half-size rule sent this to Leiden, which found one community.
+  const paths = [...Array.from({ length: 8 }, (_, i) => `svc/src/s${i}.ts`), ...Array.from({ length: 4 }, (_, i) => `svc/lib/l${i}.ts`)];
+  const facts = paths.map((p) => mod(p));
+  for (const a of paths) for (const b of paths) if (a !== b) facts.push(imp(a, b));
+  const r = architectureViews(Graph.fromFacts(facts));
+  assert.equal(r.dsm.basis, 'directories');
+  assert.deepEqual(r.dsm.components.map((c) => [c.name, c.modules]).sort(), [['lib', 4], ['src', 8]]);
+  assert.ok(!r.views.components.notes.some((n) => /Leiden/.test(n)));
+});
+
+test('components: a partition outside 10-40 components falls back to directories and says so (#519)', () => {
+  // 500 modules in five directories, as 50 disconnected rings of 10: Leiden finds 50 communities, over the 40 a reading may give.
+  const facts = [];
+  for (let k = 0; k < 50; k++) {
+    const ring = Array.from({ length: 10 }, (_, i) => `svc/d${k % 5}/r${k}m${i}.ts`);
+    ring.forEach((p, i) => facts.push(mod(p), imp(p, ring[(i + 1) % 10])));
+  }
+  const r = architectureViews(Graph.fromFacts(facts));
+  assert.equal(r.dsm.basis, 'directories');
+  assert.equal(r.dsm.components.length, 5);
+  assert.ok(r.views.components.notes.some((n) => /do not give 10-40 components with none holding half the modules: .*Leiden .*\(50 communities\)/.test(n)));
+  assert.ok(!r.views.components.notes.some((n) => /^Components are communities/.test(n)));
+});
+
 test('cycles view draws the shortest loop with thick arrows', () => {
   const g = Graph.fromFacts([mod('a.ts'), mod('b.ts'), mod('c.ts'), imp('a.ts', 'b.ts'), imp('b.ts', 'a.ts'), imp('b.ts', 'c.ts'), imp('c.ts', 'b.ts')]);
   const v = architectureViews(g).views.cycles;

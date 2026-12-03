@@ -397,7 +397,8 @@ function partitionGroups(mods, imports, rel, want) {
 function componentGroups(graph, pick, mods, imports) {
   const rel = (m) => { const p = m.path ?? ''; return pick.root && p.startsWith(`${pick.root}/`) ? p.slice(pick.root.length + 1) : p; };
   const want = Math.min(COMPONENTS.min, Math.floor(mods.length / 50));
-  const fits = (groups) => groups.length >= Math.max(2, want) && groups.length <= COMPONENTS.max && groups.every((g) => g.modules.length * 2 <= mods.length);
+  // Under 500 modules a dominant directory is the honest reading, so only a large container rules out a group of half the modules.
+  const fits = (groups) => groups.length >= Math.max(2, want) && groups.length <= COMPONENTS.max && (want < COMPONENTS.min || groups.every((g) => g.modules.length * 2 <= mods.length));
   const pkg = unitModel(graph).pkg;
   const names = new Map(pkg.units.map((u) => [u.id, u.name]));
   const projects = groupBy(mods, (m) => names.get(pkg.moduleUnit.get(m.id)), '(no project)');
@@ -409,7 +410,9 @@ function componentGroups(graph, pick, mods, imports) {
   const dirs = groupBy(mods, (m) => key(m, depth));
   if (fits(dirs)) return { basis: 'directories', groups: dirs };
   // shortcut: Leiden runs on every module of the container (under a second for 2,600), so a container of tens of thousands of files with no fitting projects or directories takes seconds; roll files up to directories if that shows up.
-  return { basis: 'partition', min: Math.max(2, want), ...partitionGroups(mods, imports, rel, want) };
+  const part = partitionGroups(mods, imports, rel, want);
+  if (fits(part.groups)) return { basis: 'partition', min: Math.max(2, want), ...part };
+  return { basis: 'directories', groups: dirs, unfit: { min: Math.max(2, want), partition: part.groups.length } };
 }
 
 /**
@@ -501,7 +504,9 @@ function components(graph, maxNodes, container) {
   }
   for (const [k, n] of shownRel) { const [a, b] = k.split('\0'); lines.push(`  Rel(${c.get(a)}, ${c.get(b)}, "imports", "${pl(n, 'import')}")`); }
   notes.push(`Container "${plain(pick.name, 40)}": ${pl(mods.length, 'module')} in ${pl(all.length, one, many)}; showing ${shown.length}.`);
-  if (reading.basis === 'partition') notes.push(`Components are communities of the import graph (Leiden, resolution ${reading.resolution}, modularity Q ${reading.modularity.toFixed(2)}), named by the directory most of their modules share: no declared projects or directories gave ${reading.min}-${COMPONENTS.max} components with none holding half the modules (inferred).`);
+  const half = mods.length >= COMPONENTS.min * 50 ? ' with none holding half the modules' : '';
+  if (reading.basis === 'partition') notes.push(`Components are communities of the import graph (Leiden, resolution ${reading.resolution}, modularity Q ${reading.modularity.toFixed(2)}), named by the directory most of their modules share: no declared projects or directories gave ${reading.min}-${COMPONENTS.max} components${half} (inferred).`);
+  if (reading.unfit) notes.push(`Components are directories although they do not give ${reading.unfit.min}-${COMPONENTS.max} components${half}: neither declared projects, directories nor a Leiden partition of the import graph (${pl(reading.unfit.partition, 'community', 'communities')}) did, so the directory reading is shown (gap).`);
   if (hidden.length) notes.push(`${hidden.length} smaller ${hidden.length === 1 ? `${one} is` : `${many} are`} aggregated as "+${hidden.length} more".`);
   return view(lines.join('\n'), notes, used, { dsm: levelizedDsm(all, agg, reading.basis) });
 }
