@@ -36,6 +36,8 @@ Only these metric names may appear in predicates. Values are numbers; booleans a
 | `class.methods`, `class.fields`, `class.lines`, `class.dependencies` | Class size; dependencies are the services its constructor takes from a DI container |
 | `method.foreign_fields`, `method.own_members` | Distinct fields of one other class a method reads; own members it uses |
 | `clump.params`, `clump.functions` | Parameter names that travel together; functions that take them all |
+| `class.used_fields`, `class.foreign_users` | Fields of a class other classes' methods use; how many methods use them |
+| `switch.places`, `switch.labels` | Functions switching on the same type code; distinct cases across them |
 | `module.loc`, `module.fan_in`, `module.fan_out`, `module.instability`, `module.public_exports`, `module.consumers` | Module structure (consumers = distinct importing modules) |
 | `module.churn`, `module.co_change_leak` | Commits in window; share of commits that also touch other boundaries |
 | `symbol.references` | Inbound references (0 = unreferenced) |
