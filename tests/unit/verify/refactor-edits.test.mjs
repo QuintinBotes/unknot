@@ -19,6 +19,8 @@ test('renames, moves and extractions are refactorings', () => {
   assert.deepEqual(nonRefactoringEdits([{ path: 'a.js', before: BEFORE, after: '' }, { path: 'lib/a.ts', before: '', after: BEFORE }]), [], 'a file moved');
   const extracted = BEFORE.replace('s += helper(i);', 's += step(i);').replace('function helper', 'function step(i) { return helper(i); }\nfunction helper');
   assert.deepEqual(one(extracted), []);
+  const typed = BEFORE.replace('function helper(v)', 'function helper(v?: number | string & {})');
+  assert.deepEqual(nonRefactoringEdits([{ path: 'a.ts', before: BEFORE, after: typed }]), [], 'TypeScript type syntax');
 });
 
 test('changed literals, operators and new calls are not', () => {

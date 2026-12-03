@@ -36,6 +36,9 @@ function profile(path, text, into) {
     // A module specifier changes when code moves; that is the move, not a behaviour change.
     const specifier = t.t === 'str' && prev && ((prev.t === 'id' && (prev.v === 'from' || prev.v === 'import')) ||
       (prev.t === 'p' && prev.v === '(' && tokens[i - 2]?.t === 'id' && ['require', 'import'].includes(tokens[i - 2].v)));
+    // In TypeScript these are mostly type syntax (unions, intersections, optional members), not behaviour.
+    const typeOnly = ts && t.t === 'p' && (t.v === '|' || t.v === '&' || (t.v === '?' && tokens[i + 1]?.t === 'p' && tokens[i + 1].v === ':'));
+    if (typeOnly) continue;
     if ((LITERALS.has(t.t) && !specifier) || (t.t === 'id' && VALUES.has(t.v))) bump(into.literals, JSON.stringify(t.v));
     else if ((t.t === 'id' && FLOW.has(t.v)) || (t.t === 'p' && OPS.has(t.v))) bump(into.flow, t.v);
   }
