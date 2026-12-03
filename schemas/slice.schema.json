@@ -177,6 +177,38 @@
       },
       "description": "Findings or decomposition recommendations this slice addresses."
     },
+    "source_findings": {
+      "type": "array",
+      "description": "What each source finding measured when the slice was planned; verify's finding-resolved check reads these from the approved plan.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^F-\\d{4,}$"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "fingerprint",
+          "scope"
+        ],
+        "additionalProperties": false
+      }
+    },
     "guidance": {
       "type": "array",
       "description": "Repository guidance files (AGENTS.md and the like) that apply to this scope, nearest first; `protects` lists path globs they say not to edit that the scope reaches. Guidance only restricts.",

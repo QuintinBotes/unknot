@@ -941,6 +941,7 @@ const deadCode = define({
       out.push({
         ...d,
         key: `dead:${mod.id}`,
+        members: names, // every dead member, for verify to tell a partial deletion from no change (#525)
         evidence: [...d.evidence, ...symbols.slice(0, 8).map((n) => ({ ref: n.id, label: 'inferred', summary: `${nameOf(n)}: ${n.attrs.lines ?? '?'} lines, no callers`, source_ref: n.attrs.start_line ? `${n.path}:${n.attrs.start_line}` : n.path }))],
         confidence: 'medium',
         why_accidental: 'Code nobody calls still has to be read, maintained and kept compiling.',
