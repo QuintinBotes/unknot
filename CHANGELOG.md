@@ -180,6 +180,7 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- The architecture landscape draws one edge per (unit, store, relation) with the fact count in its label (`1020 writes`) instead of repeating the same edge once per table; saleor's landscape drops from 1,666 lines to 38 (#516).
 - `delegate approve` without `--role` signs as the role a change approval needs at the delegation's max risk (`approvals.low` first by default) instead of asking an approver with several roles to guess; a `--role` that no covered risk level needs is refused, as is a `--max-risk` whose level needs several roles (the default `approvals.medium`), since either delegation would cover nothing. The revoke command it prints now includes `--as <approver>` (#512).
 - SCIP: a member is no longer reported unused when its own file names it, in code, on a line where the index has no symbol of that name. scip-dotnet leaves code it could not bind without occurrences, so the index's silence there is not evidence. On a ~31k-file .NET monolith this closed 174 false unused-member findings (every one a real read). Comments, strings and import/namespace lines do not count (#514).
 

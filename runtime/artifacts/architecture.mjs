@@ -206,10 +206,17 @@ function landscape(graph, maxNodes) {
     used.push(...sys.entries.map((e) => e.node));
   }
   for (const w of foldEdges(sys, map)) { f.edge(w.from, w.to, edgeLabel(w)); used.push(...w.edges); }
+  // One edge per (unit, store, relation), counted: a deployable writing 1,000 tables is one arrow (#516).
+  const links = new Map();
   for (const l of [...sys.storeLinks, ...sys.channelLinks]) {
     const u = map(l.unit);
-    if (u) { f.edge(u, l.store, l.rel, l.rel === 'reads' || l.rel === 'consumes' ? 'dotted' : 'arrow'); used.push(l.edge); }
+    if (!u) continue;
+    const k = `${u}\0${l.store}\0${l.rel}`;
+    if (!links.has(k)) links.set(k, { u, store: l.store, rel: l.rel, n: 0 });
+    links.get(k).n++;
+    used.push(l.edge);
   }
+  for (const { u, store, rel, n } of links.values()) f.edge(u, store, n > 1 ? `${n} ${rel}` : rel, rel === 'reads' || rel === 'consumes' ? 'dotted' : 'arrow');
   notes.push(`${sys.kind === 'deployables' ? pl(systemDeployables(sys.set).length, 'deployable unit') : sys.kind === 'packages' ? pl(sys.units.length, 'package') : pl(sys.units.length, 'top-level directory', 'top-level directories')}, ${pl(sys.stores.length, 'data store/channel node')}.`);
   if (sys.kind !== 'deployables') notes.push('No deployable units were observed, so containers are approximated from source structure (inferred).');
   if (!sys.units.length) notes.push('No source modules or deployable units were found in scope.');
