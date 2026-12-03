@@ -252,6 +252,24 @@ architecture:
         - ns:Orders.Api
 ```
 
+A `cycles-free` rule lists slices. A dependency between two slices violates it when the target slice also reaches the source, directly or through other listed slices. Both directions of a cycle are reported. Cycles inside one slice are allowed. An `expected` rule lists intended dependencies as `from` and `to` pairs. A pair with no dependency in the graph is reported as an absence, with `edge_type: ABSENT` and the two selectors as endpoints. Any entry of `layers` or `cycles-free` can be a list of selectors that together form one layer or slice.
+
+```yaml
+architecture:
+  rules:
+    no-cycles:
+      cycles-free:
+        - src/Orders
+        - src/Billing
+        - [src/Shipping, src/Tracking]
+    reflexion:
+      expected:
+        - from: src/Web
+          to: src/App
+```
+
+`unknot architecture rules propose` infers a rule set and writes it to `.unknot/config.proposed.yaml`, leaving any other proposed settings in place. `component-levels` lists the component levels of the DSM top first. `component-cycles` lists the components, each cyclic block as one slice, so existing cycles stay allowed and new ones are caught. A person accepts the proposal with `unknot config accept`, then runs `unknot architecture rules freeze`.
+
 Run `unknot map` and `unknot diagnose`. Each `architecture.rule-violation` identifies the rule and graph edge, including its source location when recorded. Inferred edges carry low confidence. New rule ids take effect immediately. An edit can also shorten the same component’s `accessible` list or append lower layers. Removing a rule, loosening it, or otherwise replacing its definition requires `unknot config accept`.
 
 ### `quality`

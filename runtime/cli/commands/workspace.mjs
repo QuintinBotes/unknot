@@ -1,21 +1,17 @@
 // `unknot workspace`: explicitly linked repository sets (spec §2.1).
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { UnknotError } from '../../core/errors.mjs';
 import { isInside, realpathLenient } from '../../core/paths.mjs';
-import { parseYAML, stringifyYAML } from '../../core/yaml.mjs';
 import { listWorkspace, loadWorkspaceGraph, mapWorkspace, summarizeWorkspace } from '../../enterprise/workspace.mjs';
-import { readSources, writeSources } from '../../policy/config-diff.mjs';
-import { acceptedConfigText, parseConfigText } from '../../policy/config.mjs';
+import { parseConfigText } from '../../policy/config.mjs';
 import { appendEvent } from '../../state/ledger.mjs';
 import { historyNotice, humanCommand, output, table, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
-import { baseProposal } from './init.mjs';
+import { editProposal } from './init.mjs';
 
 const USAGE = 'usage: unknot workspace list | map [--no-history] | graph [--json] | add <name> <path> | remove <name>';
-
-const PROPOSAL_COMMENT = /^(?:#[^\n]*\n)+/;
 
 /** The repositories listed in a proposal nobody has accepted, or an empty list. */
 function proposedRepositories(ctx) {
@@ -34,33 +30,18 @@ function requireAcceptedRepositories(ctx, config) {
 }
 
 /** Edit the workspace section of the proposal; the accepted configuration is never touched. */
-async function editProposal(ctx, change) {
-  let proposed;
-  let header = '';
-  let sources = null;
-  if (existsSync(ctx.paths.proposedConfig)) {
-    const text = readFileSync(ctx.paths.proposedConfig, 'utf8');
-    proposed = parseYAML(text) ?? {};
-    header = PROPOSAL_COMMENT.exec(text)?.[0] ?? '';
-    sources = readSources(ctx.paths, text);
-  } else if (acceptedConfigText(ctx)) proposed = parseConfigText(acceptedConfigText(ctx), '<accepted>');
-  else {
-    ({ proposed } = await baseProposal(ctx));
-    header = '# repository.publishes_api: true treats public members as possible library API, so removing one is never a proven deletion.\n# Set it to false only if this repository publishes no library API and its public members are internal.\n';
-  }
-  const repos = [...(proposed.workspace?.repositories ?? [])];
-  change(repos);
-  if (repos.length) proposed.workspace = { ...proposed.workspace, repositories: repos };
-  else if (proposed.workspace) {
-    delete proposed.workspace.repositories;
-    if (!Object.keys(proposed.workspace).length) delete proposed.workspace;
-  }
-  const out = `${header}${stringifyYAML(proposed)}`;
-  writeFileSync(ctx.paths.proposedConfig, out);
-  const entries = { ...(sources?.entries ?? {}) };
-  if (repos.length) entries['workspace.repositories'] = { source: 'workspace add' };
-  else delete entries['workspace.repositories'];
-  writeSources(ctx.paths, out, { entries, omitted: sources?.omitted ?? [] });
+function editRepositories(ctx, change) {
+  return editProposal(ctx, (proposed, entries) => {
+    const repos = [...(proposed.workspace?.repositories ?? [])];
+    change(repos);
+    if (repos.length) proposed.workspace = { ...proposed.workspace, repositories: repos };
+    else if (proposed.workspace) {
+      delete proposed.workspace.repositories;
+      if (!Object.keys(proposed.workspace).length) delete proposed.workspace;
+    }
+    if (repos.length) entries['workspace.repositories'] = { source: 'workspace add' };
+    else delete entries['workspace.repositories'];
+  });
 }
 
 /** Validate the path now; the returned function validates against the list being edited. */
@@ -105,7 +86,7 @@ export async function run({ positional, flags }) {
         if (i < 0) throw new UnknotError('UK_NOT_FOUND', `no workspace repository named ${name} in the proposal`);
         repos.splice(i, 1);
       };
-    await editProposal(ctx, change);
+    await editRepositories(ctx, change);
     appendEvent(ctx, { type: 'config.proposed', actor, payload: { workspace: sub, name, ...(path && { path }) } });
     if (flags.json) return output({ proposal: '.unknot/config.proposed.yaml', action: sub, name, ...(path && { path }), accepted: false }, { json: true });
     return output([

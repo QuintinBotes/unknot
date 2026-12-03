@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import * as K from '../helpers/kernel.mjs';
@@ -9,6 +10,7 @@ import { createWorktree } from '../../runtime/apply/worktree.mjs';
 import { finishApply } from '../../runtime/apply/apply.mjs';
 import { BASELINE_PATH, baselineFor } from '../../runtime/graph/architecture-baseline.mjs';
 import { assertArchitectureEvidence, verifySlice } from '../../runtime/verify/verify.mjs';
+import { parseYAML } from '../../runtime/core/yaml.mjs';
 
 after(() => K.cleanup());
 const violation = (name) => ({ id: 'storage', edge: { type: 'IMPORTS', from: 'module:src/' + name + '.js', to: 'module:data/db.js' } });
@@ -55,3 +57,57 @@ for (const action of ['remove', 'add', 'enlarge baseline']) {
     }
   });
 }
+
+test('rules propose writes a levelized rule set to the proposal; frozen, it gates new upward dependencies and new cycles', () => {
+  const imp = (path) => `import '../${path}';\nexport const v = 1;\n`;
+  const p = K.makeProject({ files: {
+    'util/a.js': 'export const a = 1;\n', 'util/b.js': 'export const b = 1;\n',
+    'core/c.js': imp('util/a.js'), 'core/d.js': 'export const d = 1;\n',
+    'web/e.js': imp('core/c.js'), 'web/f.js': 'export const f = 1;\n',
+    'x/g.js': imp('y/h.js'), 'y/h.js': imp('x/g.js'),
+  } });
+  const cli = (...args) => {
+    const r = spawnSync(process.execPath, [join(K.REPO_ROOT, 'bin/unknot'), ...args, '--cwd', p.dir, '--json'], { encoding: 'utf8' });
+    assert.ok([0, 1].includes(r.status), r.stdout + r.stderr);
+    return { status: r.status, out: JSON.parse(r.stdout) };
+  };
+  cli('map');
+  const { out } = cli('architecture', 'rules', 'propose');
+  assert.equal(out.basis, 'directories');
+  assert.deepEqual(out.skipped, []);
+  assert.equal(out.violations, 0);
+  const [top, middle, bottom, ...rest] = out.rules['component-levels'].layers;
+  assert.deepEqual([top, middle, bottom, rest], ['web', 'core', ['src', 'util', 'x', 'y'], []]);
+  const slices = out.rules['component-cycles']['cycles-free'];
+  assert.deepEqual(slices.filter((s) => !Array.isArray(s)).sort(), ['core', 'src', 'util', 'web']);
+  assert.deepEqual(slices.filter(Array.isArray).map((s) => [...s].sort()), [['x', 'y']]);
+  // Only the proposal is written; acceptance stays with a person.
+  const proposal = parseYAML(readFileSync(join(p.ctx.paths.base, 'config.proposed.yaml'), 'utf8'));
+  assert.deepEqual(proposal.architecture.rules, out.rules);
+  assert.equal(proposal.version, 1);
+  assert.ok(!existsSync(join(p.ctx.paths.base, 'config.yaml')));
+
+  // The fixture stands in for `unknot config accept`, which only a person runs.
+  const config = JSON.stringify({ version: 1, architecture: proposal.architecture });
+  writeFileSync(join(p.ctx.paths.base, 'config.yaml'), config);
+  K.configMod.recordAcceptedConfig(p.ctx, config, 'human:test');
+  const gate = (ref) => cli('diagnose', '--only', 'architecture', '--baseline', ref, '--fail-on', 'new:medium');
+  assert.deepEqual(cli('architecture', 'rules', 'freeze').out, { path: BASELINE_PATH, count: 0 });
+  K.git(p.dir, 'add', '--', BASELINE_PATH);
+  K.git(p.dir, 'commit', '-qm', 'freeze the proposed rules');
+  const clean = gate(p.commit);
+  assert.deepEqual([clean.status, clean.out.findings.length], [0, 0]);
+
+  // util -> web is upward and closes util -> web -> core -> util: both rules catch it.
+  writeFileSync(join(p.dir, 'util/b.js'), imp('web/f.js'));
+  const drift = gate(p.commit);
+  assert.equal(drift.status, 1);
+  assert.deepEqual([...new Set(drift.out.findings.map((f) => f.measurements.rule))].sort(), ['component-cycles', 'component-levels']);
+  const frozen = cli('architecture', 'rules', 'freeze').out.count;
+  assert.ok(frozen >= 2, String(frozen));
+  K.git(p.dir, 'add', '-A');
+  K.git(p.dir, 'commit', '-qm', 'accept the drift');
+  const refrozen = gate(p.commit);
+  assert.equal(refrozen.status, 0);
+  assert.ok(refrozen.out.findings.every((f) => f.baselined));
+});

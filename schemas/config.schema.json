@@ -50,13 +50,27 @@
                 "type": "array",
                 "minItems": 2,
                 "uniqueItems": true,
-                "items": { "$ref": "#/$defs/architectureSelector" }
+                "items": { "$ref": "#/$defs/architectureSlice" }
+              },
+              "cycles-free": {
+                "type": "array",
+                "minItems": 2,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/architectureSlice" }
+              },
+              "expected": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/architectureBoundary" }
               }
             },
             "oneOf": [
               { "required": ["forbid"], "maxProperties": 1 },
               { "required": ["allow-only"], "maxProperties": 1 },
               { "required": ["layers"], "maxProperties": 1 },
+              { "required": ["cycles-free"], "maxProperties": 1 },
+              { "required": ["expected"], "maxProperties": 1 },
               { "required": ["component", "accessible"], "maxProperties": 2 }
             ]
           }
@@ -1164,7 +1178,13 @@
         "to": { "$ref": "#/$defs/architectureSelector" }
       }
     },
-    "architectureSelector": { "type": "string", "pattern": "\\S" }
+    "architectureSelector": { "type": "string", "pattern": "\\S" },
+    "architectureSlice": {
+      "oneOf": [
+        { "$ref": "#/$defs/architectureSelector" },
+        { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/architectureSelector" } }
+      ]
+    }
   },
   "required": [
     "version"

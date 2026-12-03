@@ -95,7 +95,7 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
         if (rule.accessible.every((s) => prior.accessible.includes(s))) rules[id] = rule;
         else if (prior.accessible.every((s) => rule.accessible.includes(s))) rules[id] = prior;
       }
-      if (prior?.layers && rule.layers && prior.layers.every((s, i) => rule.layers[i] === s)) {
+      if (prior?.layers && rule.layers && prior.layers.every((s, i) => JSON.stringify(rule.layers[i]) === JSON.stringify(s))) {
         // Appending lower layers leaves the first-match assignment of existing layers intact.
         rules[id] = rule;
       }
