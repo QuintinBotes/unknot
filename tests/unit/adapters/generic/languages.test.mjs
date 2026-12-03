@@ -558,3 +558,16 @@ test('C#: a public constructor with a parameter list longer than the header budg
   assert.equal(p.node(`method:${f}#ProductService.Hidden`).attrs.exported, false);
   assert.equal(p.node(`method:${f}#ProductService.Report`).attrs.exported, true);
 });
+
+test('Java: a public constructor with a parameter list longer than the header budget is still public; value parameters are counted (#523)', () => {
+  const params = Array.from({ length: 38 }, (_, i) => `DependencyService${i} dependencyService${i}`).join(',\n        ');
+  const f = 'src/main/java/shop/ProductService.java';
+  const p = project({ [f]: `package shop;\n\npublic class ProductService {\n    public ProductService(${params}, String name, @Value("\${shop.limit}") long limit) {\n    }\n\n    private void hidden(${params}) {\n    }\n}\n` });
+  const ctor = p.node(`method:${f}#ProductService.ProductService`);
+  assert.equal(ctor.attrs.params, 40);
+  assert.equal(ctor.attrs.params_value, 2);
+  assert.equal(ctor.attrs.exported, true);
+  const hidden = p.node(`method:${f}#ProductService.hidden`);
+  assert.equal(hidden.attrs.exported, false);
+  assert.equal(hidden.attrs.params_value, undefined);
+});

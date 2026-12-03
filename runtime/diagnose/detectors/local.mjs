@@ -394,12 +394,16 @@ function containerRegistration(graph, n) {
 const constructorOverInjection = define({
   name: 'constructor-over-injection',
   kinds: ['code.constructor-over-injection'],
-  defaults: { dependencies: 8 },
+  // 6, as long-parameter-list: every constructor it reported before still has a finding.
+  defaults: { dependencies: 6 },
   run(graph, o) {
     const out = [];
     for (const n of codeSymbols(graph)) {
-      const p = n.attrs.params;
-      if (typeof p !== 'number' || p <= o.dependencies) continue;
+      const total = n.attrs.params;
+      // Value parameters (strings, numbers, cancellation tokens) are not services the container supplies.
+      const value = Number.isInteger(n.attrs.params_value) ? n.attrs.params_value : 0;
+      const p = typeof total === 'number' ? total - value : null;
+      if (p === null || p <= o.dependencies) continue;
       const reg = containerRegistration(graph, n);
       if (!reg) continue;
       const cls = graph.parent(n.id);
@@ -407,7 +411,7 @@ const constructorOverInjection = define({
       const d = base(graph, n, {
         kind: 'code.constructor-over-injection',
         title: `${name} has ${p} constructor-injected dependencies (threshold ${o.dependencies})`,
-        summary: `${p} constructor parameters${Array.isArray(n.attrs.param_names) ? `: ${n.attrs.param_names.slice(0, 8).join(', ')}` : ''}`,
+        summary: `${total} constructor parameters${value ? `, ${p} of them services (${value} value or cancellation parameter${value === 1 ? '' : 's'} not counted)` : ''}${Array.isArray(n.attrs.param_names) ? `: ${n.attrs.param_names.slice(0, 8).join(', ')}` : ''}`,
         measurements: { 'class.dependencies': p, 'class.methods': methodCount(graph, cls) },
         thresholds: { dependencies: o.dependencies, note: 'heuristic: many collaborators suggest more than one responsibility, but the limit is a convention' },
         benefit: 1 + (p - o.dependencies) * 0.4,

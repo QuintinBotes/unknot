@@ -360,6 +360,22 @@ export function countParams(text, lang) {
   return list.length;
 }
 
+// A value no container supplies as a service: a primitive, string, identifier, time or cancellation token (#523).
+const VALUE_TYPE = /^(?:string|char|bool|boolean|byte|sbyte|short|ushort|int|uint|long|ulong|integer|float|double|decimal|number|bigint|guid|uuid|datetime|datetimeoffset|dateonly|timeonly|timespan|duration|instant|uri|cancellationtoken)$/i;
+
+/** How many parameters in a parameter list have a value type (VALUE_TYPE), read from the type as written. */
+export function valueParams(text, lang) {
+  let count = 0;
+  for (const part of splitTop(stripAngles(text), ',')) {
+    const t = part.replace(/=[\s\S]*$/, '').replace(/\[[^\]]*\]|@[\w.]+(?:\([^)]*\))?/g, ' ').trim();
+    const colon = t.indexOf(':');
+    const words = t.split(/\s+/);
+    const typed = colon >= 0 ? t.slice(colon + 1).trim().split(/\s+/) : genericSyntax(lang).parameterNamePosition === 'first' ? words.slice(1) : words.slice(0, -1);
+    if (VALUE_TYPE.test(String(typed.at(-1) ?? '').replace(/[?*]|\.\.\.$/g, '').split('.').pop())) count++;
+  }
+  return count;
+}
+
 /**
  * The method specs and embedded interfaces of an interface body, for languages whose types
  * implement an interface by having its methods. A type-set term (`~int | float64`) makes the
@@ -827,6 +843,7 @@ export function analyze(lx, lang) {
         start: f.start ?? startLineOff,
         end: f.end,
         params: countParams(f.params, lang),
+        valueParams: valueParams(f.params, lang),
         cyclomatic: cyclomatic(body, lang),
         maxNesting: braceNesting(code, pm, nestFrom, f.end),
         exported: exportedFor(lang, f.name, f.prefix ?? code.slice(startLineOff, f.nameOff)),

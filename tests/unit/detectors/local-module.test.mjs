@@ -185,7 +185,7 @@ test('constructor-over-injection: a registered service\'s constructor is over-in
   assert.deepEqual(keys(over), ['method:src/Ledger.cs#Ledger.Ledger', 'method:src/ProductService.cs#ProductService.ProductService']);
   const ps = over.find((d) => d.key.endsWith('ProductService.ProductService'));
   assert.equal(ps.kind, 'code.constructor-over-injection');
-  assert.equal(ps.title, 'ProductService has 12 constructor-injected dependencies (threshold 8)');
+  assert.equal(ps.title, 'ProductService has 12 constructor-injected dependencies (threshold 6)');
   assert.equal(ps.measurements['class.dependencies'], 12);
   assert.ok(ps.patterns.includes('code.extract-class'));
   assert.ok(ps.alternatives.some((a) => a.id === 'extract-class'));
@@ -194,6 +194,24 @@ test('constructor-over-injection: a registered service\'s constructor is over-in
   // A plain method of the same service, and the constructor of a class nothing registers, stay long parameter lists.
   assert.deepEqual(keys(run('local.long-parameter-list', facts)), ['method:src/Plain.cs#Plain.Plain', 'method:src/ProductService.cs#ProductService.Search']);
   assert.deepEqual(run('local.constructor-over-injection', facts, { dependencies: 12 }), []);
+});
+
+test('constructor-over-injection: a registered constructor long-parameter-list reported before still has a finding; value parameters do not count (#523)', () => {
+  const regd = (owner, params, extra = {}) => [
+    mod(`src/${owner}.cs`), sym('class', `src/${owner}.cs`, owner, { kind: 'class' }),
+    sym('method', `src/${owner}.cs`, `${owner}.${owner}`, { params, owner, ...extra }),
+    edge('CONTAINS', `class:src/${owner}.cs#${owner}`, `method:src/${owner}.cs#${owner}.${owner}`),
+    edge('DEPENDS_ON', 'module:src/Startup.cs', `module:src/${owner}.cs`, { via: 'container', container: 'microsoft-di', service: owner, implementation: owner, lifetime: 'scoped' }),
+  ];
+  const facts = [mod('src/Startup.cs'), ...regd('Seven', 7), ...regd('Six', 6), ...regd('Tokened', 8, { params_value: 2 }), ...regd('Valued', 9, { params_value: 1 })];
+  // Seven parameters were a long parameter list before (threshold 6), so they are over-injection now.
+  const over = run('local.constructor-over-injection', facts);
+  assert.deepEqual(keys(over), ['method:src/Seven.cs#Seven.Seven', 'method:src/Valued.cs#Valued.Valued']);
+  const v = over.find((d) => d.key.endsWith('Valued.Valued'));
+  assert.equal(v.title, 'Valued has 8 constructor-injected dependencies (threshold 6)');
+  assert.equal(v.measurements['class.dependencies'], 8);
+  assert.equal(v.evidence[0].summary, '9 constructor parameters, 8 of them services (1 value or cancellation parameter not counted)');
+  assert.deepEqual(run('local.long-parameter-list', facts), []);
 });
 
 test('large-class counts methods or lines; large-module counts sloc and skips tests', () => {

@@ -7,7 +7,7 @@ forces:
   - 'Constructor over-injection: the container hides the cost of each new dependency'
   - 'Unrelated changes meet in one file'
 applicability_signals:
-  - { id: many-dependencies, description: 'The constructor takes many injected services', predicate: { metric: class.dependencies, op: '>', value: 8 } }
+  - { id: many-dependencies, description: 'The constructor takes many injected services', predicate: { metric: class.dependencies, op: '>', value: 6 } }
   - { id: many-methods, description: 'Class has many methods', predicate: { metric: class.methods, op: '>=', value: 20 } }
 required_evidence: ['symbol reference graph', 'test coverage map']
 preconditions:
