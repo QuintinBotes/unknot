@@ -529,11 +529,11 @@ The rules apply to C# classes, recognized HTTP actions, and attribute objects co
 
 These are heuristics and each finding says so in its `thresholds`. `unknot learn propose` writes changes to them (see [learning.md](learning.md)).
 
-`detectors.<id>.exclude` is a list of scoped exclusions: the detector reports nothing on a subject that has every trait a rule names. A rule names one or more of `member_kind` (`constructor`), `di_registered` (`true`: a DI container registration resolves the subject's class) and `decorators` (each must be on the subject or its class). `diagnose --json` counts what they dropped in `stats.excluded`. `unknot learn propose` suggests rules from repeated `wrong` rejections ([learning.md](learning.md#scoped-exclusions)).
+`detectors.<id>.exclude` is a list of scoped exclusions: the detector reports nothing on a subject that has every trait a rule names. A rule names one or more of `member_kind` (`constructor`), `di_registered` (`true`: a DI container registers the subject's class, by the test `local.constructor-over-injection` uses) and `decorators` (each must be on the subject or its class). `diagnose --json` counts what they dropped in `stats.excluded`, and closes open findings a newly accepted rule matches. `unknot learn propose` suggests rules from repeated `wrong` rejections ([learning.md](learning.md#scoped-exclusions)).
 
 ```yaml
 detectors:
-  local.long-parameter-list:
+  local.constructor-over-injection:
     exclude:
       - member_kind: constructor
         di_registered: true

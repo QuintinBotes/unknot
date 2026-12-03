@@ -7,6 +7,7 @@
 // never edits accepted configuration.
 
 import { nowISO } from '../core/clock.mjs';
+import { classRegistration, isConstructor } from '../diagnose/detectors/local.mjs';
 
 const PRIOR = { accepted: 2, rejected: 2 }; // Beta(2,2): neutral, and slow to swing on a few votes
 
@@ -100,8 +101,8 @@ export function thresholdProposals(feedback, config, { minDecisions = 4, maxPrec
 
 /**
  * Structural traits of a finding's subject that a scoped exclusion can name (#529), read from the
- * graph: a constructor, a class the DI container resolves (a RESOLVES_TO edge into it), and the
- * decorators on the member or its class. Null when the subject is not in the graph.
+ * graph: a constructor, a class a DI container registers (the same test constructor-over-injection
+ * uses, #523), and the decorators on the member or its class. Null when the subject is not in the graph.
  */
 export function findingTraits(graph, finding) {
   const id = [finding.key, ...(finding.evidence ?? []).map((e) => e.ref)].find((r) => r && graph.node(r));
@@ -109,10 +110,9 @@ export function findingTraits(graph, finding) {
   if (!n) return null;
   const cls = n.type === 'class' ? n : graph.parent(n.id);
   const owner = cls?.type === 'class' ? cls : null;
-  const short = String(n.name ?? '').split('.').pop();
   const traits = {};
-  if (n.type !== 'class' && (n.attrs?.kind === 'constructor' || short === 'constructor' || short === '__init__' || (owner && short === owner.name))) traits.member_kind = 'constructor';
-  if (owner && graph.in(owner.id, 'RESOLVES_TO').length) traits.di_registered = true;
+  if (n.type !== 'class' && (n.attrs?.kind === 'constructor' || isConstructor(n) || (owner && String(n.name ?? '').split('.').pop() === owner.name))) traits.member_kind = 'constructor';
+  if (owner && classRegistration(graph, owner)) traits.di_registered = true;
   const decorators = [...new Set([...(n.attrs?.decorators ?? []), ...(n !== owner ? owner?.attrs?.decorators ?? [] : [])].map(String))];
   if (decorators.length) traits.decorators = decorators;
   return traits;

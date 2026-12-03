@@ -275,7 +275,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   if ((!history?.window_measured || history.contributor_gap) && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
-  let excluded = 0;
+  const excluded = new Set(); // fingerprints an accepted scoped exclusion hides this run
   const sourceRefs = edgeSourceRefs(ctx);
   for (const d of detectors) {
     try {
@@ -286,7 +286,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
       // A detector run for named kinds keeps only those.
       for (const draft of out) {
         if (d.onlyKinds && !d.onlyKinds.includes(draft.kind)) continue;
-        if (rules.length && rules.some((r) => ruleMatches(r, findingTraits(g, draft)))) excluded++;
+        if (rules.length && rules.some((r) => ruleMatches(r, findingTraits(g, draft)))) excluded.add(fingerprintOf(draft));
         else drafts.push({ draft, detector: d });
       }
     } catch (err) {
@@ -336,11 +336,13 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     // Findings that were open in this scope and are no longer detected are resolved; one folded into
     // another finding says which.
     const replacedBy = new Map(out.flatMap((b) => (b.replaces ?? []).map((fp) => [fp, b.id])));
-    if (!only) {
+    // A finding an accepted exclusion now hides is closed even when only some detectors ran.
+    if (!only || excluded.size) {
       for (const row of ctx.store.all("SELECT id, version, body FROM findings WHERE status = 'open'")) {
         const body = JSON.parse(row.body);
         if (seen.has(body.fingerprint) || !inScope(body)) continue;
-        if (heldKinds.has(body.kind)) {
+        if (only && !excluded.has(body.fingerprint)) continue;
+        if (heldKinds.has(body.kind) && !excluded.has(body.fingerprint)) {
           held.push(body.id);
           continue;
         }
@@ -368,7 +370,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     open: ranked.length,
     suppressed: persisted.filter((f) => f.status === 'suppressed').length,
     accepted: persisted.filter((f) => f.status === 'accepted').length,
-    ...(excluded && { excluded }),
+    ...(excluded.size && { excluded: excluded.size }),
     by_category: Object.fromEntries([...new Set(ranked.map((f) => f.category))].map((c) => [c, ranked.filter((f) => f.category === c).length])),
     duration_ms: Date.now() - t0,
     objective,

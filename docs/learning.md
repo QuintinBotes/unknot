@@ -106,10 +106,10 @@ When the findings rejected as `wrong` share a structural reason, a threshold is 
 | Trait | Holds when |
 |---|---|
 | `member_kind: constructor` | the subject is a constructor (`constructor`, `__init__`, or a method named after its class) |
-| `di_registered: true` | the subject's class is resolved by a DI container registration (a `RESOLVES_TO` edge from the DI adapter) |
+| `di_registered: true` | a DI container registers the subject's class, from its interface or as itself (`AddScoped<Foo>()`): the same test `local.constructor-over-injection` uses |
 | `decorators: [...]` | the subject or its class carries every listed decorator |
 
-No rule is proposed that a finding you accepted from that detector matches, or that the configuration already has. The proposal says how many open findings the rule would hide. For example, five long-parameter-list findings on registered service constructors rejected as wrong give `local.long-parameter-list.exclude: + {"member_kind":"constructor","di_registered":true}`. Path globs are not proposed (use `scope.exclude`), and generated code is kept out of the map already (`generated_paths`). A self-registration (`AddScoped<Foo>()`) has no `RESOLVES_TO` edge, so its class does not count as registered.
+No rule is proposed that a finding you accepted from that detector matches, or that the configuration already has. The proposal says how many open findings the rule would hide. For example, five constructor-over-injection findings rejected as wrong on deliberate orchestrators give `local.constructor-over-injection.exclude: + {"member_kind":"constructor","di_registered":true}`. Once a person accepts a rule, the next `diagnose` closes the open findings it matches. Path globs are not proposed (use `scope.exclude`), and generated code is kept out of the map already (`generated_paths`).
 
 `unknot learn propose` writes the proposals into `.unknot/config.proposed.yaml` (a copy of your current `config.yaml` with `detectors.<id>.<option>` set, or a rule added to `detectors.<id>.exclude`), records a `config.proposed` ledger event, and prints each change with its reason. It replaces an existing proposal file, so accept or discard a pending proposal first.
 
