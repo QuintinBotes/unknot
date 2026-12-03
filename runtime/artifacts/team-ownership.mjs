@@ -1,8 +1,8 @@
 // Team ownership view (#533): which team owns each component, which co-change pairs cross a
 // team line (socio-technical congruence) and how much of each component only inactive authors
 // know. Components are source directories; the owner is the team most of a component's modules
-// are declared to (CODEOWNERS, OWNERS, catalog code roots), else its top window author, shown
-// only as the `email:<hash>` pseudonym the history and ownership adapters store.
+// are declared to (CODEOWNERS, OWNERS, catalog code roots). Commit authors never stand in for an
+// owner: people are not teams, and no individual reaches a graph fact (spec §21.3).
 
 import { IdMap, plain } from './mermaid.mjs';
 import { appModules, dirOf, isTestNode, tally } from './model.mjs';
@@ -44,22 +44,17 @@ export function teamOwnership(graph, maxNodes) {
   for (const t of graph.nodes('module')) if (isTestNode(t) && t.path && groups.has(keyOf(t))) compOf.set(t.id, keyOf(t));
   for (const [id, list] of groups) {
     const owners = new Map();
-    const authors = new Map();
     let inactive = 0;
     for (const m of list) {
       compOf.set(m.id, id);
       const o = declared(m);
       if (o) owners.set(o, (owners.get(o) ?? 0) + 1);
-      const a = m.attrs ?? {};
-      if (a.top_author) authors.set(a.top_author, (authors.get(a.top_author) ?? 0) + (a.window_commits ?? 0) * (a.top_author_share ?? 0));
-      if (a.inactive_contributors > 0) { inactive++; used.push(m); }
+      if (m.attrs?.inactive_contributors > 0) { inactive++; used.push(m); }
     }
     const [owner, n] = top(owners) ?? [];
-    const [author] = top(authors) ?? [];
     comps.push({
       component: id,
-      owner: owner ? name(owner) : author ?? null,
-      owner_source: owner ? 'declared' : author ? 'history' : null,
+      owner: owner ? name(owner) : null,
       ...(owner && { owned_modules: n }),
       modules: list.length,
       knowledge_loss: measured ? { files: inactive, of: list.length, share: +(inactive / list.length).toFixed(3) } : null,
@@ -87,7 +82,7 @@ export function teamOwnership(graph, maxNodes) {
   const ids = new IdMap('n');
   const gids = new IdMap('g');
   const lines = ['flowchart LR'];
-  for (const [owner, list] of Map.groupBy(shown, (c) => c.owner ?? 'No owner evidence')) {
+  for (const [owner, list] of Map.groupBy(shown, (c) => c.owner ?? 'No declared owner')) {
     lines.push(`  subgraph ${gids.get(owner)}["${plain(owner, 48)}"]`);
     for (const c of list) lines.push(`    ${ids.get(c.component)}["${plain(c.component, 48)}"]`);
     lines.push('  end');
@@ -95,16 +90,15 @@ export function teamOwnership(graph, maxNodes) {
   for (const p of drawnPairs) lines.push(`  ${ids.get(p.a)} -.->|"co-change ${p.weight}"| ${ids.get(p.b)}`);
   if (comps.length > shown.length) lines.push(`  ${ids.get('__more__')}["+${comps.length - shown.length} more components"]`);
 
-  const declaredCount = comps.filter((c) => c.owner_source === 'declared').length;
-  const historyCount = comps.filter((c) => c.owner_source === 'history').length;
+  const declaredCount = comps.filter((c) => c.owner).length;
   const teams = new Set(comps.map((c) => c.owner).filter(Boolean));
   const notes = [
-    `${comps.length} components by source directory and ${teams.size} owner${teams.size === 1 ? '' : 's'}. ${declaredCount} owned by declaration in CODEOWNERS or OWNERS or a catalog. ${historyCount} owned by their top author in the history window, shown as a hashed e-mail pseudonym. ${comps.length - declaredCount - historyCount} with no owner evidence.`,
-    crossing.length ? `${crossing.length} cross-team co-change pairs. Weight is shared commits summed over the file pairs that co-change.` : 'No co-change pair crosses an owner line, or co-change was not measured.',
+    `${comps.length} components by source directory and ${teams.size} owner${teams.size === 1 ? '' : 's'}. ${declaredCount} owned by declaration in CODEOWNERS or OWNERS or a catalog. ${comps.length - declaredCount} with no declared owner.`,
+    crossing.length ? `${crossing.length} cross-team co-change pairs. Weight is shared commits summed over the file pairs that co-change.` : 'No co-change pair crosses a declared owner line, or co-change was not measured.',
     ...crossing.slice(0, 10).map((p) => `Cross-team: ${p.a} owned by ${p.a_owner} changes with ${p.b} owned by ${p.b_owner} - co-change weight ${p.weight}.`),
-    ...comps.slice(0, maxNodes).map((c) => `Component ${c.component}: owner ${c.owner ?? 'unknown'}${c.owner_source ? ` by ${c.owner_source === 'declared' ? 'declaration' : 'history'}` : ''} - ${c.modules} modules - knowledge loss ${c.knowledge_loss ? `${c.knowledge_loss.files} of ${c.knowledge_loss.of} files = ${pct(c.knowledge_loss.share)}` : 'unknown'}.`),
+    ...comps.slice(0, maxNodes).map((c) => `Component ${c.component}: owner ${c.owner ?? 'no declared owner'} - ${c.modules} modules - knowledge loss ${c.knowledge_loss ? `${c.knowledge_loss.files} of ${c.knowledge_loss.of} files = ${pct(c.knowledge_loss.share)}` : 'unknown'}.`),
     measured ? 'Knowledge loss counts files with no commit in the history window whose most recent authors have not committed anywhere in the repository in that window.'
-      : 'Contributor history was not measured (no git history, or module.knowledge-concentration is disabled): history owners and knowledge loss are unknown.',
+      : 'Contributor history was not measured (no git history, or module.knowledge-concentration is disabled): knowledge loss is unknown.',
   ];
   return { mermaid: lines.join('\n'), components: comps, cross_team_pairs: crossing, notes, evidence: tally([...mods, ...used]) };
 }
