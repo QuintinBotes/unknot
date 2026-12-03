@@ -6,7 +6,7 @@
 
 import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
-import { DELEGATION_DEFAULTS, allDelegations, coverageProblems, delegatedSlices, delegationValidity, draftDelegation, getDelegation, recordDelegation, revokeDelegation } from '../../policy/delegations.mjs';
+import { DELEGATION_DEFAULTS, allDelegations, coverageProblems, delegatedSlices, delegationRole, delegationValidity, draftDelegation, getDelegation, recordDelegation, revokeDelegation } from '../../policy/delegations.mjs';
 import { output, prompt, requireHumanTTY, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
@@ -28,8 +28,7 @@ async function approve(flags) {
   const { ctx, cfg } = open(flags);
   const reg = cfg.config.approvers?.[approver];
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
-  const role = flags.role ?? (reg.roles.length === 1 ? reg.roles[0] : null);
-  if (!role) throw new UnknotError('UK_CONFIG_INVALID', `${approver} holds ${reg.roles.join(', ')}; name the one this delegation signs as with --role`);
+  const role = delegationRole(cfg.config, reg.roles ?? [], { role: flags.role ?? null, maxRisk: flags.max_risk ?? flags['max-risk'] ?? DELEGATION_DEFAULTS.max_risk });
   const delegation = draftDelegation(ctx, {
     cfg,
     scope,
@@ -62,7 +61,7 @@ async function approve(flags) {
   const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
   process.stderr.write(`key unlocked for ${approver}\n`);
   const row = recordDelegation(ctx, { config: cfg.config, delegation, approver, privateKey: key, actor: `human:${approver}` });
-  output(`Recorded ${row.id}. Revoke it any time with: unknot delegate revoke ${row.id} --reason "..."`);
+  output(`Recorded ${row.id}. Revoke it any time with: unknot delegate revoke ${row.id} --as ${approver} --reason "..."`);
 }
 
 function status(positional, flags) {

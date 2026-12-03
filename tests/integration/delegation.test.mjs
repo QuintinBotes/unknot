@@ -441,3 +441,48 @@ test('a delegation is not signed from a detached HEAD or a slice branch without 
   assert.throws(() => D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', baseBranch: 'nope' }), /does not exist/);
   assert.equal(D.draftDelegation(ctx, { cfg, scope: ['src/**'], role: 'code-owner', baseBranch: main }).base_branch, main);
 });
+
+test('delegate approve signs as the role a change approval needs, and refuses one that could cover nothing (#512)', async () => {
+  const { DEFAULT_CONFIG } = await import('../../runtime/policy/defaults.mjs');
+  const config = DEFAULT_CONFIG;
+  const both = ['code-owner', 'affected-owner'];
+  assert.equal(D.delegationRole(config, both), 'code-owner', 'a two-role approver defaults to the low-risk role');
+  assert.equal(D.delegationRole(config, both, { role: 'code-owner' }), 'code-owner');
+  assert.throws(() => D.delegationRole(config, both, { role: 'affected-owner' }), /must sign as code-owner .*not affected-owner/);
+  assert.throws(() => D.delegationRole(config, ['affected-owner']), /signs as code-owner, which this approver does not hold/);
+  // Default approvals.medium needs two roles, which no one-role delegation covers: say so before signing.
+  assert.throws(() => D.delegationRole(config, both, { maxRisk: 'medium' }), /approvals\.medium needs affected-owner and code-owner.*--max-risk low/);
+  // With one role per level, either level's role works up to medium; the default is the medium level's.
+  const single = { ...config, approvals: { ...config.approvals, medium: ['affected-owner'] } };
+  assert.equal(D.delegationRole(single, both, { maxRisk: 'medium' }), 'affected-owner');
+  assert.equal(D.delegationRole(single, both, { maxRisk: 'medium', role: 'code-owner' }), 'code-owner');
+  const src = readFileSync(new URL('../../runtime/cli/commands/delegate.mjs', import.meta.url), 'utf8');
+  assert.match(src, /unknot delegate revoke \$\{row\.id\} --as \$\{approver\}/, 'the printed revoke command carries --as, which revoke requires');
+});
+
+test('a one-role delegation never covers a slice whose approval needs several roles (#512)', { timeout: 60_000 }, async () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-deleg-roles-'));
+  for (const d of ['src', 'test']) mkdirSync(join(dir, d));
+  writeFileSync(join(dir, 'src/util.mjs'), 'export const total = (xs) => xs.reduce((a, b) => a + b, 0);\n');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+  g(dir, 'init', '-q');
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'init');
+  const pub = generateApproverKey('erin', 'correct horse battery');
+  const ctx = openProject(dir, { create: true });
+  // Default approvals: medium needs code-owner AND affected-owner; erin holds only affected-owner.
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML({ version: 1, mode: 'governed', approvers: { erin: { roles: ['affected-owner'], public_key: pub } } }));
+  g(dir, 'add', '-A');
+  g(dir, 'commit', '-qm', 'cfg');
+  recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
+  const cfg = loadConfig(ctx);
+  const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Split util', proposal: { slices: [{ objective: 'Move total', kind: 'code', scope: { include: ['src/util.mjs'] }, surfaces: { module_boundary: true } }] } });
+  const slice = loadSlice(ctx, slices[0].id);
+  assert.equal(slice.risk, 'medium');
+  assert.throws(() => D.delegationRole(cfg.config, ['affected-owner'], { maxRisk: 'medium' }), /approvals\.medium needs affected-owner and code-owner/);
+  // Signed directly (bypassing the CLI's role check), it still covers nothing that needs two roles.
+  D.recordDelegation(ctx, { config: cfg.config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxRisk: 'medium', role: 'affected-owner' }), approver: 'erin', privateKey: loadApproverKey('erin', 'correct horse battery') });
+  const got = D.delegationFor(ctx, { cfg, slice });
+  assert.equal(got.delegation, null, 'a one-role delegation does not approve a plan that needs two roles');
+  assert.match(got.reasons.join(' '), /needs affected-owner\+code-owner from 1 approver/);
+});
