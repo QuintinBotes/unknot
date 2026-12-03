@@ -92,6 +92,24 @@ test('C#: three methods switching on one enum are a repeated switch; type patter
   assert.equal(run('local.repeated-switch', facts, { places: 4 }).length, 0);
 });
 
+test('Java: arrow cases are labels, in a switch statement and a switch expression', () => {
+  const java = `class Shapes {
+    int area(Kind k) {
+        switch (k) {
+            case CIRCLE -> { return 1; }
+            case SQUARE -> { return 2; }
+            default -> { return 0; }
+        }
+    }
+    int sides(Kind k) { return switch (k) { case CIRCLE -> 0; case SQUARE -> k == null ? 1 : 4; default -> 3; }; }
+}
+`;
+  assert.deepEqual(switchSites(lex(java, 'java')), [
+    { line: 3, on: null, labels: ['CIRCLE', 'SQUARE'] },
+    { line: 9, on: null, labels: ['CIRCLE', 'SQUARE'] },
+  ]);
+});
+
 test('TS: the same literal label set switched on in three functions is a repeated switch; other sets are not', () => {
   const sw = (labels) => `switch (e.kind) { ${labels.map((l) => `case '${l}': return 1;`).join(' ')} default: return 0; }`;
   const facts = ts({
