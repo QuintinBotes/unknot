@@ -144,6 +144,7 @@ A map from a lowercase name (`^[a-z][a-z0-9_]*$`) to an argument vector (list of
 | `contract`, `performance` | Obligations for treatments T3, T5, T7, T9 (contract) and T3, T6, T7 (performance). |
 | `migration_rehearsal` | `migration-rehearsal` obligation on database slices. |
 | `iac_validate` | IaC validation on infrastructure slices. |
+| `test_mutation` | `mutation` obligation on code slices: mutation testing of the touched lines on the baseline (see [`verify`](#verify)). |
 
 Any other name can be run by hand with `unknot exec <name> [args]`. If an obligation needs a command you have not configured, it becomes a human-attestation obligation and says so. `unknot init` detects `build`, `test_unit`, `test_integration`, `lint`, `typecheck` and `format_check` from `package.json`, Python, Go, Cargo, Maven, Gradle and Makefile projects. It reads files and runs nothing.
 
@@ -280,6 +281,36 @@ quality:
 During verification the runtime runs that command inside an OS sandbox on two disposable worktrees, the baseline and the staged patch. Both commands must pass and produce readable reports. For each changed file, verification divides the number of executed changed baseline lines by the total baseline lines removed or replaced. The default requires every line. A file with no touched baseline line, no covered line, or a share below the configured minimum needs human attestation. The proof bundle records both executions and each file's covered share and missing lines in `verification.json`. With no coverage command it records that coverage was unmeasured.
 
 A person can set the minimum between 0 and 1 in accepted configuration. An unaccepted configuration change can only raise it. An imported report can inform planning and explanations. Only coverage measured by the verification run can pass this check.
+
+### `verify`
+
+| Key | Type, default | Meaning |
+|---|---|---|
+| `mutation_floor` | fraction from 0 to 1, `0.8` | Minimum share of mutants on touched lines that the baseline tests must kill (the `mutation` obligation). An unaccepted configuration change can only raise it. |
+| `mutation_report` | relative path, `reports/mutation/mutation.json` | Fresh mutation-testing-elements JSON report written by `commands.test_mutation` in the measurement worktree. |
+
+### Mutation testing on touched lines
+
+Coverage shows that tests ran the changed lines. It does not show that they check them: a test with no assertion executes every line. Set `commands.test_mutation` to add a `mutation` obligation to code slices. Nothing changes until it is set.
+
+During verification the runtime creates a disposable worktree at the baseline commit and runs the command there, inside an OS sandbox, with the baseline's own tests. The slice's patch is not applied, so it cannot weaken the tests being measured. The command must pass and write a fresh report at `verify.mutation_report`. A report already present before the command runs fails the check. The runtime counts only mutants that start on a baseline line the slice changes, whatever the tool mutated. `Killed` and `Timeout` count as killed, `Survived` and `NoCoverage` as not killed, and other statuses (`CompileError`, `RuntimeError`, `Ignored`, `Pending`) are left out. The obligation passes when killed / counted is at least `verify.mutation_floor`. Below the floor it fails and names each surviving mutant as `path:line:column mutator (status)`. A slice that touches no baseline line (only additions), or whose touched lines have no counted mutant, needs a person to attest. The evidence record and the proof bundle's `verification.json` (`touched_mutation`) keep the execution, report digest, per-file counts and the surviving mutants. Changing the command, report path or floor voids an earlier pass.
+
+The report format is [mutation-testing-elements](https://github.com/stryker-mutator/mutation-testing-elements) JSON: a `files` object of `{ mutants: [{ status, mutatorName, location: { start: { line, column } } }] }` keyed by path. Paths can be relative to the worktree, or absolute (resolved against `projectRoot` when the report has one). Paths outside the worktree are ignored. In any argument of the command, `{touched}` is replaced by the touched baseline lines as comma-separated `path:start-end` ranges. That is Stryker's `--mutate` syntax, so Stryker mutates only those lines.
+
+```yaml
+commands:
+  test_mutation: ["node", "node_modules/@stryker-mutator/core/bin/stryker.js", "run", "--reporters", "json", "--mutate", "{touched}"]
+verify:
+  mutation_floor: 0.8
+  mutation_report: reports/mutation/mutation.json
+```
+
+- **Stryker (JavaScript, TypeScript)**: the `json` reporter writes `reports/mutation/mutation.json`, the default `mutation_report`. Configure the test runner in `stryker.config.json` as usual. Stryker's `.stryker-tmp` folder is created inside the worktree, which the sandbox allows. Stryker's parent process listens on a local TCP port for its workers' logs, so it needs `security.sandbox_loopback: true`; without it the run fails with `listen EPERM`.
+- **Stryker.NET**: add the `json` reporter (`--reporter json`). By default it writes under a dated folder (`StrykerOutput/<date>/reports/mutation-report.json`), so pass a fixed `--output` folder (for example `--output StrykerOutput`) and point `mutation_report` at `StrykerOutput/reports/mutation-report.json`. Leave `{touched}` out: Stryker.NET's own mutate filter has another syntax. It mutates the whole project and the runtime scores only the touched lines.
+- **PIT (Java)**: PIT has no mutation-testing-elements output of its own. The third-party `io.github.wmaarts:pitest-mutation-testing-elements-plugin` adds a `JSON` output format. Point `mutation_report` at the file it writes under PIT's report directory. PIT runs over its configured target classes, and the runtime scores the touched lines.
+- **mutmut (Python)**: mutmut does not write mutation-testing-elements JSON, so it cannot be used directly. A wrapper command that runs mutmut and converts its results into this format works.
+
+On a large project a run without a touched-line filter can take a long time. `limits.max_runtime_minutes` bounds it, and a timeout makes the obligation inconclusive.
 
 ### `security`
 

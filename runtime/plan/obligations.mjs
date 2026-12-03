@@ -11,6 +11,7 @@ import { detectHookSystems, onPath } from './hooks.mjs';
 export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => matchAny(p, DEP_MANIFESTS));
 
 export const TOUCHED_COVERAGE_DESCRIPTION = 'Baseline tests execute the touched lines and the tests pass after the change';
+export const MUTATION_DESCRIPTION = 'Baseline tests kill at least verify.mutation_floor of the mutants on the touched lines';
 
 // `command_name` names the configured command, so verify runs the accepted config's current form of it (#499).
 const ob = (kind, description, { command = null, command_name = null, builtin = null, requires_human = false } = {}) => ({ kind, description, command, ...(command_name && command && { command_name }), builtin, requires_human });
@@ -61,6 +62,10 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (c.test_coverage) out.push(ob('characterization', TOUCHED_COVERAGE_DESCRIPTION,
       { command: c.test_coverage, command_name: 'test_coverage', builtin: 'touched-coverage' }));
     else out.push(ob('characterization', 'Behaviour of the touched code is pinned by tests that pass before and after the change', { command: c.test_unit ?? null, command_name: 'test_unit', requires_human: !c.test_unit }));
+  }
+  // Only a configured mutation command adds this obligation; it never replaces another (#528).
+  if (c.test_mutation && slice.kind === 'code' && !plannedDocsOnly(slice) && (slice.treatment === undefined || ['T1', 'T2', 'T4', 'T5', 'T8'].includes(slice.treatment))) {
+    out.push(ob('mutation', MUTATION_DESCRIPTION, { command: c.test_mutation, command_name: 'test_mutation', builtin: 'touched-mutation' }));
   }
   if (c.sast && (config.security.sast === 'required' || (config.security.sast === 'required_for_high_risk' && high))) {
     out.push(ob('security-scan', 'Static analysis reports no new issues', { command: c.sast, command_name: 'sast' }));

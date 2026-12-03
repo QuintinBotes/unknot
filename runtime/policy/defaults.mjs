@@ -42,6 +42,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   repository: { publishes_api: true },
   architecture: { rules: {} },
   quality: { forbid_new_cycles: true, public_api_compatibility: 'required', max_complexity_increase: 0, min_touched_coverage: 1, coverage_report: 'coverage/lcov.info' },
+  verify: { mutation_floor: 0.8, mutation_report: 'reports/mutation/mutation.json' },
   security: {
     secrets_scan: 'required',
     sast: 'required_for_high_risk',

@@ -299,6 +299,21 @@
         }
       }
     },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mutation_floor": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "mutation_report": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
     "security": {
       "type": "object",
       "additionalProperties": false,

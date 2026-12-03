@@ -10,7 +10,7 @@ import { LADDERS, MODES, modeRank } from './defaults.mjs';
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 
 // Top-level keys with an explicit tighten-only rule below (or org-only metadata).
-const HANDLED = new Set(['architecture', 'max_mode', 'mode', 'scope', 'protected_paths', 'generated_paths', 'limits', 'repository', 'quality', 'security', 'database', 'infrastructure', 'approvals', 'approvers', 'approvers_locked', 'mcp', 'network', 'telemetry', 'retention', 'forbid_executables', 'version', 'require_signed', 'evidence', 'apply']);
+const HANDLED = new Set(['architecture', 'max_mode', 'mode', 'scope', 'protected_paths', 'generated_paths', 'limits', 'repository', 'quality', 'security', 'database', 'infrastructure', 'approvals', 'approvers', 'approvers_locked', 'mcp', 'network', 'telemetry', 'retention', 'forbid_executables', 'version', 'require_signed', 'evidence', 'apply', 'verify']);
 
 /** Deep-merge `over` onto `base` (plain override). Used for repo-over-defaults. */
 export function overlay(base, over) {
@@ -121,6 +121,8 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
     set('quality.min_touched_coverage', Math.max(c.quality.min_touched_coverage ?? 1, org.quality.min_touched_coverage));
   }
   if (unruledKeys === 'replace' && org.quality?.coverage_report) set('quality.coverage_report', org.quality.coverage_report);
+  if (org.verify?.mutation_floor != null) set('verify.mutation_floor', Math.max(c.verify?.mutation_floor ?? 0.8, org.verify.mutation_floor));
+  if (unruledKeys === 'replace' && org.verify?.mutation_report) set('verify.mutation_report', org.verify.mutation_report);
   if (org.quality?.max_complexity_increase != null) {
     set('quality.max_complexity_increase', minNum(c.quality.max_complexity_increase, org.quality.max_complexity_increase));
   }
