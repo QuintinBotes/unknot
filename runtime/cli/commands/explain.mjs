@@ -87,8 +87,9 @@ export function renderExplain(out) {
   for (const [key, heading] of QUESTIONS) lines.push('', heading, answer(key, out[key]));
   lines.push('', 'Alternatives', bullets(out.alternatives.map((alternative) => `${alternative.id}: ${alternative.summary}`)));
   if (out.pattern_fit.length) lines.push('', 'Pattern fit', bullets(out.pattern_fit.map((fit) => `${fit.id}: ${fit.fit}${fit.reasons?.length ? ` (${fit.reasons.join('; ')})` : ''}`)));
-  lines.push('', `Priority: ${out.priority.score}`);
-  if (out.impact) lines.push(`Impact: ${out.impact.value} (${out.impact.measure}; change-frequency multiplier ${out.impact.churn_multiplier ?? 'unmeasured'}${out.impact.function_churn_multiplier ? `, function change-frequency multiplier ${out.impact.function_churn_multiplier}` : ''})`);
+  const pf = out.priority.factors;
+  lines.push('', `Priority: ${out.priority.score}${pf ? ` (benefit ${pf.benefit} × evidence ${pf.evidence} × reversibility ${pf.reversibility} ÷ (blast ${pf.blast} × cost ${pf.cost} × uncertainty ${pf.uncertainty}))` : ''}`);
+  if (out.impact) lines.push(`Impact: ${out.impact.value} (${out.impact.measure}; ${out.measurements['module.stable_abstraction'] ? 'stable base or interface, scored as essential; ' : ''}change-frequency multiplier ${out.impact.churn_multiplier ?? 'unmeasured'}${out.impact.function_churn_multiplier ? `, function change-frequency multiplier ${out.impact.function_churn_multiplier}` : ''})`);
   if (out.yearly_interest) {
     const y = out.yearly_interest;
     lines.push('', y.basis, y.formula, y.low === null ? 'Unmeasured: ' + y.reason : `${y.low}–${y.high} ${y.unit}`);
