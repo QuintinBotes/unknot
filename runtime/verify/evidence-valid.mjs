@@ -5,6 +5,7 @@
 import { digest } from '../core/canonical.mjs';
 import { architecturePolicyDigest } from '../graph/architecture-rules.mjs';
 import { coveragePolicyDigest } from './touched-coverage.mjs';
+import { mutationPolicyDigest } from './touched-mutation.mjs';
 
 export function evidenceValid(ctx, slice, o, config) {
   if (o.status !== 'pass' || !o.evidence_id) return false;
@@ -18,6 +19,8 @@ export function evidenceValid(ctx, slice, o, config) {
   if (o.kind === 'characterization' && config.commands?.test_coverage && record.kind !== 'human') {
     if (!record.touched_coverage?.measured || record.touched_coverage.policy_digest !== coveragePolicyDigest(config)) return false;
   }
+  if (o.kind === 'mutation' && record.kind !== 'human' && (record.kind !== 'builtin' || !record.touched_mutation?.measured ||
+      record.touched_mutation.policy_digest !== mutationPolicyDigest(config))) return false;
   const want = digest(record);
   for (const e of ctx.store.all("SELECT payload FROM events WHERE type = 'evidence.recorded' AND slice_id = ?", slice.id)) {
     const p = JSON.parse(e.payload);

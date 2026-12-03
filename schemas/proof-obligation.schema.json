@@ -130,7 +130,8 @@
         "no-new-cycles",
         "diff-budget",
         "scope-check",
-        "transform-reproducible"
+        "transform-reproducible",
+        "mutation"
       ]
     },
     "obligation": {

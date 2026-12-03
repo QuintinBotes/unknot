@@ -5,7 +5,7 @@
 // pushes or deploys.
 
 import { upgradeHold } from '../plan/upgrade.mjs';
-import { TOUCHED_COVERAGE_DESCRIPTION } from '../plan/obligations.mjs';
+import { MUTATION_DESCRIPTION, TOUCHED_COVERAGE_DESCRIPTION } from '../plan/obligations.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { nowISO } from '../core/clock.mjs';
@@ -302,10 +302,12 @@ export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   });
   // A human fallback applied to the previous diff. Give a changed patch its own measurement.
   if (slice.diff_hash !== diff_hash) {
-    ctx.store.run(`UPDATE proof_obligations SET requires_human = 0,
-      body = json_set(body, '$.requires_human', json('false'), '$.description', ?)
-      WHERE slice_id = ? AND requires_human = 1 AND json_extract(body, '$.builtin') = 'touched-coverage'
-      AND json_type(body, '$.command') = 'array'`, TOUCHED_COVERAGE_DESCRIPTION, sliceId);
+    for (const [builtin, description] of [['touched-coverage', TOUCHED_COVERAGE_DESCRIPTION], ['touched-mutation', MUTATION_DESCRIPTION]]) {
+      ctx.store.run(`UPDATE proof_obligations SET requires_human = 0,
+        body = json_set(body, '$.requires_human', json('false'), '$.description', ?)
+        WHERE slice_id = ? AND requires_human = 1 AND json_extract(body, '$.builtin') = ?
+        AND json_type(body, '$.command') = 'array'`, description, sliceId, builtin);
+    }
   }
   // Any previous verification described a different diff.
   ctx.store.run("UPDATE proof_obligations SET status = 'open', evidence_id = NULL, version = version + 1 WHERE slice_id = ? AND requires_human = 0", sliceId);

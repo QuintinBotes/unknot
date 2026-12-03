@@ -163,6 +163,7 @@ An obligation is something that must be true before a slice is accepted. The run
 | `scope-check`, `diff-budget`, `parse`, `secrets-scan`, `no-new-cycles`, `api-compatibility`, `architecture-fitness` | Built-in checks over the worktree and the re-mapped graph |
 | `lint`, `typecheck`, `unit`, `integration`, `contract`, `security-scan`, `migration-rehearsal`, `performance` | Your configured commands, run through the broker |
 | `characterization` | Tests that pin current behaviour, passing before and after |
+| `mutation` | With `commands.test_mutation` set: the baseline tests kill at least `verify.mutation_floor` of the mutants on the touched lines |
 | `infra-plan` | The saved plan has no unapproved delete or replace and matches the approved plan hash |
 | `reconciliation`, `rollback-rehearsal`, `human-review` | A human attestation |
 

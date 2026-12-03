@@ -9,24 +9,48 @@ import { brokerExec } from '../broker/broker.mjs';
 import { digest, randomId, sha256 } from '../core/canonical.mjs';
 import { resolveInside } from '../core/paths.mjs';
 
-function baselineLines(worktree, baseline, path) {
+/** Changed baseline lines; with `around`, a pure insertion (`-N,0`) adds the baseline lines N and N+1 it sits between. */
+export function baselineLines(worktree, baseline, path, { around = false } = {}) {
   const diff = git(worktree, ['--literal-pathspecs', 'diff', '--cached', '--no-renames', '--no-ext-diff',
     '--no-textconv', '--unified=0', baseline, '--', path]).stdout;
+  const created = /^--- \/dev\/null$/m.test(diff);
   const lines = [];
+  const add = (n) => n >= 1 && lines.at(-1) !== n && lines.push(n);
   for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gm)) {
     const start = Number(hunk[1]);
     const count = Number(hunk[2] ?? 1);
-    for (let n = start; n < start + count; n++) lines.push(n);
+    if (around && count === 0 && !created) [start, start + 1].forEach(add);
+    for (let n = start; n < start + count; n++) add(n);
   }
   return lines;
 }
 
-function reportPath(root, path) {
+export function reportPath(root, path, what = 'coverage') {
   const target = resolveInside(root, path, { allowRoot: false });
   if (isAbsolute(path) || path.split(/[\\/]/).some((s) => ['..', '.git', '.unknot'].includes(s)) || target.real !== target.abs || target.isSymlink) {
-    throw new Error('coverage report must be a regular file inside the measurement worktree');
+    throw new Error(`${what} report must be a regular file inside the measurement worktree`);
   }
   return target.abs;
+}
+
+/** The changed baseline lines of each path the index of `tree` changes against `baseline`. */
+export function touchedLines(tree, baseline, options) {
+  const touched = new Map();
+  const changed = git(tree, ['diff', '--cached', '--name-only', '--no-renames', '-z', baseline]).stdout.split('\0').filter(Boolean);
+  for (const path of changed) touched.set(path, baselineLines(tree, baseline, path, options));
+  return touched;
+}
+
+/** The text of a fresh report the measured command wrote: one regular file, no link, up to 64 MiB. */
+export function readReport(root, path, what = 'coverage') {
+  const fd = openSync(reportPath(root, path, what), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024 * 1024) throw new Error(`${what} report must be a single regular file up to 64 MiB`);
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 async function measure(ctx, { config, run, slice, obligation, patch }) {
@@ -34,11 +58,7 @@ async function measure(ctx, { config, run, slice, obligation, patch }) {
   const tree = createWorktree(ctx, id, slice.baseline_commit, { files: config.apply?.worktree_files ?? [], protectedPaths: config.protected_paths ?? [] });
   try {
     if (patch) git(tree.path, ['apply', '--index', '--binary', '--whitespace=nowarn', '-'], { input: patch });
-    const touched = new Map();
-    if (patch) {
-      const changed = git(tree.path, ['diff', '--cached', '--name-only', '--no-renames', '-z', slice.baseline_commit]).stdout.split('\0').filter(Boolean);
-      for (const path of changed) touched.set(path, baselineLines(tree.path, slice.baseline_commit, path));
-    }
+    const touched = patch ? touchedLines(tree.path, slice.baseline_commit) : new Map();
     const paths = new Set(git(tree.path, ['ls-files', '-z']).stdout.split('\0').filter(Boolean));
     const report = config.quality.coverage_report ?? 'coverage/lcov.info';
     if (lstatSync(reportPath(tree.path, report), { throwIfNoEntry: false })) throw new Error('coverage report already exists before the configured command');
@@ -48,15 +68,8 @@ async function measure(ctx, { config, run, slice, obligation, patch }) {
       obligation, sliceId: slice.id, diffHash: slice.diff_hash, timeoutMs: config.limits.max_runtime_minutes * 60_000,
     });
     if (record.verdict !== 'pass') return { record };
-    const fd = openSync(reportPath(tree.path, report), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024 * 1024) throw new Error('coverage report must be a single regular file up to 64 MiB');
-      const text = readFileSync(fd, 'utf8');
-      return { record, touched, report: readCoverage(text, { paths, root: tree.path }), digest: 'sha256:' + sha256(text) };
-    } finally {
-      closeSync(fd);
-    }
+    const text = readReport(tree.path, report);
+    return { record, touched, report: readCoverage(text, { paths, root: tree.path }), digest: 'sha256:' + sha256(text) };
   } finally {
     removeWorktree(ctx, id, { deleteBranch: true });
   }
