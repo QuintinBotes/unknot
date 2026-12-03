@@ -7,6 +7,9 @@ import * as K from '../../helpers/kernel.mjs';
 import { diagnose } from '../../../runtime/diagnose/engine.mjs';
 import { project } from '../../../runtime/graph/builder.mjs';
 import { nodeFact, edgeFact, prov } from '../../../runtime/graph/facts.mjs';
+import { Graph } from '../../../runtime/graph/graph.mjs';
+import { architectureViolations } from '../../../runtime/graph/architecture-rules.mjs';
+import { baselineFor } from '../../../runtime/graph/architecture-baseline.mjs';
 
 after(() => K.cleanup());
 const rules = {
@@ -144,4 +147,43 @@ test('freezing is deterministic and only committed fingerprints exempt matching 
   const added = cli(...gate);
   assert.equal(added.status, 1);
   assert.deepEqual(added.output.findings.map((f) => f.location), ['src/new.js:1']);
+});
+
+test('a cycles-free rule fires on the dependencies of a cycle between its slices and on nothing else', () => {
+  const graph = (pairs) => {
+    const g = new Graph();
+    for (const p of ['a/one.js', 'a/two.js', 'b/one.js', 'c/one.js']) g.addNode('module:' + p, 'module', { path: p });
+    for (const [from, to] of pairs) g.addEdge('IMPORTS', 'module:' + from, 'module:' + to);
+    return g;
+  };
+  const found = (pairs, slices = ['a', 'b']) => architectureViolations(graph(pairs), { slices: { 'cycles-free': slices } })
+    .map((v) => [v.id, v.edge.from, v.edge.to]).sort();
+  // a -> b -> a is a cycle between the slices: both of its dependencies are reported.
+  assert.deepEqual(found([['a/one.js', 'b/one.js'], ['b/one.js', 'a/two.js'], ['a/one.js', 'a/two.js']]),
+    [['slices', 'module:a/one.js', 'module:b/one.js'], ['slices', 'module:b/one.js', 'module:a/two.js']]);
+  // One direction only, a cycle inside a slice, a cycle with a module outside the slices: nothing.
+  assert.deepEqual(found([['a/one.js', 'b/one.js'], ['a/one.js', 'a/two.js'], ['a/two.js', 'a/one.js'],
+    ['b/one.js', 'c/one.js'], ['c/one.js', 'b/one.js']]), []);
+  // A slice listed as several selectors is one slice: a cycle between them stays inside it.
+  assert.deepEqual(found([['a/one.js', 'c/one.js'], ['c/one.js', 'a/one.js']], [['a', 'c'], 'b']), []);
+  assert.equal(found([['a/one.js', 'b/one.js'], ['b/one.js', 'c/one.js'], ['c/one.js', 'a/one.js']], [['a', 'c'], 'b']).length, 2);
+});
+
+test('an expected dependency with no code behind it is reported as an absence, and a present one is not', async () => {
+  const p = K.makeProject();
+  const observed = prov({ source_type: 'ast', extractor: 'fixture' });
+  const nodes = ['web/page.js', 'app/service.js', 'data/store.js'].map((path) => nodeFact('module', path, { path }, observed));
+  const edges = [edgeFact('IMPORTS', 'module:web/page.js', 'module:app/service.js', { line: 1 }, observed)];
+  project(p.ctx, [...nodes, ...edges], { commit: p.commit, observedAt: new Date().toISOString() });
+  const rules = { model: { expected: [{ from: 'web', to: 'app' }, { from: 'app', to: 'data' }] } };
+  const result = await diagnose(p.ctx, { config: K.cfg({ architecture: { rules } }), only: ['architecture'] });
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.findings.length, 1);
+  const [f] = result.findings;
+  assert.equal(f.kind, 'architecture.rule-violation');
+  assert.deepEqual([f.measurements.rule, f.measurements.edge_type, f.measurements.from, f.measurements.to], ['model', 'ABSENT', 'app', 'data']);
+  assert.match(f.title, /expects app to depend on data; the code does not/);
+  // An absence is fingerprinted like a violation, so a freeze can baseline it.
+  const frozen = baselineFor(architectureViolations(Graph.fromStore(p.ctx.store), rules)).violations;
+  assert.deepEqual(Object.keys(frozen), [f.fingerprint]);
 });
