@@ -83,6 +83,22 @@ test('distributed monolith signals contradict microservices', () => {
   assert.ok(r.views.build_deploy_coupling.notes.some((n) => /lockstep/.test(n)));
 });
 
+test('data ownership: a test module that writes a table is neither writer nor reader (#517)', () => {
+  const facts = [
+    mod('app/orders.py'), mod('app/tests/test_orders.py', { is_test: true }), mod('app/tests/conftest.py', { is_test: true }),
+    node('table', 'public.orders', { name: 'public.orders' }),
+    edge('MUTATES', 'module:app/orders.py', 'table:public.orders'),
+    edge('MUTATES', 'module:app/tests/test_orders.py', 'table:public.orders'),
+    edge('QUERIES', 'module:app/tests/conftest.py', 'table:public.orders'),
+  ];
+  const v = architectureViews(Graph.fromFacts(facts)).views.data_ownership;
+  assert.doesNotMatch(v.mermaid, /tests\//);
+  assert.doesNotMatch(v.mermaid, /class n\d+ shared/);
+  assert.match(v.mermaid, /writes/);
+  assert.doesNotMatch(v.mermaid, /reads/);
+  assert.match(v.notes[0], /^1 table; 0 with more than one writer/);
+});
+
 test('event-driven: topics with publishers and subscribers', () => {
   const r = architectureViews(Graph.fromFacts(eventDriven()));
   const ed = styleOf(r, 'event-driven');
