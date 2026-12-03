@@ -360,6 +360,35 @@ for (const [name, usings, ns, raw, want] of [
   });
 }
 
+// One Widget in the repository, so the simple-name rule alone would pick it: a qualifier decides whether it may.
+const ONE_WIDGET = { 'Contracts/IWidget.cs': CS_WIDGETS['Contracts/IWidget.cs'], 'Shop/Widget.cs': CS_WIDGETS['Shop/Widget.cs'] };
+for (const [name, usings, ns, raw, want, extra = {}] of [
+  ['a qualifier naming no namespace in the repository is an external type, not the repository\'s Widget', ['Shop'], 'App', 'ExternalLib.Widget', null],
+  ['a global:: full name outside the repository stays unresolved', [], 'App', 'global::ExternalLib.Widget', null],
+  ['a namespace alias as qualifier resolves through the alias', ['S = Shop'], 'App', 'S.Widget', 'Shop/Widget.cs'],
+  ['a namespace alias as qualifier picks among same-named types', ['A = Admin'], 'App', 'A.Widget', 'Admin/Widget.cs', { 'Admin/Widget.cs': CS_WIDGETS['Admin/Widget.cs'] }],
+  ['a partial qualifier under a using resolves', ['Web'], 'App', 'Factories.Widget', 'Web/Factories/Widget.cs', { 'Web/Factories/Widget.cs': CS_WIDGETS['Web/Factories/Widget.cs'], 'Shop/Widget.cs': undefined }],
+]) {
+  test(`C# namespaces: ${name} (#555)`, async () => {
+    const files = { 'App/Startup.cs': startup(usings, ns, raw), ...ONE_WIDGET, ...extra };
+    for (const [p, t] of Object.entries(files)) if (t === undefined) delete files[p];
+    const { diLinked, stats } = await factsFor(L.CSHARP, files);
+    const resolves = diLinked.filter((f) => f.type === 'RESOLVES_TO').map((e) => [e.from, e.to]);
+    assert.deepEqual(resolves, want ? [[svc('Contracts/IWidget.cs', 'IWidget'), impl(want, 'Widget')]] : []);
+    assert.equal(stats.di.unresolved, want ? 0 : 1);
+  });
+}
+
+test('C# namespaces: a nested type named through its outer class still resolves (#555)', async () => {
+  const { diLinked, stats } = await factsFor(L.CSHARP, {
+    'App/Startup.cs': startup(['Shop'], 'App', 'Outer.Widget'),
+    'Contracts/IWidget.cs': CS_WIDGETS['Contracts/IWidget.cs'],
+    'Shop/Outer.cs': 'namespace Shop;\npublic class Outer\n{\n    public class Widget : IWidget\n    {\n    }\n}\n',
+  });
+  assert.equal(stats.di.unresolved, 0);
+  assert.equal(diLinked.filter((f) => f.type === 'RESOLVES_TO').length, 1);
+});
+
 test('a self-binding gives DEPENDS_ON and no RESOLVES_TO', async () => {
   const { diLinked } = await factsFor(L.CSHARP, {
     'App/Program.cs': 'public class Program\n{\n    void Register(IServiceCollection services) { services.AddScoped<InvoiceService>(); }\n}\n',
