@@ -143,6 +143,7 @@ export function buildFacts(path, raw, text, quality) {
         class: sym.type === 'method' ? r.parent : null,
         // Lexical reader does not track control flow, so it reports none.
         unreachable: r.unreachable ?? [],
+        ...(r.member_access && { member_access: r.member_access }),
       };
     facts.push(nodeFact(sym.type, `${path}#${qual}`, { name: qual, path, attrs }, pv(r.start_line)));
     const parentId = r.parent && symbols.has(r.parent) ? symbols.get(r.parent).id : moduleId;

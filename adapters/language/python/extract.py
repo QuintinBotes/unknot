@@ -115,6 +115,60 @@ def is_stub(fn):
     return True
 
 
+MAX_MEMBERS = 60
+NAME_RE = re.compile(r'^[A-Za-z_][\w.]*$')
+
+
+def annotation_class(a):
+    """The class a parameter annotation names (`Order`, `m.Order`, `"Order"`, `Optional[Order]`, `Order | None`), else None."""
+    if isinstance(a, ast.Constant) and isinstance(a.value, str) and NAME_RE.match(a.value.strip()):
+        name = a.value.strip().split('.')[-1]
+    elif isinstance(a, ast.Name):
+        name = a.id
+    elif isinstance(a, ast.Attribute):
+        name = a.attr
+    elif isinstance(a, ast.Subscript) and dotted(a.value) in ('Optional', 'typing.Optional'):
+        return annotation_class(a.slice)
+    elif isinstance(a, ast.BinOp) and isinstance(a.op, ast.BitOr):
+        if isinstance(a.right, ast.Constant) and a.right.value is None:
+            return annotation_class(a.left)
+        if isinstance(a.left, ast.Constant) and a.left.value is None:
+            return annotation_class(a.right)
+        return None
+    else:
+        return None
+    return name if name[:1].isupper() else None
+
+
+def member_access(fn, self_name):
+    """Own attributes a method reads or writes through `self`, and attributes it reads or writes (not calls)
+    through a parameter annotated with a class: {'reads', 'writes', 'foreign': {Type: [...]}}."""
+    a = fn.args
+    typed = {}
+    for p in a.posonlyargs + a.args + a.kwonlyargs:
+        t = annotation_class(p.annotation) if p.annotation is not None and p.arg != self_name else None
+        if t:
+            typed[p.arg] = t
+    called = set(id(x.func) for x in ast.walk(fn) if isinstance(x, ast.Call))
+    reads, writes, foreign = set(), set(), {}
+    for x in ast.walk(fn):
+        if not (isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name)):
+            continue
+        v = x.value.id
+        if v == self_name:
+            (writes if isinstance(x.ctx, (ast.Store, ast.Del)) else reads).add(x.attr)
+        elif v in typed and id(x) not in called:
+            foreign.setdefault(typed[v], set()).add(x.attr)
+    out = {}
+    if reads:
+        out['reads'] = sorted(reads)[:MAX_MEMBERS]
+    if writes:
+        out['writes'] = sorted(writes)[:MAX_MEMBERS]
+    if foreign:
+        out['foreign'] = dict((k, sorted(foreign[k])[:MAX_MEMBERS]) for k in sorted(foreign))
+    return out or None
+
+
 JUMPS = ((ast.Return, 'return'), (ast.Raise, 'raise'), (ast.Continue, 'continue'), (ast.Break, 'break'))
 MAX_UNREACHABLE = 20
 
@@ -555,6 +609,12 @@ class Analyzer(object):
                'max_nesting': depth, 'decorators': decs, 'async': isinstance(n, ast.AsyncFunctionDef),
                'returns': unparse(n.returns, 120) if n.returns is not None else None, 'calls': [],
                'stub': is_stub(n), 'unreachable': unreachable_in(n), 'name_occurrences': self.name_counts.get(n.name, 0)}
+        if in_class:
+            first = (n.args.posonlyargs + n.args.args)[:1]
+            self_name = first[0].arg if first and 'staticmethod' not in names else None
+            access = member_access(n, self_name)
+            if access:
+                rec['member_access'] = access
         if end - n.lineno >= 3:
             rec['statement_flow'] = statement_flow(n, params, self.numeric_guards)
         self.functions.append(rec)

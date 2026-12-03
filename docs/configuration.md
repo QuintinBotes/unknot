@@ -460,11 +460,15 @@ The rules apply to C# classes, recognized HTTP actions, and attribute objects co
 | `local.deep-nesting` | `max_nesting` (4) |
 | `local.long-parameter-list` | `params` (6) |
 | `local.large-class` | `methods` (20), `lines` (500) |
+| `local.feature-envy` | `foreign` (4), `own` (1) |
+| `local.data-clump` | `params` (3), `functions` (4) |
 | `local.large-module` | `sloc` (1000) |
 | `local.duplicated-code` | `min_lines` (20), `min_similarity` (0.4) |
 | `decomposition.misplaced-module` | `min_edges` (4), `min_ratio` (2), `min_consumers` (3), `consumed_names` ([]) |
 
 `decomposition.misplaced-module` skips a package whose role is to be consumed: its last name segment is `Contracts`, `Shared`, `Common`, `Abstractions`, `Interfaces`, `Models`, `Entities`, `Dto`, `Core`, `Kernel`, `Messages` or `Events` (or a name in `consumed_names`), or the production code of `min_consumers` other packages imports the module (tests do not count). `local.long-parameter-list` skips the constructor of a data carrier: a record or struct (also `record struct`), or a class named like one (`Dto`, `Request`, `Response`, `Command`, `Query`, `Event`, `Message`, `Options`, `Settings`). `local.one-implementation-interface` counts a test double as a second implementation when a test that names the interface's module imports a mocking library, matched on the import as written (Moq, NSubstitute, FakeItEasy, Rhino Mocks, JustMock, Mockito, MockK, gomock, testify's `mock`, sinon and the like; testify's `assert` is not one).
+
+`local.feature-envy` reports a method that reads or writes at least `foreign` distinct fields of one other class through a parameter typed with it, and uses at most `own` members of its own class. The class must be defined in the method's module or a module it imports, and must not be a data carrier (a name ending in `Dto`, `Input`, `Request`, `Payload`, `Data`, `Info` and the like); constructors, methods named like mappers (`to…`, `from…`, `map…`, `serialize…`, `resolve…`, `build…`, `validate…`) and classes named like mappers, serializers, GraphQL types, forms, admins or views are skipped. `local.data-clump` reports `params` parameter names that `functions` differently named functions all take; names a framework or convention supplies (`self`, `req`, `res`, `next`, `info`, `root`, `ctx`, `props`, `*args`, names starting with `_` and the like) are ignored, framework entry points (exposed handlers, route, task and command decorators) and GraphQL resolvers (`root, info, …`) are skipped, and a set that shares all but one name with a more widely taken reported set is folded into it.
 
 `component_min_cyclomatic` skips long components whose cyclomatic complexity is below it (0 keeps every long component). Lines of pure data (literal tables, seed data, mock builders) are discounted from a function's or class's `lines` and a module's `sloc` before comparing with the threshold; the title and measurements report both.
 

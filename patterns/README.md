@@ -34,6 +34,8 @@ Only these metric names may appear in predicates. Values are numbers; booleans a
 |---|---|
 | `function.lines`, `function.cyclomatic`, `function.cognitive`, `function.params`, `function.max_nesting` | Size and complexity of the function in scope |
 | `class.methods`, `class.fields`, `class.lines` | Class size |
+| `method.foreign_fields`, `method.own_members` | Distinct fields of one other class a method reads; own members it uses |
+| `clump.params`, `clump.functions` | Parameter names that travel together; functions that take them all |
 | `module.loc`, `module.fan_in`, `module.fan_out`, `module.instability`, `module.public_exports`, `module.consumers` | Module structure (consumers = distinct importing modules) |
 | `module.churn`, `module.co_change_leak` | Commits in window; share of commits that also touch other boundaries |
 | `symbol.references` | Inbound references (0 = unreferenced) |
