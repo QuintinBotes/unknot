@@ -47,7 +47,7 @@ for (const level of ['above', 'below']) {
     assert.equal(result.check, 'touched-mutation');
     if (level === 'above') {
       assert.equal(result.verdict, 'pass', JSON.stringify(v.results));
-      assert.match(result.detail, /killed 4 of 4 mutants on touched lines \(100%; verify\.mutation_floor 80%\)/);
+      assert.match(result.detail, /killed 4 of 4 covered mutants on touched lines \(100%; verify\.mutation_floor 80%\)/);
       assert.equal(v.state, 'REVIEW_READY', JSON.stringify(v));
       const summary = JSON.parse(readFileSync(join(p.dir, v.bundle, 'verification.json'), 'utf8'));
       assert.equal(summary.touched_mutation.score, 1);
@@ -58,8 +58,8 @@ for (const level of ['above', 'below']) {
       assert.equal(evidenceValid(p.ctx, K.loadSlice(p.ctx, s.id), o, { ...config, verify: { mutation_floor: 0.9 } }), false);
     } else {
       assert.equal(result.verdict, 'fail', JSON.stringify(v.results));
-      assert.match(result.detail, /killed 1 of 3 mutants on touched lines \(33\.3%; verify\.mutation_floor 80%\)/);
-      assert.match(result.detail, /Surviving: src\/math\.mjs:2:12 ArithmeticOperator \(Survived\); src\/math\.mjs:2:12 ArithmeticOperator \(NoCoverage\)$/);
+      assert.match(result.detail, /killed 1 of 2 covered mutants on touched lines \(50%; verify\.mutation_floor 80%\)\. 1 mutant\(s\) had no covering test: src\/math\.mjs:2:12 ArithmeticOperator \(NoCoverage\)\./);
+      assert.match(result.detail, /Surviving: src\/math\.mjs:2:12 ArithmeticOperator \(Survived\)$/);
       assert.equal(v.state, 'VERIFICATION_FAILED');
     }
   });

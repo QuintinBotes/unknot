@@ -37,7 +37,7 @@ export function recordEvidence(ctx, { run, slice, obligation, record, verdict, h
     const status = verdict === 'pass' ? 'pass' : verdict === 'fail' ? 'fail' : 'inconclusive';
     if (humanDetail) {
       ctx.store.run("UPDATE proof_obligations SET status = 'open', requires_human = 1, body = ?, evidence_id = ?, version = version + 1 WHERE id = ?",
-        JSON.stringify({ ...obligation.body, builtin: obligation.body.builtin === 'touched-mutation' ? 'touched-mutation' : 'touched-coverage', requires_human: true, description: humanDetail }), record.id, obligation.id);
+        JSON.stringify({ ...obligation.body, builtin: obligation.body.builtin ?? 'touched-coverage', requires_human: true, description: humanDetail }), record.id, obligation.id);
     } else ctx.store.run('UPDATE proof_obligations SET status = ?, evidence_id = ?, version = version + 1 WHERE id = ?', status, record.id, obligation.id);
     // The record's digest goes into the signed, chained ledger; evidence counts only if it
     // still matches, so a row written straight into the database proves nothing.

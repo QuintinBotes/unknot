@@ -9,14 +9,18 @@ import { brokerExec } from '../broker/broker.mjs';
 import { digest, randomId, sha256 } from '../core/canonical.mjs';
 import { resolveInside } from '../core/paths.mjs';
 
-export function baselineLines(worktree, baseline, path) {
+/** Changed baseline lines; with `around`, a pure insertion (`-N,0`) adds the baseline lines N and N+1 it sits between. */
+export function baselineLines(worktree, baseline, path, { around = false } = {}) {
   const diff = git(worktree, ['--literal-pathspecs', 'diff', '--cached', '--no-renames', '--no-ext-diff',
     '--no-textconv', '--unified=0', baseline, '--', path]).stdout;
+  const created = /^--- \/dev\/null$/m.test(diff);
   const lines = [];
+  const add = (n) => n >= 1 && lines.at(-1) !== n && lines.push(n);
   for (const hunk of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gm)) {
     const start = Number(hunk[1]);
     const count = Number(hunk[2] ?? 1);
-    for (let n = start; n < start + count; n++) lines.push(n);
+    if (around && count === 0 && !created) [start, start + 1].forEach(add);
+    for (let n = start; n < start + count; n++) add(n);
   }
   return lines;
 }
@@ -30,10 +34,10 @@ export function reportPath(root, path, what = 'coverage') {
 }
 
 /** The changed baseline lines of each path the index of `tree` changes against `baseline`. */
-export function touchedLines(tree, baseline) {
+export function touchedLines(tree, baseline, options) {
   const touched = new Map();
   const changed = git(tree, ['diff', '--cached', '--name-only', '--no-renames', '-z', baseline]).stdout.split('\0').filter(Boolean);
-  for (const path of changed) touched.set(path, baselineLines(tree, baseline, path));
+  for (const path of changed) touched.set(path, baselineLines(tree, baseline, path, options));
   return touched;
 }
 
