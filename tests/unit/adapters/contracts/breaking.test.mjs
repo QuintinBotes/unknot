@@ -34,3 +34,79 @@ test('AsyncAPI: a removed channel and a removed message property break', () => {
     'removed channels.pets/created.subscribe.message.payload.properties.owner',
   ]);
 });
+
+const PROTO = 'syntax = "proto3";\npackage pets.v1;\nservice Pets {\n  rpc GetPet(GetPetRequest) returns (Pet) {}\n}\nmessage GetPetRequest { string id = 1; }\nmessage Pet {\n  string id = 1;\n  string owner = 2;\n}\n';
+
+test('proto: a package change, a json_name and a field moved into a nested extend break; proto3 optional and a oneof do not', () => {
+  const d = (to) => diff('proto', 'a.proto', PROTO, to);
+  assert.deepEqual(d(PROTO.replace('pets.v1', 'pets.v2')), ['removed package pets.v1']);
+  assert.deepEqual(d(PROTO.replace('string owner = 2;', 'string owner = 2 [json_name = "keeper"];')), ['field Pet.owner: type string = 2 → string = 2 json_name=keeper']);
+  assert.deepEqual(d(PROTO.replace('  string owner = 2;\n', '  extend google.protobuf.FieldOptions {\n  string owner = 2;\n  }\n')), ['removed field Pet.owner']);
+  assert.deepEqual(d(PROTO.replace('string owner = 2;', 'optional string owner = 2;')), []);
+  assert.deepEqual(d(PROTO.replace('  string owner = 2;\n', '  oneof o {\n  string owner = 2;\n  }\n')), []);
+});
+
+const OAS = `openapi: 3.0.3
+info: { title: Pets, version: '1' }
+servers:
+  - url: /v1
+paths:
+  /pets/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: one pet
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, owner]
+                properties:
+                  id: { type: string }
+                  owner: { type: string }
+    put:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+`;
+
+test('OpenAPI: a moved server breaks; a renamed path variable does not; required-ness binds requests and responses in opposite directions', () => {
+  const d = (to) => diff('openapi', 'o.yaml', OAS, to);
+  assert.deepEqual(d(OAS.replace('url: /v1', 'url: /v2')), ['removed server /v1']);
+  assert.deepEqual(d(OAS.replaceAll('{id}', '{petId}').replace('name: id,', 'name: petId,')), []);
+  // A response may promise more, never less; a request may demand less, never more.
+  assert.deepEqual(d(OAS.replace('required: [id, owner]', 'required: [id, owner, nick]').replace('owner: { type: string }', 'owner: { type: string }\n                  nick: { type: string }')), []);
+  assert.deepEqual(d(OAS.replace('required: [id, owner]', 'required: [id]')), ['paths./pets/{id}.get.responses.200.content.application/json.schema.properties.owner: required → optional']);
+  assert.deepEqual(d(OAS.replace('              type: object\n              properties:', '              type: object\n              required: [name]\n              properties:')), ['paths./pets/{id}.put.requestBody.content.application/json.schema.properties.name: optional → required']);
+});
+
+test('a document is a contract only by a top-level key, or as a schema split out under a contract\'s directory', () => {
+  assert.equal(contractFormat('api.json', () => JSON.stringify({ info: { title: 'x' }, openapi: '3.0.0', paths: {} })), 'openapi');
+  assert.equal(contractFormat('package.json', () => JSON.stringify({ name: 'app', scripts: { openapi: 'gen' } })), null);
+  assert.equal(contractFormat('deploy.yaml', () => 'service:\n  openapi: ./api.yaml\n'), null);
+  const files = {
+    'api/openapi.yaml': 'openapi: 3.0.0\npaths: {}\n',
+    'api/schemas/pet.yaml': 'type: object\nproperties:\n  owner: { type: string }\n',
+    'api/package.json': '{"type":"module"}',
+    'other/pet.yaml': 'type: object\nproperties:\n  owner: { type: string }\n',
+  };
+  const read = (p) => files[p] ?? null;
+  const list = (dir) => Object.keys(files).filter((p) => p.slice(0, p.lastIndexOf('/') + 1) === (dir ? `${dir}/` : ''));
+  assert.equal(contractFormat('api/schemas/pet.yaml', read, list), 'openapi');
+  assert.equal(contractFormat('other/pet.yaml', read, list), null);
+  assert.equal(contractFormat('api/package.json', read, list), null);
+  assert.deepEqual(diff('openapi', 'api/schemas/pet.yaml', files['api/schemas/pet.yaml'], 'type: object\nproperties: {}\n'), ['removed properties.owner']);
+});
+
+test('GraphQL: an output may gain a non-null but not lose one; a dropped interface breaks', () => {
+  const G = 'interface Node { id: ID! }\ntype Query {\n  pet(id: ID!): Pet\n}\ntype Pet implements Node {\n  id: ID!\n  name: String\n}\n';
+  assert.deepEqual(diff('graphql', 's.graphql', G, G.replace('name: String', 'name: String!')), []);
+  assert.deepEqual(diff('graphql', 's.graphql', G, G.replace('id: ID!\n  name', 'id: ID\n  name')), ['Pet.id: required → optional']);
+  assert.deepEqual(diff('graphql', 's.graphql', G, G.replace(' implements Node', '')), ['removed Pet implements Node']);
+});
