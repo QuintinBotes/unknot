@@ -17,6 +17,8 @@ export const THRESHOLD_FOR = Object.freeze({
   'local.deep-nesting': { option: 'max_nesting', metric: 'function.max_nesting' },
   'local.long-parameter-list': { option: 'params', metric: 'function.params' },
   'local.large-class': { option: 'methods', metric: 'class.methods' },
+  'local.feature-envy': { option: 'foreign', metric: 'method.foreign_fields' },
+  'local.data-clump': { option: 'functions', metric: 'clump.functions' },
   'local.large-module': { option: 'sloc', metric: 'module.loc' },
   'local.duplicated-code': { option: 'min_similarity', metric: 'duplication.similarity' },
 });
