@@ -19,14 +19,14 @@ export function agentSession(env = process.env) {
 
 // Flags that are only ever on or off: the word after one is a positional, not its value
 // (`unknot diagnose --all src`, `unknot map --replace src/b`).
-const SWITCHES = new Set(['allow_transform_rebase', 'json', 'all', 'hotspots', 'replace', 'scan', 'regex', 'supersede', 'dry_run', 'no_history', 'no_tests', 'full', 'estimate', 'summary', 'verbose', 'detected_only', 'keep', 'quick', 'include_large', 'no_recall', 'evidence', 'progress', 'read_only', 'from_upgrade']);
+const SWITCHES = new Set(['allow_transform_rebase', 'json', 'all', 'hotspots', 'replace', 'scan', 'regex', 'supersede', 'dry_run', 'no_history', 'no_tests', 'full', 'estimate', 'summary', 'verbose', 'detected_only', 'keep', 'quick', 'include_large', 'no_recall', 'evidence', 'progress', 'read_only', 'from_upgrade', 'metrics']);
 // Flags that only make sense with a value: given bare they are a usage error, never `true` (#186).
 const VALUED = new Map(Object.entries({
   adapter: '<id>[,<id>...]', findings: '<F-id>[,<F-id>...]', proposal: '<file>', scope: '<path>', from: '<id>', to: '<id>',
   rationale: '"<text>"', reason: '<reason>', days: '<days>', session: '<id>', as: '<approver>', role: '<role>', result: 'pass|fail',
   note: '"<text>"', limit: '<n>', slice: '<UK-id>', run: '<run-id>', cwd: '<dir>', objective: '"<text>"', fail_on: 'new:<severity>',
   lane: '<LN-id>', kinds: '<kind>[,<kind>...]', only: '<id>[,<id>...]', max: '<n>', max_files: '<n>', max_lines: '<n>', max_cycles: '<n>',
-  max_nodes: '<n>', max_risk: 'low|medium', campaign: '<CMP-id>', base: '<branch>', expires: '<time>', stage: 'plan|change|rollback', target: '<target>', treatment: '<treatment>', category: '<category>',
+  max_nodes: '<n>', history: '<n>', max_risk: 'low|medium', campaign: '<CMP-id>', base: '<branch>', expires: '<time>', stage: 'plan|change|rollback', target: '<target>', treatment: '<treatment>', category: '<category>',
   drivers_file: '<file>', passphrase_file: '<file>', direction: 'in|out|both', level: 'module|component', budget_seconds: '<n>', port: '<port>',
   signals: '<json>', container: '<id>', outcome: '<outcome>', after: '<seq>', path: '<glob>',
   package_metadata: '<file>', context_map: '<file>', from_ci: '<pull request url or number>', in_ci: '<evidence file>',

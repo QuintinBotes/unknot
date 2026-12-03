@@ -830,7 +830,7 @@ function dataConstructor(graph, n) {
 
 const ABSTRACT_BASES = new Set(['ABC', 'Protocol', 'ABCMeta', 'abc.ABC', 'typing.Protocol']);
 
-function isInterfaceLike(n) {
+export function isInterfaceLike(n) {
   if (n.type === 'interface') return true;
   if (n.type !== 'class') return false;
   const a = n.attrs ?? {};

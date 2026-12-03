@@ -13,6 +13,10 @@ to the configured docs directory unless `--out <dir>` is given. Other flags:
 `--baseline <ref>` (no scope) writes only the delta page instead: modules, module dependencies
 and import cycles added or removed since `<ref>`; use it when the user asks what a change,
 campaign or release did to the architecture.
+`--metrics [--history N]` (no scope) adds propagation cost, core/periphery, the share of modules
+and lines in import cycles, mean distance from the main sequence and modularity Q, for the graph
+and N commits sampled from history; use it when the user asks whether the codebase is getting
+more or less tangled over time.
 
 ## 1. Run it
 
