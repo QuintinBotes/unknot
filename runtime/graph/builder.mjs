@@ -817,7 +817,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     try {
       const sources = new Set(cen.files.filter((f) => f.kind === 'source' || f.kind === 'test').map((f) => f.path));
       // A clone deepened since the last map has the same HEAD: its shallow boundary is part of the key.
-      const inputs = digest({ configDigest, concentration: contributorAnalysisEnabled(config), shallow, decomposition: config.decomposition, sources: [...sources].sort() });
+      // `contributors`: bump when contributorCounts' facts change shape (top_author, #533), so no kept snapshot or extension lacks them.
+      const inputs = digest({ configDigest, concentration: contributorAnalysisEnabled(config), contributors: 2, shallow, decomposition: config.decomposition, sources: [...sources].sort() });
       const hkey = digest({ version: FAST_VERSION, day: observedAt.slice(0, 10), commit, inputs });
       const hc = ctx.store.meta('history:cache');
       const previousHistory = JSON.parse(hc || 'null');
