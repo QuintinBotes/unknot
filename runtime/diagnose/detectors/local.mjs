@@ -593,6 +593,14 @@ function calledNames(graph) {
       byModule.set(n.path, set);
     }
   }
+  // Templates and string literals call functions by name too (`onclick="Fn()"`, an inline
+  // `<script>`, `$"Fn('{id}')"` in C#): a classic script's top-level functions are global (#522).
+  for (const n of graph.nodes('file')) {
+    const names = [...(n.attrs?.template_calls ?? []), ...(n.attrs?.string_calls ?? [])];
+    if (!names.length) continue;
+    const set = byModule.get(n.path) ?? byModule.set(n.path, new Set()).get(n.path);
+    for (const name of names) set.add(name);
+  }
   return byModule;
 }
 

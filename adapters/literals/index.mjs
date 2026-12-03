@@ -11,7 +11,7 @@ import { edgeFact, nodeFact, prov } from '../../runtime/graph/facts.mjs';
 import { parseYAML } from '../../runtime/core/yaml.mjs';
 import { definitionOn } from '../../runtime/graph/search.mjs';
 
-const VERSION = '0.1.5';
+const VERSION = '0.1.6';
 const EXTRACTOR = `literals@${VERSION}`;
 const MAX_PER_FILE = 200; // distinct strings per file
 const MAX_PER_REPO = 20000; // constant nodes per repository
@@ -86,6 +86,22 @@ function literals(line, ext) {
     }
   }
   return out;
+}
+
+/**
+ * Functions a string literal calls, interpolated ones included: script a server or another
+ * script emits (`$"initTabs('{id}');"`, `"onclick=\"doAdd('" + x`) reaches a classic
+ * script's global functions by name (#522).
+ */
+export function stringCalls(lines) {
+  const out = new Set();
+  for (const l of lines) {
+    if (l.length > MAX_LINE || COMMENT.test(l)) continue;
+    for (const [, , s] of l.matchAll(/(["'`])((?:\\.|(?!\1).)*)\1/g)) {
+      for (const [, name] of s.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) out.add(name);
+    }
+  }
+  return [...out].sort().slice(0, MAX_PER_FILE);
 }
 
 /** Keys of a nested configuration document as `Section:Key`, with the line each is on. */
@@ -257,6 +273,8 @@ export default {
       }
     }
     if (found.size > max && facts.length) facts[0].attrs = { ...facts[0].attrs, file_capped: found.size - max };
+    const calls = stringCalls(lines);
+    if (calls.length) facts.push(nodeFact('file', path, { path, attrs: { string_calls: calls } }, prov_(path, 1, 'low', 'inference')));
     return facts;
   },
 

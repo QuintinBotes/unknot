@@ -162,3 +162,33 @@ test('#345: an unrelated job registry does not make Extensions folders plugins',
   });
   assert.ok(!found.includes('microkernel/plugin'), found.join(', '));
 });
+
+// Server-side templates load classic scripts and call their global functions (#522).
+test('#522: a function or script named only from a Razor, HTML or Jinja template, or a C# string, is not dead code', async () => {
+  const { findings } = await analyse('equivalent-typescript', { extra: {
+    'web/wwwroot/js/site.common.js': [
+      'function openWindow(url) { return window.open(url); }',
+      'function showAlert(msg) { return msg.length; }',
+      'function bindTabs(id) { return id; }',
+      'function addTags(a) { return a; }',
+      'function drawToolbar(obj) { document.write("<img onClick=\\"addTags(\'" + obj + "\')\\">"); }',
+      'function neverNamed(x) { return x * 2; }',
+      '',
+    ].join('\n'),
+    'web/wwwroot/js/popup.js': 'function createPopUp(s) { return { s }; }\n',
+    'web/wwwroot/js/orphan.js': 'function orphanHelper(x) { return x + 1; }\n',
+    'shop/static/js/cart.js': 'function initCart(id) { return id; }\n',
+    'web/Views/Home/Index.cshtml': '@model Foo\n<script src="~/js/site.common.js"></script>\n<button onclick="javascript:openWindow(\'@Url.Content("~/x")\')">Open</button>\n',
+    'web/Views/Shared/_Popup.cshtml': '<script asp-location="Footer" src="~/js/popup.js"></script>\n<script>\n  var p = createPopUp({});\n</script>\n',
+    'web/wwwroot/static/page.html': '<html><body><script>showAlert("hi");</script></body></html>\n',
+    'web/TagHelpers/TabsTagHelper.cs': 'namespace Web\n{\n    public class TabsTagHelper\n    {\n        public string Script(string id) => $"bindTabs(\'{id}\');" + "drawToolbar(\'" + id + "\');";\n    }\n}\n',
+    'shop/templates/cart.jinja2': '{% load static %}\n<script src="{% static \'js/cart.js\' %}"></script>\n<script>initCart({{ cart.id }});</script>\n',
+  } });
+  const dead = ofKind(findings, 'code.dead-code').filter((f) => f.scope.some((p) => /^(web|shop)\//.test(p)));
+  const titles = dead.map((f) => f.title).join('; ');
+  const named = dead.flatMap((f) => f.evidence.map((e) => e.summary.split(':')[0]));
+  for (const fn of ['openWindow', 'showAlert', 'bindTabs', 'addTags', 'drawToolbar', 'createPopUp', 'initCart']) assert.ok(!named.includes(fn), `${fn} is named by a template or a string: ${titles}`);
+  // A function nothing names, and a script nothing loads, still are dead.
+  assert.ok(named.includes('neverNamed') && named.includes('orphanHelper'), titles);
+  assert.deepEqual(dead.filter((f) => /imported by nothing/.test(f.title)).map((f) => f.scope[0]), ['web/wwwroot/js/orphan.js']);
+});
