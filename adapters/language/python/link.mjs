@@ -534,7 +534,8 @@ export function link(ctx) {
       if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => moduleOf(p).attrs.decl_only))]);
     }
   }
-  const keptRecs = again && !kept ? inc.files() : null;
+  // One row per module (`single`): read each kept module's result by path (#567).
+  const keptRecs = again && !kept ? inc.kept?.() : null;
   if (kept && again) for (const p of orderedModules) if (!kept.index.has(p)) again.add(p);
   const records = ctx.staging?.records('python:records') ?? new Map();
   const linkedNow = ctx.staging?.records('python:packed') ?? new Map();
