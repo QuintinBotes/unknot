@@ -533,10 +533,9 @@ These are heuristics and each finding says so in its `thresholds`. `unknot learn
 
 ```yaml
 detectors:
-  local.constructor-over-injection:
+  local.long-parameter-list:
     exclude:
-      - member_kind: constructor
-        di_registered: true
+      - di_registered: true
 ```
 
 ### `diagnose`

@@ -140,6 +140,9 @@ export function exclusionProposals(feedback, graph, config, openFindings = [], {
     const wrong = e.wrongFindings.map((f) => findingTraits(graph, f)).filter(Boolean);
     if (wrong.length < minRejections) continue;
     const accepted = e.acceptedFindings.map((f) => findingTraits(graph, f));
+    const open = openFindings.filter((f) => (f.detector?.id ?? f.kind) === e.detector).map((f) => findingTraits(graph, f));
+    // A trait every open and accepted finding of the detector has scopes nothing: a rule of it turns the detector off.
+    const everywhere = (has) => [...open, ...accepted].every((t) => t && has(t));
     const existing = new Set((config.detectors?.[e.detector]?.exclude ?? []).map((r) => JSON.stringify(r)));
     const anchors = [...new Set(wrong.flatMap((t) => [t.member_kind && 'member_kind', t.di_registered && 'di_registered', ...(t.decorators ?? []).map((d) => `@${d}`)].filter(Boolean)))];
     const seen = new Set();
@@ -148,14 +151,16 @@ export function exclusionProposals(feedback, graph, config, openFindings = [], {
       if (members.length < minRejections) continue;
       // The rule is everything the members share, so it is as narrow as the evidence allows.
       const rule = {};
-      if (members.every((t) => t.member_kind && t.member_kind === members[0].member_kind)) rule.member_kind = members[0].member_kind;
-      if (members.every((t) => t.di_registered)) rule.di_registered = true;
-      const decorators = (members[0].decorators ?? []).filter((d) => members.every((t) => t.decorators?.includes(d)));
+      const kind = members[0].member_kind;
+      if (members.every((t) => t.member_kind && t.member_kind === kind) && !everywhere((t) => t.member_kind === kind)) rule.member_kind = kind;
+      if (members.every((t) => t.di_registered) && !everywhere((t) => t.di_registered)) rule.di_registered = true;
+      const decorators = (members[0].decorators ?? []).filter((d) => members.every((t) => t.decorators?.includes(d)) && !everywhere((t) => t.decorators?.includes(d)));
       if (decorators.length) rule.decorators = decorators;
+      if (!Object.keys(rule).length) continue;
       const key = JSON.stringify(rule);
       if (seen.has(key) || existing.has(key) || accepted.some((t) => ruleMatches(rule, t))) continue;
       seen.add(key);
-      const hides = openFindings.filter((f) => (f.detector?.id ?? f.kind) === e.detector && ruleMatches(rule, findingTraits(graph, f))).length;
+      const hides = open.filter((t) => ruleMatches(rule, t)).length;
       proposals.push({
         detector: e.detector,
         exclude: rule,

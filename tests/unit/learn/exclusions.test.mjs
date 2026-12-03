@@ -63,23 +63,19 @@ async function setup() {
   return { ctx, config, g, reject, open: () => openRows(ctx), ctors, handles: of(LONG).filter((f) => f.key.endsWith('.Handle')), runs: of(LONG).filter((f) => f.key.endsWith('.Run')) };
 }
 
-test('five wrong rejections of constructor over-injection propose one rule scoped to the detector and the constructor traits', async () => {
+test('wrong rejections sharing only traits every finding of the detector has propose no exclusion: that would turn it off', async () => {
   const { ctx, config, g, ctors, reject, open } = await setup();
   reject(ctors.slice(0, 5));
-  const proposals = exclusionProposals(detectorFeedback(ctx), g, config, open());
-  assert.equal(proposals.length, 1, JSON.stringify(proposals));
-  assert.equal(proposals[0].detector, OVER);
-  assert.deepEqual(proposals[0].exclude, CTOR);
-  assert.equal(proposals[0].rejections, 5);
-  assert.equal(proposals[0].hides, 1, 'the sixth constructor, still open');
-  assert.match(proposals[0].reason, /5 of 5 .* a constructor, on a class the DI container registers/);
+  // Constructor over-injection fires only on DI-registered constructors, so {member_kind, di_registered} scopes nothing.
+  assert.deepEqual(exclusionProposals(detectorFeedback(ctx), g, config, open()), []);
 });
 
 test('wrong rejections of methods on registered classes propose di_registered alone, which leaves unregistered classes reported', async () => {
   const { ctx, config, g, handles, runs, reject, open } = await setup();
   reject(handles.slice(0, 5));
   const proposals = exclusionProposals(detectorFeedback(ctx), g, config, open());
-  assert.deepEqual(proposals.map((x) => [x.detector, x.exclude, x.hides]), [[LONG, { di_registered: true }, 1]], 'not a constructor, so no member_kind; the four Run methods are not hidden');
+  assert.deepEqual(proposals.map((x) => [x.detector, x.exclude, x.rejections, x.hides]), [[LONG, { di_registered: true }, 5, 1]], 'not a constructor, so no member_kind; the four Run methods are not hidden');
+  assert.match(proposals[0].reason, /5 of 5 .* on a class the DI container registers/);
   const res = await diagnose(ctx, { config: { ...config, detectors: { [LONG]: { exclude: [proposals[0].exclude] } } }, graph: g, only: ['local'] });
   assert.deepEqual(res.findings.filter((f) => f.detector.id === LONG).map((f) => f.key).sort(), runs.map((f) => f.key).sort());
 });
@@ -92,11 +88,11 @@ test('three wrong rejections without a shared trait propose nothing', async () =
 });
 
 test('no rule an accepted finding matches, and none already in the configuration', async () => {
-  const { ctx, config, g, ctors, reject, open } = await setup();
-  reject(ctors.slice(0, 5));
-  recordDecision(ctx, { finding: ctors[5], decision: 'accept', rationale: 'this one really does too much', actor: 'human:test', days: 90 });
+  const { ctx, config, g, handles, reject, open } = await setup();
+  reject(handles.slice(0, 5));
+  recordDecision(ctx, { finding: handles[5], decision: 'accept', rationale: 'this one really takes too many', actor: 'human:test', days: 90 });
   assert.deepEqual(exclusionProposals(detectorFeedback(ctx), g, config, open()), []);
-  const accepted = { ...config, detectors: { [OVER]: { exclude: [CTOR] } } };
+  const accepted = { ...config, detectors: { [LONG]: { exclude: [{ di_registered: true }] } } };
   ctx.store.run('DELETE FROM decisions WHERE decision = ?', 'accept');
   assert.deepEqual(exclusionProposals(detectorFeedback(ctx), g, accepted, open()), []);
 });
