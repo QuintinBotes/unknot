@@ -371,12 +371,18 @@ const longParameterList = define({
   },
 });
 
+/** Whether `n` is a constructor: `constructor`, `__init__`, or named as its owner type (C#, Java). */
+export const isConstructor = (n) => ['constructor', '__init__', n.attrs?.owner].includes(nameOf(n).split('.').pop());
+
 /** Where a container registers the class whose constructor `n` is: { edge, at } (`path:line`, or the registering module's path), or null. */
 function containerRegistration(graph, n) {
-  const short = nameOf(n).split('.').pop();
-  if (short !== 'constructor' && short !== '__init__' && short !== n.attrs.owner) return null;
+  if (!isConstructor(n)) return null;
   const cls = graph.parent(n.id);
-  if (!cls || cls.type !== 'class') return null;
+  return cls?.type === 'class' ? classRegistration(graph, cls) : null;
+}
+
+/** Where a DI container registers class `cls`: { edge, at }, or null. Also the `di_registered` trait of scoped exclusions (#529). */
+export function classRegistration(graph, cls) {
   const viaContainer = (e) => e.attrs?.via === 'container';
   // A class registered as itself has no RESOLVES_TO edge, and a stored RESOLVES_TO keeps one registration's
   // attributes only: the registering modules' DEPENDS_ON edges name the rest.
