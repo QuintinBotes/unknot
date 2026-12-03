@@ -5,7 +5,7 @@
 
 import { digest } from '../../../runtime/core/canonical.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
-import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
+import { ORM_KEYS, applyFrameworkRewrites, frameworkFlags, frameworkSummary, linkFrameworkSummaries } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS, extensionsFor, languageForPath } from '../../../runtime/graph/languages.mjs';
 import { directories, linkedPages, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
@@ -15,7 +15,7 @@ import { MANIFEST_RE, manifestKind } from './manifests.mjs';
 import { DIST_ALIASES, STDLIB, normalizeDist } from './stdlib.mjs';
 import { resolveFlatSiblingImport } from '../generic/imports.mjs';
 import { MEMBER_SYNTAX } from '../generic/member-syntax.mjs';
-import { declaredEdge, dropMemberAttrs, memberReach, withSemantic } from '../generic/members.mjs';
+import { declaredEdge, dropMemberAttrs, memberReach, notedReach, reachChanges, withSemantic } from '../generic/members.mjs';
 import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 
 const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
@@ -50,30 +50,79 @@ const rootsOf = (manifests, options) => digest([...rootSet(manifests, options)].
 const manifestsOf = (parts) => Object.keys(parts).filter((p) => parts[p].pkg).sort().flatMap((p) => parts[p].pkg);
 
 const own = (f) => String(f.provenance?.extractor ?? '').startsWith('python@');
-// What needs every module read: route groups, ORM, clients, and view exposure (deduplicated across modules).
-const framework = (f) => (f.kind === 'edge' ? f.type === 'EXPOSES' && Boolean(f.attrs?.view) && f.from.startsWith('module:')
-  : own(f) && ((f.type === 'module' && ormEvidence(f.attrs))
-    || (f.type === 'endpoint' && Boolean(f.attrs?.route_group)) || (f.type === 'contract' && f.attrs?.kind === 'http_client')));
+// Bump when what `summaryOf` keeps changes: a kept state of another version links every module again.
+const STATE = 3;
 
-/** What a file adds to what every module's link reads (#145 M4). */
+/**
+ * What a file adds to what every module's link reads (#145 M4): manifests, the module, and the
+ * repository-wide switches of the summaries (frameworkFlags; `dp` the members its unused-member evidence names).
+ * `sig` is a digest of what another module's link reads of it (#569): its symbols, its classes' bases, and its
+ * module's language, test flag and imports (without lines); a change that keeps it links again only the file.
+ */
 function contribution(path, facts) {
-  const c = {};
+  const c = { ...frameworkFlags(facts, 'python@') };
   let mod = null;
+  const symbols = [];
   for (const f of facts) {
-    if (framework(f)) c.fw = 1;
     if (f.kind !== 'node') continue;
     if (f.type === 'module' && f.attrs.language === LANGUAGE_IDS.PYTHON) mod = f;
     else if (f.type === 'package' && MANIFEST_RE.test(path)) (c.pkg ??= []).push({ path, dir: dirOf(path), kind: manifestKind(path), packageId: f.id });
+    else if (f.type === 'function' || f.type === 'method' || f.type === 'class') symbols.push([f.id, f.attrs?.bases ?? null]);
+  }
+  if (mod || symbols.length) {
+    const a = mod?.attrs;
+    c.sig = digest([symbols, a && [a.language, Boolean(a.is_test), (a.imports ?? []).map(({ line, ...imp }) => imp)]]).slice(7, 23);
   }
   if (mod) {
     const a = mod.attrs;
     c.mod = 1;
     if (a.decl_only) c.member = 1;
+    const dp = [...new Set(Object.values(a.decl_public ?? {}).flat())].sort();
+    if (dp.length) c.dp = dp;
     if (a.parse_quality === 'lexical') c.lex = 1;
     if (a.django_convention) c.dj = 1;
     if (a.dotted_strings?.length) c.dotted = a.dotted_strings;
   }
   return Object.keys(c).length ? c : null;
+}
+
+/** The repository-wide switches of the summaries, from every file's contribution. */
+function flagsOf(parts) {
+  const cn = new Set();
+  const names = new Set();
+  let g = false;
+  for (const c of Object.values(parts)) {
+    g ||= Boolean(c.g);
+    for (const n of c.cn ?? []) cn.add(n);
+    for (const n of c.dp ?? []) names.add(n);
+  }
+  return { g, cn: [...cn].sort(), names: [...names].sort() };
+}
+
+/**
+ * What linking one module reads of a file it does not link again, kept between maps (#569): `fw` what the
+ * framework passes read (frameworkSummary); with unused-member evidence anywhere (`names`), `m` its module's
+ * member accesses of those names, its unused-member candidates and type bases, and `cls` the names of the classes it declares
+ * (memberReach). Null when it is read for none of them.
+ */
+function summaryOf(facts, flags) {
+  const s = {};
+  const fw = frameworkSummary(facts, 'python@', flags);
+  if (fw) s.fw = fw;
+  if (flags.names.length) {
+    const names = new Set(flags.names);
+    const c = new Set();
+    for (const f of facts) {
+      if (f.kind !== 'node' || f.attrs?.language !== LANGUAGE_IDS.PYTHON) continue;
+      if (f.type === 'class') c.add(f.name.split('.').pop());
+      else if (f.type === 'module' && f.attrs.acc) {
+        const a = f.attrs;
+        s.m = { acc: Object.fromEntries(Object.entries(a.acc).filter(([n]) => names.has(n))), ...(a.decl_public && { decl_public: a.decl_public }), ...(a.type_bases && { type_bases: a.type_bases }) };
+      }
+    }
+    if (c.size) s.cls = [...c].sort();
+  }
+  return Object.keys(s).length ? s : null;
 }
 
 // The link-only attributes a full link drops from every file's facts; run on files read after a link that read few (#145 M4).
@@ -106,20 +155,21 @@ export function link(ctx) {
   const out = [];
   const emitted = new Set();
   const mark = ctx.staging?.seen('python:observations');
-  const firstObservation = (fact) => {
-    const key = fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`;
+  const first = (key) => {
     if (mark) return mark(key);
     if (emitted.has(key)) return false;
     emitted.add(key);
     return true;
   };
+  const firstObservation = (fact) => first(fact.kind === 'node' ? fact.id : `${fact.type}|${fact.from}|${fact.to}`);
   const emit = (fact) => { if (firstObservation(fact)) out.push(fact); };
 
   // --- index python modules, symbols and manifests -----------------------------------
   // Each file's facts are read when first needed (#145 M4): a re-map reads the changed files and the
   // modules their links look into. What every module's link reads of the others (manifests, the module
-  // set) is kept per file (`contribution`); every file is read when there is no kept state, local
-  // semantic coverage, unused-member evidence (member reach reads every module) or framework evidence.
+  // set) is kept per file (`contribution`), and so is what the framework passes and member reach read
+  // (`summaryOf`, #569); every file is read when there is no kept state, local semantic coverage, or a
+  // change to the source roots or the summaries' switches (`flagsOf`).
   const inc = ctx.incremental;
   const prev = inc?.previous;
   const modules = ctx.staging ? new BoundedMap(256) : new Map();
@@ -133,20 +183,35 @@ export function link(ctx) {
   };
   const moduleOf = (path) => loadModule(path) ?? undefined;
   const semantic = ctx.semantic?.size > 0 && [...factsByFile.keys()].some((path) => ctx.semantic.has(path));
-  let parts = null, kept = null, orderedModules;
-  if (inc?.changed && prev?.parts && prev.semantic === false && !semantic) {
+  // What the framework passes and member reach read of every file is kept per file too (`summaryOf`, #569),
+  // valid while the repository-wide switches it was made with (`flagsOf`) hold.
+  let parts = null, kept = null, orderedModules, flags, sums;
+  const sumUpdates = new Map();
+  const reachKeys = new Set(); // what member reach answers differently after the change (#569)
+  if (inc?.changed && prev?.v === STATE && prev.parts && prev.semantic === false && !semantic) {
     parts = { ...prev.parts };
     for (const path of inc.changed) {
       delete parts[path];
       const c = factsByFile.has(path) ? contribution(path, factsByFile.get(path)) : null;
       if (c) parts[path] = c;
     }
-    if (rootsOf(manifestsOf(parts), ctx.options) === prev.env && !Object.values(parts).some((c) => c.member || c.fw)) kept = inc.kept?.();
+    flags = flagsOf(parts);
+    if (rootsOf(manifestsOf(parts), ctx.options) === prev.env && JSON.stringify(flags) === prev.flags) {
+      sums = inc.summaries();
+      if (sums.size === prev.sums) kept = inc.kept?.();
+    }
   }
   if (kept) {
     orderedModules = [...kept.index.keys()].filter((p) => !inc.changed.has(p));
     for (const p of inc.changed) if (parts[p]?.mod) orderedModules.push(p);
     orderedModules.sort();
+    for (const path of inc.changed) {
+      const s = factsByFile.has(path) ? summaryOf(factsByFile.get(path), flags) : null;
+      for (const k of reachChanges(sums.get(path), s)) reachKeys.add(k);
+      sumUpdates.set(path, s);
+      if (s) sums.set(path, s);
+      else sums.delete(path);
+    }
   }
   else {
     parts = {};
@@ -156,18 +221,22 @@ export function link(ctx) {
       if (c) parts[path] = c;
     }
     orderedModules = Object.keys(parts).filter((p) => parts[p].mod).sort();
-  }
-  const classNames = new Set();
-  let reach = null;
-  if (!kept) {
-    for (const facts of factsByFile.values()) for (const f of facts) if (f.kind === 'node' && f.type === 'class' && f.attrs?.language === LANGUAGE_IDS.PYTHON) classNames.add(f.name.split('.').pop());
-    const accesses = [];
-    for (const path of orderedModules) {
-      const attrs = moduleOf(path).attrs;
-      if (attrs.acc) accesses.push({ path, attrs });
+    flags = flagsOf(parts);
+    sums = new Map();
+    for (const [path, facts] of factsByFile) {
+      const s = summaryOf(facts, flags);
+      if (s) sums.set(path, s);
     }
-    reach = memberReach(accesses, classNames, () => false);
   }
+  const sumPaths = [...sums.keys()].sort();
+  const classNames = new Set();
+  const accesses = [];
+  for (const path of sumPaths) {
+    const s = sums.get(path);
+    for (const n of s.cls ?? []) classNames.add(n);
+    if (s.m && parts[path]?.mod) accesses.push({ path, attrs: s.m });
+  }
+  const reach = notedReach((k) => refs?.add(k), memberReach(accesses, classNames, () => false));
   const manifests = manifestsOf(parts);
   const pyPaths = new Set(orderedModules);
   for (const [p, entry] of ctx.files ?? []) if ((entry?.language ?? languageForPath(p)?.id) === LANGUAGE_IDS.PYTHON) pyPaths.add(p);
@@ -519,19 +588,25 @@ export function link(ctx) {
   // Incremental (#145): each module's share of the output is kept with what it read (link_refs):
   // the files whose symbols or bindings it looked up, and the layout keys its resolution read. A
   // module is linked again when it changed, when a file it read changed or was linked again for a
-  // layout key, or when a file came or went where its resolution looked. Modules with unused-member
-  // evidence read every module's member accesses and are always linked again. A change to the
+  // layout key, or when a file came or went where its resolution looked (a changed file whose `sig` is as
+  // before was not read differently, #569). Modules with unused-member evidence read member reach
+  // over every module's kept summary, and note what they asked it (`reach` keys). A change to the
   // source roots or a semantic index links every module.
   let again = null;
   const env = rootsOf(manifests, ctx.options);
   const listing = inc ? (prev?.layout === layout ? prev.dirs : directories(pyPaths)) : null;
   if (inc) {
-    const changed = prev?.env === env && prev.semantic === false && !semantic ? inc.changed : null;
+    // A kept state of another version links every module again: its pages may be made another way.
+    const changed = prev?.v === STATE && prev.env === env && prev.semantic === false && !semantic ? inc.changed : null;
     if (changed) {
       const moved = prev.dirs === listing ? new Set() : new Set([...Object.keys(prev.dirs), ...Object.keys(listing)].filter((d) => prev.dirs[d] !== listing[d]));
       const probed = inc.refsTo([...changed].filter((p) => pythonExtension(p) && moved.has(dirOf(p))).flatMap(layoutKeys));
-      const reached = probed && inc.refsTo([...changed, ...probed]);
-      if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => moduleOf(p).attrs.decl_only))]);
+      // A changed module whose symbols, bases and imports read as before reaches no other module's link (`sig`, #569).
+      const read = [...changed].filter((p) => prev.parts[p]?.sig !== parts[p]?.sig);
+      // Unused-member evidence is linked again when what member reach answers changed (`reach` keys), or every time
+      // without kept summaries to tell.
+      const reached = probed && inc.refsTo([...read, ...probed, ...reachKeys]);
+      if (reached) again = new Set([...changed, ...probed, ...reached, ...(kept ? [] : orderedModules.filter((p) => parts[p].member))]);
     }
   }
   // One row per module (`single`): read each kept module's result by path (#567).
@@ -557,7 +632,9 @@ export function link(ctx) {
   }
   refs = null;
   for (const m of modules.values()) if (m) dropMemberAttrs(m.attrs);
-  if (kept) factsByFile.finish?.(finish);
+  // The framework passes run on the summaries: the link-only attributes of every file read are dropped here.
+  if (factsByFile.finish) factsByFile.finish(finish);
+  else for (const [path, facts] of factsByFile) finish(path, facts);
 
   if (kept && again) {
     // Only the modules linked now are in memory: the others' shares are pages read when projection needs them.
@@ -596,8 +673,9 @@ export function link(ctx) {
       const name = id.slice('dependency:'.length);
       emit(nodeFact('dependency', name, { name, attrs: { ecosystem: stdlib ? 'python-stdlib' : 'pypi' } }, pvFor(path, line)));
     }
-    inc.save({ env, dirs: listing, layout, tops: [...tops], parts, deps, semantic });
+    inc.save({ v: STATE, env, dirs: listing, layout, tops: [...tops], parts, deps, semantic, flags: JSON.stringify(flags), sums: sums.size });
     inc.saveFiles(linkedNow, counts);
+    inc.saveSummaries(sumUpdates, false);
   } else {
     // Merge in the order one pass over every module emits. A module's own facts are its page: projection
     // keeps them while the module is not linked again (#145 M4).
@@ -613,8 +691,10 @@ export function link(ctx) {
       pageCounts.set(path, (pageCounts.get(path) ?? 0) + page.length);
       page = [];
     };
+    // A module's page holds its first observation of each node and edge, as a kept page does: two URLconfs
+    // exposing the same view at the same endpoint are two observations (#569).
     const emitAt = (f, path) => {
-      if (!firstObservation(f)) return;
+      if (!first(`${path}\0${f.type}|${f.from}|${f.to}`)) return;
       if (stagedPages) page.push(f);
       else {
         out.push(f);
@@ -643,8 +723,9 @@ export function link(ctx) {
       for (const path of pageCounts.keys()) out.pages.set(path, () => batches.flatMap((batch) => batch.get(path) ?? []));
     }
     if (inc) {
-      inc.save({ env, dirs: listing, layout, tops: [...tops], parts, deps, semantic });
+      inc.save({ v: STATE, env, dirs: listing, layout, tops: [...tops], parts, deps, semantic, flags: JSON.stringify(flags), sums: sums.size });
       inc.saveFiles(linkedNow, stagedPages ? pageCounts : new Map([...linkedNow.keys()].map((p) => [p, out.pages.get(p)?.length ?? 0])));
+      inc.saveSummaries(kept ? sumUpdates : sums, !kept);
     }
   }
   if (inc) {
@@ -692,10 +773,10 @@ export function link(ctx) {
     }
   }
   const source = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
-  // With no framework evidence (`contribution`), linking frameworks would only drop route attributes (`finish`).
-  if (!kept && (!ctx.staging || Object.values(parts).some((c) => c.fw))) {
-    for (const f of linkFrameworks(factsByFile, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) })) emit(f);
-  }
-  if (ctx.staging && !kept) factsByFile.finish(finish);
+  // Route groups, ORM and client interfaces, over what each file gives them (#569).
+  const fw = new Map(sumPaths.filter((p) => sums.get(p).fw).map((p) => [p, sums.get(p).fw]));
+  const linked = linkFrameworkSummaries(fw, 'python@', normalizeRoute, source, source, { attrs: (orm, model) => ({ columns: [], orm, model }) });
+  for (const f of linked.facts) emit(f);
+  applyFrameworkRewrites(factsByFile, linked.rewrites);
   return out;
 }

@@ -6,6 +6,7 @@
 // summaries have e-mail addresses redacted before they reach a fact.
 
 import { nodeFact, edgeFact } from '../../runtime/graph/facts.mjs';
+import { fileSummaries } from '../../runtime/graph/link-state.mjs';
 import { matchAny, matcher } from '../../runtime/core/glob.mjs';
 import { parseCodeowners, parseOwnersFile } from './codeowners.mjs';
 import { parseCatalog } from './catalog.mjs';
@@ -20,9 +21,35 @@ const CODEOWNERS_PATHS = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS',
 const OWNABLE = new Set(['module', 'file', 'package', 'workload', 'service', 'resource']);
 const DOCUMENTED = new Set(['module', 'service', 'package', 'workload']);
 
-const nodesOf = (factsByFile) => {
+// Bump when what `summaryOf` keeps changes: a kept state of another version reads every file again.
+const STATE = 1;
+const READ = new Set([...OWNABLE, 'team', 'owner', 'adr']);
+const ATTRS = ['code_root', 'codeowners', 'owners_file', 'rules', 'dir', 'owners', 'includes', 'per_file', 'noparent', 'number', 'supersedes', 'superseded_by', 'mentioned_paths'];
+
+/**
+ * The nodes link reads of a file, kept between maps so a re-map reads only the files that changed (#569):
+ * each as its type alone when it is `type:path`, named and placed by the file's path, with no attribute link
+ * reads, else as { t: type, i: id, n: name, p: path, a: attrs }. Null when none.
+ */
+function summaryOf(facts, path) {
   const out = [];
-  for (const path of [...factsByFile.keys()].sort()) for (const f of factsByFile.get(path)) if (f.kind === 'node') out.push(f);
+  for (const f of facts) {
+    if (f.kind !== 'node' || !READ.has(f.type)) continue;
+    const attrs = Object.fromEntries(ATTRS.filter((k) => f.attrs?.[k] !== undefined).map((k) => [k, f.attrs[k]]));
+    const plain = !Object.keys(attrs).length && f.path === path && f.id === `${f.type}:${path}` && f.name === path;
+    out.push(plain ? f.type : structuredClone({ t: f.type, i: f.id, n: f.name, p: f.path, a: attrs }));
+  }
+  return out.length ? { n: out } : null;
+}
+
+/** Every file's nodes link reads, in path order, from the summaries. */
+const nodesOf = (sums) => {
+  const out = [];
+  for (const path of [...sums.keys()].sort()) {
+    for (const x of sums.get(path).n ?? []) {
+      out.push(typeof x === 'string' ? { kind: 'node', type: x, id: `${x}:${path}`, name: path, path, attrs: {} } : { kind: 'node', type: x.t, id: x.i, name: x.n, path: x.p, attrs: x.a });
+    }
+  }
   return out;
 };
 
@@ -58,8 +85,12 @@ export default {
   linkInput: { gate: (f) => f.kind === 'node' && f.provenance?.extractor?.startsWith(`${ID}@`) && ((f.type === 'file' && Boolean(f.attrs?.codeowners || f.attrs?.owners_file)) || f.type === 'adr') },
 
   link(ctx) {
-    const nodes = nodesOf(ctx.factsByFile);
+    // No facts of its own: nothing to link, and the kept summaries stay those of the last link.
+    if (!ctx.factsByFile?.size) return [];
+    const { sums, save } = fileSummaries(ctx, STATE, summaryOf);
+    const nodes = nodesOf(sums);
     const out = [];
+    let state = {};
     const ownable = new Map();
     for (const n of nodes) {
       if (!OWNABLE.has(n.type) || n.attrs?.codeowners || n.attrs?.owners_file) continue;
@@ -103,7 +134,7 @@ export default {
           out.push(edgeFact('OWNED_BY', n.id, o, { rule_line: hit.line, rule_pattern: hit.pattern, source: coFile.path }, prov));
         }
       }
-      inc?.save({ rulesKey, rule });
+      state = { rulesKey, rule };
     }
 
     // -- OWNERS: nearest directory first, inheriting upward until `set noparent` ----------------
@@ -192,6 +223,7 @@ export default {
         }
       }
     }
+    save(state);
     return out;
   },
 };

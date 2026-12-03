@@ -384,6 +384,28 @@ export function memberReach(files, typeNames, bareOf, inScope = () => true, scop
   };
 }
 
+/** `reach` noting the member it is asked about (`reach:<member>`, and `reach` for any), for incremental linking. */
+export const notedReach = (rec, reach) => (path, member, ...rest) => {
+  rec('reach');
+  rec(`reach:${member}`);
+  return reach(path, member, ...rest);
+};
+
+/**
+ * The keys notedReach notes whose answers a file's change can change (#569), from what memberReach read of it
+ * before and now (`m` its module's attributes: acc, type_bases; `cls` the names of the types it declares):
+ * `reach:<member>` for a member whose accesses differ, `reach` when its types or their bases differ.
+ */
+export function reachChanges(old, now) {
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const keys = [];
+  if (!same(old?.m?.type_bases, now?.m?.type_bases) || !same(old?.cls, now?.cls)) keys.push('reach');
+  const a = old?.m?.acc ?? {};
+  const b = now?.m?.acc ?? {};
+  for (const n of new Set([...Object.keys(a), ...Object.keys(b)])) if (!same(a[n], b[n])) keys.push(`reach:${n}`);
+  return keys;
+}
+
 /**
  * The attributes of the edge from `path` to a module it reaches through types. `h` holds what
  * the linker saw: `decl` (every mention of that module's types in the file declares an unused

@@ -7,7 +7,7 @@
 import { BoundedMap } from '../../../runtime/core/bounded-map.mjs';
 import { digest } from '../../../runtime/core/canonical.mjs';
 import { enclosingRoots } from '../../../runtime/core/paths.mjs';
-import { ORM_KEYS, linkFrameworks, ormEvidence } from '../framework-link.mjs';
+import { ORM_KEYS, applyFrameworkRewrites, frameworkFlags, frameworkSummary, linkFrameworkSummaries } from '../framework-link.mjs';
 import { edgeFact, nodeFact, prov } from '../../../runtime/graph/facts.mjs';
 import { LANGUAGE_IDS } from '../../../runtime/graph/languages.mjs';
 import { directories, linkedPages, packFact, unpackFact } from '../../../runtime/graph/link-state.mjs';
@@ -15,7 +15,7 @@ import { EXTRACTOR } from './config.mjs';
 import { joinPath } from './frameworks.mjs';
 import { createResolver, normalize as normalizePath } from './resolver.mjs';
 import { MEMBER_SYNTAX } from '../generic/member-syntax.mjs';
-import { declaredEdge, dropMemberAttrs, memberReach, withSemantic } from '../generic/members.mjs';
+import { declaredEdge, dropMemberAttrs, memberReach, notedReach, reachChanges, withSemantic } from '../generic/members.mjs';
 
 const KIND_ORDER = ['static', 'reexport', 'require', 'dynamic', 'type'];
 
@@ -44,18 +44,18 @@ const pack = (rec, path) => mapRecord(rec, (f) => packFact(f, path, EXTRACTOR));
 const unpack = (rec, path) => mapRecord(rec, (f) => unpackFact(f, path, EXTRACTOR));
 
 const isOwn = (f) => String(f.provenance?.extractor ?? '').startsWith('javascript@');
-// What links every file again, or needs every file read (frameworks, below).
-// ORM attributes without evidence only make the ORM linker drop them (`finish`).
-const framework = (f) => f.kind === 'node' && ((f.type === 'module' && ormEvidence(f.attrs))
-  || (f.type === 'endpoint' && f.attrs?.route_group) || (f.type === 'contract' && f.attrs?.kind === 'http_client'));
+// Bump when what `summaryOf` keeps changes: a kept state of another version links every file again.
+const STATE = 2;
 
-/** What a file adds to what every file's link reads (#145 M4): manifests, tsconfigs, aliases, collections, member evidence. */
+/**
+ * What a file adds to what every file's link reads (#145 M4): manifests, tsconfigs, aliases, collections, member
+ * evidence, and the repository-wide switches of the summaries (frameworkFlags; `dp` the members its unused-member evidence names).
+ */
 function contribution(path, own) {
-  const c = {};
+  const c = { ...frameworkFlags(own, 'javascript@') };
   let mod = null;
   for (const f of own) {
     if (f.kind !== 'node') continue;
-    if (framework(f)) c.fw = 1;
     if (f.type === 'module' && f.attrs.imports) mod = f.attrs;
     else if (f.type === 'package') (c.pkg ??= []).push({ path, dir: f.attrs.dir ?? dirOf(path), name: f.attrs.name, id: f.id, attrs: f.attrs });
     else if (f.type === 'build_target') c.ts = f.attrs;
@@ -64,7 +64,48 @@ function contribution(path, own) {
   const mongo = (mod?.mongo_collections ?? []).filter((x) => x.binding);
   if (mongo.length) c.mongo = mongo;
   if (mod?.language === LANGUAGE_IDS.TYPESCRIPT && mod.refs && mod.decl_only) c.member = 1;
+  const dp = mod?.language === LANGUAGE_IDS.TYPESCRIPT ? [...new Set(Object.values(mod.decl_public ?? {}).flat())].sort() : [];
+  if (dp.length) c.dp = dp;
   return Object.keys(c).length ? c : null;
+}
+
+/** The repository-wide switches of the summaries, from every file's contribution. */
+function flagsOf(parts) {
+  const cn = new Set();
+  const names = new Set();
+  let g = false;
+  for (const c of Object.values(parts)) {
+    g ||= Boolean(c.g);
+    for (const n of c.cn ?? []) cn.add(n);
+    for (const n of c.dp ?? []) names.add(n);
+  }
+  return { g, cn: [...cn].sort(), names: [...names].sort() };
+}
+
+/**
+ * What linking a file reads of a file it does not link again, kept between maps (#569): `fw` what the framework
+ * passes read of its facts (all adapters', frameworkSummary); with unused-member evidence anywhere (`names`), `m` its
+ * TypeScript module's member accesses of those names, its unused-member candidates and type bases, and `cls` the
+ * names of the types it declares (memberReach). Null when it is read for none of them.
+ */
+function summaryOf(facts, flags) {
+  const s = {};
+  const fw = frameworkSummary(facts, 'javascript@', flags);
+  if (fw) s.fw = fw;
+  if (flags.names.length) {
+    const names = new Set(flags.names);
+    const types = new Set();
+    for (const f of facts) {
+      if (f.kind !== 'node' || !isOwn(f)) continue;
+      if (f.type === 'class' || f.type === 'interface') types.add(f.name.split('.').pop());
+      else if (f.type === 'module' && f.attrs.imports && f.attrs.language === LANGUAGE_IDS.TYPESCRIPT && f.attrs.acc) {
+        const a = f.attrs;
+        s.m = { acc: Object.fromEntries(Object.entries(a.acc).filter(([n]) => names.has(n))), ...(a.decl_public && { decl_public: a.decl_public }), ...(a.type_bases && { type_bases: a.type_bases }) };
+      }
+    }
+    if (types.size) s.cls = [...types].sort();
+  }
+  return Object.keys(s).length ? s : null;
 }
 
 // The link-only attributes a full link drops from every file's facts; run on files read after a link that read few (#145 M4).
@@ -118,8 +159,9 @@ export function linkFacts(ctx) {
 
   // A re-map reads only the changed files (#145 M4): what every file's link reads of the others is
   // kept per file (`contribution`), and the files to link again and their reads come from link_refs.
-  // Every file is read when there is no kept state, local semantic coverage, unused-member evidence (member
-  // reach reads every file) or framework evidence (route groups, ORM, clients read every file).
+  // What the framework passes and member reach read of every file is kept per file too (`summaryOf`, #569),
+  // valid while the switches it was made with (`flagsOf`) hold. Every file is read when there is no kept
+  // state, local semantic coverage, or a change to the resolver's configuration or the switches.
   const keys = [...ctx.factsByFile.keys()].sort(cmp);
   const semantic = ctx.semantic?.size > 0 && keys.some((path) => ctx.semantic.has(path));
   const envOf = (ps) => {
@@ -128,15 +170,18 @@ export function linkFacts(ctx) {
   };
   const layout = inc && digest([...files.keys()]);
   const listing = inc ? (prev?.layout === layout ? prev.dirs : directories(files.keys())) : null;
-  let parts = null, again = null, kept = null;
-  if (inc?.changed && prev?.parts && prev.semantic === false && !semantic) {
+  let parts = null, again = null, kept = null, flags, sums;
+  const sumUpdates = new Map();
+  const reachKeys = new Set(); // what member reach answers differently after the change (#569)
+  if (inc?.changed && prev?.v === STATE && prev.parts && prev.semantic === false && !semantic) {
     parts = { ...prev.parts };
     for (const path of inc.changed) {
       delete parts[path];
       const c = ctx.factsByFile.has(path) ? contribution(path, load(path)) : null;
       if (c) parts[path] = c;
     }
-    if (envOf(parts) === prev.env) {
+    flags = flagsOf(parts);
+    if (envOf(parts) === prev.env && JSON.stringify(flags) === prev.flags) {
       const moved = prev.dirs === listing ? [] : [...new Set([...Object.keys(prev.dirs), ...Object.keys(listing)])].filter((d) => prev.dirs[d] !== listing[d]);
       const probed = inc.refsTo(moved.map((d) => `${d}/`));
       const reached = probed && inc.refsTo([...inc.changed, ...probed]);
@@ -144,10 +189,19 @@ export function linkFacts(ctx) {
       if (kept) again = new Set([...inc.changed, ...probed, ...reached]);
     }
   }
-  const lazy = again && !Object.values(parts).some((c) => c.member || c.fw);
+  if (again) sums = inc.summaries();
+  const lazy = Boolean(again) && sums.size === prev.sums;
   let paths;
-  if (lazy) paths = keys;
-  else {
+  if (lazy) {
+    paths = keys;
+    for (const path of inc.changed) {
+      const s = ctx.factsByFile.has(path) ? summaryOf(ctx.factsByFile.get(path), flags) : null;
+      for (const k of reachChanges(sums.get(path), s)) reachKeys.add(k);
+      sumUpdates.set(path, s);
+      if (s) sums.set(path, s);
+      else sums.delete(path);
+    }
+  } else {
     paths = [];
     parts = {};
     for (const path of keys) {
@@ -157,7 +211,14 @@ export function linkFacts(ctx) {
       const c = contribution(path, facts);
       if (c) parts[path] = c;
     }
+    flags = flagsOf(parts);
+    sums = new Map();
+    for (const path of paths) {
+      const s = summaryOf(ctx.factsByFile.get(path), flags);
+      if (s) sums.set(path, s);
+    }
   }
+  const sumPaths = [...sums.keys()].sort(cmp);
   const own = new Set(paths);
   const contributors = Object.keys(parts).sort(cmp);
   const packages = contributors.flatMap((p) => parts[p].pkg ?? []);
@@ -266,23 +327,22 @@ export function linkFacts(ctx) {
   // ---- unused members ----------------------------------------------------------
   // A type held only through a member nothing reads (members.mjs): every name a file imports from a
   // module must be such a type, and the import must bind names (not run the module for its effects).
-  const memberPaths = new Set(lazy ? [] : paths.filter((path) => {
+  const memberPaths = new Set(lazy ? contributors.filter((path) => parts[path].member) : paths.filter((path) => {
     const a = modOf(path);
     return ctx.semantic?.get(path) || (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.refs && a.decl_only);
   }));
   const syn = MEMBER_SYNTAX[LANGUAGE_IDS.TYPESCRIPT];
   let reach = null;
   if (memberPaths.size) {
-    // A candidate can be used in any file, including one with no candidate of its own.
+    // A candidate can be used in any file, including one with no candidate of its own: read from the summaries.
     const files = [];
     const typeNames = new Set();
-    for (const path of paths) {
-      const facts = load(path);
-      const a = mods.get(path);
-      if (a?.language === LANGUAGE_IDS.TYPESCRIPT && a.acc) files.push({ path, attrs: a });
-      for (const f of facts) if (f.kind === 'node' && (f.type === 'class' || f.type === 'interface')) typeNames.add(f.name.split('.').pop());
+    for (const path of sumPaths) {
+      const s = sums.get(path);
+      if (s.m) files.push({ path, attrs: s.m });
+      for (const n of s.cls ?? []) typeNames.add(n);
     }
-    reach = memberReach(files, typeNames, () => false);
+    reach = notedReach((k) => refs?.add(k), memberReach(files, typeNames, () => false));
   }
 
   /** Adds what a file's members say to its internal imports (`aggs`); returns the IMPORTS only a semantic index saw. */
@@ -526,11 +586,13 @@ export function linkFacts(ctx) {
   // Incremental (#145): each file's share of the output is kept with what it read of other files
   // (link_refs). A file is linked again when it changed, when a file it read changed or was linked
   // again for a probe, or when a file came or went in a directory its resolutions probed. Files with
-  // unused-member evidence read every file's member accesses and are always linked again. A change
+  // unused-member evidence read member reach over every file's summary, and are linked again when what
+  // they asked it changed (`reach` keys, #569), or always without kept summaries. A change
   // to the resolver's configuration (tsconfigs, manifests, bundler aliases) or a semantic index links
   // every file. A kept result is read only when something asks for it (#145 M4).
   if (again) {
-    for (const p of memberPaths) again.add(p);
+    // From the kept summaries, a file with unused-member evidence is linked again when what it asked member reach changed.
+    for (const p of (lazy && inc.refsTo([...reachKeys])) || memberPaths) again.add(p);
     for (const p of paths) if (!kept.index.has(p)) again.add(p);
   }
   const keptRecs = new Map();
@@ -558,7 +620,9 @@ export function linkFacts(ctx) {
   }
   refs = dirs = null;
   for (const a of mods.values()) dropMemberAttrs(a);
-  if (lazy) ctx.factsByFile.finish?.(finish);
+  // The framework passes run on the summaries: the link-only attributes of every file read are dropped here.
+  if (ctx.factsByFile.finish) ctx.factsByFile.finish(finish);
+  else for (const [path, facts] of ctx.factsByFile) finish(path, facts);
 
   // In a map (`inc`) a file's share is a page projection reads when it needs it, outside `out`.
   const out = [];
@@ -636,9 +700,10 @@ export function linkFacts(ctx) {
     for (const path of Object.keys(mongo).sort(cmp)) for (const f of mongo[path]) table(f);
   }
   if (inc) {
-    inc.save({ env: envOf(parts), dirs: listing, layout, parts, deps, mongo, semantic });
+    inc.save({ v: STATE, env: envOf(parts), dirs: listing, layout, parts, deps, mongo, semantic, flags: JSON.stringify(flags), sums: sums.size });
     inc.saveFiles(linkedNow, counts);
     inc.saveRefs(readNow);
+    inc.saveSummaries(lazy ? sumUpdates : sums, !lazy);
     if (ctx.stats) (ctx.stats.link ??= {}).javascript = { relinked: linkedNow.size, files: paths.length };
   }
 
@@ -652,10 +717,10 @@ export function linkFacts(ctx) {
     }
   }
   const ormSource = (p, line) => prov({ source_type: 'inference', source_ref: `${p}:${line}`, extractor: EXTRACTOR, confidence: 'medium' });
-  // With no framework evidence (`contribution`), linking frameworks would only drop route attributes (`finish`).
-  if (!lazy && (!ctx.staging || Object.values(parts).some((c) => c.fw))) {
-    for (const f of linkFrameworks(ctx.factsByFile, 'javascript@', joinPath, ormSource, (p, line) => P(p, line, 'medium'))) out.push(f);
-  }
-  if (ctx.staging && !lazy) ctx.factsByFile.finish(finish);
+  // Route groups, ORM and client interfaces, over what each file gives them (#569).
+  const fw = new Map(sumPaths.filter((p) => sums.get(p).fw).map((p) => [p, sums.get(p).fw]));
+  const linked = linkFrameworkSummaries(fw, 'javascript@', joinPath, ormSource, (p, line) => P(p, line, 'medium'));
+  for (const f of linked.facts) out.push(f);
+  applyFrameworkRewrites(ctx.factsByFile, linked.rewrites);
   return out;
 }

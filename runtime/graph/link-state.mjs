@@ -61,6 +61,7 @@ export function linkedPages(fresh, kept, changed, id, decode) {
 export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, staleRows, staged }) {
   const { store } = ctx;
   const diffs = new Map();
+  const before = new Map(); // inputs ref → the signatures it holds
   let signatures, packed;
   function inputs(visit) {
     if (signatures) return signatures;
@@ -76,6 +77,7 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
     if (!diffs.has(ref)) {
       const bytes = casGet(ctx, ref);
       const prev = JSON.parse(format === 1 ? cacheJSONBytes(bytes) : brotliDecompressSync(bytes));
+      before.set(ref, prev);
       const paths = new Set(extractedPaths);
       const check = (path, sig) => { if (sig !== prev[path]) paths.add(path); };
       if (signatures) for (const path of perFile.keys()) check(path, signatures[path]);
@@ -169,6 +171,13 @@ export function linkStates(ctx, key, { perFile, filesByPath, extractedPaths, sta
       },
       saveRefs(entries) { nextRefs = entries; },
       get changed() { load(); return changed; },
+      // Whether `path`'s census entry other than its blob (kind, test, context) is the one the last publication read (#569).
+      sameEntry(path) {
+        load();
+        const was = changed && before.get(stored.inputs)?.[path];
+        const now = inputs()[path];
+        return Boolean(was && now) && was.slice(was.indexOf('|')) === now.slice(now.indexOf('|'));
+      },
       // The files linked again (null: all of them), and the publication their kept results came from
       // and the one this link made (null when another map published meanwhile): what projection reuses (#145 M4).
       get relinked() { return selective ? new Set([...changed, ...(nextFiles?.keys() ?? [])]) : null; },
@@ -320,8 +329,18 @@ export function linkInputs(state, perFile, adapters, staged, counts = { checked:
     const spec = adapter.linkInput;
     if (!spec) return perFile.every();
     const id = adapter.id;
+    // A file a linker replaced or extended (in place, or as a page rewritten when read) is read again: its facts can
+    // differ from the kept inputs. A rewrite that only adds facts at the end is read from them instead (#569).
     const mutated = perFile.mutated();
-    if (spec.gate && ![...(tagged.get(`${id}!`) ?? [])].some((p) => !mutated.has(p)) && ![...mutated].some((p) => perFile.get(p).some(spec.gate))) return new Map();
+    const appended = new Map();
+    for (const p of perFile.rewritten?.() ?? []) {
+      const added = mutated.has(p) ? null : perFile.appendsOf(p);
+      if (added) appended.set(p, added);
+      else mutated.add(p);
+    }
+    const adds = (p, test) => appended.get(p)?.some(test) ?? false;
+    if (spec.gate && ![...(tagged.get(`${id}!`) ?? [])].some((p) => !mutated.has(p)) && ![...mutated].some((p) => perFile.get(p).some(spec.gate))
+      && ![...appended.keys()].some((p) => adds(p, spec.gate))) return new Map();
     if (!spec.reads && !spec.own) return perFile.every();
     const since = spec.changed && incremental ? spec.changed(incremental) : null;
     if (spec.changed && !since) return perFile.every();
@@ -331,12 +350,64 @@ export function linkInputs(state, perFile, adapters, staged, counts = { checked:
     if (spec.reads) {
       for (const p of tagged.get(id) ?? []) if (!mutated.has(p)) paths.add(p);
       for (const p of mutated) if (perFile.get(p).some(spec.reads)) paths.add(p);
+      for (const p of appended.keys()) if (adds(p, spec.reads)) paths.add(p);
     }
     const sorted = [...paths].sort(cmp);
     if (!spec.copy) return perFile.subset(sorted, spec.part && id);
-    const read = (path) => mutated.has(path) || !changed || changed.has(path) || perFile.pageSignature(path)
-      ? perFile.get(path).filter(spec.reads) : copied(path, id);
+    const read = (path) => {
+      if (mutated.has(path) || !changed || changed.has(path)) return perFile.get(path).filter(spec.reads);
+      if (!appended.has(path)) return copied(path, id);
+      const extra = perFile.finishing(path, structuredClone(appended.get(path).filter(spec.reads)));
+      return tagged.get(id)?.has(path) ? [...copied(path, id), ...extra] : extra;
+    };
     return perFile.subset(sorted, null, read);
+  };
+}
+
+/**
+ * Every file's summary for a linker that reads a little of every file (#569): the summaries of the files
+ * that changed (`summaryOf(facts, path)`), or whose facts a linker rewrote or replaced differently since the last link, and the kept
+ * summaries of the others; every file's when there is no kept state of `version`. `save(state)` publishes
+ * them with the linker's state.
+ */
+export function fileSummaries(ctx, version, summaryOf) {
+  const inc = ctx.incremental;
+  const files = ctx.factsByFile;
+  const mutated = files.mutated?.() ?? new Set();
+  // A summary holds `sig`: how the facts it was made from were rewritten, so it is made again when that changes.
+  const sig = (path) => `${files.pageSignature?.(path) ?? ''}${mutated.has(path) ? '!' : ''}`;
+  const make = (path) => {
+    const s = summaryOf(files.get(path), path);
+    const at = sig(path);
+    return at ? { ...s, sig: at } : s;
+  };
+  let sums = inc?.changed && inc.previous?.v === version ? inc.summaries() : null;
+  let updates, replace = false;
+  if (!sums || sums.size !== inc.previous.count) {
+    sums = updates = new Map();
+    replace = true;
+    for (const path of files.keys()) {
+      const s = make(path);
+      if (s) sums.set(path, s);
+    }
+  } else {
+    updates = new Map();
+    const again = new Set([...inc.changed, ...mutated, ...(files.rewritten?.() ?? [])]);
+    for (const [path, s] of sums) if (s.sig) again.add(path);
+    for (const path of again) {
+      if (!inc.changed.has(path) && files.has(path) && (sums.get(path)?.sig ?? '') === sig(path)) continue;
+      const s = files.has(path) ? make(path) : null;
+      updates.set(path, s);
+      if (s) sums.set(path, s);
+      else sums.delete(path);
+    }
+  }
+  return {
+    sums,
+    save(state) {
+      inc?.save({ ...state, v: version, count: sums.size });
+      inc?.saveSummaries(updates, replace);
+    },
   };
 }
 
