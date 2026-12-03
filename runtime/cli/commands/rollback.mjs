@@ -4,6 +4,7 @@
 
 import { loadSlice, approvalStatus } from '../../apply/apply.mjs';
 import { git, head } from '../../apply/git.mjs';
+import { assertAnchors } from '../../apply/anchors.mjs';
 import { removeWorktree } from '../../apply/worktree.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { appendEvent } from '../../state/ledger.mjs';
@@ -23,6 +24,9 @@ export async function run({ positional, flags }) {
       return `${sliceId} discarded: worktree and branch removed; the main checkout was never touched.`;
     }
     if (slice.state !== 'ACCEPTED') throw new UnknotError('UK_STATE_CONFLICT', `${sliceId} is ${slice.state}; nothing to roll back`);
+    // The baseline the rollback approval binds must be the one git and the ledger show (#505). The
+    // revert is built from the main checkout's history, never from the slice worktree.
+    assertAnchors(ctx, slice, 'rollback', { worktree: 'skip' });
     const status = approvalStatus(ctx, slice, 'rollback', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash });
     if (!status.satisfied) throw new UnknotError('UK_APPROVAL_REQUIRED', `rolling back an accepted slice needs a rollback-stage approval (unknot approve ${sliceId} --stage rollback ...); missing ${status.missing_roles.join(', ')}`);
     if (slice.body.recovery.type !== 'revert') throw new UnknotError('UK_RECOVERY_REQUIRED', `${sliceId} declares recovery ${slice.body.recovery.type}; follow its recovery.md instead of a source revert`);

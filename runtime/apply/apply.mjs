@@ -15,7 +15,7 @@ import { brokerExec } from '../broker/broker.mjs';
 import { bindingFor, evaluateApprovals, invalidateApprovals } from '../policy/approvals.mjs';
 import { checkDiffBudget, sliceDiffLimits } from '../policy/budget.mjs';
 import { withForge } from '../policy/forge.mjs';
-import { anchorProblems, checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
+import { checkDelegatedDiff, delegatedApprovalProblems, delegationFor, delegationOfSlice } from '../policy/delegations.mjs';
 import { checkLaneDiff, laneFor, laneOfSlice, protectedScope } from '../policy/lanes.mjs';
 import { modeRank, riskRank } from '../policy/defaults.mjs';
 import { assertEvidence } from '../policy/evidence.mjs';
@@ -28,6 +28,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { digest } from '../core/canonical.mjs';
 import { applyTransform } from './transform.mjs';
 import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
+import { assertAnchors } from './anchors.mjs';
 import { head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
@@ -227,10 +228,10 @@ export async function assertPatchKinds(ctx, { config, slice, stat = stagedStat(s
 export async function finishApply(ctx, { cfg, run, sliceId, actor }) {
   let slice = loadSlice(ctx, sliceId);
   if (slice.state !== 'PATCHING') throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} is ${slice.state}, not PATCHING`, { slice_id: sliceId });
-  // Under a delegation the worktree, branch and baseline are confirmed from git before anything is staged.
+  // The worktree, branch and baseline are confirmed from git before anything is staged (#505);
+  // under a delegation the baseline must be in its signed base branch.
   const delegated = delegationOfSlice(ctx, sliceId);
-  const anchors = delegated ? anchorProblems(ctx, slice, delegated) : [];
-  if (anchors.length) throw new UnknotError('UK_POLICY_DENIED', `${sliceId} cannot be finished under delegation ${delegated.id}: ${anchors.join('; ')}`, { slice_id: sliceId, details: { policy: 'delegation.anchors', problems: anchors } });
+  assertAnchors(ctx, slice, delegated ? `apply finish under delegation ${delegated.id}` : 'apply finish', delegated ? { baseBranch: delegated.body.base_branch ?? null } : {});
   if (diffStat(slice.worktree).files === 0) throw new UnknotError('UK_STATE_CONFLICT', `slice ${sliceId} has no changes in its worktree`, { slice_id: sliceId });
   let staged = stagePatch(slice.worktree, slice.baseline_commit);
   let provenance = null;

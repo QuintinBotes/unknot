@@ -25,6 +25,11 @@ async function forgeLines(ctx, cfg, slice) {
 
 /** Move a slice whose change approvals are complete to ACCEPTED (and commit in governed mode). */
 export async function accept(ctx, cfg, slice, status, approver, { actor = `human:${approver}` } = {}) {
+  // The worktree and baseline must be the ones git shows (#505); a delegated slice's baseline, in its signed base branch.
+  const { assertAnchors } = await import('../../apply/anchors.mjs');
+  const { delegationOfSlice } = await import('../../policy/delegations.mjs');
+  const delegated = delegationOfSlice(ctx, slice.id);
+  assertAnchors(ctx, slice, 'accept', delegated ? { baseBranch: delegated.body.base_branch ?? null } : {});
   // What is accepted must be what was reviewed: re-stage the worktree and compare the hash.
   const { stagePatch } = await import('../../apply/worktree.mjs');
   const now = stagePatch(slice.worktree, slice.baseline_commit).diff_hash;
