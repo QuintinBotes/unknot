@@ -9,7 +9,8 @@ import { readFileSync } from 'node:fs';
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
-import { auditPrivateKey, auditPublicKeyPem, signText, verifyText } from '../core/keys.mjs';
+import { approvalStatement, delegationStatement, laneStatement } from '../core/statements.mjs';
+import { auditPrivateKey, auditPublicKeyPem, keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
 
 export const EVENT_SCHEMA_VERSION = '1.0';
 export const GENESIS = 'sha256:genesis';
@@ -98,6 +99,8 @@ export function verifyLedger(store, publicKeyPem) {
   let prev = GENESIS;
   let count = 0;
   for (const row of store.iterate('SELECT * FROM events ORDER BY seq')) {
+    // Events are numbered without gaps: a deleted one shows even before the hashes are checked.
+    if (row.seq !== count + 1) return { ok: false, count, broken_at: row.seq, reason: `event ${count + 1} is missing (seq jumps to ${row.seq})` };
     const body = rowToBody(row);
     if (body.prev_hash !== prev) return { ok: false, count, broken_at: row.seq, reason: 'prev_hash does not link' };
     const hash = digest(body);
@@ -159,8 +162,75 @@ export function verifyAgainstAnchor(store, anchor) {
   return { ok: true, count: r.count, head: r.head, anchored: { count: anchor.count, head: anchor.head } };
 }
 
-/** Why the ledger cannot be trusted (empty when its hash chain and signatures verify against the audit key in UNKNOT_HOME). */
-export function ledgerProblems(ctx) {
+// Human checkpoints (#506). The audit key signs every event, so an agent that can read it could
+// rewrite and re-sign the whole chain. A person's approver key cannot be read that way: it is
+// passphrase-protected and unlocked only in a human terminal. So every human action that unlocks it
+// also signs the ledger head with it, as a `ledger.checkpoint` event, and every human-signed row
+// (approvals, lanes, delegations) carries the head it was signed at inside its signed statement.
+// The chain must still have that hash at that seq; a rewrite at or before it fails, re-signed or not.
+
+/** The newest event's seq and hash (seq 0 and the genesis hash for an empty ledger). */
+export function ledgerHead(store) {
+  const row = store.get('SELECT seq, hash FROM events ORDER BY seq DESC LIMIT 1');
+  return row ? { seq: row.seq, hash: row.hash } : { seq: 0, hash: GENESIS };
+}
+
+const checkpointStatement = ({ seq, hash, approver }) => canonicalJSON({ purpose: 'unknot-ledger-checkpoint-v1', seq, hash, approver });
+
+/**
+ * Sign the ledger head with a person's unlocked approver key, after the events of their action, so a
+ * later rewrite of anything up to here fails even when the audit key re-signs the chain.
+ */
+export function signCheckpoint(ctx, { approver, privateKey, actor }) {
+  const head = ledgerHead(ctx.store);
+  const signature = signText(privateKey, checkpointStatement({ ...head, approver }));
+  return appendEvent(ctx, { type: 'ledger.checkpoint', actor: actor ?? `human:${approver}`, payload: { ...head, approver, key_fingerprint: keyFingerprint(publicKeyOf(privateKey)), signature } });
+}
+
+/**
+ * Why the chain no longer matches what people signed (empty when it does): every checkpoint whose
+ * signer is a registered approver and whose signature verifies against that approver's registered
+ * key, and the head recorded in every approval, lane and delegation row, must name a hash the chain
+ * still has at that seq. Checkpoints are found by scanning the events. A row whose recorded head an
+ * agent edited no longer verifies against its own signature: such a row approves nothing and is skipped here.
+ */
+export function humanAnchorProblems(store, config) {
+  const hashes = new Map([[0, GENESIS]]);
+  for (const row of store.iterate('SELECT seq, hash FROM events ORDER BY seq')) hashes.set(row.seq, row.hash);
+  const problems = [];
+  const check = (what, head) => {
+    if (head && hashes.get(head.seq) !== head.hash) problems.push(`${what} signed the ledger at event ${head.seq}, and the chain there no longer matches`);
+  };
+  for (const row of store.iterate("SELECT seq, payload FROM events WHERE type = 'ledger.checkpoint' ORDER BY seq")) {
+    const p = JSON.parse(row.payload);
+    const key = config?.approvers?.[p.approver]?.public_key;
+    if (key && typeof p.signature === 'string' && verifyText(key, checkpointStatement(p), p.signature)) check(`${p.approver}'s checkpoint (event ${row.seq})`, p);
+  }
+  // Only rows a registered approver's key signed: a row that does not verify approves nothing, and
+  // must not be able to block everything else with a junk head either.
+  const signed = (approver, text, signature) => {
+    const key = config?.approvers?.[approver]?.public_key;
+    return Boolean(key && typeof signature === 'string' && verifyText(key, text, signature));
+  };
+  for (const r of store.all('SELECT id, role, approver, binding, signature FROM approvals')) {
+    const binding = JSON.parse(r.binding);
+    if (binding.ledger_head && signed(r.approver, approvalStatement(binding, r.role, r.approver), r.signature)) check(`approval ${r.id}`, binding.ledger_head);
+  }
+  for (const [table, what, text] of [['lanes', 'lane', laneStatement], ['delegations', 'delegation', delegationStatement]]) {
+    for (const r of store.all(`SELECT id, approver, body, signature FROM ${table}`)) {
+      const body = JSON.parse(r.body);
+      if (body.ledger_head && signed(r.approver, text(body, r.approver), r.signature)) check(`${what} ${r.id}`, body.ledger_head);
+    }
+  }
+  return problems;
+}
+
+/**
+ * Why the ledger cannot be trusted (empty when it can): its hash chain and signatures verify against
+ * the audit key in UNKNOT_HOME, and it still matches every head a person signed (`config` names the
+ * registered approvers whose checkpoints count).
+ */
+export function ledgerProblems(ctx, config) {
   let pub;
   try {
     pub = auditPublicKeyPem(ctx.projectId);
@@ -168,5 +238,6 @@ export function ledgerProblems(ctx) {
     return ['the ledger cannot be verified: no audit key for this project in UNKNOT_HOME'];
   }
   const r = verifyLedger(ctx.store, pub);
-  return r.ok ? [] : [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
+  if (!r.ok) return [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
+  return humanAnchorProblems(ctx.store, config).map((p) => `the ledger is broken: ${p}`);
 }

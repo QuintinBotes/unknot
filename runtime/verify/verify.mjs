@@ -20,7 +20,7 @@ import { riskRank } from '../policy/defaults.mjs';
 import { plannedRisk } from '../policy/delegations.mjs';
 import { generateObligations } from '../plan/obligations.mjs';
 import { casPut } from '../state/cas.mjs';
-import { appendEvent } from '../state/ledger.mjs';
+import { appendEvent, signCheckpoint } from '../state/ledger.mjs';
 import { transitionSlice } from '../state/machine.mjs';
 import { CHECKS, changedPaths, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
@@ -267,6 +267,7 @@ export function attest(ctx, { cfg, run, obligationId, result, note, approver, pr
     diff_hash: slice.diff_hash,
   };
   recordEvidence(ctx, { run, slice, obligation: { id: o.id, kind: o.kind }, record, verdict: result });
+  signCheckpoint(ctx, { approver, privateKey, actor: `human:${approver}` }); // #506
   return record;
 }
 

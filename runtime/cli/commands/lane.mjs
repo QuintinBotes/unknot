@@ -1,5 +1,5 @@
 // `unknot lane approve <CMP-id> --as <approver> [--base <branch>] [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]`
-// `unknot lane status [LN-id|CMP-id]`, `unknot lane review <LN-id>`, `unknot lane revoke <LN-id> --reason "..."`
+// `unknot lane status [LN-id|CMP-id]`, `unknot lane review <LN-id>`, `unknot lane revoke <LN-id> --as <approver> [--reason "..."]`
 // A lane is one signed plan approval for the low-risk slices of a campaign (see policy/lanes.mjs).
 // Approving and revoking are a person's, in a terminal; status and review are read-only.
 
@@ -99,8 +99,13 @@ export async function run({ positional, flags }) {
   if (sub === 'review') return review(positional, flags);
   if (sub === 'revoke') {
     requireHumanTTY('revoking a lane');
-    const { ctx, actor } = open(flags);
-    const lane = revokeLane(ctx, positional[1], { reason: flags.reason ?? null, actor });
+    if (!positional[1] || !flags.as) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot lane revoke <LN-id> --as <approver> [--reason "..."]');
+    const { ctx, cfg, actor } = open(flags);
+    getLane(ctx, positional[1]);
+    // The revocation is signed into the ledger with the person's key, so it cannot be quietly undone (#506).
+    const key = loadApproverKey(flags.as, prompt(`Passphrase for ${flags.as}: `, { secret: true }));
+    process.stderr.write(`key unlocked for ${flags.as}\n`);
+    const lane = revokeLane(ctx, positional[1], { reason: flags.reason ?? null, actor, approver: flags.as, privateKey: key, config: cfg.config });
     return output(`Revoked ${lane.id}. Slices already patched under it keep their state; new ones need their own approval.`);
   }
   throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot lane approve|status|review|revoke');
