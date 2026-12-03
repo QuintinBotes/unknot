@@ -73,6 +73,7 @@ The effective config is defaults, then the accepted repository config, then each
 | `approvals.low`, `.medium`, `.high`, `.critical` | Union of roles. |
 | `approvals.critical_min_approvers` | Larger wins. |
 | `approvals.expiry` | Shorter wins. |
+| `approvals.delegation` | Org `false` forces `false`. |
 | `approvers` | Org entries are laid over the repository's (org wins on a name clash). With `approvers_locked`, only org entries remain. |
 | `mcp.allowed_servers`, `network.allowed_domains` | Intersection: a server or domain must appear in both lists. |
 | `telemetry.enabled` | Org `false` forces `false`. |
@@ -355,6 +356,7 @@ apply:
 | `approvals.proven_deletion` | `[any-approver]` | Roles that must approve a proven deletion: a one-file removal whose source findings are observed, live and not public (see below). `any-approver` is satisfied by any registered approver; a repository can tighten it, for example to `[code-owner]`. |
 | `approvals.critical_min_approvers` | `2` (minimum 2) | |
 | `approvals.expiry` | `72h` | How long an approval stays valid. |
+| `approvals.delegation` | `true` | Whether a person may sign a delegation (`unknot delegate approve`) that approves the plans and machine-proven changes of slices inside its bounds. `false` forbids it. |
 | `approvals.via` | `local` | Where change approvals come from: `local` signatures, GitHub pull request reviews (`forge`), or either (`both`). See [forge-approvals.md](forge-approvals.md). |
 | `approvals.forge.repository` | none | The `owner/repo` whose reviews count. Required: while unset no review counts. |
 | `approvals.forge.base` | the repository's default branch | The base branch a pull request must target. |

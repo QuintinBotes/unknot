@@ -45,7 +45,9 @@ export async function run({ positional, flags }) {
   const { diff_hash: current } = stagePatch(slice.worktree, slice.baseline_commit);
   const verified = JSON.parse(readFileSync(join(dir, 'verification.json'), 'utf8')).diff_hash;
   const stale = current !== verified || !VERIFIED.has(slice.state) ? current : null;
-  const body = renderPullRequestBody(dir, { stale });
+  const { delegationOfSlice } = await import('../../policy/delegations.mjs');
+  const delegation = delegationOfSlice(ctx, slice.id);
+  const body = `${renderPullRequestBody(dir, { stale })}${delegation ? `\n\nPlan approved by delegation \`${delegation.id}\` (${delegation.approver}, ${delegation.body.role}; scope ${delegation.body.scope.join(', ')}; kinds ${delegation.body.kinds.join(', ')}; risk at most ${delegation.body.max_risk}).\n` : ''}`;
   const file = join(dir, 'pr.md');
   writeFileSync(file, body);
 

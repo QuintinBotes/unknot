@@ -26,6 +26,7 @@ export const COMMANDS = {
   reject: 'Record rejection and suppression of a finding <F-id> --rationale [--days]',
   cli: 'Reach this CLI from a terminal (status|install|uninstall [--dir])',
   lane: 'One signed approval for the low-risk slices of a campaign (approve|status|review|revoke)',
+  delegate: 'One signed approval for a bounded class of low-risk changes: plans and machine-proven changes inside its bounds (approve|status|revoke)',
   search: 'Where a string occurs: definitions, uses, uses through its constant, with module and owners <text> [--regex] [scope...]',
   doctor: 'Validate adapters, policy, sandbox, ledger and dependencies',
   exec: 'Run a configured project command as evidence <name> [args]',

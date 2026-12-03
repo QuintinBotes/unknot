@@ -142,6 +142,7 @@ export function applyOrgPolicy(repo, org, { unruledKeys = 'replace' } = {}) {
     set('approvals.critical_min_approvers', Math.max(c.approvals.critical_min_approvers ?? 2, org.approvals.critical_min_approvers));
   }
   if (org.approvals?.expiry) set('approvals.expiry', minDuration(c.approvals.expiry, org.approvals.expiry));
+  if (org.approvals?.delegation === false) set('approvals.delegation', false);
   if (org.approvers) {
     set('approvers', org.approvers_locked ? { ...org.approvers } : { ...c.approvers, ...org.approvers });
   }

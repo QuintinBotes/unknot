@@ -172,7 +172,7 @@ function acceptedView(ctx, file) {
   return { raw: capped, acceptance: record?.invalid ? 'invalid' : 'unaccepted', notice };
 }
 
-/** Whether a write mode has left traces: slice worktrees on disk, or applied slices, approvals or lanes in the store. */
+/** Whether a write mode has left traces: slice worktrees on disk, or applied slices, approvals, lanes or delegations in the store. */
 function writeModeTraces(ctx) {
   try {
     if (ctx.paths?.worktrees && existsSync(ctx.paths.worktrees) && readdirSync(ctx.paths.worktrees).length) return true;
@@ -180,7 +180,7 @@ function writeModeTraces(ctx) {
     return true;
   }
   try {
-    return Boolean(ctx.store?.get?.('SELECT 1 FROM slices WHERE worktree IS NOT NULL UNION ALL SELECT 1 FROM approvals UNION ALL SELECT 1 FROM lanes LIMIT 1'));
+    return Boolean(ctx.store?.get?.('SELECT 1 FROM slices WHERE worktree IS NOT NULL UNION ALL SELECT 1 FROM approvals UNION ALL SELECT 1 FROM lanes UNION ALL SELECT 1 FROM delegations LIMIT 1'));
   } catch {
     return false;
   }

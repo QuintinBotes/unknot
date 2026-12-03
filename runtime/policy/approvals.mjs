@@ -113,7 +113,7 @@ export function bindingStaleReasons(binding, current) {
  * Evaluate approvals for a stage against the current binding.
  * @returns {{satisfied: boolean, valid: object[], stale: {id: string, reasons: string[]}[], missing_roles: string[], approvers: number, needed: {roles: string[], min_approvers: number}}}
  */
-export function evaluateApprovals(ctx, { config, slice, current, needed, inherited = null, requiredGrant = null }) {
+export function evaluateApprovals(ctx, { config, slice, current, needed, inherited = null, requiredGrant = null, delegated = null }) {
   const query = 'SELECT * FROM approvals WHERE slice_id = ? AND stage = ? AND revoked_at IS NULL';
   const rows = ctx.store.all(query, slice.id, current.stage);
   if (inherited) rows.push(...ctx.store.all(query, inherited.sliceId, current.stage));
@@ -123,14 +123,17 @@ export function evaluateApprovals(ctx, { config, slice, current, needed, inherit
     const binding = JSON.parse(r.binding);
     const reasons = [];
     const reg = config.approvers?.[r.approver];
-    if (!reg) reasons.push('approver no longer registered');
+    // A row recorded under a delegation (#496) carries the delegation's signature over its bounds;
+    // it counts only while the caller re-derives that the bounds still cover this slice and diff.
+    if (binding.delegation_id) reasons.push(...(delegated ? delegated(r, binding) : ['a delegated approval is not checked here']));
+    else if (!reg) reasons.push('approver no longer registered');
     else if (!holdsRole(reg, r.role)) reasons.push('approver no longer holds the role');
     else if (!verifyText(reg.public_key, statement(binding, r.role, r.approver), r.signature)) reasons.push('signature does not verify');
     const carried = r.slice_id !== slice.id;
     if ((carried || requiredGrant) && binding.transform_rebase !== (carried ? inherited.grant : requiredGrant)) reasons.push('approval covers only the original base');
     reasons.push(...bindingStaleReasons(binding, carried ? inherited.binding : current));
     if (reasons.length) stale.push({ id: r.id, role: r.role, approver: r.approver, reasons });
-    else valid.push({ id: r.id, role: r.role, approver: r.approver, ...(carried && { from_slice: r.slice_id }) });
+    else valid.push({ id: r.id, role: r.role, approver: r.approver, ...(carried && { from_slice: r.slice_id }), ...(binding.delegation_id && { delegation: binding.delegation_id }) });
   }
   const covered = new Set(valid.map((v) => v.role));
   const missing = needed.roles.filter((role) => !covered.has(role));

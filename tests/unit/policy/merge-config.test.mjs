@@ -132,6 +132,12 @@ describe('applyOrgPolicy: tighten-only', () => {
     assert.equal(merged(K.cfg({ approvals: { critical_min_approvers: 5 } }), { approvals: { critical_min_approvers: 3 } }).approvals.critical_min_approvers, 5);
   });
 
+  test('approvals.delegation: an organization can forbid delegations, never allow them (#496)', () => {
+    assert.equal(merged(K.cfg({}), { approvals: { delegation: false } }).approvals.delegation, false);
+    assert.equal(merged(K.cfg({ approvals: { delegation: false } }), { approvals: { delegation: true } }).approvals.delegation, false);
+    assert.notEqual(merged(K.cfg({}), { approvals: { delegation: true } }).approvals.delegation, false);
+  });
+
   test('approvers: org entries override same-named repo entries; locked replaces the repo set', () => {
     const repo = K.cfg({ approvers: { alice: { roles: ['code-owner'], public_key: 'REPO' }, mallory: { roles: ['security-owner'], public_key: 'M' } } });
     const open = merged(repo, { approvers: { alice: { roles: ['code-owner'], public_key: 'ORG' } } });
