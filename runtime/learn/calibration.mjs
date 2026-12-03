@@ -16,6 +16,7 @@ export const THRESHOLD_FOR = Object.freeze({
   'local.complex-function': { option: 'cyclomatic', metric: 'function.cyclomatic' },
   'local.deep-nesting': { option: 'max_nesting', metric: 'function.max_nesting' },
   'local.long-parameter-list': { option: 'params', metric: 'function.params' },
+  'local.constructor-over-injection': { option: 'dependencies', metric: 'class.dependencies' },
   'local.large-class': { option: 'methods', metric: 'class.methods' },
   'local.feature-envy': { option: 'foreign', metric: 'method.foreign_fields' },
   'local.data-clump': { option: 'functions', metric: 'clump.functions' },

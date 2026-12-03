@@ -31,7 +31,7 @@ import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, me
 import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
-const VERSION = '0.1.32';
+const VERSION = '0.1.33';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -228,6 +228,7 @@ function extract(file, text, ctx) {
       attrs: {
         language: lang, start_line: f.startLine, end_line: f.endLine, lines: lineCount, params: f.params,
         cyclomatic: f.cyclomatic, max_nesting: f.maxNesting, exported: f.exported, owner: f.owner ?? null,
+        ...(f.valueParams && f.owner && f.name === f.owner && { params_value: f.valueParams }),
       },
     }, prov_(path, f.startLine, 'low')));
     const container = f.owner ? typeNodes.find((x) => x.t.name === f.owner) : null;

@@ -80,6 +80,7 @@ Only the local-code detectors with a numeric threshold take part:
 | `local.complex-function` | `cyclomatic` |
 | `local.deep-nesting` | `max_nesting` |
 | `local.long-parameter-list` | `params` |
+| `local.constructor-over-injection` | `dependencies` |
 | `local.large-class` | `methods` |
 | `local.feature-envy` | `foreign` |
 | `local.data-clump` | `functions` |

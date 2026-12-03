@@ -543,3 +543,31 @@ test('Go #99: a build-ignored generator with package main does not rename the pa
   const p = project({ ...goStore, 'store/a_gen.go': '//go:build ignore\n\npackage main\nfunc main() {}\n', 'ext/ext.go': ext });
   assert.deepEqual(p.all.filter((f) => f.type === 'IMPLEMENTS' && f.from.startsWith('class:ext/')).map((f) => f.to), ['interface:store/store.go#Reader']);
 });
+
+test('C#: a public constructor with a parameter list longer than the header budget is still public (#523)', () => {
+  const params = Array.from({ length: 38 }, (_, i) => `IDependencyService${i} dependencyService${i}`).join(',\n        ');
+  // Parameters on their own lines after the name: the modifiers still precede the name.
+  const short = Array.from({ length: 13 }, (_, i) => `DateTime? createdFromUtc${i} = null`).join(',\n        ');
+  const f = 'src/Catalog/ProductService.cs';
+  const p = project({ [f]: `namespace Shop.Catalog;\n\npublic class ProductService\n{\n    private readonly int _x;\n\n    public ProductService(${params})\n    {\n    }\n\n    private void Hidden(${params})\n    {\n    }\n\n    public virtual async Task<IPagedList<SalesSummaryReportLine>> Report(\n        ${short})\n    {\n    }\n}\n` });
+  assert.ok(params.length > 1000);
+  const ctor = p.node(`method:${f}#ProductService.ProductService`);
+  assert.equal(ctor.attrs.params, 38);
+  assert.equal(ctor.attrs.exported, true);
+  assert.equal(ctor.attrs.start_line, 7);
+  assert.equal(p.node(`method:${f}#ProductService.Hidden`).attrs.exported, false);
+  assert.equal(p.node(`method:${f}#ProductService.Report`).attrs.exported, true);
+});
+
+test('Java: a public constructor with a parameter list longer than the header budget is still public; value parameters are counted (#523)', () => {
+  const params = Array.from({ length: 38 }, (_, i) => `DependencyService${i} dependencyService${i}`).join(',\n        ');
+  const f = 'src/main/java/shop/ProductService.java';
+  const p = project({ [f]: `package shop;\n\npublic class ProductService {\n    public ProductService(${params}, String name, @Value("\${shop.limit}") long limit) {\n    }\n\n    private void hidden(${params}) {\n    }\n}\n` });
+  const ctor = p.node(`method:${f}#ProductService.ProductService`);
+  assert.equal(ctor.attrs.params, 40);
+  assert.equal(ctor.attrs.params_value, 2);
+  assert.equal(ctor.attrs.exported, true);
+  const hidden = p.node(`method:${f}#ProductService.hidden`);
+  assert.equal(hidden.attrs.exported, false);
+  assert.equal(hidden.attrs.params_value, undefined);
+});
