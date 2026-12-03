@@ -6,7 +6,7 @@
 import { shortestCycle, stronglyConnected } from '../graph/algorithms.mjs';
 import { IdMap, mermaidFence, plain } from './mermaid.mjs';
 import {
-  appModules, dataAccess, dedupe, dirOf, edgesOf, publicEntries, riskyRole, scopedGraph, systemDeployables, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
+  appModules, dataAccess, dedupe, dirOf, edgesOf, isTestNode, moduleOf, publicEntries, riskyRole, scopedGraph, systemDeployables, tally, unitEdges, unitModel, unitOf, WRITE_EDGES,
 } from './model.mjs';
 import { classifyStyles } from './styles.mjs';
 
@@ -466,7 +466,8 @@ function sequences(graph) {
 
 function dataOwnership(graph, maxNodes) {
   const sys = systemModel(graph);
-  const acc = dataAccess(graph);
+  // Tests touch tables to set up fixtures: they neither own, write nor read data here (#517).
+  const acc = dataAccess(graph).filter((x) => !isTestNode(x.actor) && !isTestNode(moduleOf(graph, x.actor.id) ?? {}));
   const f = new Flow('LR');
   const used = [];
   const notes = [];
