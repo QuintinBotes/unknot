@@ -394,7 +394,7 @@ function partitionGroups(mods, imports, rel, want) {
 }
 
 /** Declared projects or packages, then directories, then the import partition: the first that fits. */
-function componentGroups(graph, pick, mods, imports) {
+function componentGroups(graph, pick, mods, imports, { selectable = false } = {}) {
   const rel = (m) => { const p = m.path ?? ''; return pick.root && p.startsWith(`${pick.root}/`) ? p.slice(pick.root.length + 1) : p; };
   const want = Math.min(COMPONENTS.min, Math.floor(mods.length / 50));
   // Under 500 modules a dominant directory is the honest reading, so only a large container rules out a group of half the modules.
@@ -408,7 +408,7 @@ function componentGroups(graph, pick, mods, imports) {
   let depth = 1;
   while (depth < 4 && new Set(mods.map((m) => key(m, depth))).size < Math.max(2, want) && new Set(mods.map((m) => key(m, depth + 1))).size > 1) depth++;
   const dirs = groupBy(mods, (m) => key(m, depth));
-  if (fits(dirs)) return { basis: 'directories', groups: dirs };
+  if (fits(dirs) || selectable) return { basis: 'directories', groups: dirs };
   // shortcut: Leiden runs on every module of the container (under a second for 2,600), so a container of tens of thousands of files with no fitting projects or directories takes seconds; roll files up to directories if that shows up.
   const part = partitionGroups(mods, imports, rel, want);
   if (fits(part.groups)) return { basis: 'partition', min: Math.max(2, want), ...part };
@@ -463,6 +463,66 @@ function levelizedDsm(groups, agg, basis) {
   };
 }
 
+/** Import counts between groups, keyed "a\0b", and the imports counted. */
+function aggregate(groupOf, imports) {
+  const agg = new Map();
+  const counted = [];
+  for (const e of imports) {
+    const a = groupOf.get(e.from);
+    const b = groupOf.get(e.to);
+    if (!a || !b || a === b) continue;
+    const k = `${a}\0${b}`;
+    if (!agg.has(k)) agg.set(k, { from: a, to: b, count: 0 });
+    agg.get(k).count += e.attrs?.count ?? 1;
+    counted.push(e);
+  }
+  return { agg, counted };
+}
+
+/**
+ * A levelized rule set inferred from the graph (#521). The components are those of the
+ * component view over every application module, read from projects or directories (never a
+ * partition, so each one has a path selector), and levelled as in the DSM. `component-levels`
+ * lists the levels top first: a component may depend on its own level and the levels below.
+ * `component-cycles` keeps the components free of new cycles, with each cyclic block of the DSM
+ * as one slice. A component without a selector that picks out only its own modules is left out
+ * of both and listed under `skipped`.
+ */
+export function proposeRules(graph) {
+  const mods = appModules(graph);
+  const { basis, groups } = componentGroups(graph, {}, mods, graph.edges('IMPORTS'), { selectable: true });
+  const groupOf = new Map(groups.flatMap((g) => g.modules.map((m) => [m.id, g.id])));
+  const dsm = levelizedDsm(groups, aggregate(groupOf, graph.edges('IMPORTS')).agg, basis);
+  const all = mods.map((m) => ({ group: groupOf.get(m.id), path: m.path ?? m.id.replace(/^module:/, '') }));
+  const selectorOf = (c) => {
+    const dirs = c.members.map(dirOf);
+    let common = dirs[0].split('/');
+    for (const d of dirs) { const parts = d.split('/'); let i = 0; while (i < common.length && parts[i] === common[i]) i++; common = common.slice(0, i); }
+    const dir = common.join('/');
+    const others = all.filter((m) => m.group !== c.name);
+    if (dir && !others.some((m) => m.path.startsWith(`${dir}/`))) return dir;
+    if (dirs.every((d) => d === dir) && !others.some((m) => dirOf(m.path) === dir)) return dir ? `${dir}/*` : '*';
+    return null;
+  };
+  const comps = dsm.components.map((c) => ({ name: c.name, selector: selectorOf(c), level: c.level, cyclic: c.cyclic, modules: c.modules }));
+  const kept = comps.filter((c) => c.selector);
+  const levels = [...new Set(kept.map((c) => c.level))].sort((a, b) => b - a)
+    .map((l) => kept.filter((c) => c.level === l).map((c) => c.selector).sort())
+    .map((sels) => (sels.length === 1 ? sels[0] : sels));
+  // A cyclic block is one slice, so the rule stops new cycles without freezing the existing ones edge by edge.
+  const blockOf = new Map(dsm.cyclic_blocks.flatMap((b) => b.map((name) => [name, b])));
+  const bySlice = new Map();
+  for (const c of kept) {
+    const key = blockOf.get(c.name) ?? c.name;
+    bySlice.set(key, [...(bySlice.get(key) ?? []), c.selector]);
+  }
+  const slices = [...bySlice.values()].map((sels) => (sels.length === 1 ? sels[0] : sels));
+  const rules = {};
+  if (levels.length >= 2) rules['component-levels'] = { layers: levels };
+  if (slices.length >= 2) rules['component-cycles'] = { 'cycles-free': slices };
+  return { basis, components: comps, skipped: comps.filter((c) => !c.selector).map((c) => c.name), rules };
+}
+
 function components(graph, maxNodes, container) {
   const sys = systemModel(graph);
   const set = sys.set;
@@ -485,17 +545,8 @@ function components(graph, maxNodes, container) {
   for (const g of shown) lines.push(`    Component(${c.get(g.id)}, "${plain(g.id, 40)}", "${one}", "${pl(g.modules.length, 'module')}")`);
   if (hidden.length) lines.push(`    Component(${c.get(MORE)}, "+${hidden.length} more", "aggregate", "${pl(hidden.reduce((s, g) => s + g.modules.length, 0), 'module')} in ${pl(hidden.length, one, many)}")`);
   lines.push('  }');
-  const agg = new Map();
-  const used = [...mods];
-  for (const e of imports) {
-    const a = groupOf.get(e.from);
-    const b = groupOf.get(e.to);
-    if (!a || !b || a === b) continue;
-    const k = `${a}\0${b}`;
-    if (!agg.has(k)) agg.set(k, { from: a, to: b, count: 0 });
-    agg.get(k).count += e.attrs?.count ?? 1;
-    used.push(e);
-  }
+  const { agg, counted } = aggregate(groupOf, imports);
+  const used = [...mods, ...counted];
   const shownRel = new Map();
   for (const { from, to, count } of agg.values()) {
     const a = shownIds.has(from) ? from : MORE;

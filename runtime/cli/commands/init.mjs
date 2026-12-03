@@ -6,9 +6,9 @@ import { delimiter, join } from 'node:path';
 import { git } from '../../apply/git.mjs';
 import { matchAny } from '../../core/glob.mjs';
 import { commandMatches, loadGuidance } from '../../core/guidance.mjs';
-import { stringifyYAML } from '../../core/yaml.mjs';
+import { parseYAML, stringifyYAML } from '../../core/yaml.mjs';
 import { LANGUAGE_IDS, languageForPath } from '../../graph/languages.mjs';
-import { itemKey, writeSources } from '../../policy/config-diff.mjs';
+import { itemKey, readSources, writeSources } from '../../policy/config-diff.mjs';
 import { DEFAULT_CONFIG } from '../../policy/defaults.mjs';
 import { appendEvent } from '../../state/ledger.mjs';
 import { humanCommand, output } from '../util.mjs';
@@ -351,12 +351,42 @@ export async function baseProposal(ctx) {
   return { d, proposed, update };
 }
 
+const PROPOSAL_HEADER = '# repository.publishes_api: true treats public members as possible library API, so removing one is never a proven deletion.\n# Set it to false only if this repository publishes no library API and its public members are internal.\n';
+const PROPOSAL_COMMENT = /^(?:#[^\n]*\n)+/;
+
+/**
+ * Edit config.proposed.yaml, starting from the existing proposal, else the accepted
+ * configuration, else the template. `change(proposed, entries)` edits the proposal and its
+ * source entries in place. The accepted configuration is never touched.
+ */
+export async function editProposal(ctx, change) {
+  let proposed;
+  let header = '';
+  let sources = null;
+  const { acceptedConfigText, parseConfigText } = await import('../../policy/config.mjs');
+  if (existsSync(ctx.paths.proposedConfig)) {
+    const text = readFileSync(ctx.paths.proposedConfig, 'utf8');
+    proposed = parseYAML(text) ?? {};
+    header = PROPOSAL_COMMENT.exec(text)?.[0] ?? '';
+    sources = readSources(ctx.paths, text);
+  } else if (acceptedConfigText(ctx)) proposed = parseConfigText(acceptedConfigText(ctx), '<accepted>');
+  else {
+    ({ proposed } = await baseProposal(ctx));
+    header = PROPOSAL_HEADER;
+  }
+  const entries = { ...(sources?.entries ?? {}) };
+  change(proposed, entries);
+  const out = `${header}${stringifyYAML(proposed)}`;
+  writeFileSync(ctx.paths.proposedConfig, out);
+  writeSources(ctx.paths, out, { entries, omitted: sources?.omitted ?? [] });
+}
+
 export async function run({ flags }) {
   const { ctx, actor } = open(flags, { create: true });
   const { d, proposed, update } = await baseProposal(ctx);
   const nothingNew = update && !Object.keys(update.added_commands).length && !update.added_protected_paths.length;
   if (!nothingNew) {
-    const proposedText = `# repository.publishes_api: true treats public members as possible library API, so removing one is never a proven deletion.\n# Set it to false only if this repository publishes no library API and its public members are internal.\n${stringifyYAML(proposed)}`;
+    const proposedText = `${PROPOSAL_HEADER}${stringifyYAML(proposed)}`;
     writeFileSync(ctx.paths.proposedConfig, proposedText);
     const entries = {};
     for (const k of Object.keys(proposed.commands ?? {})) if (d.sources.commands[k]) entries[`commands.${k}`] = d.sources.commands[k];

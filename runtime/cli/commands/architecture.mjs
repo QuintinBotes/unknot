@@ -1,4 +1,4 @@
-// /unknot:architecture [scope] [--out dir] [--json] [--max-nodes N] — C4 and topology views
+// /unknot:architecture [scope] [--out dir] [--json] [--max-nodes N] — C4 and topology views; `rules propose|freeze`
 // (spec §10). Writing documentation needs mode plan or above; in observe mode the pages are
 // printed instead, so a sensitive repository gets the analysis without a single file write.
 // --baseline <ref>: the delta page instead, modules, dependencies and cycles added or removed since <ref> (#518).
@@ -16,14 +16,16 @@ import { architectureViolations } from '../../graph/architecture-rules.mjs';
 import { BASELINE_PATH, baselineFor, writeBaseline } from '../../graph/architecture-baseline.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
-import { architectureViews, renderDsmPage, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
+import { architectureViews, proposeRules, renderDsmPage, renderEventsPage, renderStylesPage, renderViewPage } from '../../artifacts/architecture.mjs';
 import { architectureDelta, computeDelta } from '../../artifacts/delta.mjs';
 import { plain } from '../../artifacts/mermaid.mjs';
 import { architectureMetrics, renderMetricsTable } from '../../artifacts/metrics.mjs';
 import { baseCommit, mapBase } from '../../diagnose/baseline.mjs';
 import { git } from '../../apply/git.mjs';
-import { output, withRun } from '../util.mjs';
+import { flattenConfig } from '../../policy/config-diff.mjs';
+import { humanCommand, output, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
+import { editProposal } from './init.mjs';
 
 const DEFAULT_OUT = '.unknot/docs/architecture';
 
@@ -122,6 +124,26 @@ export async function run({ positional, flags }) {
       return { path: BASELINE_PATH, count: Object.keys(baseline.violations).length };
     });
     return output(flags.json ? result : `Wrote ${result.count} violation(s) to ${result.path}. Commit the file to freeze them.`, { json: flags.json });
+  }
+  if (positional[0] === 'rules' && positional[1] === 'propose') {
+    if (positional.length !== 2) throw new UnknotError('UK_SCHEMA_INVALID', 'usage: unknot architecture rules propose [--json]');
+    const graph = Graph.fromStore(ctx.store);
+    if (graph.size.nodes === 0) throw new UnknotError('UK_BASELINE_INVALID', 'the graph is empty; run unknot map first');
+    const proposal = proposeRules(graph);
+    if (!Object.keys(proposal.rules).length) throw new UnknotError('UK_NOT_FOUND', 'fewer than two components with a path selector; no rule set to propose');
+    await editProposal(ctx, (proposed, entries) => {
+      proposed.architecture = { ...proposed.architecture, rules: { ...proposed.architecture?.rules, ...proposal.rules } };
+      for (const key of flattenConfig({ architecture: { rules: proposal.rules } }).keys()) entries[key] = { source: 'architecture rules propose' };
+    });
+    const violations = architectureViolations(graph, proposal.rules).length;
+    const result = { proposal: '.unknot/config.proposed.yaml', ...proposal, violations, accepted: false };
+    if (flags.json) return output(result, { json: true });
+    return output([
+      `Proposed ${Object.keys(proposal.rules).join(' and ')} from ${proposal.components.length} components (${proposal.basis}) in .unknot/config.proposed.yaml${proposal.skipped.length ? `; left out ${proposal.skipped.length} with no path selector of their own: ${proposal.skipped.join(', ')}` : ''}.`,
+      ...proposal.components.map((c) => `  level ${c.level}${c.cyclic ? ' (cycle)' : ''}  ${c.selector ?? `(left out) ${c.name}`}  ${c.modules} modules`),
+      `${violations} current dependencies break these rules; once the rules are accepted, \`unknot architecture rules freeze\` records them as the baseline.`,
+      `To review: ${humanCommand('config diff')}. To accept (a person, in a separate terminal window): unknot config accept.`,
+    ].join('\n'));
   }
   if (flags.baseline !== undefined) return baselineDelta({ ctx, cfg, config, actor }, flags, positional);
   if (flags.history !== undefined && !flags.metrics) throw new UnknotError('UK_SCHEMA_INVALID', '--history needs --metrics');
