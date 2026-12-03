@@ -122,9 +122,23 @@ export function redact(text, opts) {
   return { text: out, count: hits.length, kinds: [...new Set(hits.map((h) => h.kind))] };
 }
 
+// The same short strings recur across facts (paths, ids, labels): without options their redaction is looked up (#569).
+const MEMO_SIZE = 65536;
+const memo = new Map();
+function redactString(text, opts) {
+  if (opts || text.length > 256) return redact(text, opts).text;
+  let out = memo.get(text);
+  if (out === undefined) {
+    if (memo.size >= MEMO_SIZE) memo.clear();
+    out = redact(text).text;
+    memo.set(text, out);
+  }
+  return out;
+}
+
 /** Redact every string inside a JSON-like value. */
 export function redactDeep(value, opts) {
-  if (typeof value === 'string') return redact(value, opts).text;
+  if (typeof value === 'string') return redactString(value, opts);
   if (Array.isArray(value)) return value.map((v) => redactDeep(v, opts));
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(v, opts)]));

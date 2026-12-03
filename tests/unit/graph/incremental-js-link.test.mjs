@@ -117,3 +117,52 @@ test('an incremental JavaScript link stores what a cold map stores, linking agai
   const missing = await step('missing link_refs link every file again', (f) => { f['lib/f1.js'] += 'export const again = 1;\n'; });
   assert.equal(missing.relinked, missing.files);
 });
+
+// Every kind of evidence the framework passes and member reach read of every file (#569): an ORM entity and its
+// access, a client interface with an implementation, a router mounted under a prefix in another file, and
+// unused-member evidence.
+const frameworks = {
+  'app/order.entity.ts': "import { Entity, Column } from 'typeorm';\n\n@Entity()\nexport class Order {\n  @Column()\n  name: string;\n}\n",
+  'app/orders.ts': "import { Order } from './order.entity';\n\nexport function list(source) {\n  return source.getRepository(Order).find();\n}\n",
+  'app/orders-client.ts': "@Controller('v1')\nexport abstract class OrdersClient {\n  @Get('orders/:id')\n  abstract get(id: string): Promise<unknown>;\n}\n",
+  'app/orders-impl.ts': "import { OrdersClient } from './orders-client';\n\nexport class Orders extends OrdersClient {\n  get(id: string) { return Promise.resolve(id); }\n}\n",
+  'app/routes.ts': "import { Router } from 'express';\n\nexport const router = Router();\nrouter.get('/items', (req, res) => res.send([]));\n",
+  'app/main.ts': "import express from 'express';\nimport { router } from './routes';\n\nconst app = express();\napp.use('/v2', router);\n",
+  'app/held.ts': "import { Order } from './order.entity';\n\nexport class Holder {\n  constructor(private readonly order: Order) {}\n}\n",
+  'app/use.ts': "import { Holder } from './held';\n\nexport function use(h: Holder) {\n  return h.order;\n}\n",
+  'solo/leaf.js': 'export function alone() { return 1; }\n',
+};
+
+test('a one-file change decodes only that file: framework and unused-member evidence is read from kept summaries (#569)', async () => {
+  const files = { ...tree, ...frameworks };
+  const p = K.makeProject({ files });
+  await map(p);
+  const ids = (sql) => p.ctx.store.all(sql).map((r) => r.id);
+  // The fixture exercises each pass: a routed group, a client turned server interface, ORM tables and access.
+  assert.deepEqual(ids("SELECT id FROM nodes WHERE type = 'endpoint' ORDER BY id"), ['endpoint:GET /v1/orders/:id', 'endpoint:GET /v2/items']);
+  assert.deepEqual(ids("SELECT dst AS id FROM edges WHERE type IN ('QUERIES', 'MUTATES') AND src = 'module:app/orders.ts'"), ['table:public.order']);
+  const step = async (name, edit) => {
+    edit(files);
+    for (const [path, body] of Object.entries(files)) write(p.dir, path, body);
+    K.git(p.dir, 'add', '-A');
+    K.git(p.dir, 'commit', '-q', '-m', name);
+    const delta = await map(p);
+    const cold = K.makeProject({ files });
+    await map(cold);
+    const a = dump(p.ctx);
+    const b = dump(cold.ctx);
+    for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${name}: ${k} match a cold map`);
+    return delta;
+  };
+  const leaf = await step('a file nothing imports gains a function', (f) => { f['solo/leaf.js'] += 'export function more() { return 2; }\n'; });
+  assert.equal(leaf.link_reads.javascript, 1, `only the changed file is read (${JSON.stringify(leaf.link_reads)})`);
+  assert.equal(leaf.link.javascript.relinked, 1);
+  await step('the entity gains a column', (f) => { f['app/order.entity.ts'] = f['app/order.entity.ts'].replace('name: string;', 'name: string;\n\n  @Column()\n  qty: number;'); });
+  await step('the client implementation goes', (f) => { f['app/orders-impl.ts'] = 'export const none = 0;\n'; });
+  await step('the router is mounted at another prefix', (f) => { f['app/main.ts'] = f['app/main.ts'].replace('/v2', '/v3'); });
+  await step('the held member is read nowhere', (f) => { f['app/use.ts'] = 'export function use(h) {\n  return h;\n}\n'; });
+  await step('a file is deleted', (f) => {
+    delete f['app/orders.ts'];
+    rmSync(join(p.dir, 'app/orders.ts'));
+  });
+});

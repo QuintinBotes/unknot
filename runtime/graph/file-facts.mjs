@@ -8,6 +8,7 @@ const decodedBytes = (jsonLength, facts) => 128 + 6 * jsonLength + 256 * facts.l
 export class FileFacts extends Map {
   #src; #paths; #finishers = []; #handed = new Map();
   #pageRewrites = new Map();
+  #appends = new Map();
   #staged; #edits = new Map();
   #sizes = new Map(); #bytes = 0;
   /** `src` is lazyExtractions' reader; `paths` the mapped paths, sorted. */
@@ -89,11 +90,17 @@ export class FileFacts extends Map {
     this.#finishers.push({ fn });
     for (const [path, facts] of super.entries()) fn(path, facts);
   }
-  /** Replay a linker's page replacements on demand, with their own projection signatures. */
-  rewritePages(signatures, fn) {
+  /**
+   * Replay a linker's page replacements on demand, with their own projection signatures. `appends(path)`, when
+   * given, is what the replacement only adds at the end of the file's facts, or null when it replaces any.
+   */
+  rewritePages(signatures, fn, appends) {
     if (!signatures.size) return;
     this.#finishers.push({ fn, rewrite: signatures });
     for (const [path, sig] of signatures) {
+      const added = this.#pageRewrites.has(path) ? this.#appends.get(path) : [];
+      const now = appends?.(path) ?? null;
+      this.#appends.set(path, added && now ? [...added, ...now] : null);
       this.#pageRewrites.set(path, `${this.pageSignature(path)}@${sig}`);
       if (!super.has(path)) continue;
       const facts = super.get(path);
@@ -105,6 +112,10 @@ export class FileFacts extends Map {
     }
   }
   get hasPageRewrites() { return this.#pageRewrites.size > 0; }
+  /** Files a linker's page replacement rewrites when read (`rewritePages`). */
+  rewritten() { return this.#pageRewrites.keys(); }
+  /** What the replacements of a rewritten file only add at its end, or null when one replaces facts (#569). */
+  appendsOf(path) { return this.#appends.get(path) ?? null; }
   pageSignature(path) { return this.#pageRewrites.get(path) ?? ''; }
   /** Runs the registered finishers on `facts`, a copy of some of `path`'s. */
   finishing(path, facts) {
@@ -137,7 +148,7 @@ export class FileFacts extends Map {
 }
 
 class FactsView extends Map {
-  #all; #paths; #in; #get; #whole;
+  #all; #paths; #in; #get; #whole; #read = new Set(); #every = false;
   constructor(all, paths, get, whole = false) {
     super();
     this.#all = all;
@@ -149,16 +160,27 @@ class FactsView extends Map {
   get size() { return this.#paths.length; }
   get staged() { return this.#all.staged; }
   has(path) { return this.#in.has(path); }
-  get(path) { return this.#in.has(path) ? this.#get(path) : undefined; }
+  get(path) {
+    if (!this.#in.has(path)) return undefined;
+    this.#read.add(path);
+    return this.#get(path);
+  }
+  /** How many files' facts were read through this view (#569). */
+  get readCount() { return this.#every ? this.#paths.length : this.#read.size; }
   set(path, facts) { this.#all.set(path, facts); return this; }
   keys() { return this.#paths.values(); }
   *entries() {
-    if (this.#whole) yield* this.#all.entries(); // in page order
-    else for (const path of this.#paths) yield [path, this.get(path)];
+    if (this.#whole) {
+      this.#every = true;
+      yield* this.#all.entries(); // in page order
+    } else for (const path of this.#paths) yield [path, this.get(path)];
   }
   *values() { for (const [, facts] of this.entries()) yield facts; }
   [Symbol.iterator]() { return this.entries(); }
   forEach(fn, self) { for (const [k, v] of this.entries()) fn.call(self, v, k, this); }
   finish(fn) { this.#all.finish(fn); }
-  rewritePages(signatures, fn) { this.#all.rewritePages(signatures, fn); }
+  rewritePages(signatures, fn, appends) { this.#all.rewritePages(signatures, fn, appends); }
+  rewritten() { return this.#all.rewritten(); }
+  pageSignature(path) { return this.#all.pageSignature(path); }
+  mutated() { return this.#all.mutated(); }
 }

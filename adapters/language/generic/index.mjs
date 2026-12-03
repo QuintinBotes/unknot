@@ -27,7 +27,7 @@ import { linkEfRelationships } from './ef-relationships.mjs';
 import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
-import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, withSemantic } from './members.mjs';
+import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, notedReach, withSemantic } from './members.mjs';
 import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 
@@ -388,12 +388,6 @@ function structuralImplements(types, receivers, qualified) {
   return out;
 }
 
-/** `reach` noting the member it is asked about (`reach:<member>`, and `reach` for any), for incremental linking. */
-const notedReach = (rec, reach) => (path, member, ...rest) => {
-  rec('reach');
-  rec(`reach:${member}`);
-  return reach(path, member, ...rest);
-};
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
 const STATE = 8;

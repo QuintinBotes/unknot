@@ -112,8 +112,8 @@ test('an incremental Python link stores what a cold map stores, linking again on
   assert.equal(missing.relinked, missing.files);
 });
 
-test('framework evidence reads every module but links again only what a change reaches (#567)', async () => {
-  // An ORM model is framework evidence: every module is read, and the kept links of the others are reused.
+test('framework evidence links again only what a change reaches (#567)', async () => {
+  // An ORM model is framework evidence: the kept links of the modules a change does not reach are reused.
   const files = { ...tree, 'shop/models.py': 'from django.db import models\n\n\nclass Order(models.Model):\n    name = models.CharField(max_length=10)\n' };
   const p = K.makeProject({ files });
   const total = (await map(p)).link.python.files;
@@ -128,4 +128,60 @@ test('framework evidence reads every module but links again only what a change r
   const a = dump(p.ctx);
   const b = dump(cold.ctx);
   for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${k} match a cold map`);
+});
+
+// Every kind of evidence the framework passes and member reach read of every module (#569): ORM models with an
+// abstract base, ORM access, URLconfs (two exposing the same view), a client interface with an implementation,
+// route groups across modules, and unused-member evidence.
+const frameworks = {
+  'shop/models.py': 'from django.db import models\n\n\nclass Base(models.Model):\n    class Meta:\n        abstract = True\n\n\nclass Order(Base):\n    name = models.CharField(max_length=10)\n',
+  'shop/views.py': "from shop.models import Order\n\n\ndef list_orders(request):\n    return Order.objects.filter(name='x')\n",
+  'shop/urls.py': "from django.urls import path\nfrom shop import views\n\nurlpatterns = [path('orders/', views.list_orders)]\n",
+  'mirror/urls.py': "from django.urls import path\nfrom shop import views\n\nurlpatterns = [path('orders/', views.list_orders)]\n",
+  'client/orders_client.py': 'from typing import Protocol\n\n\n@client("/v1")\nclass OrdersApi(Protocol):\n    @get("orders/{id}")\n    def get(self, id: str) -> dict: ...\n',
+  'client/impl.py': 'from client.orders_client import OrdersApi\n\n\nclass Orders(OrdersApi):\n    def get(self, id: str) -> dict:\n        return {}\n',
+  'api/routes.py': 'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get("/items")\ndef items():\n    return []\n',
+  'api/main.py': 'from fastapi import FastAPI\nfrom api.routes import router\n\napp = FastAPI()\napp.include_router(router, prefix="/v2")\n',
+  'held/s.py': 'from pkg.q import Mid as Held\n\n\nclass S:\n    def __init__(self, held: Held) -> None:\n        self.held = held\n',
+  'held/use.py': 'from held.s import S\n\n\ndef use(x: S):\n    return x.held\n',
+  'solo/leaf.py': 'def alone():\n    return 1\n',
+};
+
+test('a one-file change decodes only that file: framework and unused-member evidence is read from kept summaries (#569)', async () => {
+  const files = { ...tree, ...frameworks };
+  const p = K.makeProject({ files });
+  await map(p);
+  const ids = (sql) => p.ctx.store.all(sql).map((r) => r.id);
+  // The fixture exercises each pass: a routed group, a client turned server interface, ORM tables and access.
+  assert.deepEqual(ids("SELECT id FROM nodes WHERE type = 'endpoint' ORDER BY id"), ['endpoint:ANY /orders/', 'endpoint:GET /v1/orders/:id', 'endpoint:GET /v2/items']);
+  assert.deepEqual(ids("SELECT dst AS id FROM edges WHERE type IN ('QUERIES', 'MUTATES') AND src = 'module:shop/views.py'"), ids("SELECT id FROM nodes WHERE type = 'table'"));
+  assert.equal(ids("SELECT id FROM nodes WHERE type = 'table'").length, 1);
+  const step = async (name, edit) => {
+    edit(files);
+    for (const [path, body] of Object.entries(files)) write(p.dir, path, body);
+    K.git(p.dir, 'add', '-A');
+    K.git(p.dir, 'commit', '-q', '-m', name);
+    const delta = await map(p);
+    const cold = K.makeProject({ files });
+    await map(cold);
+    const a = dump(p.ctx);
+    const b = dump(cold.ctx);
+    for (const k of Object.keys(b)) assert.deepEqual(a[k], b[k], `${name}: ${k} match a cold map`);
+    return delta;
+  };
+  const leaf = await step('a module nothing imports gains a function', (f) => { f['solo/leaf.py'] += '\n\ndef more():\n    return 2\n'; });
+  assert.equal(leaf.link_reads.python, 1, `only the changed module is decoded (${JSON.stringify(leaf.link_reads)})`);
+  assert.equal(leaf.link.python.relinked, 1);
+  const body = await step('a body edit keeps what other modules read of a module', (f) => { f['pkg/impl.py'] = 'def thing():\n    return 1 + 1\n'; });
+  assert.equal(body.link.python.relinked, 1, 'its importers are not linked again');
+  await step('a model gains a field and another model', (f) => { f['shop/models.py'] += '\n\nclass Line(Base):\n    qty = models.IntegerField()\n'; });
+  await step('a view is exposed at a second route', (f) => { f['mirror/urls.py'] = f['mirror/urls.py'].replace("[path('orders/', views.list_orders)]", "[path('orders/', views.list_orders), path('all/', views.list_orders)]"); });
+  await step('the client implementation goes', (f) => { f['client/impl.py'] = 'def nothing():\n    return 0\n'; });
+  await step('the router is mounted at another prefix', (f) => { f['api/main.py'] = f['api/main.py'].replace('/v2', '/v3'); });
+  const held = await step('the held member is read nowhere', (f) => { f['held/use.py'] = 'def use(x):\n    return x\n'; });
+  assert.ok(held.link.python.relinked < held.link.python.files, JSON.stringify(held.link.python));
+  await step('a module is deleted', (f) => {
+    delete f['shop/views.py'];
+    rmSync(join(p.dir, 'shop/views.py'));
+  });
 });

@@ -601,6 +601,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const linkInputCounts = { checked: 0, loaded: 0 };
   let factsFor = linkInputs(inputState, perFile, loaded, staged, linkInputCounts);
   const linkTimes = { inputs: performance.now() - linkStart };
+  // How many files' facts each linker read (#569).
+  const linkReads = {};
   // Each linker's share of `global`, and what it attributes to the file whose link produced it (`pages`).
   const segments = [];
   const inPage = new Set();
@@ -611,8 +613,10 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     if (quality) onPhase?.('quality');
     const incremental = forAdapter(adapter.id, { single: Boolean(adapter.linkInput?.single), indexed: adapter.linkInput?.indexed });
     const start = outputSize();
+    let read;
     try {
-      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: factsFor(adapter, incremental), options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph, checkout: { repo: cen.repo, commit } });
+      read = factsFor(adapter, incremental);
+      const linked = await adapter.link({ root: ctx.root, paths: ctx.paths, files: filesByPath, factsByFile: read, options: config.adapters?.[adapter.id] ?? {}, notes, stats, semantic, exec, incremental, staging: staged, importsReadGraph, checkout: { repo: cen.repo, commit } });
       if (output && linked?.pages) {
         const pageFacts = new Set();
         for (const page of (linked.pages.fresh ?? linked.pages).values()) if (Array.isArray(page)) for (const f of page) pageFacts.add(f);
@@ -631,6 +635,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     perFile.release();
     if (staged) globalThis.gc?.();
     linkTimes[adapter.id] = +(performance.now() - started).toFixed(1);
+    linkReads[adapter.id] = read?.readCount ?? 0;
     if (quality) onPhase?.('link');
   }
   const inputCommitStart = performance.now();
@@ -1003,6 +1008,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
       facts_read: byFile.counts,
       link_inputs: linkInputCounts,
+      link_reads: linkReads,
       // How many facts' keys were worked out again rather than kept from the last map, and whether the facts
       // were matched with the store from the runs a change reached (`runs`) or one by one (`store`) (#145).
       // and how many pages (one file's facts, or one linker's share for a file) changed and were read (#145 M4).
@@ -1366,6 +1372,10 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
     }
   }
   const listed = extended ? [...new Set([...shas, ...recentShas])] : shas;
+  // A shallow boundary's changes list every file as added and are never counted (`eligible` below): only its time
+  // is read, from the listing, not its changes, which on a large repository took most of a re-map's history (#569).
+  const boundaryTimes = new Map(recentRows.filter(([, sha]) => shallow?.includes(sha)).map(([at, sha]) => [sha, +at]));
+  for (const [sha, time] of boundaryTimes) if (!known.has(sha)) known.set(sha, { sha, time, files: [] });
   const missing = (keepCommitBatches ? extension : listed).filter((sha) => !known.has(sha));
   let promisor = false;
   let gitError = null;
