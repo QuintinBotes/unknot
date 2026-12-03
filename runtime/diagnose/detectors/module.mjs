@@ -445,6 +445,15 @@ const hubModule = define({
     const mods = sourceModules(graph).filter((m) => !m.attrs.barrel);
     const ids = new Set(mods.map((m) => m.id));
     const groupOf = partialModuleGroups(graph, ids);
+    // The stable-abstractions case (#558): who subclasses or implements a type in each module, and which modules declare only interfaces.
+    const subtypers = new Map();
+    for (const e of [...graph.edges('EXTENDS'), ...graph.edges('IMPLEMENTS')]) {
+      const from = graph.node(e.from)?.path;
+      const to = graph.node(e.to)?.path;
+      if (from && to && from !== to) (subtypers.get(`module:${to}`) ?? subtypers.set(`module:${to}`, new Set()).get(`module:${to}`)).add(`module:${from}`);
+    }
+    const classes = new Set(graph.nodes('class').map((n) => `module:${n.path}`));
+    const interfaceOnly = new Set(graph.nodes('interface').map((n) => `module:${n.path}`).filter((id) => !classes.has(id)));
     const done = new Set();
     for (const m of mods) {
       const g = groupOf.get(m.id);
@@ -459,22 +468,30 @@ const hubModule = define({
       const tests = testsOn(graph, [...own]);
       const paths = [...own].map((id) => graph.node(id)?.path ?? id.slice(7)).sort();
       const churn = [...own].map((id) => graph.node(id)?.attrs?.churn_commits).filter((c) => c != null);
+      const fiSet = new Set(fi);
+      // Dependents that use the hub as a base or interface: they subclass or implement one of its types, or it declares only interfaces.
+      const bases = [...own].some((id) => interfaceOnly.has(id)) ? fi.length : new Set([...own].flatMap((id) => [...(subtypers.get(id) ?? [])]).filter((f) => fiSet.has(f))).size;
+      const coChanging = new Set([...own].flatMap((id) => [...graph.out(id, 'CO_CHANGES').map((e) => e.to), ...graph.in(id, 'CO_CHANGES').map((e) => e.from)]).filter((f) => fiSet.has(f))).size;
+      // Mostly used as an abstraction and never edited together with its dependents: a hub by design, essential rather than accidental.
+      // Unmeasured history (no churn on its files) cannot show that, so such a hub is not called stable.
+      const stable = churn.length > 0 && bases * 2 >= fi.length && coChanging === 0;
       out.push(draft({
         kind: 'module.hub-module',
         title: g ? `${g.name}, a partial type in ${paths.length} files, is a hub: ${fi.length} modules import it and it imports ${fo.length}` : `${m.path} is a hub: ${fi.length} modules import it and it imports ${fo.length}`,
         scope: g ? paths : [m.path],
         key: m.id,
         evidence: [{ ref: m.id, label: 'observed', summary: `fan-in ${fi.length}, fan-out ${fo.length}${g ? `, declared in ${paths.join(', ')}${g.others.length ? `, with ${[...new Set(g.others)].sort().join(', ')}` : ''}` : ''}`, source_ref: `${m.path}:1` }],
-        measurements: { 'module.fan_in': fi.length, 'module.fan_out': fo.length, 'module.consumers': fi.length, 'module.loc': [...own].reduce((n, id) => n + (graph.node(id)?.attrs?.loc ?? 0), 0), 'tests.present': tests, ...(churn.length && { 'module.churn': Math.max(...churn) }) },
+        measurements: { 'module.fan_in': fi.length, 'module.fan_out': fo.length, 'module.consumers': fi.length, 'module.loc': [...own].reduce((n, id) => n + (graph.node(id)?.attrs?.loc ?? 0), 0), 'module.base_dependents': bases, 'module.co_changing_dependents': coChanging, 'module.stable_abstraction': stable, 'tests.present': tests, ...(churn.length && { 'module.churn': Math.max(...churn) }) },
         thresholds: { fan_in: o.fan_in, fan_out: o.fan_out, note: 'heuristic: both directions high means changes ripple in and out' },
         why_accidental: 'A module both widely used and widely dependent is a coupling junction: any change to it or its dependencies touches many unrelated modules.',
-        essential_considerations: ['An application composition root or an index/barrel file is expected to import widely.'],
+        essential_considerations: ['An application composition root or an index/barrel file is expected to import widely.',
+          ...(stable ? [`${bases} of its ${fi.length} dependents subclass or implement it and none changes with it: a stable base or interface is a hub by design, so it ranks as essential.`] : [])],
         smallest_simplification: `Split ${g ? `the type ${g.name} (${paths.join(', ')})` : m.path} so the part many modules use (stable types) is separate from the part that orchestrates many collaborators.`,
         invariants: ['Public exports remain importable from the original path (re-export).', 'Behaviour is unchanged.'],
         risks: ['Re-exports can hide new cycles.', 'Importers must be re-pointed in a coordinated change if re-exports are dropped.'],
         verification: verifyStructural(tests),
         blast_radius: 'high',
-        factors: { benefit: 3, evidence: 0.9, reversibility: 0.9, blast: 4, cost: 4, uncertainty: 2 },
+        factors: { benefit: stable ? 1 : 3, evidence: 0.9, reversibility: 0.9, blast: 4, cost: 4, uncertainty: stable ? 3 : 2 },
         uncertainties: ['A composition root or barrel file legitimately has high fan-out; check what the module is for before acting.'],
         alternatives: [
           { id: 'retain', summary: 'Keep it if it is a composition root, router or barrel whose job is to connect things.' },

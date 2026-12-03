@@ -3,13 +3,17 @@
 
 import { commitsTouching, indentComplexity } from '../graph/history.mjs';
 
+const churnMultiplier = (commits) => 1 + Math.min(1, Math.log2(1 + commits) / 6);
+
 export const IMPACT = {
   'module.dependency-cycle': { measure: 'cycle.size + cycle.cut_edges: the files in the cycle and the edges that must go', of: (m) => (m['cycle.size'] ?? 0) + (m['cycle.cut_edges'] ?? 0) },
   'module.package-cycle': { measure: 'cycle.size: the packages in the cycle', of: (m) => m['cycle.size'] ?? 0 },
-  'module.hub-module': { measure: 'module.fan_in × module.loc / 100: how many files a change can reach, times how much there is to change (in hundreds of lines, so it reads on the scale of a file count)', of: (m) => ((m['module.fan_in'] ?? 0) * (m['module.loc'] ?? 0)) / 100 },
+  // Log-scaled (#558): raw reach alone put framework base classes at the top of large repositories.
+  'module.hub-module': {
+    measure: 'log2(1 + module.fan_in × module.loc / 100) × co-change multiplier (1 to 2, from module.co_changing_dependents): how far a change can reach, log-scaled, weighted by how many dependents change with it',
+    of: (m) => Math.log2(1 + ((m['module.fan_in'] ?? 0) * (m['module.loc'] ?? 0)) / 100) * churnMultiplier(m['module.co_changing_dependents'] ?? 0),
+  },
 };
-
-const churnMultiplier = (commits) => 1 + Math.min(1, Math.log2(1 + commits) / 6);
 
 /**
  * Window commits that changed a line of a function or method node, or null when unmeasured (#527).
