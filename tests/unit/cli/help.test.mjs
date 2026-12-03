@@ -66,6 +66,7 @@ testHelp('graph', [
   ['cycles'],
   ['hubs'],
   ['neighbourhood', 'id'],
+  ['export'],
 ]);
 
 testHelp('decompose', [

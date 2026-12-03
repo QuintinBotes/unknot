@@ -31,7 +31,7 @@ export const COMMANDS = {
   doctor: 'Validate adapters, policy, sandbox, ledger and dependencies',
   exec: 'Run a configured project command as evidence <name> [args]',
   pattern: 'List or show pattern cards (list|show <id>)',
-  graph: 'Query the graph (nodes|edges|node <id>|cycles|stats)',
+  graph: 'Query or export the graph (nodes|edges|node <id>|cycles|stats|export)',
   slice: 'Show a slice <id>',
   approve: 'Approve a slice (human, interactive) <slice> --role <role> --as <approver>',
   approvals: 'Where a slice\'s approvals stand, local and pull request reviews <slice> [--stage]',
