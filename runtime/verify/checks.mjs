@@ -7,6 +7,7 @@ import { storedExtractions } from '../state/extraction-cache.mjs';
 import { verifyTransform } from './transform.mjs';
 import { baselineEdits, hasArchitectureRules, verifyArchitecture } from './architecture-rules.mjs';
 import { touchedCoverage } from './touched-coverage.mjs';
+import { findingResolved } from './finding-resolved.mjs';
 import { modelled, removedLines, removedPublic } from './public-lines.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -119,6 +120,7 @@ export const CHECKS = {
   'transform-reproducible': verifyTransform,
   'architecture-rules': verifyArchitecture,
   'touched-coverage': touchedCoverage,
+  'finding-resolved': findingResolved,
   'upgrade-target'({ slice, pair, changes }) {
     if (!slice.body.upgrade) return { verdict: 'fail', detail: 'The slice has no upgrade target.' };
     const { manifest, target } = slice.body.upgrade;

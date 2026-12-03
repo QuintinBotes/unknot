@@ -94,10 +94,14 @@ export function findingConfidence(draft, graph) {
   return CONFIDENCE.includes(draft.confidence) ? draft.confidence : level;
 }
 
+/** A draft's identity: its kind and key (the sorted scope when the detector gives no key). */
+export const draftKey = (draft) => draft.key ?? [...new Set(draft.scope ?? [])].sort().join(',');
+export const fingerprintOf = (draft) => digest({ kind: draft.kind, key: draftKey(draft) });
+
 function finalize(draft, detector, signals, config, graph) {
   const scope = [...new Set(draft.scope ?? [])].sort();
-  const key = draft.key ?? scope.join(',');
-  const fingerprint = digest({ kind: draft.kind, key });
+  const key = draftKey(draft);
+  const fingerprint = fingerprintOf(draft);
   const pr = priority(draft.factors);
   const alternatives = [...(draft.alternatives ?? [])];
   if (!alternatives.some((a) => a.id === 'retain')) {
@@ -201,7 +205,7 @@ export function mergeFunctionFindings(findings) {
   for (let i = findings.length - 1; i >= 0; i--) if (drop.has(findings[i])) findings.splice(i, 1);
 }
 
-async function loadDetectors(config, only) {
+export async function loadDetectors(config, only) {
   const out = [];
   const errors = [];
   // A group (or its prefix) runs that group; a finding kind runs the detectors that report it.
@@ -229,6 +233,12 @@ async function loadDetectors(config, only) {
   if (unknownKind && !errors.length) throw new UnknotError('UK_SCHEMA_INVALID', `--only ${unknownKind}: no such detector group or finding kind; the groups are ${DETECTORS.map((d) => d.id).join(', ')}`);
   return { detectors: out, errors };
 }
+
+/** The source references of an edge, from its provenance or else its stored facts. */
+export const edgeSourceRefs = (ctx) => (edge) => edge.provenance?.map((p) => p.source_ref) ?? ctx.store.all(
+  'SELECT source_ref FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) AND source_ref IS NOT NULL ORDER BY source_ref',
+  JSON.stringify(edge.fact_ids ?? []),
+).map((row) => row.source_ref);
 
 function suppressionFor(ctx, fingerprint, at) {
   const d = ctx.store.get('SELECT decision, suppress_until FROM decisions WHERE fingerprint = ? ORDER BY at DESC LIMIT 1', fingerprint);
@@ -262,10 +272,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   if ((!history?.window_measured || history.contributor_gap) && config.detectors?.['module.knowledge-concentration']?.enabled !== false) heldKinds.add('module.knowledge-concentration');
   const held = [];
   const drafts = [];
-  const sourceRefs = (edge) => edge.provenance?.map((p) => p.source_ref) ?? ctx.store.all(
-    'SELECT source_ref FROM facts_by_key WHERE id_key IN (SELECT unknot_fact_key(value) FROM json_each(?)) AND source_ref IS NOT NULL ORDER BY source_ref',
-    JSON.stringify(edge.fact_ids ?? []),
-  ).map((row) => row.source_ref);
+  const sourceRefs = edgeSourceRefs(ctx);
   for (const d of detectors) {
     try {
       if (config.detectors?.[d.id]?.enabled === false) continue;

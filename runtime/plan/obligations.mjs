@@ -10,6 +10,9 @@ import { detectHookSystems, onPath } from './hooks.mjs';
 
 export const touchesDependencies = (slice) => [...(slice.changes ?? []).map((c) => c.path), ...(slice.scope?.include ?? [])].some((p) => matchAny(p, DEP_MANIFESTS));
 
+/** The finding ids a slice was planned from (decomposition and other sources are not findings). */
+export const findingSources = (body) => (body.sources ?? []).filter((s) => /^F-\d+$/.test(s));
+
 export const TOUCHED_COVERAGE_DESCRIPTION = 'Baseline tests execute the touched lines and the tests pass after the change';
 
 // `command_name` names the configured command, so verify runs the accepted config's current form of it (#499).
@@ -45,6 +48,8 @@ export function generateObligations(slice, { config, risk, root = null }) {
     if (config.quality.forbid_new_cycles) out.push(ob('no-new-cycles', 'No dependency cycle exists after the change that did not exist before', { builtin: 'cycles' }));
     if (slice.upgrade || config.quality.public_api_compatibility === 'required') out.push(ob('api-compatibility', 'Exported symbols and endpoints of touched modules are unchanged or only added to', { builtin: 'api' }));
     out.push(ob('architecture-fitness', 'Complexity of touched functions does not increase beyond quality.max_complexity_increase', { builtin: 'complexity' }));
+    const found = findingSources(slice);
+    if (found.length) out.push(ob('finding-resolved', `The detector of ${found.join(', ')}, re-run on the patched graph, no longer reports it`, { builtin: 'finding-resolved' }));
     if (slice.upgrade) out.push(ob('parse', 'The retargeted manifest declares ' + slice.upgrade.target, { builtin: 'upgrade-target' }));
     if (c.lint) out.push(ob('lint', 'Project linter passes', { command: c.lint, command_name: 'lint' }));
     if (c.typecheck) out.push(ob('typecheck', 'Type check passes', { command: c.typecheck, command_name: 'typecheck' }));

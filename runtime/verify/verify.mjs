@@ -37,7 +37,7 @@ export function recordEvidence(ctx, { run, slice, obligation, record, verdict, h
     const status = verdict === 'pass' ? 'pass' : verdict === 'fail' ? 'fail' : 'inconclusive';
     if (humanDetail) {
       ctx.store.run("UPDATE proof_obligations SET status = 'open', requires_human = 1, body = ?, evidence_id = ?, version = version + 1 WHERE id = ?",
-        JSON.stringify({ ...obligation.body, builtin: 'touched-coverage', requires_human: true, description: humanDetail }), record.id, obligation.id);
+        JSON.stringify({ ...obligation.body, builtin: obligation.body.builtin ?? 'touched-coverage', requires_human: true, description: humanDetail }), record.id, obligation.id);
     } else ctx.store.run('UPDATE proof_obligations SET status = ?, evidence_id = ?, version = version + 1 WHERE id = ?', status, record.id, obligation.id);
     // The record's digest goes into the signed, chained ledger; evidence counts only if it
     // still matches, so a row written straight into the database proves nothing.
@@ -103,7 +103,7 @@ async function verifySliceInner(ctx, { cfg, run, sliceId, actor, runAll = false 
   // A slice a delegation may accept runs every obligation now: a pass recorded earlier is a stored row, which never counts for it.
   const obligations = planned.filter((o) => !o.requires_human && (runAll || o.status !== 'pass' ||
     ((o.kind === 'architecture-rules' || o.kind === 'transform-reproducible' || (o.kind === 'characterization' && config.commands?.test_coverage)) && !evidenceValid(ctx, slice, o, config))));
-  const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target'].includes(o.body.builtin));
+  const needsGraph = obligations.some((o) => ['cycles', 'api', 'complexity', 'parse', 'upgrade-target', 'finding-resolved'].includes(o.body.builtin));
   const pair = needsGraph ? await graphPair(ctx, { config, worktree: slice.worktree, base: slice.baseline_commit, changes }) : null;
   const results = [];
   const checkNotes = [...anchorNotes];
