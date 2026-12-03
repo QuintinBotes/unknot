@@ -3,7 +3,7 @@
 // short-lived, language-table-selected cache entry. It never chooses a tool or command
 // shape itself: that information lives in indexers.mjs.
 
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { UnknotError } from '../../../runtime/core/errors.mjs';
 import { resolveInside } from '../../../runtime/core/paths.mjs';
@@ -123,7 +123,8 @@ function regularEntry(root, rel) {
 }
 
 function trackedCachePaths(root, repo) {
-  if (!repo) return [];
+  // No cache on disk, nothing git tracks there can be read (#483): skip asking git on every map.
+  if (!repo || !existsSync(join(root, '.unknot/state/adapter-cache/scip'))) return [];
   const result = git(root, ['ls-files', '--', '.unknot/state/adapter-cache/scip'], { check: false });
   return result.status === 0 ? result.stdout.split('\n').filter(Boolean).sort() : [];
 }

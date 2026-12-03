@@ -12,7 +12,7 @@ import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalJSON, digest } from '../core/canonical.mjs';
 import { now, nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -1205,12 +1205,18 @@ function shallowBoundary(root) {
 // An extension must leave the order and membership of the old listing intact. A linear
 // chain does so even with equal or skewed timestamps. For a merge, every incoming branch
 // must join the old graph at the old HEAD and sort ahead of its listed commits.
-function historyExtension(root, head, inputs, start, previous, maxBuffer) {
+function historyExtension(root, head, inputs, start, previous, maxBuffer, collectAuthors) {
   if (!head || previous?.inputs !== inputs || previous.head === head || !(previous.windowOldest >= start)
     || !previous.windowShas) return null;
-  const range = git(root, ['rev-list', '--timestamp', '--parents', `${previous.head}..${head}`], { check: false, maxBuffer });
+  // One git process lists the new commits with their parents and reads their changes (#483).
+  // Merges carry no numstat; the format adds parents after the fields parseGitLog reads.
+  const format = `--format=%x1e%H%x1f%ct%x1f${collectAuthors ? '%ae' : ''}%x1f%P`;
+  const range = git(root, [...GIT_LOG_ARGS.filter((a) => a !== '--no-merges' && !a.startsWith('--format=')), format, `${previous.head}..${head}`], { check: false, maxBuffer });
   if (range.status !== 0 || !range.stdout) return null;
-  const rows = range.stdout.trimEnd().split('\n').map((line) => line.split(' '));
+  const rows = range.stdout.split('\x1e').filter((c) => c.trim()).map((c) => {
+    const [sha, time, , parents = ''] = c.slice(0, c.indexOf('\n') === -1 ? undefined : c.indexOf('\n')).split('\x1f');
+    return [time, sha.trim(), ...parents.trim().split(' ').filter(Boolean)];
+  });
   if (rows.some(([time]) => +time * 1000 < start)) return null;
   const linear = rows.every(([, , parent, extra], i) => !extra && parent === (rows[i + 1]?.[1] ?? previous.head));
   if (!linear) {
@@ -1219,11 +1225,50 @@ function historyExtension(root, head, inputs, start, previous, maxBuffer) {
     const oldParents = new Set(rows.flatMap(([, , ...parents]) => parents.length ? parents.filter((sha) => !newShas.has(sha)) : ['']));
     if (oldParents.size !== 1 || !oldParents.has(previous.head)) return null;
   }
+  const single = new Set(rows.filter((row) => row.length === 3).map(([, sha]) => sha));
   return {
-    shas: rows.filter((row) => row.length === 3).map(([, sha]) => sha),
+    shas: [...single],
+    commits: parseGitLog(range.stdout).filter((c) => single.has(c.sha)),
     walked: rows.length,
     oldest: rows.reduce((time, [at]) => Math.min(time, +at * 1000), previous.windowOldest),
   };
+}
+
+const PARTIAL_CLONE = '^(extensions\\.partialclone|remote\\..*\\.promisor)$';
+
+/**
+ * Whether the clone is partial (extensions.partialclone or a promisor remote), read from the
+ * repository's config files rather than a git process on every re-map after a commit (#483).
+ * A layout or config this cannot read alone (no .git here, an include) asks git.
+ */
+export function partialClone(root) {
+  const read = (path) => {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  let dir = join(root, '.git');
+  let stat = null;
+  try {
+    stat = statSync(dir);
+  } catch {
+    // not the top of a repository: git knows where its config is
+  }
+  if (stat?.isFile()) {
+    const pointer = /^gitdir:\s*(.+)$/m.exec(read(dir) ?? '')?.[1]?.trim();
+    dir = pointer ? (isAbsolute(pointer) ? pointer : join(root, pointer)) : null;
+  }
+  const common = stat && dir ? (read(join(dir, 'commondir'))?.trim() ?? '.') : null;
+  const commonDir = common && (isAbsolute(common) ? common : join(dir, common));
+  const text = commonDir && read(join(commonDir, 'config'));
+  if (text === null || text === undefined || /^\s*\[include/mi.test(text)) {
+    return git(root, ['config', '--get-regexp', PARTIAL_CLONE], { check: false }).status !== 1;
+  }
+  const worktree = read(join(dir, 'config.worktree')) ?? '';
+  if (/^\s*\[include/mi.test(worktree)) return git(root, ['config', '--get-regexp', PARTIAL_CLONE], { check: false }).status !== 1;
+  return /^\s*(partialclone|promisor)\s*=/mi.test(`${text}\n${worktree}`);
 }
 
 function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, previous, previousStats) {
@@ -1236,13 +1281,13 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
   // The window starts at a UTC day boundary, the day the history cache is keyed by, so a re-map
   // later the same day counts the same commits as a cold map (#469).
   const start = Math.floor(now().getTime() / 86_400_000) * 86_400_000 - d.history_days * 86_400_000;
-  const partialConfig = git(root, ['config', '--get-regexp', '^(extensions\\.partialclone|remote\\..*\\.promisor)$'], { check: false });
-  const completeClone = partialConfig.status === 1;
-  const range = !shallow && completeClone && cached && historyExtension(root, head, inputs, start, previous, maxBuffer);
+  const completeClone = !partialClone(root);
+  const range = !shallow && completeClone && cached && historyExtension(root, head, inputs, start, previous, maxBuffer, collectAuthors);
   const extension = range?.shas;
   // Large commit batches remain sealed while small batches are consolidated.
   const keepCommitBatches = extension && cached.bytes >= 64 * 1024 && (cached.bases?.length ?? 0) < 64;
   const known = keepCommitBatches ? new Map() : readHistoryCommits(ctx, cached);
+  for (const c of range?.commits ?? []) known.set(c.sha, c);
   // Keep the oldest walked timestamp including merges: when one expires, Git may prune
   // its parents even if all the non-merge commits we actually measured still fit.
   const recentRows = !range && head
@@ -1359,7 +1404,7 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
     commits: commitCount,
     commits_listed: listed.length,
     commits_unreadable: unreadable,
-    commits_read: missing.length,
+    commits_read: missing.length + (range?.commits?.length ?? 0),
     commits_walked: range?.walked ?? recentRows.length + (listed.length - recentShas.length),
     ignored_large_commits: cc.ignoredCommits,
     co_change_pairs: unmeasured ? null : cc.pairs.length,
