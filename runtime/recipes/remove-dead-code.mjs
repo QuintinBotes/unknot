@@ -19,7 +19,9 @@ class Refused extends Error {}
 const refuse = (message) => { throw new Refused(message); };
 const MODIFIERS = new Set(['export', 'default', 'declare', 'abstract', 'async']);
 // A Python string that is the name, or a dotted path through it, looks it up (`__all__`, `getattr`, "pkg.mod.name").
-const pathTo = (name) => new RegExp(`^(?:\\w+[.:])*${name}(?:[.:]\\w+)*$`);
+// Names are validated identifiers, but JavaScript allows `$`, a regex anchor.
+const escape = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const pathTo = (name) => new RegExp(`^(?:\\w+[.:])*${escape(name)}(?:[.:]\\w+)*$`);
 
 /** Line ranges [first, last] (1-based, inclusive) of each named declaration in a JS/TS file. */
 function jsRanges(path, text, names) {
@@ -88,7 +90,7 @@ function pyRanges(path, text, names) {
   for (const l of scan(text).lines) {
     if (ranges.some((r) => l.line >= r.first && l.line <= r.last)) continue;
     for (const name of names) {
-      const word = new RegExp(`(?<![\\w.])${name}\\b`);
+      const word = new RegExp(`(?<![\\w.])${escape(name)}\\b`);
       if (word.test(l.code) || l.strings.some((s) => pathTo(name).test(s.value) || (s.f && word.test(s.value)))) refuse(`${path}:${l.line}: ${name} is still referenced`);
     }
   }
