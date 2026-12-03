@@ -5,27 +5,33 @@ import { nodeFact, prov } from './facts.mjs';
 export const historyProvenance = prov({ source_type: 'vcs', source_ref: 'git log', extractor: 'history@0.2.0', confidence: 'high' });
 export const packChurn = (rows) => Array.from(rows, ([path, c]) => [path, c.commits, c.added, c.deleted, c.last_time]);
 export const unpackChurn = (rows) => rows.map(([path, commits, added, deleted, last_time]) => [path, { commits, added, deleted, last_time }]);
+export const packTouches = (touches) => Array.from(touches, ([path, t]) => [path, t.indent, t.commits]);
+export const unpackTouches = (rows) => new Map(rows?.map(([path, indent, commits]) => [path, { indent, commits }]));
 
 export function readHistorySnapshot(ctx, ref) {
   const data = readCacheJSON(ctx, ref);
   return data.format === 'history-paths-1' ? data : { legacyFacts: data };
 }
 
-function historyModule(path, c, w, contributors) {
+// window_lines: per window commit, the [start, end, ...] line ranges it changed at HEAD's line numbers;
+// window_indent_delta: their net change of indentation complexity, in spaces (#527).
+function historyModule(path, c, w, contributors, t) {
   const attrs = {
     churn_commits: c.commits, churn_lines: c.added + c.deleted, last_change: new Date(c.last_time * 1000).toISOString(),
     ...(w && { window_commits: w.commits, window_last_change: new Date(w.last_time * 1000).toISOString() }),
+    ...(w && t && { window_lines: t.commits, window_indent_delta: t.indent }),
     ...contributors,
   };
   return nodeFact('module', path, { path, attrs }, historyProvenance);
 }
 
 export function readHistoryCache(ctx, ref) {
-  const { legacyFacts, preface, total, activity, windowMeasured, contributors } = readHistorySnapshot(ctx, ref);
+  const { legacyFacts, preface, total, activity, windowMeasured, contributors, touches } = readHistorySnapshot(ctx, ref);
   if (legacyFacts) return legacyFacts;
   const window = new Map(windowMeasured ? unpackChurn(activity) : []);
   const owners = new Map(contributors);
-  return [...preface, ...unpackChurn(total).map(([path, c]) => historyModule(path, c, window.get(path), owners.get(path)))];
+  const lines = unpackTouches(touches);
+  return [...preface, ...unpackChurn(total).map(([path, c]) => historyModule(path, c, window.get(path), owners.get(path), lines.get(path)))];
 }
 
 export function historyPages(snapshot, aggregate, changed) {
@@ -37,6 +43,7 @@ export function historyPages(snapshot, aggregate, changed) {
   const total = aggregate?.total ?? new Map(snapshot.total ? unpackChurn(snapshot.total) : []);
   const window = aggregate?.window ?? new Map(snapshot.windowMeasured ? unpackChurn(snapshot.activity) : []);
   const owners = aggregate?.contributors ?? new Map(snapshot.contributors);
+  const lines = aggregate ? aggregate.touches ?? new Map() : unpackTouches(snapshot.touches);
   return {
     rest,
     pages: {
@@ -50,7 +57,7 @@ export function historyPages(snapshot, aggregate, changed) {
         return { sig: 'history', dirty: !changed || changed.has(path), facts() {
           const c = total.get(path);
           const earlier = before.get(path) ?? [];
-          return c ? [...earlier, historyModule(path, c, window.get(path), owners.get(path))] : earlier;
+          return c ? [...earlier, historyModule(path, c, window.get(path), owners.get(path), lines.get(path))] : earlier;
         } };
       },
       *[Symbol.iterator]() { for (const path of this.keys()) yield [path, this.get(path)]; },
@@ -74,7 +81,7 @@ export function saveHistoryCache(ctx, { key, history, shallow, version, priorFac
   const facts = encodeCacheJSON(history.snapshot ?? history.facts);
   // The commit cache only needs the parsed changes. A shallow boundary can
   // acquire parents after a fetch, so its changes must be read again.
-  const commits = encodeCacheJSON(history.commits.filter((c) => !shallow?.includes(c.sha)).map(({ sha, time, files }) => ({ sha, time, files })));
+  const commits = encodeCacheJSON(history.commits.filter((c) => !shallow?.includes(c.sha)).map(({ sha, time, files, patch }) => ({ sha, time, files, patch })));
   const changes = history.changes && encodeCacheJSON(history.changes);
   const stale = [];
   ctx.store.tx(() => {

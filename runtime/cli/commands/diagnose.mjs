@@ -97,8 +97,12 @@ export async function run({ positional, flags }) {
     if (!hotspots.measured) lines.push('Hotspots unmeasured.');
     else if (!hotspots.total) lines.push('No file stands above the change-frequency knee.');
     else {
-      lines.push('', `Hotspots above ${hotspots.cutoff} commits (showing ${hotspots.files.length} of ${hotspots.total}):`);
-      for (const f of hotspots.files) lines.push(`${f.commits} commits  ${f.path}  ${f.findings.join(', ') || '(no open findings)'}`);
+      lines.push('', `Hotspots above ${hotspots.cutoff} commits, by commits × complexity (showing ${hotspots.files.length} of ${hotspots.total}):`);
+      for (const f of hotspots.files) {
+        const trend = f.complexity_trend === null ? '' : ` (${f.complexity_trend >= 0 ? '+' : ''}${f.complexity_trend} in the window)`;
+        const top = f.top_functions.length ? `; most changed: ${f.top_functions.map((t) => `${t.name} (${t.commits})`).join(', ')}` : '';
+        lines.push(`${f.commits} commits  ${f.path}  ${f.findings.join(', ') || '(no open findings)'}  [complexity ${f.complexity ?? 'unread'}${trend}${top}]`);
+      }
     }
   } else {
     lines.push('', table(rows, ['id', 'priority', 'impact', 'severity', 'risk', 'kind', 'title']));

@@ -56,6 +56,7 @@ export function parseGitLog(text) {
     if (!sha || !/^[0-9a-f]{7,64}$/i.test(sha.trim())) continue;
     const files = [];
     for (let i = 1; i < lines.length; i++) {
+      if (lines[i].startsWith('diff --git ')) break; // a patch follows the numstat: its lines are content
       const m = lines[i].match(/^(\d+|-)\t(\d+|-)\t(.+)$/);
       if (!m) continue;
       files.push({ path: resolveRename(m[3]), added: m[1] === '-' ? 0 : Number(m[1]), deleted: m[2] === '-' ? 0 : Number(m[2]) });
@@ -331,4 +332,137 @@ export function aggregate(coChangeResult, groupFn, { commits } = {}) {
     bump(pairs, `${x}\0${y}`, (e) => { e.weight += shared; e.filePairs++; e.maxDegree = Math.max(e.maxDegree, degree); }, () => ({ a: x, b: y, weight: 0, filePairs: 0, maxDegree: 0 }));
   }
   return { pairs: finish(), internal, groupRevisions: commits ? groupRevisions : null };
+}
+
+/**
+ * Arguments that print each commit's changes as zero-context hunks (#527), for `--no-walk --stdin`.
+ * Explicit options override user diff configuration that would change the text parsePatches reads.
+ */
+export const GIT_PATCH_ARGS = Object.freeze([
+  '-c', 'core.quotepath=false', 'log', '-p', '-U0', '--inter-hunk-context=0', '-M', '--no-prefix',
+  '--no-color', '--no-ext-diff', '--no-textconv', '--format=%x1e%H',
+]);
+
+/** Leading whitespace of a diff content line, in spaces (a tab is four); blank lines count zero. */
+function indentOf(line) {
+  let n = 0;
+  for (let i = 1; i < line.length; i++) {
+    if (line[i] === ' ') n++;
+    else if (line[i] === '\t') n += 4;
+    else return n;
+  }
+  return 0;
+}
+
+/** Indentation complexity of a whole text (Tornhill's whitespace complexity), in spaces. */
+export const indentComplexity = (text) => String(text).split('\n').reduce((n, line) => n + indentOf(` ${line}`), 0);
+
+/**
+ * Parse `git ${GIT_PATCH_ARGS}` (or a log that adds the same patch options to numstat) into
+ * sha → [[path, indentDelta, os, oc, ns, nc, ...]]: per changed file the net change of its
+ * indentation complexity, in spaces, and its hunks. A hunk's start is normalised to the first
+ * line of its region, so an insertion or deletion point is the line after the gap. Each hunk's
+ * content lines are consumed by count, so no content line is mistaken for a header. Deleted
+ * files and C-quoted paths are skipped.
+ */
+export function parsePatches(text) {
+  const out = new Map();
+  for (const chunk of String(text).split(RS)) {
+    if (!chunk.trim()) continue;
+    const lines = chunk.split('\n');
+    const sha = lines[0].split(US)[0].trim();
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) continue;
+    const files = [];
+    let cur = null;
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.startsWith('diff --git ')) cur = null;
+      else if (line.startsWith('+++ ')) {
+        const path = line.slice(4).replace(/\t$/, ''); // git ends a name holding a space with a tab
+        cur = path === '/dev/null' || path.startsWith('"') ? null : [path, 0];
+        if (cur) files.push(cur);
+      } else if (line.startsWith('@@ ')) {
+        const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+        if (!m) continue;
+        const oc = m[2] === undefined ? 1 : +m[2];
+        const nc = m[4] === undefined ? 1 : +m[4];
+        let delta = 0;
+        for (let k = oc + nc; k > 0 && i + 1 < lines.length;) {
+          const content = lines[++i];
+          if (content[0] === '\\') continue; // "\ No newline at end of file"
+          delta += content[0] === '+' ? indentOf(content) : -indentOf(content);
+          k--;
+        }
+        if (cur) {
+          cur[1] += delta;
+          cur.push(+m[1] + (oc ? 0 : 1), oc, +m[3] + (nc ? 0 : 1), nc);
+        }
+      }
+    }
+    out.set(sha, files);
+  }
+  return out;
+}
+
+/** Where a line before a commit is after it: [first, last]; a replaced line covers what replaced it. */
+function shiftLine(x, hunks) {
+  let d = 0;
+  for (let i = 0; i < hunks.length; i += 4) {
+    const os = hunks[i], oc = hunks[i + 1], ns = hunks[i + 2], nc = hunks[i + 3];
+    if (x < os) break;
+    if (x < os + oc) return [ns, ns + Math.max(nc, 1) - 1];
+    d = ns + nc - os - oc;
+  }
+  return [x + d, x + d];
+}
+
+/**
+ * Per path, the line ranges each counted commit changed, carried forward to the newest
+ * commit's line numbers, and the net indentation change of those commits (#527). `commits`
+ * run oldest first and carry `patch` (parsePatches); every commit moves the earlier ranges,
+ * only the `counted` ones add theirs. `previous` (the same shape, up to an earlier newest
+ * commit) makes this incremental: a later commit moves only the ranges of the files it touches.
+ * shortcut: ranges do not follow renames, and a merged branch is replayed in log order rather
+ * than on its own parent; replay each branch on its parent if function churn drifts.
+ * @returns {Map<string, {indent:number, commits:number[][]}>} commits: flat [start, end, ...] per commit, oldest first
+ */
+export function lineTouches(commits, counted, previous, paths) {
+  const out = new Map(previous);
+  for (const c of commits) {
+    for (const [path, indent, ...hunks] of c.patch ?? []) {
+      if (paths && !paths.has(path)) continue;
+      const prior = out.get(path);
+      if (!prior && !counted.has(c.sha)) continue;
+      const t = { indent: prior?.indent ?? 0, commits: (prior?.commits ?? []).map((ranges) => {
+        const moved = [];
+        for (let i = 0; i < ranges.length; i += 2) {
+          const start = shiftLine(ranges[i], hunks)[0];
+          moved.push(start, Math.max(start, shiftLine(ranges[i + 1], hunks)[1]));
+        }
+        return moved;
+      }) };
+      if (counted.has(c.sha)) {
+        t.indent += indent;
+        const own = [];
+        for (let i = 0; i < hunks.length; i += 4) {
+          const ns = hunks[i + 2], nc = hunks[i + 3];
+          own.push(nc ? ns : Math.max(1, ns - 1), nc ? ns + nc - 1 : ns);
+        }
+        t.commits.push(own);
+      }
+      out.set(path, t);
+    }
+  }
+  return out;
+}
+
+/** How many of a file's touching commits changed a line in [start, end]. */
+export function commitsTouching(touches, start, end) {
+  let n = 0;
+  for (const ranges of touches ?? []) {
+    for (let i = 0; i < ranges.length; i += 2) {
+      if (ranges[i] <= end && ranges[i + 1] >= start) { n++; break; }
+    }
+  }
+  return n;
 }

@@ -6,7 +6,7 @@
 // map reports `partial` rather than pretending to be complete.
 
 import { edgeNameId, storePathId, textBind } from '../state/dictionary-keys.mjs';
-import { dropHistoryCache, historyPages, historyProvenance, packChurn, publishHistoryChanges, readHistoryChangesCache, readHistoryCommits, readHistorySnapshot, saveHistoryCache, unpackChurn } from './history-cache.mjs';
+import { dropHistoryCache, historyPages, historyProvenance, packChurn, packTouches, publishHistoryChanges, readHistoryChangesCache, readHistoryCommits, readHistorySnapshot, saveHistoryCache, unpackChurn, unpackTouches } from './history-cache.mjs';
 import { projectCold } from './cold-projection.mjs';
 import { checkoutNotice, checkoutState } from './checkout.mjs';
 import { compactPriorRuns, KEYS_STAMP, projectionChanges } from './projection-runs.mjs';
@@ -47,7 +47,7 @@ import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, write
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
 import { Graph } from './graph.mjs';
-import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, largeChangeset, parseGitLog } from './history.mjs';
+import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, GIT_PATCH_ARGS, largeChangeset, lineTouches, parseGitLog, parsePatches } from './history.mjs';
 import { defaultWorkers, extractParallel } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
@@ -59,10 +59,11 @@ const COMMIT_CHUNK = 5000;
 const EXTRACTION_BATCH = 64;
 const STAGED_BATCH_BYTES = 8 * 1024 * 1024;
 // Bump when what a map result depends on changes in a way its fast-path key does not see.
-const FAST_VERSION = 5; // Grouped co-change reads the mapped changesets.
+const FAST_VERSION = 6; // 6: history snapshots carry each file's changed line ranges (#527).
 // Bump when parseGitLog's output changes shape: the per-commit history cache is read again.
 // 2: a shallow boundary commit (every file added) is never kept: deepening gives it a parent and a different diff.
-const COMMITS_VERSION = 2;
+// 3: each commit keeps its source hunks (`patch`, #527).
+const COMMITS_VERSION = 3;
 // Bump when what a linker's saved state means changes: every linker re-links in full once.
 const LINK_STATE_VERSION = 6; // Stores linked before #441 can hold stale reverse references.
 const NS_SEED_NOTE = 'scope entries ns: and seed: apply to graph commands (diagnose, decompose, graph); map narrows only by path entries';
@@ -1207,11 +1208,12 @@ function shallowBoundary(root) {
 // must join the old graph at the old HEAD and sort ahead of its listed commits.
 function historyExtension(root, head, inputs, start, previous, maxBuffer, collectAuthors) {
   if (!head || previous?.inputs !== inputs || previous.head === head || !(previous.windowOldest >= start)
-    || !previous.windowShas) return null;
-  // One git process lists the new commits with their parents and reads their changes (#483).
-  // Merges carry no numstat; the format adds parents after the fields parseGitLog reads.
+    || !previous.windowShas || !previous.touches) return null;
+  // One git process lists the new commits with their parents and reads their changes (#483), with their hunks (#527).
+  // Merges carry no numstat or patch; the format adds parents after the fields parseGitLog reads.
   const format = `--format=%x1e%H%x1f%ct%x1f${collectAuthors ? '%ae' : ''}%x1f%P`;
-  const range = git(root, [...GIT_LOG_ARGS.filter((a) => a !== '--no-merges' && !a.startsWith('--format=')), format, `${previous.head}..${head}`], { check: false, maxBuffer });
+  const patch = GIT_PATCH_ARGS.slice(GIT_PATCH_ARGS.indexOf('log') + 1).filter((a) => a !== '-M' && !a.startsWith('--format='));
+  const range = git(root, [...GIT_LOG_ARGS.filter((a) => a !== '--no-merges' && !a.startsWith('--format=')), ...patch, format, `${previous.head}..${head}`], { check: false, maxBuffer });
   if (range.status !== 0 || !range.stdout) return null;
   const rows = range.stdout.split('\x1e').filter((c) => c.trim()).map((c) => {
     const [sha, time, , parents = ''] = c.slice(0, c.indexOf('\n') === -1 ? undefined : c.indexOf('\n')).split('\x1f');
@@ -1226,9 +1228,10 @@ function historyExtension(root, head, inputs, start, previous, maxBuffer, collec
     if (oldParents.size !== 1 || !oldParents.has(previous.head)) return null;
   }
   const single = new Set(rows.filter((row) => row.length === 3).map(([, sha]) => sha));
+  const patches = parsePatches(range.stdout);
   return {
     shas: [...single],
-    commits: parseGitLog(range.stdout).filter((c) => single.has(c.sha)),
+    commits: parseGitLog(range.stdout).filter((c) => single.has(c.sha)).map((c) => ({ ...c, patch: patches.get(c.sha) ?? [] })),
     walked: rows.length,
     oldest: rows.reduce((time, [at]) => Math.min(time, +at * 1000), previous.windowOldest),
   };
@@ -1269,6 +1272,46 @@ export function partialClone(root) {
   const worktree = read(join(dir, 'config.worktree')) ?? '';
   if (/^\s*\[include/mi.test(worktree)) return git(root, ['config', '--get-regexp', PARTIAL_CLONE], { check: false }).status !== 1;
   return /^\s*(partialclone|promisor)\s*=/mi.test(`${text}\n${worktree}`);
+}
+
+// Each process reads at most about this much patch text, estimated from the commits' numstat.
+const PATCH_BATCH_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Attach each commit's source hunks (parsePatches) as `patch` (#527). Only files with a mapped
+ * source extension (or name) are diffed, and commits are read in batches sized from their numstat
+ * so a busy window never nears the output limit. A failed read leaves `patch` unset: function churn
+ * is then unmeasured and diagnose falls back to file churn.
+ */
+function readPatches(root, commits, sourcePaths, maxBuffer) {
+  const exts = new Set();
+  const names = new Set();
+  for (const path of sourcePaths) {
+    const ext = /\.[^./]+$/.exec(path)?.[0];
+    if (ext) exts.add(ext);
+    else names.add(path);
+  }
+  // shortcut: extensionless sources are named one by one only while few; name them all if a repository needs it.
+  const named = names.size <= 200 ? names : new Set();
+  const wanted = (path) => exts.has(/\.[^./]+$/.exec(path)?.[0]) || named.has(path);
+  const spec = ['--', ...[...exts].sort().map((e) => `:(glob)**/*${e.replace(/[*?[\]\\]/g, '\\$&')}`), ...[...named].sort().map((n) => `:(literal)${n}`)];
+  const batches = [[]];
+  let bytes = 0;
+  for (const c of commits) {
+    const size = c.files.reduce((n, f) => n + (wanted(f.path) ? 200 + 80 * (f.added + f.deleted) : 0), 0);
+    // shortcut: a commit too big for one batch (an import of a whole tree) moves no earlier range; read it alone if that drifts.
+    if (!size || size > PATCH_BATCH_BYTES) { c.patch = []; continue; }
+    if (bytes + size > PATCH_BATCH_BYTES && batches.at(-1).length) { batches.push([]); bytes = 0; }
+    batches.at(-1).push(c);
+    bytes += size;
+  }
+  for (const batch of batches) {
+    if (!batch.length || exts.size + named.size === 0) continue;
+    const result = git(root, [...GIT_PATCH_ARGS, '--no-walk=unsorted', '--stdin', ...spec], { check: false, maxBuffer, input: `${batch.map((c) => c.sha).join('\n')}\n` });
+    if (result.status !== 0) return;
+    const patches = parsePatches(result.stdout);
+    for (const c of batch) c.patch = patches.get(c.sha) ?? [];
+  }
 }
 
 function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, previous, previousStats) {
@@ -1362,6 +1405,11 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
   const windowGap = unmeasured ?? (windowShas.length < need ? `only ${windowShas.length} eligible commits in the ${d.history_days}-day window` : null);
   const windowActivity = churn(window, extension ? unpackChurn(previous.activity) : undefined, sourcePaths);
   const activity = windowGap ? new Map() : windowActivity;
+  // Function churn (#527): the window's changed line ranges, carried to HEAD's line numbers.
+  if (!extension && !unreadable) readPatches(root, delta.filter((c) => !c.patch), sourcePaths, maxBuffer);
+  const touches = delta.every((c) => c.patch)
+    ? lineTouches(delta.toReversed(), new Set(window.map((c) => c.sha)), extension ? unpackTouches(previous.touches) : undefined, sourcePaths)
+    : null;
   let contributors = new Map();
   let contributorGap = windowGap ?? (shallow ? 'shallow history omits earlier module contributors' : null);
   if (!contributorGap && collectAuthors) {
@@ -1416,14 +1464,14 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
     ? { inputs, head, oldest: oldest * 1000, newest, windowOldest, shas, windowShas, coupling }
     : null;
   const snapshot = { format: 'history-paths-1', preface, ...state, total: packChurn(total), activity: packChurn(windowActivity),
-    windowMeasured: !windowGap, contributors: [...contributors].filter(([p]) => sourcePaths.has(p)) };
+    windowMeasured: !windowGap, contributors: [...contributors].filter(([p]) => sourcePaths.has(p)), touches: touches && packTouches(touches) };
   // When contributor evidence is measured, another author's activity can affect quiet paths.
   // Changing window availability can also add or remove attributes on any historic path.
   const changedPaths = extension && !unreadable && Boolean(windowGap) === Boolean(previousStats?.window_gap)
     && (!collectAuthors || (contributorGap && previousStats?.contributor_gap))
     ? new Set(delta.flatMap((c) => c.files.filter((f) => sourcePaths.has(f.path)).map((f) => f.path)))
     : null;
-  return { snapshot, aggregate: { total, window: activity, contributors }, commits, keepCommitBatches,
+  return { snapshot, aggregate: { total, window: activity, contributors, touches }, commits, keepCommitBatches,
     changes: unmeasured ? null : cc.changes, stats, changedPaths };
 }
 

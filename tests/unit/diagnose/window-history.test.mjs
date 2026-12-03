@@ -97,3 +97,47 @@ test('a quiet module needs review only when none of its recorded contributors co
   assert.ok(!(await diagnose(p.ctx, { config })).findings.some((f) => f.kind === 'module.knowledge-concentration'));
   assert.deepEqual(neededApprovals({ body: slice }, config, p.ctx).roles, slice.approvals);
 });
+
+test('of two equally long functions in one file, the one changed in 10 commits ranks above the one changed in 1 (#527)', async () => {
+  const body = () => Array.from({ length: 90 }, () => '  n += 1;\n');
+  const a = body();
+  const b = body();
+  let header = '// header\n';
+  const source = () => `${header}export function hot(n) {\n${a.join('')}  return n;\n}\n\nexport function cold(n) {\n${b.join('')}  return n;\n}\n`;
+  const p = K.makeProject({ files: { 'src/two.js': source(), 'src/x.js': 'export const x = 1;\n', 'src/y.js': 'export const y = 1;\n' } });
+  const cfg = K.cfg({ decomposition: { min_shared_commits: 2, max_changeset: 2 } });
+  const map = () => mapRepository(p.ctx, { config: cfg, configDigest: K.canonical.digest(cfg) });
+  const commit = () => {
+    writeFileSync(join(p.dir, 'src/two.js'), source());
+    K.git(p.dir, 'commit', '-qam', 'edit');
+  };
+  const ranked = async () => (await diagnose(p.ctx, { config: cfg })).findings
+    .filter((f) => f.kind === 'code.long-function' && f.scope[0] === 'src/two.js')
+    .map((f) => [f.title.match(/hot|cold/)[0], f.measurements['module.churn'], f.measurements['function.churn']]);
+  // The initial commit exceeds max_changeset and is not counted.
+  for (let i = 0; i < 6; i++) {
+    a[10 + i] = `  n += ${i + 2};\n`;
+    commit();
+  }
+  b[40] = '  n -= 1;\n';
+  commit();
+  await map();
+  assert.deepEqual(await ranked(), [['hot', 7, 6], ['cold', 7, 1]]);
+  // Later commits are read incrementally. 120 lines added above both functions move every earlier range:
+  // unmoved, cold's change would now sit inside hot.
+  for (let i = 6; i < 10; i++) {
+    a[10 + i] = `  n += ${i + 2};\n`;
+    if (i === 6) header += '// note\n'.repeat(120);
+    commit();
+  }
+  await map();
+  assert.equal(JSON.parse(p.ctx.store.meta('mapped_history')).commits_read, 4);
+  assert.deepEqual(await ranked(), [['hot', 11, 10], ['cold', 11, 1]]);
+  const long = (await diagnose(p.ctx, { config: cfg })).findings.filter((f) => f.kind === 'code.long-function' && f.scope[0] === 'src/two.js');
+  assert.ok(long[0].impact > long[1].impact);
+  assert.ok(long[0].measurements['function.churn_multiplier'] > long[1].measurements['function.churn_multiplier']);
+  // A cold map of the same history agrees with the incremental one.
+  p.ctx.store.run("DELETE FROM meta WHERE key IN ('history:cache', 'history:commits')");
+  await map();
+  assert.deepEqual(await ranked(), [['hot', 11, 10], ['cold', 11, 1]]);
+});

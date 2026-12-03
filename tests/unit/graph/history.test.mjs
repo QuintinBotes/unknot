@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
   GIT_LOG_ARGS, parseGitLog, resolveRename, coChange, churn, ownershipShares, aggregate, hashAuthor,
+  parsePatches, lineTouches, commitsTouching, indentComplexity,
 } from '../../../runtime/graph/history.mjs';
 
 const RS = '\x1e';
@@ -141,4 +142,43 @@ test('aggregate: file-pair level and exact commit level', () => {
   assert.deepEqual([pqe.shared, pqe.degree], [4, 4 / 6]);
   assert.deepEqual(exact.pairs.map((x) => `${x.a}-${x.b}`), ['p-q', 'q-r']);
   assert.equal(exact.groupRevisions.get('r'), 2);
+});
+
+test('parsePatches: hunks by count, indentation deltas, numstat before the patch, deleted and quoted files skipped (#527)', () => {
+  const text = [
+    `${RS}${sha(1)}${US}1700000000\n\n2\t1\tsrc/a.py\n-\t5\tgone.py\n`,
+    'diff --git src/a.py src/a.py\n--- src/a.py\n+++ src/a.py\n',
+    '@@ -3,0 +4,2 @@ def f():\n+    if x:\n+        y()\n',
+    // A deleted line that reads like a header is content: the hunk's count consumes it.
+    '@@ -10 +11,0 @@\n-+++ fake\n\\ No newline at end of file\n',
+    'diff --git gone.py gone.py\ndeleted file mode 100644\n--- gone.py\n+++ /dev/null\n@@ -1,5 +0,0 @@\n-a\n-b\n-c\n-d\n-e\n',
+    'diff --git "q\\tx.py" "q\\tx.py"\n--- "q\\tx.py"\n+++ "q\\tx.py"\n@@ -1 +1 @@\n-a\n+b\n',
+  ].join('');
+  assert.deepEqual(parseGitLog(text)[0].files, [{ path: 'src/a.py', added: 2, deleted: 1 }, { path: 'gone.py', added: 0, deleted: 5 }]);
+  // Indentation +4 +8; the insertion point is normalised to line 4, the deletion point to new line 12.
+  assert.deepEqual(parsePatches(text).get(sha(1)), [['src/a.py', 12, 4, 0, 4, 2, 10, 1, 12, 0]]);
+  assert.equal(indentComplexity('def f():\n    if x:\n\ty()\n\n'), 8);
+});
+
+test('lineTouches carries earlier ranges to the newest line numbers and counts commits per function (#527)', () => {
+  const commit = (n, patch) => ({ sha: sha(n), patch });
+  // 1 changes lines 10-12; 2 inserts 5 lines after line 2; 3 replaces lines 30-31 with one line;
+  // 4, a bulk commit that is not counted, deletes line 1.
+  const commits = [
+    commit(1, [['f.py', 4, 10, 3, 10, 3]]),
+    commit(2, [['f.py', 0, 3, 0, 3, 5]]),
+    commit(3, [['f.py', -4, 30, 2, 30, 1]]),
+    commit(4, [['f.py', 0, 1, 1, 1, 0]]),
+  ];
+  const counted = new Set([sha(1), sha(2), sha(3)]);
+  const all = lineTouches(commits, counted);
+  // 1: 10-12 → 15-17 after 2 → 14-16 after 4. 2: 3-7 → 2-6. 3: 30 → 29.
+  assert.deepEqual(all.get('f.py'), { indent: 0, commits: [[14, 16], [2, 6], [29, 29]] });
+  // Incremental: a previous state plus the later commits gives the same result.
+  assert.deepEqual(lineTouches(commits.slice(2), counted, lineTouches(commits.slice(0, 2), counted)), all);
+  assert.equal(commitsTouching(all.get('f.py').commits, 10, 20), 1);
+  assert.equal(commitsTouching(all.get('f.py').commits, 1, 40), 3);
+  assert.equal(commitsTouching(all.get('f.py').commits, 7, 13), 0);
+  // An uncounted commit adds no ranges to a file no counted commit touched.
+  assert.equal(lineTouches([commit(4, [['g.py', 0, 1, 1, 1, 0]])], counted).has('g.py'), false);
 });
