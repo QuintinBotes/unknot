@@ -234,7 +234,8 @@ test('forged store rows never make an out-of-bounds patch ACCEPTED under a deleg
   g(loadSlice(ctx, sid).worktree, 'checkout', loadSlice(ctx, sid).baseline_commit, '--', '.');
   const v = await forge({ 'lib/x.mjs': 'export const x = 2;\n' }, ['lib/**']);
   assert.equal(v.state, 'REVIEW_READY');
-  assert.match(v.delegation.problems.join(' '), /outside src\/\*\*/);
+  // The forged events break the ledger's hash chain, and the diff leaves the bounds: either refuses.
+  assert.match(v.delegation.problems.join(' '), /ledger is broken|outside src\/\*\*/);
   endRun(ctx, run.id);
   void dg;
 });
@@ -268,7 +269,7 @@ test('clearing the revoked column does not un-revoke a delegation or a lane: the
 });
 
 // Round two of the review: the slice row's anchors and its obligation rows are claims too.
-async function delegatedSlice(name, extraConfig = {}) {
+async function delegatedSlice(name, extraConfig = {}, { surfaces, maxRisk = 'low' } = {}) {
   const dir = mkTmp(join(tmpdir(), `uk-deleg-${name}-`));
   for (const d of ['src', 'test', 'db']) mkdirSync(join(dir, d));
   writeFileSync(join(dir, 'src/util.mjs'), UTIL);
@@ -286,9 +287,9 @@ async function delegatedSlice(name, extraConfig = {}) {
   g(dir, 'commit', '-qm', 'cfg');
   recordAcceptedConfig(ctx, readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'), 'human:test');
   const cfg = loadConfig(ctx);
-  const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Simplify totals', proposal: { slices: [{ objective: 'Use reduce in total', kind: 'code', scope: { include: ['src/util.mjs'] } }] } });
+  const { slices } = createCampaign(ctx, { config: cfg.config, actor: 'model:main', objective: 'Simplify totals', proposal: { slices: [{ objective: 'Use reduce in total', kind: 'code', scope: { include: ['src/util.mjs'] }, ...(surfaces && { surfaces }) }] } });
   const sid = slices[0].id;
-  D.recordDelegation(ctx, { config: cfg.config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxFiles: 1, maxLines: 20, role: 'code-owner' }), approver: name, privateKey: loadApproverKey(name, 'correct horse battery') });
+  D.recordDelegation(ctx, { config: cfg.config, delegation: D.draftDelegation(ctx, { cfg, scope: ['src/**'], kinds: ['refactor'], maxRisk, maxFiles: 1, maxLines: 20, role: 'code-owner' }), approver: name, privateKey: loadApproverKey(name, 'correct horse battery') });
   const run = startRun(ctx, { command: 'apply', actor: 'model:main', slice_id: sid, config: cfg.config, configDigest: cfg.digest });
   await startApply(ctx, { cfg, run, sliceId: sid, actor: 'model:main' });
   const notAccepted = (v) => {
@@ -309,7 +310,7 @@ test('a rewritten baseline cannot hide out-of-bounds commits in the worktree', {
   g(t.wt, 'commit', '-qm', 'wip');
   t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', g(t.wt, 'rev-parse', 'HEAD').trim(), t.sid);
   writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
-  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /not in the main checkout's history|commits on top of its baseline/);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), /baseline is not in the history of refs\/heads\/|commits on top of its baseline/);
   t.notAccepted(null);
   endRun(t.ctx, t.run.id);
 });
@@ -347,4 +348,55 @@ test('a slice row pointed at the main checkout is neither finished nor accepted 
   t.notAccepted(null);
   endRun(t.ctx, t.run.id);
   endRun(u.ctx, u.run.id);
+});
+
+// Round three: the main checkout's HEAD is not the trust line, and a rewritten slice body or risk cannot shrink the checks.
+test('a main checkout detached at the agent\'s own commit does not anchor a forged baseline', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('detach');
+  writeFileSync(join(t.wt, 'db/schema.sql'), 'drop table orders;\n');
+  writeFileSync(join(t.wt, 'src/other.mjs'), 'export const one = () => 2;\n');
+  g(t.wt, 'add', '-A');
+  g(t.wt, 'commit', '-qm', 'wip');
+  const x = g(t.wt, 'rev-parse', 'HEAD').trim();
+  const branch = g(t.dir, 'symbolic-ref', '--short', 'HEAD').trim();
+  g(t.dir, 'checkout', '-q', '--detach', x);
+  t.ctx.store.run('UPDATE slices SET baseline_commit = ? WHERE id = ?', x, t.sid);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await assert.rejects(finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' }), new RegExp(`baseline is not in the history of refs/heads/${branch}`));
+  t.notAccepted(null);
+  g(t.dir, 'checkout', '-q', branch);
+  endRun(t.ctx, t.run.id);
+});
+
+test('a rewritten slice body and risk do not drop the obligations its planned risk requires', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('risk', { commands: { test_integration: ['false'] }, approvals: { medium: ['code-owner'] } }, { surfaces: { module_boundary: true }, maxRisk: 'medium' });
+  assert.equal(loadSlice(t.ctx, t.sid).risk, 'medium');
+  const body = JSON.parse(t.ctx.store.get('SELECT body FROM slices WHERE id = ?', t.sid).body);
+  delete body.surfaces;
+  t.ctx.store.run("UPDATE slices SET body = ?, risk = 'low' WHERE id = ?", JSON.stringify(body), t.sid);
+  t.ctx.store.run("DELETE FROM proof_obligations WHERE slice_id = ? AND kind = 'integration'", t.sid);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  const v = await verifySlice(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  t.notAccepted(v);
+  assert.match(v.delegation.problems.join(' '), /integration \(test_integration\) did not pass/);
+  endRun(t.ctx, t.run.id);
+});
+
+test('governed mode: the delegated acceptance commit runs no repository hook and is the approved diff', { timeout: 180_000 }, async () => {
+  const t = await delegatedSlice('gov');
+  // A pre-commit hook that would rewrite the tree after the hash check.
+  const hooks = join(t.dir, '.hooks');
+  mkdirSync(hooks);
+  writeFileSync(join(hooks, 'pre-commit'), '#!/bin/sh\necho "export const injected = 1;" >> src/util.mjs\ngit add src/util.mjs\n', { mode: 0o755 });
+  g(t.dir, 'config', 'core.hooksPath', hooks);
+  writeFileSync(join(t.wt, 'src/util.mjs'), REDUCED);
+  await finishApply(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  const v = await verifySlice(t.ctx, { cfg: t.cfg, run: t.run, sliceId: t.sid, actor: 'model:main' });
+  assert.equal(v.state, 'ACCEPTED', JSON.stringify(v.delegation));
+  const s = loadSlice(t.ctx, t.sid);
+  assert.match(g(t.wt, 'log', '-1', '--format=%B'), /by delegation DG-/);
+  assert.equal(g(t.wt, 'show', 'HEAD:src/util.mjs'), REDUCED, 'the hook did not run');
+  assert.ok(approvalStatus(t.ctx, s, 'change', { cfg: t.cfg, commit: s.baseline_commit, diffHash: s.diff_hash }).satisfied, 'the approval still holds on re-read after the commit');
+  endRun(t.ctx, t.run.id);
 });

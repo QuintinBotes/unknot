@@ -14,7 +14,9 @@ import { brokerExec } from '../broker/broker.mjs';
 import { approvalStatus, currentBinding, loadSlice } from '../apply/apply.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { provenDeletion, settleProven } from '../policy/proven.mjs';
-import { classifyRisk } from '../policy/risk.mjs';
+import { classifyRisk, derivedSurfaces } from '../policy/risk.mjs';
+import { riskRank } from '../policy/defaults.mjs';
+import { plannedRisk } from '../policy/delegations.mjs';
 import { generateObligations } from '../plan/obligations.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent } from '../state/ledger.mjs';
@@ -276,7 +278,8 @@ export async function verifySlice(ctx, opts) {
 /**
  * Why the verdicts this verify run produced itself, in memory, do not prove the slice (empty when
  * they do). The obligations it must prove are derived again from the planning rules, the accepted
- * config and the risk as classified today, on the paths the diff in git changes: each must have
+ * config and the risk as classified today, on the paths the diff in git changes, with the surfaces
+ * planning derives from the graph and never below the risk the ledger recorded at planning: each must have
  * passed in this run by the same check, or by the config's own command argv. Every stored
  * obligation must have run and passed too. Stored rows can add checks, never remove one.
  */
@@ -292,8 +295,12 @@ function ranHere(ctx, slice, config, results, diffPaths) {
   const passed = results.filter((r) => r.verdict === 'pass');
   let derived;
   try {
-    const body = { ...slice.body, changes: diffPaths.map((path) => ({ path, operation: 'modify' })) };
-    const risk = classifyRisk(body, { ctx, config, surfaces: body.surfaces ?? {}, proven: provenDeletion(ctx, { ...slice, body }, { config }) });
+    const scope = { ...slice.body.scope, include: [...new Set([...(slice.body.scope?.include ?? []), ...diffPaths])] };
+    const body = { ...slice.body, scope, changes: diffPaths.map((path) => ({ path, operation: 'modify' })) };
+    body.surfaces = derivedSurfaces(ctx, body, config);
+    const risk = classifyRisk(body, { ctx, config, surfaces: body.surfaces, proven: provenDeletion(ctx, { ...slice, body }, { config }) });
+    const planned = plannedRisk(ctx, slice);
+    if (riskRank(planned) > riskRank(risk.risk)) risk.risk = planned;
     derived = generateObligations(body, { config, risk, root: ctx.root });
   } catch (e) {
     return [...problems, `the obligations this slice needs cannot be derived (${e.message})`];

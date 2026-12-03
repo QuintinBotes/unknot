@@ -28,7 +28,7 @@ import { transitionSlice } from '../state/machine.mjs';
 import { digest } from '../core/canonical.mjs';
 import { applyTransform } from './transform.mjs';
 import { descendant, patchWithinGrant, rebaseOrigin, transformGrant } from './transform-approval.mjs';
-import { head } from './git.mjs';
+import { git, head } from './git.mjs';
 import { assertCleanBaseline, createWorktree, diffStat, removeWorktree, stagePatch, stagedStat } from './worktree.mjs';
 
 function assertSharedDecision(slice) {
@@ -193,7 +193,7 @@ async function startApplyInner(ctx, { cfg, run, sliceId, actor }) {
     if (transform) ctx.store.insert('evidence', { id: transform.id, obligation_id: null, slice_id: sliceId, run_id: run.id,
       record: transform, verdict: 'pass', diff_hash: transform.diff_hash, at: nowISO() });
   });
-  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
+  appendEvent(ctx, { type: 'apply.started', run_id: run.id, slice_id: sliceId, actor, payload: { worktree: wt.path, branch: wt.branch, baseline: commit, checkout_ref: git(ctx.root, ['symbolic-ref', '-q', 'HEAD'], { check: false }).stdout.trim() || null, linked_dependencies: wt.linked, copied_files: wt.copied?.copied.length ?? 0, skipped_files: wt.copied?.skipped ?? [], baseline_check: baseline?.verdict ?? 'no test_unit configured' } });
   // Recorded even when null, so a later lane never outlives a person's own approval.
   appendEvent(ctx, { type: 'lane.applied', run_id: run.id, slice_id: sliceId, campaign_id: slice.campaign_id, actor, payload: { lane_id: lane.lane?.id ?? null, delegation_id: delegation.delegation?.id ?? null } });
   return { slice: loadSlice(ctx, sliceId), worktree: wt, baseline, ...(transform && { transform }) };

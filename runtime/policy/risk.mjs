@@ -49,6 +49,14 @@ export function touchesKnowledgeRisk(ctx, slice, config) {
 /** Whether acting on a finding of this kind moves a module boundary or changes what modules offer each other. */
 export const movesBoundary = (kind) => /^(?:module|architecture)\.|^decomposition\.misplaced-module$/.test(kind) && kind !== 'module.knowledge-concentration';
 
+/** The surfaces planning derives from the graph for a code slice, added to the ones it declares (never removed). */
+export function derivedSurfaces(ctx, body, config) {
+  const surfaces = { ...(body.surfaces ?? {}) };
+  if ((body.kind ?? 'code') === 'code' && (body.sources ?? []).some((s) => movesBoundary(ctx.store.get('SELECT kind FROM findings WHERE id = ?', s)?.kind ?? ''))) surfaces.module_boundary = true;
+  if (touchesKnowledgeRisk(ctx, body, config)) surfaces.knowledge_concentration = true;
+  return surfaces;
+}
+
 /**
  * @param {object} slice slice body (spec §17.3 schema)
  * @param {{ctx?: object, config: object, surfaces?: object, proven?: {qualifies: boolean, reasons?: string[]}|null}} opts surfaces are

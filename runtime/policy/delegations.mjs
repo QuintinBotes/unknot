@@ -20,10 +20,12 @@ import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.
 import { realpathSync } from 'node:fs';
 import { git } from '../apply/git.mjs';
 import { branchName, stagePatch, stagedStat, worktreePath } from '../apply/worktree.mjs';
-import { appendEvent } from '../state/ledger.mjs';
+import { auditPublicKeyPem } from '../core/keys.mjs';
+import { appendEvent, verifyLedger } from '../state/ledger.mjs';
 import { holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
+import { riskRank } from './defaults.mjs';
 import { CHANGE_KINDS, diffKinds, plannedKinds, refusedKinds } from './kinds.mjs';
 import { laneProblems } from './lanes.mjs';
 import { provenDeletion } from './proven.mjs';
@@ -121,6 +123,46 @@ export function delegationValidity(d, cfg, ctx) {
   return reasons;
 }
 
+/** The higher of the slice row's risk and the risk the ledger recorded when it was planned (a row edit cannot lower it). */
+export function plannedRisk(ctx, slice) {
+  let risk = slice.risk ?? 'low';
+  for (const r of ctx.store.all("SELECT payload FROM events WHERE type = 'slice.created' AND slice_id = ?", slice.id)) {
+    const planned = JSON.parse(r.payload).risk;
+    if (riskRank(planned) > riskRank(risk)) risk = planned;
+  }
+  return risk;
+}
+
+/** Why the ledger cannot be trusted (empty when its hash chain and signatures verify against the audit key in UNKNOT_HOME). */
+export function ledgerProblems(ctx) {
+  let pub;
+  try {
+    pub = auditPublicKeyPem(ctx.projectId);
+  } catch {
+    return ['the ledger cannot be verified: no audit key for this project in UNKNOT_HOME'];
+  }
+  const r = verifyLedger(ctx.store, pub);
+  return r.ok ? [] : [`the ledger is broken at event ${r.broken_at} (${r.reason})`];
+}
+
+/**
+ * The ref a slice baseline must be in the history of: the default branch (origin/HEAD's local
+ * branch, else origin/HEAD itself), else the branch the main checkout was on when the slice started.
+ * Never a detached HEAD or an unknot/* branch: an agent can move the checkout, not the trust line.
+ */
+export function baselineAnchor(ctx, sliceId) {
+  const usable = (ref) => /^refs\/(heads|remotes)\//.test(ref ?? '') && !/^refs\/(heads\/|remotes\/[^/]+\/)unknot\//.test(ref) && git(ctx.root, ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { check: false }).status === 0;
+  const remote = git(ctx.root, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'], { check: false }).stdout.trim();
+  if (remote) {
+    const local = remote.replace(/^refs\/remotes\/origin\//, 'refs/heads/');
+    if (usable(local)) return local;
+    if (usable(remote)) return remote;
+  }
+  const row = ctx.store.get("SELECT payload FROM events WHERE type = 'apply.started' AND slice_id = ? ORDER BY seq DESC LIMIT 1", sliceId);
+  const started = row ? JSON.parse(row.payload).checkout_ref : null;
+  return started && /^refs\/heads\//.test(started) && usable(started) ? started : null;
+}
+
 /** Why this delegation's bounds do not cover the slice's plan (empty when they do). */
 export function coverageProblems(ctx, d, slice, config) {
   const b = d.body;
@@ -133,7 +175,8 @@ export function coverageProblems(ctx, d, slice, config) {
   if (!include.length || !scopeReachesOnly(include, inScope, known) || !planned.every(inScope)) problems.push(`scope ${include.join(', ') || '(none)'} reaches outside ${b.scope.join(', ')}`);
   const refused = refusedKinds({ apply: { allowed_kinds: b.kinds } }, plannedKinds(ctx, slice.body));
   if (refused.length) problems.push(`planned kinds ${[...new Set(refused)].join(', ')} are not delegated`);
-  problems.push(...laneProblems({ ...slice, state: 'AWAITING_APPROVAL' }, config, ctx, { maxRisk: b.max_risk }));
+  const risk = slice.id && ctx.store ? plannedRisk(ctx, slice) : slice.risk;
+  problems.push(...laneProblems({ ...slice, risk, state: 'AWAITING_APPROVAL' }, config, ctx, { maxRisk: b.max_risk }));
   const needed = requiredApprovals(classifyRisk(slice.body, { ctx, config, surfaces: slice.body.surfaces ?? {}, proven: provenDeletion(ctx, slice, { config }) }), config);
   if (!problems.length && needed.roles[0] !== b.role) problems.push(`${slice.id} needs role ${needed.roles[0]}, not ${b.role}`);
   return problems;
@@ -208,7 +251,9 @@ export function anchorProblems(ctx, slice) {
       const parent = git(wt, ['rev-parse', '-q', '--verify', 'HEAD^1'], { check: false }).stdout.trim();
       const accepted = slice.state === 'ACCEPTED' && parent === base && git(wt, ['rev-list', '--count', `${base}..HEAD`]).stdout.trim() === '1';
       if (head !== base && !accepted) problems.push('the slice worktree has commits on top of its baseline');
-      if (git(ctx.root, ['merge-base', '--is-ancestor', base, 'HEAD'], { check: false }).status !== 0) problems.push('the baseline is not in the main checkout\'s history');
+      const anchor = baselineAnchor(ctx, slice.id);
+      if (!anchor) problems.push('no default branch to anchor the baseline to (origin/HEAD, or the branch the checkout was on when the slice started)');
+      else if (git(ctx.root, ['merge-base', '--is-ancestor', base, anchor], { check: false }).status !== 0) problems.push(`the baseline is not in the history of ${anchor}`);
     }
   } catch (e) {
     problems.push(`the slice worktree cannot be checked (${e.message})`);
@@ -234,6 +279,9 @@ export function delegatedApprovalProblems(ctx, { cfg, slice, row, binding }) {
   const reasons = [];
   if (binding.stage !== 'change') return ['a delegation approves only changes'];
   if (forgeVia(cfg.config) !== 'local') return ['with forge approvals the change approval is the pull request review'];
+  // Everything below reads the ledger (the slice's start, its planned risk): it must verify first.
+  const ledger = ledgerProblems(ctx);
+  if (ledger.length) return ledger;
   let d;
   try {
     d = getDelegation(ctx, binding.delegation_id);

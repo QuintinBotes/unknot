@@ -38,17 +38,31 @@ export async function accept(ctx, cfg, slice, status, approver, { actor = `human
   const live = status.valid.some((v) => v.from_slice)
     ? approvalStatus(ctx, slice, 'change', { cfg, commit: slice.baseline_commit, diffHash: slice.diff_hash })
     : status;
-  ctx.store.tx(() => {
-    transitionSlice(ctx, { slice, to: 'ACCEPTED', actor, reason: 'change approved', guards: [() => ({ ok: live.satisfied, id: 'approval.change' })] });
-    const reused = live.valid.filter((v) => v.from_slice);
-    if (reused.length) appendEvent(ctx, { type: 'transform.approvals_reused', slice_id: slice.id, actor,
-      payload: { approvals: reused.map((v) => v.id), source: reused[0].from_slice, diff_hash: slice.diff_hash } });
-  });
-  if (modeRank(cfg.config.mode) >= modeRank('governed')) {
-    const { git } = await import('../../apply/git.mjs');
-    git(slice.worktree, ['-c', `user.name=unknot`, '-c', 'user.email=unknot@localhost', 'commit', '-q', '-m', `${slice.id}: ${slice.body.objective}\n\nApproved: ${status.valid.map((v) => `${v.approver} (${v.role})${v.delegation ? ` by delegation ${v.delegation}` : ''}`).join(', ')}\nDiff: ${slice.diff_hash}`]);
-    return `${slice.id} ACCEPTED and committed on ${slice.branch}. Unknot does not merge or push; open a pull request from that branch.`;
+  // In governed mode the commit is made, and checked, before the slice is ACCEPTED. Repository
+  // hooks never run on it (they could rewrite the tree after the hash check), and the committed
+  // tree must still be exactly the approved diff, or the commit is undone and nothing is accepted.
+  const governed = modeRank(cfg.config.mode) >= modeRank('governed');
+  const { git } = await import('../../apply/git.mjs');
+  if (governed) {
+    git(slice.worktree, ['-c', 'core.hooksPath=/dev/null', '-c', `user.name=unknot`, '-c', 'user.email=unknot@localhost', 'commit', '-q', '--no-verify', '-m', `${slice.id}: ${slice.body.objective}\n\nApproved: ${status.valid.map((v) => `${v.approver} (${v.role})${v.delegation ? ` by delegation ${v.delegation}` : ''}`).join(', ')}\nDiff: ${slice.diff_hash}`]);
+    const { stagedPatch } = await import('../../apply/worktree.mjs');
+    if (stagedPatch(slice.worktree, slice.baseline_commit).diff_hash !== slice.diff_hash) {
+      git(slice.worktree, ['reset', '-q', '--soft', 'HEAD~1']);
+      throw new UnknotError('UK_STATE_CONFLICT', `${slice.id}: the committed tree is not the approved diff ${slice.diff_hash}; the commit was undone and nothing accepted`, { slice_id: slice.id });
+    }
   }
+  try {
+    ctx.store.tx(() => {
+      transitionSlice(ctx, { slice, to: 'ACCEPTED', actor, reason: 'change approved', guards: [() => ({ ok: live.satisfied, id: 'approval.change' })] });
+      const reused = live.valid.filter((v) => v.from_slice);
+      if (reused.length) appendEvent(ctx, { type: 'transform.approvals_reused', slice_id: slice.id, actor,
+        payload: { approvals: reused.map((v) => v.id), source: reused[0].from_slice, diff_hash: slice.diff_hash } });
+    });
+  } catch (e) {
+    if (governed) git(slice.worktree, ['reset', '-q', '--soft', 'HEAD~1']);
+    throw e;
+  }
+  if (governed) return `${slice.id} ACCEPTED and committed on ${slice.branch}. Unknot does not merge or push; open a pull request from that branch.`;
   return `${slice.id} ACCEPTED. The change is staged in ${slice.worktree} on ${slice.branch}; commit and merge it through your normal review flow.`;
 }
 
