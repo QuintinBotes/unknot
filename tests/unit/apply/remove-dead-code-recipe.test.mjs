@@ -40,3 +40,20 @@ test('removes a top-level Python function with its decorators and comment, from 
   assert.equal(removeDeadCode('m.py', decorated, ['unused']), '#!/usr/bin/env python\nimport os\n\n\ndef keep():\n    return os\n');
   assert.throws(() => removeDeadCode('m.py', 'def a():\n    return b()\n\ndef b():\n    pass\n', ['b']), /b is still referenced/);
 });
+
+test('a # or the name inside a string does not hide a reference (#559 review)', () => {
+  const dead = 'def dead():\n    return 1\n\n\n';
+  for (const rest of ['def keep(): print("#"); return dead()\n', 'X = "a#b" if dead() else 0\n', 'S = f"{dead()}"\n', '__all__ = ["dead"]\n', 'HOOK = "pkg.mod.dead"\n']) {
+    assert.throws(() => removeDeadCode('m.py', dead + rest, ['dead']), /dead is still referenced/, rest);
+  }
+  assert.equal(removeDeadCode('m.py', `${dead}def keep():\n    return "dead # not code"  # dead()\n`, ['dead']), 'def keep():\n    return "dead # not code"  # dead()\n', 'prose and comments are not uses');
+  assert.throws(() => removeDeadCode('a.js', 'function dead() {}\nexport const s = "#" + `${dead()}`; // dead\n', ['dead']), /dead is still referenced/);
+});
+
+test('a file header on the declaration stays (#559 review)', () => {
+  const tail = 'def dead():\n    return 1\n\n\ndef keep():\n    return 2\n';
+  assert.equal(removeDeadCode('m.py', `# Copyright ACME\n# SPDX-License-Identifier: MIT\n${tail}`, ['dead']), '# Copyright ACME\n# SPDX-License-Identifier: MIT\n\n\ndef keep():\n    return 2\n');
+  assert.equal(removeDeadCode('m.py', `import os\n\n# Licensed under MIT\n${tail}`, ['dead']), 'import os\n\n# Licensed under MIT\n\n\ndef keep():\n    return 2\n');
+  assert.equal(removeDeadCode('a.js', '// helper header\nfunction dead() {}\nexport const k = 1;\n', ['dead']), '// helper header\nexport const k = 1;\n');
+  assert.equal(removeDeadCode('a.js', 'export const k = 1;\n// helper\nfunction dead() {}\n', ['dead']), 'export const k = 1;\n');
+});
