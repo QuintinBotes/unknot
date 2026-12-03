@@ -10,6 +10,7 @@ import { maxOf, minOf } from '../core/arrays.mjs';
 import { distinctNames, underRoot } from '../core/paths.mjs';
 import { foldReason, foldSiblings } from './fold.mjs';
 import { contractEvidence } from './contracts.mjs';
+import { useCases } from '../graph/slice.mjs';
 import { ageGaps, freshnessOf, runtimeBoundary, runtimeOwnersOf, runtimeTableEvidence } from './runtime-evidence.mjs';
 
 /** The size band a repository of `n` modules gets when the configuration sets none: [5, 20] at 100 modules, growing with its square root. */
@@ -264,6 +265,13 @@ export function ownersOfTables(graph, cache) {
   return owners;
 }
 
+const useCaseMemo = new WeakMap();
+/** Each entry point's reached modules, computed once per graph. */
+function useCasesOf(graph) {
+  if (!useCaseMemo.has(graph)) useCaseMemo.set(graph, useCases(graph).filter((s) => s.modules.length).map((s) => ({ entry: s.entry, modules: s.modules.map((x) => x.id) })));
+  return useCaseMemo.get(graph);
+}
+
 /**
  * Spec §15A.4 metrics for one candidate. Unmeasurable metrics are omitted and listed in
  * `gaps`, so the pattern engine reports them as insufficient evidence.
@@ -377,6 +385,15 @@ export function boundaryMetrics(graph, members, { cache = new Map(), tableOwners
     details.evidence['boundary.shared_table_writers'] = [...sharedTables, ...sharedAccesses.map((e) => e.id).sort()];
     if (sharedAccesses.length) details.freshness['boundary.shared_table_writers'] = freshnessOf(sharedAccesses.map((e) => e.attrs), now);
   } else gaps.push('no table access facts: shared_table_writers unknown');
+  // Use-case affinity (#532), reported only: of the modules each entry point that touches the
+  // candidate reaches, the mean share inside it. 1 means its use cases stay within it.
+  const cases = useCasesOf(graph);
+  const hits = cases.filter((u) => u.modules.some((id) => members.has(id)));
+  if (hits.length) {
+    m['boundary.use_cases'] = hits.length;
+    m['boundary.use_case_affinity'] = +(hits.reduce((n, u) => n + u.modules.filter((id) => members.has(id)).length / u.modules.length, 0) / hits.length).toFixed(3);
+    details.evidence['boundary.use_case_affinity'] = hits.map((u) => u.entry);
+  } else if (cases.length) gaps.push('no entry point (route, job or handler) reaches the candidate: use_case_affinity unknown');
   const fkEvidence = [];
   const fkTablePairs = new Set();
   const joinEvidence = new Set();

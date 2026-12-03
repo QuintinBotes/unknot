@@ -67,6 +67,7 @@ testHelp('graph', [
   ['hubs'],
   ['neighbourhood', 'id'],
   ['export'],
+  ['slice'],
 ]);
 
 testHelp('decompose', [

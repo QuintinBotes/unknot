@@ -13,10 +13,11 @@ import { exportGraph, FORMATS, LEVELS } from '../../graph/export.mjs';
 import { storedHubs } from '../../graph/hubs.mjs';
 import { Graph } from '../../graph/graph.mjs';
 import { graphFromDocument, loadWorkspaceGraph } from '../../enterprise/workspace.mjs';
+import { ENTRY_TYPES, HUB_FAN_IN, MAX_SLICE_DEPTH, SLICE_DEPTH, SLICE_EDGE_TYPES, slice, tableMatrix, useCases } from '../../graph/slice.mjs';
 import { output, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]  (--limit N)';
+export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)';
 
 const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 
@@ -73,6 +74,23 @@ function wrap(text, first, indent) {
   }
   out.push(line.trimEnd());
   return out;
+}
+
+/**
+ * The node `graph slice` starts from: an id, an entry point named without its type
+ * (`GET /api/items`, a job name), an endpoint any method serves (`POST /graphql/` → `ANY /graphql/`),
+ * else a path or symbol taken as the handler itself.
+ */
+function sliceEntry(g, ref) {
+  if (g.node(ref)) return ref;
+  const typed = ENTRY_TYPES.map((t) => `${t}:${ref}`).find((id) => g.node(id));
+  if (typed) return typed;
+  const verb = /^[A-Z]+ (\/.*)$/.exec(ref);
+  if (verb && g.node(`endpoint:ANY ${verb[1]}`)) return `endpoint:ANY ${verb[1]}`;
+  const { ids } = explainRef(g, ref);
+  if (ids.length) return ids[0];
+  const like = ENTRY_TYPES.flatMap((t) => g.nodes(t)).map((n) => n.id).filter((id) => id.toLowerCase().includes(ref.toLowerCase())).sort().slice(0, 3);
+  throw usage(`no entry point ${ref}: name an endpoint (GET /path), route, job or event, its node id, or a handler's path or symbol.${like.length ? ` Did you mean ${like.join(', ')}?` : ''}`);
 }
 
 export async function run({ positional, flags }) {
@@ -319,6 +337,30 @@ export async function run({ positional, flags }) {
     process.stderr.write(`unknot: exported ${r.nodes} nodes and ${r.edges} edges (${level} level, ${format})${flags.out ? ` to ${flags.out}` : ''}\n`);
     return 0;
   }
-  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]  (--limit N)');
+  if (sub === 'slice') {
+    const depth = intFlag(flags, 'depth', SLICE_DEPTH, MAX_SLICE_DEPTH);
+    const g = Graph.fromStore(ctx.store, { edgeTypes: SLICE_EDGE_TYPES });
+    if (!arg) {
+      // No entry point: the use-case × table read/write matrix over all of them.
+      const m = tableMatrix(useCases(g, { depth }));
+      if (flags.json) return output({ depth, ...m }, { json: true });
+      const rows = m.rows.map((r) => ({ entry: r.entry, reads: Object.values(r.tables).filter((c) => c.includes('R')).length, writes: Object.values(r.tables).filter((c) => c.includes('W')).length }));
+      return output(`${m.entry_points} entry points with code behind them, ${m.rows.length} reach ${m.tables.length} tables (depth ${depth}; --json for the matrix)\n${table(rows.slice(0, limit), ['entry', 'reads', 'writes'])}${rows.length > limit ? `\n(${limit} of ${rows.length}; raise --limit)` : ''}`);
+    }
+    const id = sliceEntry(g, arg);
+    const s = slice(g, id, { depth });
+    if (!s.handlers.length) process.stderr.write(`unknot: ${id} has no non-test code behind it in the graph (nothing exposes, renders, runs or consumes it)\n`);
+    if (flags.json) return output(s, { json: true });
+    const hubs = s.modules.filter((x) => x.hub).length;
+    return output([
+      `${id}: ${s.modules.length} modules, ${s.tables.length} tables within ${depth} hops of ${s.handlers.join(', ') || '(no handler)'}${s.capped ? ' (node cap reached)' : ''}`,
+      'Static CALLS/REFERENCES/IMPORTS edges from the handler; tables from the ORM QUERIES/MUTATES edges of the modules reached (module-level, inferred).' + (hubs ? ` ${hubs} hub module${hubs === 1 ? '' : 's'} (fan-in over ${HUB_FAN_IN}) listed but not walked through.` : ''),
+      '', 'modules:', table(s.modules.slice(0, limit).map((x) => ({ ...x, via: `${x.via}${x.hub ? ' (hub)' : ''}` })), ['id', 'depth', 'via', 'label']),
+      ...(s.modules.length > limit ? [`(${limit} of ${s.modules.length} modules; raise --limit)`] : []),
+      '', 'tables:', table(s.tables.slice(0, limit).map((t) => ({ ...t, access: t.access.join('+'), via: t.via.slice(0, 2).join(', ') + (t.via.length > 2 ? ` +${t.via.length - 2}` : '') })), ['id', 'access', 'label', 'via']),
+      ...(s.tables.length > limit ? [`(${limit} of ${s.tables.length} tables; raise --limit)`] : []),
+    ].join('\n'));
+  }
+  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)');
   return 2;
 }
