@@ -26,10 +26,11 @@ export function sharedKernelModules(graph, selectors = []) {
   return { ids, notices };
 }
 
-/** Suggest current modules from the highest-priority open hub findings. */
+/** Suggest current modules from open hub findings: stable bases and interfaces first (#558; they rank lowest as findings), then by priority. */
 export function sharedKernelSuggestions(store, eligible) {
   const suggestions = new Set();
-  for (const { body } of store.iterate("SELECT body FROM findings WHERE kind = ? AND status = 'open' ORDER BY priority DESC, id", 'module.hub-module')) {
+  for (const { body } of store.iterate(`SELECT body FROM findings WHERE kind = ? AND status = 'open'
+    ORDER BY coalesce(json_extract(body, '$.measurements."module.stable_abstraction"'), 0) DESC, priority DESC, id`, 'module.hub-module')) {
     for (const path of JSON.parse(body).scope ?? []) {
       const id = `module:${path}`;
       if (eligible.has(id)) suggestions.add(id);
