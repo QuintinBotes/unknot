@@ -43,11 +43,13 @@ import { fileURLToPath } from 'node:url';
 import { ROLE, rangeOf, readDocumentAt, scipRecords } from './reader.mjs';
 import { classify, descriptors } from './symbols.mjs';
 import { annotationRulesFor, documentLanguage } from './indexers.mjs';
+import { lex } from '../../language/generic/lexer.mjs';
 
 // SymbolInformation.Kind values: Interface 21, Protocol 42, Trait 53.
 const INTERFACE_KINDS = new Set([21, 42, 53]);
 
 const isLocal = (s) => s.startsWith('local ');
+const IMPORT_LINE = /^\s*(?:(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>, ]+)?\s*;|(?:import|from|package|namespace)\b)/;
 // SymbolInformation.Kind Parameter.
 const PARAMETER = 37;
 const KIND = { type: 1, method: 2, member: 3 };
@@ -179,6 +181,13 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
   // A write is an occurrence with WriteAccess and no ReadAccess. An indexer that records no access
   // roles at all (scip-dotnet) leaves only the source: there a write is followed by a lone `=`.
   const noRoles = !occ.some((o) => o.roles & (ROLE.ReadAccess | ROLE.WriteAccess));
+  let text = null; // the source, read once when the writes or the unbound check need it
+  const source = () => {
+    if (text === null) {
+      try { text = readFileSync(resolve(root, path), 'utf8'); } catch { text = ''; }
+    }
+    return text;
+  };
   if (noRoles && !w) {
     if (!hold) throw new Error('scip: the writes of a document without access roles are not kept');
     let lines = null;
@@ -186,9 +195,7 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
     for (let n = 0; n < occ.length; n++) {
       const o = occ[n];
       if (!o.symbol || (o.roles & ROLE.Definition) || isLocal(o.symbol) || !hold(o.symbol)) continue;
-      if (lines === null) {
-        try { lines = readFileSync(resolve(root, path), 'utf8').split('\n'); } catch { lines = []; }
-      }
+      if (lines === null) lines = source().split('\n');
       const r = rangeOf(o.range);
       if (/^\s*=(?![=>])/.test((lines[r[2]] ?? '').slice(r[3]))) w.add(n);
     }
@@ -225,6 +232,39 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
     const lines = new Set();
     for (const o of occ) if (o.symbol && !(o.roles & ROLE.Definition) && ann.annotation.test(o.symbol) && !ann.injection?.test(o.symbol)) lines.add((o.range[0] ?? 0) + 1);
     for (const m of mdefs) if (lines.has(memberLine.get(m.s)) || lines.has(memberLine.get(m.s) - 1)) annotated.add(m.s);
+  }
+  // An indexer leaves code it could not bind without occurrences (scip-dotnet, #514): a member whose
+  // name the source shows on a line where the index has no symbol of that name may be used there,
+  // so the index cannot call it unused. (By line: test indexes and some indexers give no exact columns.)
+  const unbound = new Set();
+  if (local && mdefs.length) {
+    const names = new Map();
+    for (const m of mdefs) {
+      const name = classify(m.s)?.name;
+      if (name) (names.get(name) ?? names.set(name, []).get(name)).push(m.s);
+    }
+    const onLine = new Map();
+    for (const o of occ) if (o.symbol && !isLocal(o.symbol)) (onLine.get(o.range[0] ?? 0) ?? onLine.set(o.range[0] ?? 0, []).get(o.range[0] ?? 0)).push(o.symbol);
+    // Each mention of a member name on a line where the index has no symbol of that name; only a file
+    // with one is lexed, so that strings, comments and import paths (no use of a member) can be left out.
+    const named = (l, t) => (onLine.get(l) ?? []).some((sym) => classify(sym)?.name === t);
+    const hits = [];
+    let line = 0;
+    let from = 0;
+    const pattern = [...names.keys()].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const src = source(); // empty when unreadable: then the index is trusted
+    for (const m of src.matchAll(new RegExp(`(?<![\\w$])(?:${pattern})(?![\\w$])`, 'g'))) {
+      for (let k = src.indexOf('\n', from); k !== -1 && k < m.index; k = src.indexOf('\n', from)) {
+        line++;
+        from = k + 1;
+      }
+      if (!named(line, m[0])) hits.push([m.index, line, m[0]]);
+    }
+    if (hits.length) {
+      const code = lex(src, language).code;
+      const lines = code.split('\n');
+      for (const [at, l, t] of hits) if (code.startsWith(t, at) && !IMPORT_LINE.test(lines[l])) for (const sym of names.get(t)) unbound.add(sym);
+    }
   }
   const cnt = hold ? new Map() : null;
   const pairs = new Map(); // target document → { refs, calls, line, callLine, importLike, inMember, inParam }
@@ -310,7 +350,7 @@ function passTwo(d, i, { root, path, language, def, staleDefs, hold = null, w = 
       storedTypes.set(s, set);
     }
   }
-  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, memberLine, atSites };
+  out.local = { pairs, retained, memberTypes, storedTypes, paramState, annotated, unbound, memberLine, atSites };
   return out;
 }
 
@@ -344,7 +384,7 @@ function finishOne(i, local, { one, counts, pathOf, language, templateNames }) {
     return false;
   };
   const names = templateNames.get(language);
-  const isRead = (sym) => Boolean(unresolvedOwner(sym) || counts(sym)[2] || local.annotated.has(sym) || readThroughSuper(sym) || names?.has(classify(sym)?.name));
+  const isRead = (sym) => Boolean(unresolvedOwner(sym) || counts(sym)[2] || local.annotated.has(sym) || local.unbound?.has(sym) || readThroughSuper(sym) || names?.has(classify(sym)?.name));
   const typeOf = (t) => (def.get(t)?.k === KIND.type ? def.get(t) : undefined);
   const typeSymbolsOf = (sym) => {
     const rel = typeRel.get(sym);
