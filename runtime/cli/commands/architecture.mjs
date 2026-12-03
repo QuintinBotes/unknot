@@ -23,6 +23,7 @@ import { architectureMetrics, renderMetricsTable } from '../../artifacts/metrics
 import { baseCommit, mapBase } from '../../diagnose/baseline.mjs';
 import { git } from '../../apply/git.mjs';
 import { flattenConfig } from '../../policy/config-diff.mjs';
+import { appendEvent } from '../../state/ledger.mjs';
 import { humanCommand, output, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 import { editProposal } from './init.mjs';
@@ -135,6 +136,7 @@ export async function run({ positional, flags }) {
       proposed.architecture = { ...proposed.architecture, rules: { ...proposed.architecture?.rules, ...proposal.rules } };
       for (const key of flattenConfig({ architecture: { rules: proposal.rules } }).keys()) entries[key] = { source: 'architecture rules propose' };
     });
+    appendEvent(ctx, { type: 'config.proposed', actor, payload: { architecture: 'rules propose', rules: Object.keys(proposal.rules), skipped: proposal.skipped } });
     const violations = architectureViolations(graph, proposal.rules).length;
     const result = { proposal: '.unknot/config.proposed.yaml', ...proposal, violations, accepted: false };
     if (flags.json) return output(result, { json: true });

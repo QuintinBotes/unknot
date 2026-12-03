@@ -10,7 +10,8 @@ export function architecturePolicyDigest(config) {
     evidence: config.evidence, limits: config.limits, generated_paths: config.generated_paths });
 }
 
-function selected(graph, selector) {
+/** The modules (or package and its modules) a rule selector names. */
+export function selected(graph, selector) {
   const unit = graph.node(selector);
   if (unit?.type === 'package') return new Set([unit.id, ...graph.children(unit.id, 'module').map((n) => n.id)]);
   if (unit?.type === 'module') return new Set([unit.id]);
@@ -73,18 +74,8 @@ function compileRule(rule, select, deps) {
   return (src, dst) => layer.get(src) > layer.get(dst);
 }
 
-/**
- * Divergences: each dependency a rule disallows, as `{id, edge, from, to}`. Absences (the
- * reflexion model): each `expected` dependency with no code behind it, as `{id, edge, absent: true}`,
- * where `edge` is `{type: 'ABSENT', from, to}` naming the rule's two selectors.
- */
-export function architectureViolations(graph, rules = {}) {
-  if (!Object.keys(rules).length) return [];
-  const selections = new Map();
-  function select(selector) {
-    if (!selections.has(selector)) selections.set(selector, selected(graph, selector));
-    return selections.get(selector);
-  }
+/** The dependencies rules check, as `{edge, from, to}` between modules or packages. */
+export function ruleDependencies(graph) {
   const modules = new Map();
   function endpoint(id) {
     const node = graph.node(id);
@@ -101,6 +92,22 @@ export function architectureViolations(graph, rules = {}) {
       if (from && to) deps.push({ edge, from, to });
     }
   }
+  return deps;
+}
+
+/**
+ * Divergences: each dependency a rule disallows, as `{id, edge, from, to}`. Absences (the
+ * reflexion model): each `expected` dependency with no code behind it, as `{id, edge, absent: true}`,
+ * where `edge` is `{type: 'ABSENT', from, to}` naming the rule's two selectors.
+ */
+export function architectureViolations(graph, rules = {}) {
+  if (!Object.keys(rules).length) return [];
+  const selections = new Map();
+  function select(selector) {
+    if (!selections.has(selector)) selections.set(selector, selected(graph, selector));
+    return selections.get(selector);
+  }
+  const deps = ruleDependencies(graph);
   const entries = Object.entries(rules);
   const checks = entries.filter(([, rule]) => !rule.expected).map(([id, rule]) => [id, compileRule(rule, select, deps)]);
   const violations = [];
