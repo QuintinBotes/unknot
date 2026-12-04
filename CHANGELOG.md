@@ -202,6 +202,7 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- `node scripts/bench.mjs --gate` no longer fails the 10k tier on machine load. Below 50k files it bounds a re-map after 10 changed files at 0.5 of the cold map, the bound a release uses, instead of 2 times the no-change re-map, a ratio fixed process costs decide at that size (1.92–2.06 run to run). That ratio is still reported, and 50k and up keep the 2x bound (#483).
 - The contract obligation's built-in diff fails a narrowed `maxLength`, `minimum`, `pattern`, `enum` or other bound on what a client sends (and a widened one on what it receives), takes an OpenAPI path item split into its own file as part of the contract and diffs its operations, and finds the contract above a split file with `git grep` instead of listing and reading every file in its directory (#571).
 - The database link no longer fails, leaving every map `partial`, on an `INSERT`, `UPDATE`, `DELETE` or `MERGE` whose table name it cannot resolve, such as ``"DELETE FROM `schema`.`" + table`` built by concatenation or an entity query naming an unmapped entity: the statement just records no `MUTATES` edge, as a read already did.
 - `frontend.cross-feature-imports` no longer treats a file sitting directly in a Feature-Sliced Design layer folder (`src/entities/index.ts`, `src/pages/Layout.tsx`) as a slice of its own, so a barrel is no longer reported as a feature that other features import from. The file still counts toward its layer for `frontend.layer-violation`.

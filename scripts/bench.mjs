@@ -245,6 +245,8 @@ function dirSize(dir, skip = []) {
  */
 export const GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_unchanged: 2, store_vs_tree: 3 });
 
+const RELEASE_CHANGED_VS_COLD = 0.5;
+
 /**
  * The bounds `--gate` applies to the synthetic tiers (#467). Their files are a few hundred bytes,
  * so the graph outweighs the source whatever the store does (about 14 times the tree at every
@@ -254,13 +256,21 @@ export const GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_unchange
 export const SYNTHETIC_GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_unchanged: 2, store_bytes_per_file: 8192 });
 
 /**
+ * Below 50k files a no-change re-map is mostly process start and census (about 265 ms at 10k), so fixed
+ * per-change costs decide `changed_vs_unchanged` and machine load moved it across 2 (1.92–2.06 at 10k,
+ * #483). Those tiers gate the changed re-map against the cold map instead, as a release does.
+ */
+export const SMALL_TIER_GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_cold: RELEASE_CHANGED_VS_COLD, store_bytes_per_file: 8192 });
+export const syntheticGates = (files) => (files < 50_000 ? SMALL_TIER_GATES : SYNTHETIC_GATES);
+
+/**
  * What a release is gated on (`--release-gate`, release.yml, #154): only bounds main meets on a
  * GitHub runner at the 10k tier, a no-change re-map at most 0.1 of the cold map and a re-map
  * after a 10-file change at most half of it. `changed_vs_unchanged` is reported, not gated: on a
  * quiet machine main meets it (1.88 at 50k, #145), but a loaded one goes over; the store's bound
  * does not apply to a release.
  */
-export const RELEASE_GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_cold: 0.5 });
+export const RELEASE_GATES = Object.freeze({ unchanged_vs_cold: 0.1, changed_vs_cold: RELEASE_CHANGED_VS_COLD });
 
 const RATIOS = {
   unchanged_vs_cold: (r) => r.unchanged.wall_ms / r.cold.wall_ms,
@@ -521,7 +531,7 @@ export function toMarkdown(machine, results) {
       }
     }
   }
-  const gateRows = results.filter((r) => r.gate).map((r) => `| ${r.label} | ${Object.keys(SYNTHETIC_GATES).map((k) => `${r.gate.ratios[k]} (${r.gate.over.includes(k) ? 'over' : 'within'} ${SYNTHETIC_GATES[k]})`).join(' | ')} | ${r.store_vs_tree} |`);
+  const gateRows = results.filter((r) => r.gate).map((r) => { const g = syntheticGates(r.files); return `| ${r.label} | ${Object.keys(g).map((k) => `${k} ${r.gate.ratios[k]} (${r.gate.over.includes(k) ? 'over' : 'within'} ${g[k]})`).join('; ')} | ${gate(r, { changed_vs_unchanged: 2 }).ratios.changed_vs_unchanged} | ${r.store_vs_tree} |`; });
   const vacuumRows = results.filter((r) => r.vacuum).map(({ label, vacuum: { wall_ms, before, after } }) =>
     `| ${label} | ${(wall_ms / 1000).toFixed(3)} s | ${before.free_pages} | ${after.free_pages} | ${before.bytes} | ${after.bytes} |`);
   return [
@@ -531,7 +541,7 @@ export function toMarkdown(machine, results) {
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...rows,
     '',
-    ...(gateRows.length ? ['| Fixture | No change / cold | Changed / no change | Store bytes per file | Store / tree (reported) |', '| --- | ---: | ---: | ---: | ---: |', ...gateRows, ''] : []),
+    ...(gateRows.length ? ['| Fixture | Gated ratios | Changed / no change (reported) | Store / tree (reported) |', '| --- | --- | ---: | ---: |', ...gateRows, ''] : []),
     '| Run | Census | Extraction | All facts | Link | Discovery | History | Coverage | Projection | Derived |',
     '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ...phaseRows,
@@ -597,12 +607,12 @@ async function main() {
     });
     if (child.status !== 0) throw new Error(`bench ${label} failed`);
     const result = JSON.parse(child.stdout.trim().split('\n').at(-1));
-    result.gate = gate(result, SYNTHETIC_GATES);
+    result.gate = gate(result, syntheticGates(result.files));
     result.store_vs_tree = gate(result, { store_vs_tree: GATES.store_vs_tree }).ratios.store_vs_tree;
     if (flag('--release-gate')) result.release_gate = gate(result, RELEASE_GATES);
     results.push(result);
     // Keep completed tiers available even if a later tier exceeds its budget.
-    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: flag('--csharp-scip') ? SCIP_SHAPE : SHAPE, gates: SYNTHETIC_GATES, results }, null, 2)}\n`);
+    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: flag('--csharp-scip') ? SCIP_SHAPE : SHAPE, gates: { small_tiers: SMALL_TIER_GATES, from_50k: SYNTHETIC_GATES }, results }, null, 2)}\n`);
     md = toMarkdown(machine, results);
     writeFileSync(join(out, 'results.md'), md);
   }
@@ -610,7 +620,7 @@ async function main() {
   // --gate: fail when a ratio is over its bound (#88, FR-004).
   const over = results.filter((r) => r.gate.over.length);
   if (flag('--gate') && over.length) {
-    for (const r of over) process.stderr.write(`bench gate: ${r.label} ${r.gate.over.map((k) => `${k} ${r.gate.ratios[k]} > ${SYNTHETIC_GATES[k]}`).join(', ')}\n`);
+    for (const r of over) process.stderr.write(`bench gate: ${r.label} ${r.gate.over.map((k) => `${k} ${r.gate.ratios[k]} > ${syntheticGates(r.files)[k]}`).join(', ')}\n`);
     process.exitCode = 1;
   }
   // --release-gate: fail when a ratio of RELEASE_GATES is over its bound.
