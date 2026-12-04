@@ -240,3 +240,20 @@ test('#405: foreign keys skip a table with over 40 mapped or accessing types on 
     assert.deepEqual(typeAffinity(graph, files, weights).affinity.edges, []);
   }
 });
+
+test('structural affinity skips a type that over 40 other types use, such as an entity base class', () => {
+  const graph = new Graph();
+  const files = Array.from({ length: 43 }, (_, i) => id(i ? `Entity${i}.cs` : 'Base.cs'));
+  for (const file of files) {
+    graph.addNode(file, 'module');
+    graph.addNode(file.replace('module:', 'class:'), 'class');
+    graph.addEdge('CONTAINS', file, file.replace('module:', 'class:'));
+  }
+  const base = 'class:Base.cs';
+  graph.addEdge('IMPORTS', files[1], files[2]);
+  for (const file of files.slice(1, 41)) graph.addEdge('IMPORTS', file, files[0]);
+  const edges = () => typeAffinity(graph, files, { structural: 1 }).affinity.edges;
+  assert.equal(edges().filter((e) => e.a === base || e.b === base).length, 40, '40 users are not yet a hub');
+  graph.addEdge('IMPORTS', files[41], files[0]);
+  assert.deepEqual(edges(), [{ a: 'class:Entity1.cs', b: 'class:Entity2.cs', w: 1 }]);
+});

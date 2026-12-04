@@ -35,6 +35,7 @@ export function typeAffinity(graph, modules, weights) {
   }
 
   const structural = new Set();
+  const structuralDirected = [];
   const evolution = new Map();
   const mapped = new Map();
   const users = new Map();
@@ -56,13 +57,23 @@ export function typeAffinity(graph, modules, weights) {
       if (!contents.has(other) || representative(id) === representative(other)) continue;
       const key = pair(id, other);
       if (e.type === 'CO_CHANGES') evolution.set(key, Math.max(evolution.get(key) ?? 0, e.attrs.degree ?? 0));
-      else if (!e.attrs.package_level) structural.add(key);
+      else if (!e.attrs.package_level) {
+        structural.add(key);
+        structuralDirected.push([representative(id), representative(other)]);
+      }
     }
   }
 
   const components = { structural: new Map(), evolutionary: new Map(), data: new Map() };
   const lift = (key) => pair(...key.split('\0').map(representative));
-  for (const key of structural) add(components.structural, lift(key), 1);
+  // A type nearly everything uses (an entity base class) links unrelated types; skip it, as crowded tables are.
+  const fanIn = new Map();
+  for (const [a, b] of structuralDirected) {
+    if (!fanIn.has(b)) fanIn.set(b, new Set());
+    fanIn.get(b).add(a);
+  }
+  const hub = (id) => (fanIn.get(representative(id))?.size ?? 0) > MAX_TABLE_AFFINITY_USERS;
+  for (const key of structural) if (!key.split('\0').some(hub)) add(components.structural, lift(key), 1);
   for (const [key, w] of evolution) add(components.evolutionary, lift(key), w);
   for (const [table, owners] of mapped) {
     if (users.get(table).size > MAX_TABLE_AFFINITY_USERS) continue;
