@@ -1282,8 +1282,11 @@ export function partialClone(root) {
   return /^\s*(partialclone|promisor)\s*=/mi.test(`${text}\n${worktree}`);
 }
 
-// Each process reads at most about this much patch text, estimated from the commits' numstat.
+// A commit estimated (from its numstat) above this much patch text is not read at all.
 const PATCH_BATCH_BYTES = 64 * 1024 * 1024;
+// Commits are packed into reads of a quarter of that: the estimate runs about 2x low, and parsing a
+// read holds its text and every line at once (a 64 MiB batch peaked at 1.7 GiB on a busy year).
+const PATCH_READ_BYTES = PATCH_BATCH_BYTES / 4;
 
 /**
  * Which hunks function churn reads (#527): files with a mapped source extension (or name), and no
@@ -1319,7 +1322,7 @@ function readPatches(root, commits, { exts, named, spec, size: sizeOf }, maxBuff
   for (const c of commits) {
     const size = sizeOf(c);
     if (!size || size > PATCH_BATCH_BYTES) { c.patch = []; continue; }
-    if (bytes + size > PATCH_BATCH_BYTES && batches.at(-1).length) { batches.push([]); bytes = 0; }
+    if (bytes + size > PATCH_READ_BYTES && batches.at(-1).length) { batches.push([]); bytes = 0; }
     batches.at(-1).push(c);
     bytes += size;
   }
