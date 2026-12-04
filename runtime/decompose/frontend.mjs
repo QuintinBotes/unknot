@@ -20,7 +20,9 @@ export function fsdOf(path) {
   const segs = path.split('/');
   const i = segs.findIndex((s) => FSD_LAYERS.includes(s));
   if (i === -1) return null;
-  return { layer: segs[i], rank: FSD_LAYERS.indexOf(segs[i]), slice: ['app', 'shared'].includes(segs[i]) ? null : segs[i + 1] ?? null };
+  // A slice is a folder: a file directly in the layer folder (`entities/index.ts`) belongs to no slice.
+  const slice = ['app', 'shared'].includes(segs[i]) || i + 2 >= segs.length ? null : segs[i + 1];
+  return { layer: segs[i], rank: FSD_LAYERS.indexOf(segs[i]), slice };
 }
 
 /** Feature folder of a path: FSD slice, else `features|modules|domains/<x>`, else null. */

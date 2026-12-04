@@ -47,3 +47,19 @@ test('decomposition and frontend detectors fire on coupling and stay quiet witho
   assert.deepEqual(cold.errors, []);
   assert.deepEqual(cold.findings.map((f) => f.kind), [], 'expected non-findings (spec 26.3)');
 });
+
+test('a file directly in a Feature-Sliced Design layer folder is no slice, so a barrel is not a feature', async () => {
+  const { featureOf, fsdOf } = await import('../../../runtime/decompose/frontend.mjs');
+  assert.equal(featureOf('src/entities/index.ts'), null);
+  assert.equal(featureOf('pkg/modules/billing/src/pages/Layout.tsx'), 'modules/billing');
+  assert.equal(featureOf('src/entities/user/model.ts'), 'entities/user');
+  assert.deepEqual(fsdOf('src/pages/__root.tsx'), { layer: 'pages', rank: 2, slice: null }, 'the layer still counts for upward imports');
+
+  const facts = [mod('src/entities/index.ts', { language: 'typescript' })];
+  for (let i = 0; i < 3; i++) {
+    facts.push(mod(`src/features/cart/m${i}.tsx`, { language: 'typescript' }), edgeFact('IMPORTS', `module:src/features/cart/m${i}.tsx`, 'module:src/entities/index.ts', {}, p));
+  }
+  const ctx = openProject(mkTmp(join(tmpdir(), 'uk-proj-')), { create: true });
+  const r = await diagnose(ctx, { config: structuredClone(DEFAULT_CONFIG), graph: Graph.fromFacts(facts), only: ['frontend'] });
+  assert.deepEqual(r.findings.filter((f) => f.kind === 'frontend.cross-feature-imports').map((f) => f.title), []);
+});
