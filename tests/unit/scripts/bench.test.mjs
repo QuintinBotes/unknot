@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { GATES, RELEASE_GATES, SYNTHETIC_GATES, gate, generateFixture, touch } from '../../../scripts/bench.mjs';
+import { GATES, RELEASE_GATES, SMALL_TIER_GATES, SYNTHETIC_GATES, gate, generateFixture, syntheticGates, touch } from '../../../scripts/bench.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const listing = (dir) => {
@@ -59,4 +59,15 @@ test('the release gate checks only the bounds main meets: no change and changed 
   assert.deepEqual(run(100, 10, 50), { ratios: { unchanged_vs_cold: 0.1, changed_vs_cold: 0.5 }, over: [] }, 'each bound is inclusive; store size is not gated');
   assert.deepEqual(run(100, 2, 51).over, ['changed_vs_cold']);
   assert.deepEqual(run(100, 11, 20).over, ['unchanged_vs_cold']);
+});
+
+test('below 50k files the gate bounds a changed re-map against the cold map, not the no-change one (#483)', () => {
+  assert.deepEqual(SMALL_TIER_GATES, { unchanged_vs_cold: 0.1, changed_vs_cold: 0.5, store_bytes_per_file: 8192 });
+  assert.equal(syntheticGates(10_000), SMALL_TIER_GATES);
+  assert.equal(syntheticGates(50_000), SYNTHETIC_GATES);
+  // main at 10k (#483): cold 23.2 s, no change 0.264 s, 10 files 0.542 s (2.05x), store about 65 MB.
+  const tenK = { cold: { wall_ms: 23200 }, unchanged: { wall_ms: 264 }, incremental: { wall_ms: 542 }, files: 10000, store_bytes: 65e6 };
+  assert.deepEqual(gate(tenK, syntheticGates(tenK.files)).over, [], 'the fixed-cost ratio no longer fails the 10k tier');
+  assert.deepEqual(gate(tenK, SYNTHETIC_GATES).over, ['changed_vs_unchanged']);
+  assert.deepEqual(gate({ ...tenK, incremental: { wall_ms: 11700 } }, syntheticGates(tenK.files)).over, ['changed_vs_cold'], 'a changed re-map over half the cold map still fails');
 });

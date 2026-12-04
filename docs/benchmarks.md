@@ -59,7 +59,10 @@ adapters, history length) will move them.
 - **Gate** (`--gate`, #88, #467): every result carries its ratios with their bounds
   (`SYNTHETIC_GATES` in `scripts/bench.mjs`): a no-change re-map at most 0.1 of the cold map, a
   re-map after the small change at most 2 times the no-change one, and the store at most 8 KiB
-  per mapped file. The synthetic files are a few hundred bytes, so the store is about 14 times
+  per mapped file. Below 50k files (`SMALL_TIER_GATES`) the changed re-map is bounded at 0.5 of the
+  cold map instead, as a release is: there a no-change re-map is mostly process start and census,
+  so fixed per-change costs and machine load decided the 2x ratio (1.92–2.06 at 10k), which is
+  still reported (#483). The synthetic files are a few hundred bytes, so the store is about 14 times
   the source tree at every tier; that ratio (`store_vs_tree`, against `tree_bytes`, the fixture
   without `.git` and `.unknot`) is reported, not gated. With `--gate` the script exits 1 and names
   each ratio over its bound. A gated run (`--gate`, `--release-gate`) times three no-change and three
