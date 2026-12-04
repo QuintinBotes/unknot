@@ -381,7 +381,8 @@ export function parsePatches(text) {
       const line = lines[i];
       if (line.startsWith('diff --git ')) cur = null;
       else if (line.startsWith('+++ ')) {
-        const path = line.slice(4).replace(/\t$/, ''); // git ends a name holding a space with a tab
+        // Copied: a slice would keep the whole batch output alive for as long as the patch is kept.
+        const path = Buffer.from(line.slice(4).replace(/\t$/, '')).toString(); // git ends a name holding a space with a tab
         cur = path === '/dev/null' || path.startsWith('"') ? null : [path, 0];
         if (cur) files.push(cur);
       } else if (line.startsWith('@@ ')) {
