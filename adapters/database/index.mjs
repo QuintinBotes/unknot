@@ -557,8 +557,10 @@ function link(ctx) {
               // select reads are already covered above
             } else if (['insert', 'update', 'delete', 'merge'].includes(st.kind) && st.table) {
               const key = ref(st.table);
-              stub(key);
-              add(edgeFact('MUTATES', f.id, `table:${key}`, { line, kind: st.kind, has_where: Boolean(st.has_where), via: 'raw_sql' }, p(line)));
+              if (key) {
+                stub(key);
+                add(edgeFact('MUTATES', f.id, `table:${key}`, { line, kind: st.kind, has_where: Boolean(st.has_where), via: 'raw_sql' }, p(line)));
+              }
             }
             for (const j of st.joins ?? []) {
               const a = ref(j.left);

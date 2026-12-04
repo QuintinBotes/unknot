@@ -222,6 +222,14 @@ const QUERIES = [
     tables: [], reads: [],
   },
   {
+    // A statement cut off by string concatenation names no table; the mutation path once stubbed it and failed the whole database link.
+    name: 'a delete whose table name is concatenated in makes no table',
+    sources: {
+      'store/seed.go': 'package store\n\nfunc clear(db DB, table string) {\n  db.Exec("DELETE FROM `test_schema`.`" + table + "`")\n}\n',
+    },
+    tables: [], reads: [],
+  },
+  {
     name: 'plain SQL with the same shape of name still infers its table',
     sources: {
       'src/Repo.java': 'public class Repo {\n  void f(Statement st) { st.executeQuery("SELECT * FROM ledger_entries e WHERE e.id = 1"); }\n}\n',
