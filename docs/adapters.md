@@ -244,6 +244,8 @@ The `database` adapter parses SQL and migrations and reads catalog exports you s
 
 Forecast confidence: `high` when engine and version are known and the statement is fully parsed; `medium` when it depends on something unknown (current column type, charset) or comes from a regex-read DSL migration; `low` for unknown engine or version on a version-sensitive rule, or an unmodelled statement. "Online" never means zero impact: every ALTER still queues for a lock and replicas replay it. `idx_scan` counters reset with statistics, so an `unused_candidate` index is a prompt to observe over a window, not a verdict. Details, export queries and the forecast fields are in `adapters/database/README.md`.
 
+SQL in code comes from string literals that the language adapters (`javascript`, `python`, `generic`) read as statements, in any letter case. `UPDATE` counts only as `UPDATE <table> [[AS] alias] SET`, and `DELETE FROM <table> [[AS] alias]` only when the end of the string, `;`, `WHERE`, `USING` or `RETURNING` follows, so English such as "delete from the context menu" or "update the list, then set focus" is not SQL. A multi-table `UPDATE a JOIN b ... SET` or `UPDATE a, b SET` is therefore not read. The first argument of `describe`, `it` or `test` (a test name) is never SQL in the `javascript` and `generic` adapters.
+
 ### Infrastructure
 
 | Adapter | Covers | Confidence |
