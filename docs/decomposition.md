@@ -271,8 +271,8 @@ A module is treated as frontend if it is a `.jsx`, `.tsx`, `.vue` or `.svelte` f
 What is recognised from source:
 
 - Routes: Next.js app and pages routers, SvelteKit file routes, and route tables in React Router, Vue Router and Angular style.
-- Feature-Sliced Design layers (`app`, `processes`, `pages`, `widgets`, `features`, `entities`, `shared`), and otherwise `features/`, `modules/` or `domains/` folders as feature units.
-- Cross-feature imports; same-layer cross-slice imports and upward layer imports (violations).
+- Feature-Sliced Design layers (`app`, `processes`, `pages`, `widgets`, `features`, `entities`, `shared`), and otherwise `features/`, `modules/` or `domains/` folders as feature units. A folder is a layer only inside an FSD root: a directory with at least three of the seven layer folders as direct children, judged from the mapped file paths. A `pages/` or `app/` folder elsewhere is just a folder.
+- Cross-feature imports; same-layer cross-slice imports and upward layer imports (violations). A layer violation counts only when both files are under the same FSD root, so a repository with no FSD root gets no `frontend.layer-violation` finding.
 - State stores (Redux, and similar by name) and how many route groups use each.
 
 From routes Unknot builds each route's closure (modules reachable by imports, up to depth 6), treats modules used by at least half the routes as shared, and groups routes by their first path segment. Those groups become the vertical split candidates (`R-1`, `R-2`, ...). If no routes are recognised, affinity clustering supplies candidates and the gap is reported. Only vertical (route or domain) splits are proposed; a horizontal fragment split would need an owner per fragment, which Unknot reports as missing and does not invent.
