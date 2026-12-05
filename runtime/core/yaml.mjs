@@ -113,6 +113,9 @@ function cfnWrap(name, v) {
   return { [`Fn::${name}`]: v };
 }
 
+const ALIAS_FLOOR = 10000;
+const ALIAS_RATIO = 100;
+
 class Parser {
   constructor(text, o) {
     let s = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
@@ -425,8 +428,11 @@ class Parser {
     const entry = this.anchors.get(name);
     if (!entry) this.err(`undefined alias *${name}`, at);
     this.aliasUsed += entry.size;
-    if (this.aliasUsed > this.o.maxAliasExpansion) {
-      this.err(`alias expansion exceeds the budget of ${this.o.maxAliasExpansion} nodes`, at);
+    // By default the budget scales with the nodes written so far, so linear reuse of an anchor
+    // in a large file parses while an exponential alias bomb (few nodes, huge expansion) fails fast.
+    const budget = this.o.maxAliasExpansion ?? Math.max(ALIAS_FLOOR, Math.min(ALIAS_RATIO * this.nodes, this.o.maxNodes));
+    if (this.aliasUsed > budget) {
+      this.err(`alias expansion exceeds the budget of ${budget} nodes`, at);
     }
     this.weight += entry.size;
     this.countNode();
@@ -1084,6 +1090,8 @@ function foldLines(lines) {
  * @param {string} text
  * @param {{multi?: boolean, tags?: 'none'|'cloudformation'|'preserve', maxDepth?: number,
  *   maxNodes?: number, maxAliasExpansion?: number, filename?: string}} [opts]
+ *   `maxAliasExpansion` fixes the alias budget; by default it is max(10,000, 100 × the nodes
+ *   written so far), at most `maxNodes`.
  * @returns {any} One value, or an array of documents when `multi` is true.
  * @throws {YAMLError}
  */
@@ -1094,7 +1102,7 @@ export function parseYAML(text, opts = {}) {
     tags: 'none',
     maxDepth: 64,
     maxNodes: 200000,
-    maxAliasExpansion: 10000,
+    maxAliasExpansion: undefined,
     filename: undefined,
     ...opts,
   };
