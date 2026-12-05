@@ -24,7 +24,7 @@ import { baseNames, inheritedFacts, ormIndex, resolveAccess, tableFacts } from '
 import { clientFacts, routeGroupAttrs } from '../http-ops.mjs';
 import { csharpEventFacts } from '../messaging-ops.mjs';
 import { linkEfRelationships } from './ef-relationships.mjs';
-import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
+import { attributeNames, csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, notedReach, withSemantic } from './members.mjs';
@@ -32,7 +32,7 @@ import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resol
 import { resolveFlatSiblingImport } from './imports.mjs';
 import { switchSites } from '../switches.mjs';
 
-const VERSION = '0.1.34';
+const VERSION = '0.1.35';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -173,6 +173,8 @@ function extract(file, text, ctx) {
     Object.assign(attrs, memberAttrs(refs));
   }
   if (syntax.memberLinker === 'namespace') {
+    const named = attributeNames(lx, an.pm);
+    if (named.length) attrs.attr_refs = named;
     const friends = friendAssemblies(lx);
     if (friends.length) attrs.internals_visible_to = friends;
   }
