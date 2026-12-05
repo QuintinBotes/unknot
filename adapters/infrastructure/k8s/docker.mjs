@@ -102,10 +102,11 @@ export function extractDockerfile(path, text) {
       const image = parts[0] ?? '';
       const prior = stages.find((s) => s.name && s.name === image);
       const ref = parseImage(image);
+      const scratch = image === 'scratch'; // Docker's reserved empty image: nothing is pulled, nothing can drift (#609)
       cur = {
         index: stages.length, name: as >= 0 ? parts[as + 1] ?? null : null, line,
         base: ref.raw, base_is_stage: !!prior,
-        base_pinned: ref.pinned, base_latest: !prior && ref.latest, base_variable: ref.variable,
+        base_pinned: ref.pinned || scratch, base_latest: !prior && !scratch && ref.latest, base_variable: ref.variable,
         user: null, add_urls: 0, curl_pipe_shell: 0, run_count: 0,
       };
       if (stages.length === 0) firstLine = line;
@@ -172,7 +173,7 @@ export function extractDockerfile(path, text) {
   facts.push(nodeFact('build_target', dir, { name: dir, path, attrs: { has_dockerfile: true } }, mk(firstLine)));
   facts.push(edgeFact('BUILDS', `build_target:${dir}`, `image:${path}`, {}, mk(firstLine)));
   for (const s of stages) {
-    if (s.base_is_stage || s.base_variable || !s.base) continue;
+    if (s.base_is_stage || s.base_variable || !s.base || s.base === 'scratch') continue;
     const ref = parseImage(s.base);
     facts.push(nodeFact('image', ref.raw, {
       name: ref.raw, attrs: { external: true, pinned: ref.pinned, tag_latest: ref.latest },
