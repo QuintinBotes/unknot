@@ -92,6 +92,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     history_days: 365,
     history_min_commits: 1000,
     drill_down_files: 1000,
+    min_candidate_files: 5,
     size_band: null, // derived from the number of modules (sizeBandFor in runtime/decompose/candidates.mjs)
     thresholds: { ownership_alignment: 0.8, co_change_leak: 0.2, chatty_calls_p95: 5, robustness: 0.9 },
     drivers: [],
