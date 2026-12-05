@@ -90,6 +90,7 @@ export async function run({ positional, flags }) {
   const lines = [
     `${res.stats.open} open finding(s) from ${res.stats.detectors} detector(s)${res.stats.objective ? ` · objective: ${res.stats.objective}` : ''}; ${res.stats.suppressed} suppressed by decisions, ${res.stats.accepted} accepted.`,
   ];
+  if (res.stats.test_input_skipped) lines.push(`${res.stats.test_input_skipped} infrastructure file(s) skipped as test input (fixtures, testdata, test paths).`);
   if (base) lines.push(`${found.length} new compared with ${ref} (${commit.slice(0, 12)}, which has ${base.findings}).`);
   if (base && (tree.failure_count || base.failures)) lines.push(`Not every file could be read (${tree.failure_count ?? 0} in the tree, ${base.failures} in the base): a finding there may be missing or reported as new.`);
   if (failOn !== null) lines.push(`--fail-on ${failOn}: ${failed ? 'FAILED' : 'passed'}.`);

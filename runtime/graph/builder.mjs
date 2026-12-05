@@ -48,7 +48,7 @@ import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
 import { Graph } from './graph.mjs';
 import { churn, coChange, commitAuthors, contributorAnalysisEnabled, contributorCounts, inactiveContributorCounts, GIT_LIST_ARGS, GIT_LOG_ARGS, GIT_PATCH_ARGS, largeChangeset, lineTouches, parseGitLog, parsePatches } from './history.mjs';
-import { defaultWorkers, extractParallel } from './pool.mjs';
+import { defaultWorkers, extractParallel, unparsable } from './pool.mjs';
 import { pushAll } from '../core/arrays.mjs';
 
 const OTHER = 'other';
@@ -213,6 +213,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   const notes = []; // degraded-but-working conditions the person should know about
   const workers = defaultWorkers(config.limits.workers);
   const failures = [];
+  const unparsed = new Map(); // path -> {path, adapter, reason}: content that does not parse, not a failure (#589)
   let degradedAny = false; // a degraded batch is retried by the next map, so that map is not skipped
   const stats = { files: cen.files.filter((f) => !f.context).length, by_kind: cen.byKind, cached: 0, extracted: 0, looked_up: 0, adapters: {} };
   const filesByPath = new Map(cen.files.map((f) => [f.path, f]));
@@ -488,17 +489,20 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       ctx.store.tx(() => {
         refs.outdate();
         for (const r of results) {
-          if (r.error) {
+          if (r.error && !r.unparsed) {
             failures.push({ path: r.path, adapter: adapter.id, error: r.error });
             continue;
           }
+          // Unparsed input gives no facts and is not cached, so every map that extracts it reports it again.
+          if (r.unparsed && !unparsed.has(r.path)) unparsed.set(r.path, { path: r.path, adapter: adapter.id, reason: r.error });
+          const uncached = degraded || r.unparsed;
           let facts = r.facts ?? [];
           if (facts.length > MAX_FACTS_PER_FILE) facts = facts.slice(0, MAX_FACTS_PER_FILE);
           facts = facts.map((f) => redactDeep(assertFact(f)));
           const entry = filesByPath.get(r.path);
           if (entry && !entry.blob) entry.blob = r.blob;
           const text = canonicalJSON(facts);
-          if (!degraded) {
+          if (!uncached) {
             const blob = r.blob ?? entry?.blob ?? 'unknown';
             if (facts.length) {
               emptyCache.clear(r.path);
@@ -510,7 +514,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           }
           // As the next map reads them from the cache, so the runs `project` keeps keys for match then (#145).
           if (!staged) byFile.add(r.path, adapter.id, { facts: JSON.parse(text) });
-          else if (degraded) byFile.add(r.path, adapter.id, { json: text });
+          else if (uncached) byFile.add(r.path, adapter.id, { json: text });
           else if (!facts.length) byFile.add(r.path, adapter.id);
           extractedPaths.add(r.path);
           stats.extracted++;
@@ -562,7 +566,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
               const text = readEntry(ctx.root, f);
               results.push({ path: f.path, blob: f.blob, facts: adapter.extract(f, text, { commit, options }) });
             } catch (err) {
-              results.push({ path: f.path, error: String(err?.message ?? err) });
+              results.push({ path: f.path, error: String(err?.message ?? err), ...(unparsable(err) && { unparsed: true }) });
             }
           }
         }
@@ -949,7 +953,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     global.length = segments.length = 0;
     inPage.clear();
     repack(ctx.store, byFile.repack);
-    refs.save(new Set(failures.map((f) => f.path)));
+    refs.save(new Set([...failures, ...unparsed.values()].map((f) => f.path)));
     if (staged) {
       ctx.store.db.exec('PRAGMA shrink_memory');
       globalThis.gc?.();
@@ -1004,6 +1008,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
       ...(notes.length && { notices: [...new Set(notes)] }),
       failures: failures.slice(0, 200),
       failure_count: failures.length,
+      ...(unparsed.size && { unparsed: [...unparsed.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)).slice(0, 200), unparsed_count: unparsed.size }),
       facts: projection.facts,
       // Facts and extraction pages decoded on demand, and by the step that still reads every file's (`all`, #145).
       facts_read: byFile.counts,

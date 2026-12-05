@@ -33,11 +33,11 @@ const crossFeature = {
     const fe = analyzeFrontend(graph);
     const set = new Set(fe.modules);
     for (const id of fe.modules) {
-      const from = featureOf(graph.node(id).path ?? id.slice(7));
+      const from = featureOf(graph.node(id).path ?? id.slice(7), fe.fsdRoots);
       if (!from) continue;
       for (const e of graph.out(id, 'IMPORTS')) {
         if (!set.has(e.to)) continue;
-        const to = featureOf(graph.node(e.to).path ?? e.to.slice(7));
+        const to = featureOf(graph.node(e.to).path ?? e.to.slice(7), fe.fsdRoots);
         if (!to || to === from) continue;
         const k = `${from}→${to}`;
         if (!pairs.has(k)) pairs.set(k, []);

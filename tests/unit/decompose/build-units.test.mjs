@@ -159,7 +159,7 @@ test('a robust build-unit candidate stays top-level in list and prune with corre
   assert.ok(shown.includes(`(backend, ${modules.length} files across ${units.length} build unit${units.length === 1 ? '' : 's'},`));
   assert.ok(shown.includes(`Scope: everything (${webRecord.scope.matched} of ${webRecord.scope.total} files)`));
   assert.ok(shown.includes(`Candidate name represents ${Math.round(webRecord.candidate.name_share * 100)}% of its files.`));
-  assert.ok(cli('--summary', '--dry-run').includes(`  ${modules.length} files  `));
+  assert.ok(JSON.parse(cli('--summary', '--dry-run', '--json')).some((l) => l.name === webRecord.candidate.name && l.size === modules.length));
   const name = 'Admin';
   writeFileSync(join(big.dir, 'contexts.json'), JSON.stringify({ contexts: { [name]: ['src/Shop.Web/Admin/**'] } }));
   const saved = await decompose(big.ctx, { config: big.config });
