@@ -3,6 +3,10 @@
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { pushAll } from '../core/arrays.mjs';
+import { YAMLError } from '../core/yaml.mjs';
+
+// The file's content does not parse (malformed YAML or JSON): unparsed input, not a failed extraction (#589).
+export const unparsable = (err) => err instanceof YAMLError || err instanceof SyntaxError;
 
 export function defaultWorkers(configured) {
   if (configured) return Math.max(1, Math.floor(configured));
@@ -11,7 +15,7 @@ export function defaultWorkers(configured) {
 
 /**
  * Run `adapter.extract` over `files` in `workers` threads, `batch` files per message.
- * @returns {Promise<Array<{path, blob, bytes, facts} | {path, error}>>}
+ * @returns {Promise<Array<{path, blob, bytes, facts} | {path, error, unparsed?}>>}
  */
 export async function extractParallel({ moduleURL, root, files, commit, options, workers, batch = 64, consume = null }) {
   const count = Math.ceil(files.length / batch);
