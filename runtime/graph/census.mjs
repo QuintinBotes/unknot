@@ -126,6 +126,10 @@ function underTestProject(path, dirs, projectDirs) {
 
 /** Test files and test directories, by path (the census's own rule). */
 export const isTestFile = (path) => matchAny(path, [...TEST, ...registryTestGlobs()]) || TEST_DIR.test(path);
+// Fixture directories hold what a test reads (manifests, charts, Dockerfiles), not deployed configuration (#595).
+const FIXTURE_DIR = /(^|\/)(test[-_]?data|fixtures|testing-manifests)\//;
+/** Test input: a test path, or a file under a fixture directory (`testdata/`, `test-data/`, `test_data/`, `fixtures/`, `testing-manifests/`). */
+export const isTestInput = (path) => isTestFile(path) || FIXTURE_DIR.test(path);
 /** Test code: a test path in a programming language (not a spec document or fixture data). */
 export const isTestCode = (path) => isTestFile(path) && codeLanguageIds().includes(languageOf(path));
 
