@@ -68,3 +68,49 @@ test('census: vendor directories in any case, minified files, versioned library 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Headers of libraries Odoo copies under static/lib/ (#596).
+const LAME = '/**\n * lamejs, a Javascript mp3 encoder library\n * V.1.2.1\n * https://github.com/zhuker/lamejs/blob/master/LICENSE\n */\nvar a = 1;\n';
+const UMD_LIB = '(function (global, factory) {\n  typeof exports === "object" ? factory(exports) : factory(global.lib = {});\n})(this, function (exports) {});\n';
+const CLOSURE = '(function(){/*\n\n Copyright The Closure Library Authors.\n SPDX-License-Identifier: Apache-2.0\n*/\nvar a = 1;})();\n';
+const ACE = '/* ***** BEGIN LICENSE BLOCK *****\n * Distributed under the BSD license:\n *\n * Copyright (c) 2010, Ajax.org B.V.\n * All rights reserved.\n */\nvar a = 1;\n';
+const LICENSED_SOURCE = '/*\n * Chart.js Geo\n * Copyright (c) 2019 Samuel Gratzl\n * https://github.com/sgratzl/chartjs-chart-geo\n */\nvar a = 1;\n';
+
+test('looksVendored: JavaScript license headers naming a source or version, UMD wrappers and compiler output (#596)', () => {
+  for (const text of [LAME, UMD_LIB, CLOSURE, ACE, LICENSED_SOURCE, '/** @license MIT, version 4.2.0 */\nvar a = 1;\n', 'var Module = typeof Module != "undefined" ? Module : {};\n']) {
+    assert.equal(looksVendored(text, 'javascript'), true, text);
+    // Only JavaScript is judged by these rules.
+    assert.equal(looksVendored(text, 'typescript'), false, text);
+  }
+  // The project's own license, with no source or version of its own, is project code; so is a marked project module.
+  for (const text of [
+    '/**\n * Copyright (c) 2024 Acme. Licensed under MIT.\n */\nvar a = 1;\n',
+    '/*\n * Copyright 2024 Acme\n *\n * Licensed under the Apache License, Version 2.0 (the "License");\n * You may obtain a copy of the License at\n *\n *     http://www.apache.org/licenses/LICENSE-2.0\n */\nvar a = 1;\n',
+    '/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not\n * distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/. */\nvar a = 1;\n',
+    '// Part of Odoo. See LICENSE file for full copyright and licensing details.\n// https://www.odoo.com version 17.0\nvar a = 1;\n',
+    '/** @odoo-module */\n/*\n * Copyright (c) 2024 Odoo, version 1.0.0, https://www.odoo.com\n */\nexport const a = 1;\n',
+    '/** @odoo-module alias=@odoo/hoot-dom */\n(function (global, factory) {})(this, function () {});\n',
+    'var a = 1;\n/* see https://example.org/spec v1.2 */\n',
+  ]) assert.equal(looksVendored(text, 'javascript'), false, text);
+});
+
+test('census: libraries under an Odoo-style static/lib/ are vendored by header; .gitattributes decides either way (#596)', () => {
+  const root = mkTmp(join(tmpdir(), 'unknot-census-'));
+  const put = (p, c) => {
+    mkdirSync(join(root, p.split('/').slice(0, -1).join('/') || '.'), { recursive: true });
+    writeFileSync(join(root, p), c);
+  };
+  put('addons/mail/static/lib/lame/lame.js', LAME);
+  put('addons/web/static/lib/zxing-library/zxing-library.js', UMD_LIB);
+  put('addons/mail/static/lib/selfie_segmentation/selfie_segmentation.js', CLOSURE);
+  put('addons/web/static/lib/hoot-dom/hoot-dom.js', '/** @odoo-module alias=@odoo/hoot-dom default=false */\nexport const a = 1;\n');
+  put('addons/web/static/lib/own/own.js', '/** @odoo-module */\n/*\n * Copyright (c) 2024 Odoo, version 1.0.0\n */\nexport const a = 1;\n');
+  put('addons/web/static/src/core/utils.js', '/**\n * Copyright (c) 2024 Odoo. Licensed under LGPL.\n */\nexport const a = 1;\n');
+  put('addons/web/static/lib/kept/kept.js', LAME);
+  put('addons/web/static/lib/marked/marked.js', 'var a = 1;\n');
+  put('.gitattributes', 'addons/web/static/lib/kept/** linguist-vendored=false\naddons/web/static/lib/marked/** linguist-vendored\n');
+  const { files } = census(root, { config: {} });
+  const by = Object.fromEntries(files.map((f) => [f.path, f.kind]));
+  for (const p of ['addons/mail/static/lib/lame/lame.js', 'addons/web/static/lib/zxing-library/zxing-library.js', 'addons/mail/static/lib/selfie_segmentation/selfie_segmentation.js', 'addons/web/static/lib/marked/marked.js']) assert.equal(by[p], 'vendored', p);
+  for (const p of ['addons/web/static/lib/hoot-dom/hoot-dom.js', 'addons/web/static/lib/own/own.js', 'addons/web/static/src/core/utils.js', 'addons/web/static/lib/kept/kept.js']) assert.equal(by[p], 'source', p);
+});
