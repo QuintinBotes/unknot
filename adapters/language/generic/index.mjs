@@ -232,6 +232,7 @@ function extract(file, text, ctx) {
         language: lang, start_line: f.startLine, end_line: f.endLine, lines: lineCount, params: f.params,
         cyclomatic: f.cyclomatic, max_nesting: f.maxNesting, exported: f.exported, owner: f.owner ?? null,
         ...(f.valueParams && f.owner && f.name === f.owner && { params_value: f.valueParams }),
+        ...(f.static && { static: true }),
       },
     }, prov_(path, f.startLine, 'low')));
     const container = f.owner ? typeNodes.find((x) => x.t.name === f.owner) : null;
