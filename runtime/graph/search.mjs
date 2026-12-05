@@ -353,7 +353,7 @@ export async function searchTextConcurrent(root, opts) {
   }, over);
   const hits = found.flat().filter(Boolean);
   const budget = { seconds: budgetSeconds, total, unscanned: total - ran, via_unscanned: 0 };
-  const via = [];
+  let via = [];
   const names = constantNames(hits);
   const second = kept.map((f, i) => (f ? i : -1)).filter((i) => i >= 0);
   if (names.length && second.length) {
@@ -371,7 +371,8 @@ export async function searchTextConcurrent(root, opts) {
       }
     }, over);
     budget.via_unscanned = second.length - checked;
-    via.push(...out.flat().filter(Boolean));
+    // not via.push(...): a spread of 100k+ hits overflows the call stack (#588)
+    via = out.flat().filter(Boolean);
   }
   return scanResult({ text, regex, scan, graph, files: kept.filter(Boolean).length, hits, via, limit, budget, scanned: ran });
 }
