@@ -28,11 +28,11 @@ import { csharpLinker, csharpRefs, friendAssemblies } from './csharp.mjs';
 import { buildGraph } from './build-graph.mjs';
 import { MEMBER_SYNTAX, FAMILY } from './member-syntax.mjs';
 import { declaredEdge, dropMemberAttrs, memberAttrs, memberReach, memberRefs, memberTypes, notedReach, withSemantic } from './members.mjs';
-import { basename, dirname, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
+import { basename, dirname, directoryProperties, dotnetReferences, manifestFacts, manifestKind, resolvePath } from './manifests.mjs';
 import { resolveFlatSiblingImport } from './imports.mjs';
 import { switchSites } from '../switches.mjs';
 
-const VERSION = '0.1.34';
+const VERSION = '0.1.35';
 const EXTRACTOR = `generic@${VERSION}`;
 const MAX_FACTS = 5000;
 const genericSyntax = (lang) => language(lang)?.genericSyntax ?? {};
@@ -116,7 +116,9 @@ function extract(file, text, ctx) {
     return uses ? [nodeFact('file', path, { path, attrs: { generated: true, dotnet_api_uses: uses } }, prov_(path, 1, 'medium', 'inference'))] : [];
   }
   if (DIRECTORY_FILES.includes(basename(path))) {
-    return [nodeFact('file', path, { name: basename(path), path, attrs: { dotnet_settings: dotnetProject(text) } }, prov_(path, 1))];
+    // `$(RepoRoot)`-style properties a project's ProjectReferences may use (dotnetReferences).
+    const props = basename(path) === 'Directory.Packages.props' ? null : directoryProperties(text);
+    return [nodeFact('file', path, { name: basename(path), path, attrs: { dotnet_settings: dotnetProject(text), ...(props && { msbuild_properties: props }) } }, prov_(path, 1))];
   }
   if (manifestKind(path)) return manifestFacts(path, text, (line) => prov_(path, line));
   const lang = languageOf(path, text);
@@ -393,7 +395,7 @@ function structuralImplements(types, receivers, qualified) {
 
 
 // Bump when what `summarize` keeps changes: a kept state of another version links every file again.
-const STATE = 8;
+const STATE = 9;
 const NO_ITEMS = Object.freeze([]);
 const NO_ATTRS = Object.freeze({});
 const prefixes = (ns) => ns.split('.').map((_, k, parts) => parts.slice(0, k + 1).join('.'));
@@ -417,7 +419,8 @@ const stemOf = (p) => basename(p).replace(/\.[^.]+$/, '');
  * member reach reads (`acc` and `w` narrowed by `filterSum`); `t` its types; `me` the methods
  * structural interfaces and partial types read; `x` manifest facts, whole; `di` property
  * injections; `o` ORM records (entities, mapped members, classes), which any file's ORM access may read;
- * `http` the inputs to route groups, controller routes and HTTP clients. Null when the link reads nothing of it.
+ * `http` the inputs to route groups, controller routes and HTTP clients; `mp` the `$(RepoRoot)`-style properties a
+ * Directory.Build file sets, which every .NET project below it may read. Null when the link reads nothing of it.
  */
 function summarize(path, facts) {
   let s = null;
@@ -430,6 +433,7 @@ function summarize(path, facts) {
     if (!String(f.provenance?.extractor ?? '').startsWith('generic@')) continue;
     if (f.provenance.extractor !== EXTRACTOR) continue;
     if (f.type === 'package' || f.type === 'workspace' || f.type === 'build_target') ((s ??= {}).x ??= []).push(f);
+    else if (f.type === 'file' && a.msbuild_properties) (s ??= {}).mp = a.msbuild_properties;
     else if (f.type === 'module') {
       const m = { l: a.language };
       if (a.is_test) m.t = 1;
@@ -688,7 +692,7 @@ function changedSums(ctx, semd) {
       if (ms.some((m) => !names.has(m))) return { full: 'unused-member name' };
     }
     if (canonicalJSON(old ?? null) !== canonicalJSON(now)) updates.set(path, now);
-    if (old?.x || now?.x) return { full: 'manifest' };
+    if (old?.x || now?.x || old?.mp || now?.mp) return { full: 'manifest' };
     if (canonicalJSON(old?.m?.iv ?? null) !== canonicalJSON(now?.m?.iv ?? null)) return { full: 'friend assembly' };
     const ko = keysOf(path, old);
     const kn = keysOf(path, now);
@@ -785,6 +789,7 @@ function link(ctx) {
   const mods = new Map();
   const types = new Map();
   const pkgs = [];
+  const directories = new Map(); // directory → the properties its Directory.Build files set (manifests.mjs)
   const targets = new Map();
   const receivers = new Map(); // `${dir}|${type}` → method name → { params, dir }, for structural interfaces
   const methodsOf = new Map(); // type name → [{ name, path }], the methods of partial types
@@ -805,6 +810,7 @@ function link(ctx) {
     if (s.http || s.m?.g) httpSums[path] = { http: s.http, m: { g: s.m?.g } };
     if (s.o) ormRows.push([path, { lang: s.m.l, ...s.o }]);
     for (const [impl, properties, line] of s.di ?? []) (wiring.get(impl) ?? wiring.set(impl, []).get(impl)).push({ properties, path, at: `${path}:${line}` });
+    if (s.mp) directories.set(dirname(path), { ...directories.get(dirname(path)), ...s.mp });
     for (const f of s.x ?? []) {
       if (f.type === 'build_target') targets.set(f.name, f);
       else pkgs.push(f);
@@ -1028,7 +1034,7 @@ function link(ctx) {
   };
 
   // --- build graph: which projects each project references (build-graph.mjs) -------------
-  const { resolved: projectPages, blocked: blockedProperties } = dotnetReferences(pkgs);
+  const { resolved: projectPages, blocked: blockedProperties } = dotnetReferences(pkgs, directories);
   for (const [i, p] of pkgs.entries()) if (projectPages.has(p.path)) pkgs[i] = projectPages.get(p.path);
   const projectSignatures = new Map([...projectPages].map(([path, p]) => [path, digest(p.attrs)]));
   const projectReplay = (path, facts) => {
