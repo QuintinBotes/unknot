@@ -633,16 +633,23 @@ const MAX_CLUMP_PARAMS = 8; // C(8,3) = 56 triples per function at most
 const dataClump = define({
   name: 'data-clump',
   kinds: ['code.data-clump'],
-  // params: names that travel together; functions: differently named functions that all take them.
-  defaults: { params: 3, functions: 4 },
+  // params: names that travel together; functions: differently named functions that all take them;
+  // hook_files: a function name defined in this many files implements a hook whose signature the framework fixes.
+  defaults: { params: 3, functions: 4, hook_files: 3 },
   run(graph, o) {
     const size = Math.max(2, Math.round(o.params));
-    const fns = [];
+    let fns = [];
+    const filesOf = new Map(); // short name -> files defining it
     for (const n of codeSymbols(graph)) {
       if (!Array.isArray(n.attrs.param_names) || CONSTRUCTOR.test(shortName(n)) || entryPoint(graph, n) || graphqlResolver(n)) continue;
       const names = [...new Set(n.attrs.param_names.map(String).filter((p) => !CONVENTIONAL_PARAM.test(p)))].sort();
-      if (names.length >= size && names.length <= MAX_CLUMP_PARAMS) fns.push({ n, names });
+      if (names.length < size || names.length > MAX_CLUMP_PARAMS) continue;
+      fns.push({ n, names });
+      (filesOf.get(shortName(n)) ?? filesOf.set(shortName(n), new Set()).get(shortName(n))).add(n.path);
     }
+    // Implementations of a hook (async_setup_entry in each integration) take what the caller passes: not a clump (#614).
+    const hook = (f) => filesOf.get(shortName(f.n)).size >= o.hook_files;
+    fns = fns.filter((f) => !hook(f));
     // Every `size`-subset of each signature, then the functions sharing it.
     const bySubset = new Map();
     const subsets = (xs, k, from = 0, acc = []) => (acc.length === k ? [acc] : xs.slice(from).flatMap((x, i) => subsets(xs, k, from + i + 1, [...acc, x])));
