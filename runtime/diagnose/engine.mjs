@@ -295,6 +295,9 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   }
   const scoped = scopePredicate(g, scope);
   const inScope = (f) => scoped.scope.all || f.scope.some((p) => pathInScope(p, scoped));
+  // Functions the adapter recognised as generated; the size and complexity detectors skip them (#599).
+  const generated = ['function', 'method'].flatMap((t) => [...g.nodes(t)]).filter((n) => n.attrs?.generated && inScope({ scope: n.path ? [n.path] : [] })).length;
+  if (generated) analysis.generated_functions = generated;
   const frozen = drafts.some(({ draft }) => draft.kind === 'architecture.rule-violation')
     ? committedBaseline(ctx.root, head(ctx.root)).violations : {};
   const findings = [];

@@ -113,6 +113,7 @@ export async function run({ positional, flags }) {
   if (gaps.length) lines.push('', 'Analysis coverage gaps:', ...gaps);
   if (res.analysis?.contributor_gap && !res.analysis.history_gap) lines.push('', `Contributor counts unmeasured: ${res.analysis.contributor_gap}.`);
   if (res.analysis?.history_gap) lines.push('', `Change frequency and contributor counts unmeasured: ${res.analysis.history_gap}.`);
+  if (res.analysis?.generated_functions) lines.push('', `${res.analysis.generated_functions} generated function(s) skipped by the size and complexity detectors.`);
   if (res.analysis?.held_open) lines.push('', `${res.analysis.held_open.findings.length} history-dependent finding(s) left open (${res.analysis.held_open.reason}).`);
   if (res.errors.length) lines.push('', `Detector problems (reported, not hidden): ${res.errors.map((e) => `${e.detector}: ${e.error}`).join('; ')}`);
   lines.push('', 'Next: unknot explain <F-id> for evidence, uncertainty, alternatives and pattern fit.');
