@@ -11,7 +11,8 @@ const MAX_ITEMS = 300;
 const MAX_STR = 500;
 
 const SQL_RE = new RegExp(
-  '^\\s*(?:SELECT\\b[\\s\\S]*?\\bFROM\\b|INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\b|UPDATE\\b[\\s\\S]*?\\bSET\\b|DELETE\\s+FROM\\b'
+  '^\\s*(?:SELECT\\b[\\s\\S]*?\\bFROM\\b|INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\b|UPDATE\\s+[^\\s;,()]+(?:\\s+(?:AS\\s+)?\\w+)?\\s+SET\\b'
+  + '|DELETE\\s+FROM\\s+[^\\s;,()]+(?:\\s+(?:AS\\s+)?\\w+)?\\s*(?:$|;|\\b(?:WHERE|USING|RETURNING)\\b)'
   + '|WITH\\b[\\s\\S]*?\\bAS\\s*\\(|(?:CREATE|ALTER)\\s+(?:OR\\s+REPLACE\\s+)?(?:UNIQUE\\s+)?(?:TEMP(?:ORARY)?\\s+)?'
   + '(?:TABLE|INDEX|VIEW|SEQUENCE|TRIGGER|FUNCTION|SCHEMA|EXTENSION|TYPE|DATABASE)\\b)',
   'i',

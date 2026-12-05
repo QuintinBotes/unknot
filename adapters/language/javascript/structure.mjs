@@ -28,6 +28,7 @@ const OBJ_PREV_ID = new Set(['return', 'default', 'yield', 'await', 'typeof', 'c
 
 const MAX_CALLS = 500;
 const MAX_SQL = 100;
+const TEST_NAME_CALLS = new Set(['describe', 'it', 'test']);
 
 /**
  * @param {object[]} tokens
@@ -1119,11 +1120,19 @@ export function analyze(tokens, n, match, { ts = false } = {}) {
     return c < n && (isP(c + 1, '{') || (ts && isP(c + 1, ':')));
   }
 
+  // The first argument of describe/it/test (and describe.only(...) and the like) is a test name: prose, never SQL.
+  function isTestName(i) {
+    if (!isP(i - 1, '(')) return false;
+    let k = i - 2;
+    while (isP(k - 1, '.') && at(k - 2).t === 'id') k -= 2;
+    return at(k).t === 'id' && TEST_NAME_CALLS.has(at(k).v);
+  }
+
   function onString(i, tk) {
     let s;
     if (tk.t === 'tplh') s = tk.full ? tk.full.slice(1).replace(/`$/, '') : tk.v;
     else s = tk.v;
-    if (s.length < 12 || out.sql.length >= MAX_SQL) return;
+    if (s.length < 12 || out.sql.length >= MAX_SQL || isTestName(i)) return;
     const head = s.length > 4000 ? s.slice(0, 4000) : s;
     if (SQL_RE.test(head)) out.sql.push({ text: s.slice(0, 500), line: tk.l });
   }

@@ -114,6 +114,23 @@ test('aliases, using static, qualified names and global using', () => {
   assert.deepEqual(g.imports('B/Attr.cs'), ['A/MarkerAttribute.cs']);
 });
 
+test('only a name inside attribute brackets may name a class with the Attribute suffix (#591)', () => {
+  const g = build({
+    'A/src/ITagsMetadata.cs': 'namespace Shop.Http.Metadata;\npublic interface ITagsMetadata { IReadOnlyList<string> Tags { get; } }\n',
+    'B/src/TagsAttribute.cs': 'using Shop.Http.Metadata;\nnamespace Shop.Http;\npublic sealed class TagsAttribute : Attribute, ITagsMetadata { public IReadOnlyList<string> Tags { get; } = []; }\n',
+    'B/src/Plain.cs': 'namespace Shop.Http;\npublic class Plain { [Obsolete, Tags] public void F() { } }\n',
+    'B/src/Args.cs': 'namespace Shop.Http;\npublic class Args { [Tags("x")] public void F() { } }\n',
+    'B/src/Assembly.cs': '[assembly: Tags]\nnamespace Shop.Http;\npublic class Assembly { }\n',
+    'B/src/Indexer.cs': 'namespace Shop.Http;\npublic class Indexer { int F(int[] Tags) => Tags[0] + this[Tags]; }\n',
+  });
+  assert.deepEqual(g.imports('A/src/ITagsMetadata.cs'), []);
+  assert.deepEqual(g.imports('B/src/Plain.cs'), ['B/src/TagsAttribute.cs']);
+  assert.deepEqual(g.imports('B/src/Args.cs'), ['B/src/TagsAttribute.cs']);
+  assert.deepEqual(g.imports('B/src/Assembly.cs'), ['B/src/TagsAttribute.cs']);
+  assert.deepEqual(g.imports('B/src/Indexer.cs'), []);
+  assert.ok(g.all.every((f) => !f.attrs?.attr_refs));
+});
+
 test('partial types link to every declaring file and never to self', () => {
   const g = build({
     'P/Basket1.cs': cls('Shop.Cart', 'Basket', '', '').replace('public class', 'public partial class'),

@@ -111,7 +111,7 @@ test('#405: a single Entities project at the file threshold yields two robust ty
   assert.equal(listed.filter((row) => row.shared_layer_share === 0.5).length, 2);
   assert.ok(listed.every((row) => row.superseded === null));
   assert.deepEqual(JSON.parse(cli(r.dir, 'decompose', 'prune', '--dry-run', '--json')).removed, []);
-  assert.equal((cli(r.dir, 'decompose', '--summary', '--dry-run').match(/50% of package:Entities\.csproj/g) ?? []).length, 2);
+  assert.equal(JSON.parse(cli(r.dir, 'decompose', '--summary', '--dry-run', '--json')).filter((l) => l.shared_layer_share === 0.5).length, 2);
   const under = await decompose(r.ctx, { config: { ...r.config, decomposition: { ...r.config.decomposition, drill_down_files: 5 } }, dryRun: true });
   assert.equal(under.drill_down, undefined);
 });
