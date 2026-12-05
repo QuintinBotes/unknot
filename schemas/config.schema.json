@@ -909,6 +909,11 @@
           "type": "integer",
           "minimum": 1
         },
+        "min_candidate_files": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Candidates with fewer files rank after the rest, and signals measured on them are low-support."
+        },
         "context_map": {
           "type": "string",
           "minLength": 1,

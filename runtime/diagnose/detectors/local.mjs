@@ -108,6 +108,11 @@ function* codeSymbols(graph, types = SOURCE_NODE_TYPES) {
   }
 }
 
+/** codeSymbols without functions the adapter recognised as generated (a decision tree as code, #599): nobody edits them by hand. */
+function* handWritten(graph) {
+  for (const n of codeSymbols(graph)) if (!n.attrs.generated) yield n;
+}
+
 /** Define a detector from a name and a run function; id/category/version are uniform. */
 function define({ name, kinds, defaults = {}, run }) {
   return {
@@ -137,7 +142,7 @@ const longFunction = define({
   defaults: { lines: 80, component_lines: 150, component_min_cyclomatic: 0 },
   run(graph, o) {
     const out = [];
-    for (const n of codeSymbols(graph)) {
+    for (const n of handWritten(graph)) {
       const total = n.attrs.lines ?? 0;
       // Lines of pure data (literal tables, seed data) are size without logic.
       const dataLines = Math.min(n.attrs.data_lines ?? 0, total);
@@ -191,7 +196,7 @@ const complexFunction = define({
   defaults: { cyclomatic: 15, cognitive: 20 },
   run(graph, o) {
     const out = [];
-    for (const n of codeSymbols(graph)) {
+    for (const n of handWritten(graph)) {
       const cy = n.attrs.cyclomatic;
       const cg = n.attrs.cognitive;
       const overCy = typeof cy === 'number' && cy > o.cyclomatic;
@@ -234,7 +239,7 @@ const deepNesting = define({
   defaults: { max_nesting: 4 },
   run(graph, o) {
     const out = [];
-    for (const n of codeSymbols(graph)) {
+    for (const n of handWritten(graph)) {
       const depth = n.attrs.max_nesting;
       if (typeof depth !== 'number' || depth <= o.max_nesting) continue;
       const d = base(graph, n, {
@@ -344,7 +349,9 @@ const longParameterList = define({
       byDecl.set(decl.id, draft);
       out.push(draft);
       // The extractor may emit no node for a bodyless interface member: group by interface, name and arity instead.
-      const t = decl.id === n.id && graph.parent(n.id);
+      // Only a public instance method can implement one (#593): a private, protected or static helper keeps its own finding.
+      const canImplement = (n.attrs.visibility ? n.attrs.visibility === 'public' : n.attrs.exported !== false) && !n.attrs.static;
+      const t = decl.id === n.id && canImplement && graph.parent(n.id);
       const iface = t && [...new Set(graph.out(t.id, ['EXTENDS', 'IMPLEMENTS']).map((e) => e.to))].sort().map((b) => graph.node(b)).find((b) => b && b.type === 'interface');
       if (iface) {
         const g = `${iface.id}#${nameOf(n).split('.').pop()}/${n.attrs.params}`;

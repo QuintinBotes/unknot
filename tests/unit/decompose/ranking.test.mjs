@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { analyse } from '../../golden/_harness.mjs';
-import { compareReadiness } from '../../../runtime/decompose/readiness.mjs';
+import { compareReadiness, rankBy } from '../../../runtime/decompose/readiness.mjs';
 import { Graph } from '../../../runtime/graph/graph.mjs';
 
 const bin = fileURLToPath(new URL('../../../bin/unknot', import.meta.url));
@@ -63,4 +63,26 @@ test('ranking prioritizes non-retain treatments and breaks readiness ties by siz
   ];
   assert.deepEqual(rows.reverse().sort(compareReadiness).map(({ id }) => id),
     ['DEC-0004', 'DEC-0005', 'DEC-0003', 'DEC-0002', 'DEC-0001']);
+});
+
+test('a 40-file feature ranks before a 2-file folder, whatever their readiness (#597)', async () => {
+  const feature = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`app/feature/f${i}.ts`,
+    `${i ? `import { f${i - 1} } from './f${i - 1}';\n` : ''}${i > 1 ? "import { f0 } from './f0';\n" : ''}export function f${i}() { return ${i}; }\n`]));
+  const ts = await analyse('equivalent-typescript', { skipDiagnose: true, extra: {
+    'app/tiny/a.ts': "import { b } from './b';\nexport const a = () => b();\n",
+    'app/tiny/b.ts': 'export const b = () => 1;\n',
+    ...feature,
+  } });
+  const run = (...args) => execFileSync(process.execPath, [bin, 'decompose', ...args], { cwd: ts.dir, encoding: 'utf8' });
+  const rows = JSON.parse(run('app/**', '--summary', '--json'));
+  assert.deepEqual(rows.map(({ name, size }) => [name, size]), [['app/feature', 40], ['app/tiny', 2]]);
+  assert.ok(rows[1].readiness > rows[0].readiness, 'the 2-file folder must be the more ready one');
+  assert.deepEqual(JSON.parse(run('list', '--json')).map(({ id }) => id), rows.map(({ id }) => id));
+});
+
+test('a candidate under min_candidate_files ranks after larger ones in its group; retain still comes last', () => {
+  const record = (id, treatment, readiness, count) => ({ id, treatment, readiness, candidate: { modules: Array(count), metrics: {} } });
+  const rows = [record('DEC-0001', 'T1', 0.9, 2), record('DEC-0002', 'T1', 0.5, 40), record('DEC-0003', 'T0', 0.6, 30), record('DEC-0004', 'T1', 0.6, 4)];
+  assert.deepEqual([...rows].sort(compareReadiness).map(({ id }) => id), ['DEC-0002', 'DEC-0001', 'DEC-0004', 'DEC-0003']);
+  assert.deepEqual([...rows].sort(rankBy(1)).map(({ id }) => id), ['DEC-0001', 'DEC-0004', 'DEC-0002', 'DEC-0003']);
 });

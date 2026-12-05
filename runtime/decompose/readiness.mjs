@@ -20,9 +20,16 @@ const level = (r) => (r.drill_down_of ? 1 : 0);
 const size = (r) => r.candidate?.modules?.length ?? 0;
 const coupling = (r) => r.candidate?.metrics?.['boundary.coupling'] ?? 1;
 
-export const compareReadiness = (a, b) => retain(a) - retain(b)
+// Default of decomposition.min_candidate_files: a smaller candidate ranks after the rest (#597).
+const MIN_CANDIDATE_FILES = 5;
+
+/** Actionable before retain, then candidates of at least `minFiles` files, top-level before drill-down, then readiness. */
+export const rankBy = (minFiles = MIN_CANDIDATE_FILES) => (a, b) => retain(a) - retain(b)
+  || Number(size(a) < minFiles) - Number(size(b) < minFiles)
   || level(a) - level(b)
   || b.readiness - a.readiness
   || size(b) - size(a)
   || coupling(a) - coupling(b)
   || a.id.localeCompare(b.id);
+
+export const compareReadiness = rankBy();

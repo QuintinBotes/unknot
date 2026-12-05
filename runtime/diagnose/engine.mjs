@@ -14,10 +14,11 @@ import { head } from '../apply/git.mjs';
 import { committedBaseline } from '../graph/architecture-baseline.mjs';
 import { readDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
+import { isTestInput } from '../graph/census.mjs';
 import { mappedHistoryChanges } from '../graph/history-cache.mjs';
 import { findingTraits, ruleMatches } from '../learn/calibration.mjs';
 import { evaluateAll } from '../patterns/engine.mjs';
-import { DEFAULT_MAX_PER_KIND, byRank, capPerKind, changeFrequency, churnHotspots, describeHotspots, impactOf, impactRank } from './impact.mjs';
+import { DEFAULT_MAX_PER_KIND, aboutConfiguration, byRank, capPerKind, changeFrequency, churnHotspots, describeHotspots, impactOf, impactRank } from './impact.mjs';
 import { classifyRisk, requiredApprovals } from '../policy/risk.mjs';
 import { appendEvent } from '../state/ledger.mjs';
 import { DETECTORS } from './detectors/index.mjs';
@@ -276,6 +277,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   const held = [];
   const drafts = [];
   const excluded = new Set(); // fingerprints an accepted scoped exclusion hides this run
+  const testInput = new Set(); // test-input files whose infrastructure findings were skipped (#595)
   const sourceRefs = edgeSourceRefs(ctx);
   for (const d of detectors) {
     try {
@@ -286,6 +288,11 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
       // A detector run for named kinds keeps only those.
       for (const draft of out) {
         if (d.onlyKinds && !d.onlyKinds.includes(draft.kind)) continue;
+        // Infrastructure on test input (fixtures, testdata) is skipped, as code detectors skip test code.
+        if (aboutConfiguration({ category: d.category, kind: draft.kind }) && draft.scope?.length && draft.scope.every(isTestInput)) {
+          for (const p of draft.scope) testInput.add(p);
+          continue;
+        }
         if (rules.length && rules.some((r) => ruleMatches(r, findingTraits(g, draft)))) excluded.add(fingerprintOf(draft));
         else drafts.push({ draft, detector: d });
       }
@@ -295,6 +302,9 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
   }
   const scoped = scopePredicate(g, scope);
   const inScope = (f) => scoped.scope.all || f.scope.some((p) => pathInScope(p, scoped));
+  // Functions the adapter recognised as generated; the size and complexity detectors skip them (#599).
+  const generated = ['function', 'method'].flatMap((t) => [...g.nodes(t)]).filter((n) => n.attrs?.generated && inScope({ scope: n.path ? [n.path] : [] })).length;
+  if (generated) analysis.generated_functions = generated;
   const frozen = drafts.some(({ draft }) => draft.kind === 'architecture.rule-violation')
     ? committedBaseline(ctx.root, head(ctx.root)).violations : {};
   const findings = [];
@@ -371,6 +381,7 @@ async function diagnoseInner(ctx, { config, run = null, scope = [], objective = 
     suppressed: persisted.filter((f) => f.status === 'suppressed').length,
     accepted: persisted.filter((f) => f.status === 'accepted').length,
     ...(excluded.size && { excluded: excluded.size }),
+    ...(testInput.size && { test_input_skipped: testInput.size }),
     by_category: Object.fromEntries([...new Set(ranked.map((f) => f.category))].map((c) => [c, ranked.filter((f) => f.category === c).length])),
     duration_ms: Date.now() - t0,
     objective,

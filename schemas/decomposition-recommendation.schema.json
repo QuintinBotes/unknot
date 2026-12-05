@@ -411,7 +411,8 @@
             "maxItems": 20,
             "description": "Module or edge ids the signal was measured on"
           },
-          "stale": { "type": "boolean", "description": "The signal was measured on expired evidence" }
+          "stale": { "type": "boolean", "description": "The signal was measured on expired evidence" },
+          "low_support": { "type": "boolean", "description": "The signal was measured on a candidate under decomposition.min_candidate_files files" }
         },
         "required": [
           "signal",
