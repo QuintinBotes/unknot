@@ -29,7 +29,8 @@ Scope entries are the same as for every other command: paths, globs (`src/**/*Bi
 and warns; say so rather than reporting an empty result as "nothing to split". Reruns reuse
 the ids of unchanged candidates (same target, drivers and modules), so ids are stable;
 `--dry-run` shows what would be written without writing. `--summary` gives one line per
-candidate. `unknot decompose list` shows saved records (stale once the graph was rebuilt;
+actionable candidate; the text counts retained (T0) ones instead of listing them, and `--json`
+keeps every record. `unknot decompose list [--treatment T0]` shows saved records (stale once the graph was rebuilt;
 `superseded`, with the reason, when an older version wrote them or a later run replaced them) and
 `unknot decompose show <DEC-id>` prints one with its readiness table. `unknot decompose prune
 [--dry-run]` removes superseded records and says which; a record a campaign or slice references
