@@ -284,3 +284,12 @@ test('exact type declarations outrank indexed strings and scanned definitions, a
     assert.equal(glob.definitions[0].definition.kind, 'type');
   }
 });
+
+test('uses through a constant merge without a stack overflow past 200k hits (#588)', async () => {
+  const files = { 'src/names.py': "SERVICE_NAME = 'Service-x'\n" };
+  for (let i = 0; i < 4100; i++) files[`src/u${i % 50}/f${i}.py`] = 'x = SERVICE_NAME\n'.repeat(50);
+  const p = K.makeProject({ files });
+  const r = await searchTextConcurrent(p.dir, { config: K.cfg({ mode: 'plan' }), text: 'Service-x', scan: true, limit: 20 });
+  assert.equal(r.counts.via_constants, 205000);
+  assert.equal(r.via_constants.length, 20);
+});

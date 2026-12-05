@@ -126,7 +126,7 @@ Builds or refreshes the graph. Scope arguments are path prefixes. Scopes accumul
 
 The output reports the current mode as `reused`, `incremental` (refreshing an existing graph), or `full` (the first map or `--full`). It also says whether the run used SQLite staging. The JSON summary exposes both as `mode` and `staged`. See [map configuration](configuration.md#map) for the staging thresholds.
 
-Prints file, node and edge counts, cache use, history size, adapters that were unavailable, and any extraction failures (a partial map says `PARTIAL`). When the history is shallow, too short for co-change (fewer commits than `decomposition.min_shared_commits`) or absent, it says so on stderr with the fix, and `history.unmeasured` in `--json` holds the reason.
+Prints file, node and edge counts, cache use, history size, adapters that were unavailable, and any extraction failures (a partial map says `PARTIAL`). Files whose content does not parse (malformed YAML or JSON) are listed as `Unparsed input` (`unparsed` and `unparsed_count` in `--json`) and do not make the map partial. When the history is shallow, too short for co-change (fewer commits than `decomposition.min_shared_commits`) or absent, it says so on stderr with the fix, and `history.unmeasured` in `--json` holds the reason.
 
 If Git hits missing promisor objects in a partial clone, the history summary reports `commits_listed` and `commits_unreadable`. The latter counts commits for which the offline scan returned no complete diff. Co-change stays unmeasured when the scan fails. Remove the remote's partial clone filter (for example, `git config --unset remote.origin.partialCloneFilter`) and run `git fetch --refetch`, or clone again with full blobs. Run `map` again after the fetch.
 
