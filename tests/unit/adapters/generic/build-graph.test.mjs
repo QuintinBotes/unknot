@@ -217,6 +217,80 @@ test('project directory properties resolve independently and report every blocke
   assert.match(g.notes.join('\n'), /Unresolved MSBuild properties include \$\(OtherRoot\), \$\(SolutionDir\)/);
 });
 
+const repoRoot = (value = '$(MSBuildThisFileDirectory)', name = 'RepoRoot') => `<Project>\n  <PropertyGroup>\n    <${name} Condition=" '$(${name})' == '' OR !HasTrailingSlash('$(${name})') ">${value}</${name}>\n  </PropertyGroup>\n</Project>\n`;
+
+test('a property a Directory.Build.props sets to its own directory resolves like a literal path (#592)', () => {
+  const g = build({
+    'Directory.Build.props': repoRoot(),
+    'A/src/A.csproj': proj('$(RepoRoot)X/X.csproj'),
+    'A/src/Use.cs': cls('Shared.Models', 'Use', '        Order o;'),
+    'X/X.csproj': proj(),
+    'X/Order.cs': cls('Shared.Models', 'Order'),
+    'B/B.csproj': proj(),
+    'B/Order.cs': cls('Shared.Models', 'Order'),
+  });
+  const a = g.all.find((f) => f.id === 'package:A/src/A.csproj');
+  assert.deepEqual(a.attrs.local_deps, ['X/X.csproj']);
+  assert.equal(a.attrs.references_unresolved, undefined);
+  assert.deepEqual(g.imports('A/src/Use.cs'), ['X/Order.cs']);
+  assert.ok(!g.notes.some((n) => n.includes('A/src/A.csproj')), JSON.stringify(g.notes));
+});
+
+test('a property in a nested Directory.Build.props applies only below it, and a suffix is kept', () => {
+  const g = build({
+    'Directory.Build.props': repoRoot(),
+    'N/Directory.Build.props': `${repoRoot('$(MSBuildThisFileDirectory)..\\lib\\', 'LibRoot')}`,
+    'N/P/P.csproj': proj('$(LibRoot)L\\L.csproj', '$(RepoRoot)X\\X.csproj'),
+    'Q/Q.csproj': proj('$(LibRoot)L\\L.csproj'),
+    'lib/L/L.csproj': proj(),
+    'X/X.csproj': proj(),
+  });
+  const pkg = (path) => g.all.find((f) => f.id === `package:${path}`);
+  assert.deepEqual(pkg('N/P/P.csproj').attrs.local_deps, ['X/X.csproj', 'lib/L/L.csproj']);
+  assert.equal(pkg('N/P/P.csproj').attrs.references_unresolved, undefined);
+  assert.deepEqual(pkg('Q/Q.csproj').attrs.local_deps, []);
+  assert.equal(pkg('Q/Q.csproj').attrs.references_unresolved, true);
+  assert.match(g.notes.join('\n'), /Unresolved MSBuild properties include \$\(LibRoot\)/);
+});
+
+test('a property set to two values, or to anything but the file directory, stays unresolved', () => {
+  const twice = '<Project>\n  <PropertyGroup>\n    <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>\n    <RepoRoot Condition="x">elsewhere/</RepoRoot>\n    <Other>$(Root)src/</Other>\n  </PropertyGroup>\n</Project>\n';
+  const g = build({
+    'Directory.Build.props': twice,
+    'A/A.csproj': proj('$(RepoRoot)X/X.csproj', '$(Other)X/X.csproj'),
+    'X/X.csproj': proj(),
+  });
+  assert.equal(g.all.find((f) => f.id === 'package:A/A.csproj').attrs.references_unresolved, true);
+  assert.match(g.notes.join('\n'), /Unresolved MSBuild properties include \$\(Other\), \$\(RepoRoot\)/);
+});
+
+test('a re-map after a Directory.Build.props change reads the project references again', async () => {
+  const p = K.makeProject({ files: {
+    'Directory.Build.props': repoRoot(),
+    'A/src/A.csproj': proj('$(RepoRoot)X\\X.csproj'),
+    'A/src/Use.cs': cls('Shared.Models', 'Use', '        Order o;'),
+    'X/X.csproj': proj(),
+    'X/Order.cs': cls('Shared.Models', 'Order'),
+    'other/X/X.csproj': proj(),
+    'other/X/Order.cs': cls('Shared.Models', 'Order'),
+  } });
+  const map = () => mapRepository(p.ctx, { config: K.cfg({ mode: 'plan', map: { staged: true } }), configDigest: 'd', history: false });
+  const references = () => Graph.fromStore(p.ctx.store).out('package:A/src/A.csproj', 'DEPENDS_ON').map((e) => e.to);
+  const imports = () => Graph.fromStore(p.ctx.store).out('module:A/src/Use.cs', 'IMPORTS').map((e) => e.to).sort();
+  await map();
+  assert.deepEqual(references(), ['package:X/X.csproj']);
+  assert.deepEqual(imports(), ['module:X/Order.cs']);
+  writeFileSync(join(p.dir, 'Directory.Build.props'), repoRoot('$(MSBuildThisFileDirectory)other/'));
+  await map();
+  assert.deepEqual(references(), ['package:other/X/X.csproj']);
+  assert.deepEqual(imports(), ['module:other/X/Order.cs']);
+  rmSync(join(p.dir, 'Directory.Build.props'));
+  const removed = await map();
+  assert.deepEqual(references(), []);
+  assert.deepEqual(imports(), ['module:X/Order.cs', 'module:other/X/Order.cs']);
+  assert.ok(removed.notices.some((n) => n.includes('A/src/A.csproj') && n.includes('$(RepoRoot)')));
+});
+
 test('SolutionDir follows listed membership across directories and avoids ambiguous targets', () => {
   const sln = 'Project("{0}") = "App", "..\\App\\App.csproj", "{1}"\nEndProject\n';
   const files = {
