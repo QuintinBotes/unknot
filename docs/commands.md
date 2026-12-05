@@ -126,7 +126,7 @@ Builds or refreshes the graph. Scope arguments are path prefixes. Scopes accumul
 
 The output reports the current mode as `reused`, `incremental` (refreshing an existing graph), or `full` (the first map or `--full`). It also says whether the run used SQLite staging. The JSON summary exposes both as `mode` and `staged`. See [map configuration](configuration.md#map) for the staging thresholds.
 
-Prints file, node and edge counts, cache use, history size, adapters that were unavailable, and any extraction failures (a partial map says `PARTIAL`). When the history is shallow, too short for co-change (fewer commits than `decomposition.min_shared_commits`) or absent, it says so on stderr with the fix, and `history.unmeasured` in `--json` holds the reason.
+Prints file, node and edge counts, cache use, history size, adapters that were unavailable, and any extraction failures (a partial map says `PARTIAL`). Files whose content does not parse (malformed YAML or JSON) are listed as `Unparsed input` (`unparsed` and `unparsed_count` in `--json`) and do not make the map partial. When the history is shallow, too short for co-change (fewer commits than `decomposition.min_shared_commits`) or absent, it says so on stderr with the fix, and `history.unmeasured` in `--json` holds the reason.
 
 If Git hits missing promisor objects in a partial clone, the history summary reports `commits_listed` and `commits_unreadable`. The latter counts commits for which the offline scan returned no complete diff. Co-change stays unmeasured when the scan fails. Remove the remote's partial clone filter (for example, `git config --unset remote.origin.partialCloneFilter`) and run `git fetch --refetch`, or clone again with full blobs. Run `map` again after the fetch.
 
@@ -195,7 +195,7 @@ Long-function findings with a supported parser can suggest a helper with an incl
 
 Detector problems are listed, not hidden.
 
-Findings rank by priority × √(1 + impact), multiplied by any objective category boost and detector calibration weight. Ties go to larger impact, then finding ID. The per-kind cap limits how many findings of each kind appear in the first group, with overflow following in rank order. A named objective groups findings by relevance while preserving the order within each relevance group.
+Findings rank by priority × √(1 + impact), multiplied by any objective category boost and detector calibration weight. An infrastructure or supply-chain finding (`security.unpinned-build-inputs`, `security.privilege-sprawl`) whose every path lies under `examples/` or `samples/` ranks at half, below the same finding on deployed configuration. One whose every path is test input is not reported: a census test path (`test/`, `tests/`, `e2e/`, `*.test.*` and the rest) or a file under `testdata/` (also `test-data/`, `test_data/`), `fixtures/` or `testing-manifests/`, as code detectors skip test code. The summary line says how many such files were skipped (`stats.test_input_skipped` in JSON). Ties go to larger impact, then finding ID. The per-kind cap limits how many findings of each kind appear in the first group, with overflow following in rank order. A named objective groups findings by relevance while preserving the order within each relevance group.
 
 The analysis report lists metrics that ran for each language and metrics missing across the language. When individual files lack a module fact or an applicable metric, JSON lists them under `analysis.languages[].file_gaps` and includes that language in `analysis.unavailable`. The table shows up to five affected paths per language. Run `unknot map` to refresh coverage from a map made by an older version.
 
@@ -237,7 +237,7 @@ For C#, Java and Kotlin dependency cycles, advice focuses on type and build boun
 
 ### `unknot decompose [scope...]`, `decompose list`, `decompose show <DEC-id>`, `decompose prune`
 
-See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<namespace>` or `seed:<module or type>~N`, as for every command; a scope that matches nothing writes no records and says so. A candidate that comes back unchanged (same target, drivers and members) keeps its DEC id. `list` shows the saved records (stale when the graph changed since; superseded, with the reason, when an older version wrote it or a later run replaced it); `prune [--dry-run]` removes the superseded records and says which, keeping any that a campaign or slice references; `show` prints one with its metrics, evidence, rejections and readiness table. Sizes in `list`, `show` and `--summary` count files. The run summary reports top-level recommendation counts and lists drill-down counts separately.
+See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<namespace>` or `seed:<module or type>~N`, as for every command; a scope that matches nothing writes no records and says so. A candidate that comes back unchanged (same target, drivers and members) keeps its DEC id. Text output lists actionable records and counts the retained (T0) ones; `--json` lists all. `list [--treatment <T>]` shows the saved records, or those with one treatment (stale when the graph changed since; superseded, with the reason, when an older version wrote it or a later run replaced it); `prune [--dry-run]` removes the superseded records and says which, keeping any that a campaign or slice references; `show` prints one with its metrics, evidence, rejections and readiness table. Sizes in `list`, `show` and `--summary` count files. The run summary reports top-level recommendation counts and lists drill-down counts separately.
 
 | Flag | Meaning |
 |---|---|
@@ -245,7 +245,7 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | `--driver <id>` | Record a driver for this run. Repeatable. Drivers in `decomposition.drivers` are always included. Run `unknot decompose --help` for the valid IDs. An unknown ID fails with `UK_USAGE` before analysis. |
 | `--driver-source <id>=<url or document>`, `--driver-quote <id>="<sentence>"` | Where the person's driver comes from, recorded as `driver_provenance`. Repeatable, one per driver; without `<id>=` the value applies to every `--driver` on the command line. A rerun carries a source and driver-specific quote forward for the same driver, noted as `carried_from`. A quote repeated across drivers is flagged as unspecific. |
 | `--drivers-file <json>` | Drivers with their `source` and `quote` in a small file: `[{"driver": "<id>", "source": "...", "quote": "..."}]` or `{"<id>": {...}}`. Flags override the file. |
-| `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. |
+| `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. The text shows actionable candidates and a count of retained ones; `--summary --json` lists all. |
 | `--dry-run` | Compute and print; write no records and allocate no ids. |
 | `--json`, `--full` | JSON summary, including pairwise co-change when measured. `--full` adds per-recommendation details and candidate IDs. |
 

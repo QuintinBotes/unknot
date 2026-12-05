@@ -64,9 +64,13 @@ test('decompose --help lists the valid driver IDs', () => {
 });
 
 describe('decompose CLI', () => {
-  test('--dry-run --summary prints one line per candidate and writes nothing', async () => {
+  test('--dry-run --summary counts retained candidates, keeps them in --json, and writes nothing', async () => {
     const { out } = await cli('--dry-run', '--summary', 'shop/**');
-    assert.match(out, /^new {2}/m);
+    const rows = JSON.parse((await cli('--dry-run', '--summary', '--json', 'shop/**')).out);
+    const retained = rows.filter((l) => l.treatment === 'T0').length;
+    assert.ok(retained && rows.every((l) => l.id === 'new'));
+    assert.match(out, new RegExp(`^${retained} candidates? retained \\(no change recommended\\): listed in --json`, 'm'));
+    assert.ok(!/^new {2}.* T0 /m.test(out));
     assert.ok(!existsSync(join(r.dir, '.unknot/decompositions')));
   });
 
@@ -93,7 +97,13 @@ describe('decompose CLI', () => {
       stages.map((s) => [s.id, s.wave]));
     const text = (await cli('shop/**', '--summary')).out;
     assert.match(text, /^Sequence:$/m);
-    assert.match(text, new RegExp(`Wave ${stages[0].wave} {2}${stages[0].id}`));
+    // Retained candidates are a count in the text, listed by `list --treatment T0` (#597).
+    const retained = summary.filter((s) => s.treatment === 'T0').map((s) => s.id);
+    assert.ok(retained.length);
+    assert.match(text, new RegExp(`^${retained.length} candidates? retained \\(no change recommended\\): unknot decompose list --treatment T0$`, 'm'));
+    for (const s of stages) assert.equal(new RegExp(`Wave ${s.wave} {2}${s.id} `).test(text), s.treatment !== 'T0');
+    assert.deepEqual(JSON.parse((await cli('list', '--treatment', 'T0', '--json')).out).map((x) => x.id).sort(), retained.sort());
+    assert.ok(!(await cli('shop/**')).out.split('\n').some((l) => / T0 /.test(l) && /^DEC-/.test(l)));
     const shown = (await cli('show', ranked[0].id)).out;
     assert.ok(shown.includes(`Extraction readiness: ${ranked[0].readiness}`));
     const saved = JSON.parse(readFileSync(join(r.dir, '.unknot/decompositions', `${ranked[0].id}.json`), 'utf8'));
@@ -214,8 +224,8 @@ describe('decompose CLI', () => {
   test('text show lists the contract routes with their client interfaces, and says when none were looked for', async () => {
     const src = join(process.cwd(), 'tests/fixtures/clients/orders-client/src');
     const own = await analyse('modular-monolith', { extra: { ...group('orders', ['o0', 'o1', 'o2', 'o3', 'o4']), 'shop/orders/IOrdersApi.cs': readFileSync(join(src, 'Clients/IOrdersApi.cs'), 'utf8'), 'shop/orders/OrderService.cs': readFileSync(join(src, 'Orders/OrderService.cs'), 'utf8') }, skipDiagnose: true });
-    const rows = JSON.parse((await cliIn(own.dir, 'shop/**', '--json')).out).recommendations;
-    const text = (await cliIn(own.dir, 'show', rows[0].id)).out;
+    const rows = JSON.parse((await cliIn(own.dir, 'shop/**', '--json', '--full')).out).details;
+    const text = (await cliIn(own.dir, 'show', rows.find((d) => d.candidate.modules.includes('module:shop/orders/IOrdersApi.cs')).id)).out;
     assert.match(text, /^Contracts: contracts\.present 1, clients\.count 1/m);
     assert.match(text, /^ {2}GET \/v1\/orders\/: {2}\[client\] {2}1 client: IOrdersApi/m);
     assert.match(text, /^ {2}POST \/v1\/orders /m);

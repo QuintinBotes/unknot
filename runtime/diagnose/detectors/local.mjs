@@ -344,7 +344,9 @@ const longParameterList = define({
       byDecl.set(decl.id, draft);
       out.push(draft);
       // The extractor may emit no node for a bodyless interface member: group by interface, name and arity instead.
-      const t = decl.id === n.id && graph.parent(n.id);
+      // Only a public instance method can implement one (#593): a private, protected or static helper keeps its own finding.
+      const canImplement = (n.attrs.visibility ? n.attrs.visibility === 'public' : n.attrs.exported !== false) && !n.attrs.static;
+      const t = decl.id === n.id && canImplement && graph.parent(n.id);
       const iface = t && [...new Set(graph.out(t.id, ['EXTENDS', 'IMPLEMENTS']).map((e) => e.to))].sort().map((b) => graph.node(b)).find((b) => b && b.type === 'interface');
       if (iface) {
         const g = `${iface.id}#${nameOf(n).split('.').pop()}/${n.attrs.params}`;

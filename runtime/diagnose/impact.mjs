@@ -106,8 +106,16 @@ export function describeHotspots(hot, graph, read, uncommitted = undefined) {
 export const impactOf = (f) => Math.max(0, IMPACT[f.kind]?.of(f.measurements ?? {}) ?? new Set(f.scope ?? []).size)
   * (f.measurements?.['module.churn_multiplier'] ?? 1) * (f.measurements?.['function.churn_multiplier'] ?? 1);
 
+// Supply-chain security kinds read the same manifests, charts and Dockerfiles as the infrastructure detectors (#595).
+const CONFIGURATION_KINDS = new Set(['security.unpinned-build-inputs', 'security.privilege-sprawl']);
+/** A finding about infrastructure configuration: skipped on test input, ranked lower under examples/ and samples/. */
+export const aboutConfiguration = (f) => f.category === 'infrastructure' || CONFIGURATION_KINDS.has(f.kind);
+const ILLUSTRATION = /(^|\/)(examples?|samples?)\//;
+// Configuration that only illustrates (every path under examples/ or samples/) ranks at half that of deployed configuration.
+const illustrative = (f) => aboutConfiguration(f) && f.scope?.length > 0 && f.scope.every((p) => ILLUSTRATION.test(p));
+
 /** The priority scaled by the square root of impact, so a large subject outranks a cheap small one. */
-export const impactRank = (f) => f.priority.score * Math.sqrt(1 + impactOf(f));
+export const impactRank = (f) => f.priority.score * Math.sqrt(1 + impactOf(f)) * (illustrative(f) ? 0.5 : 1);
 
 /** Highest `rank` first; ties go to the larger impact, then to the id, so the order is the same on every run. */
 export const byRank = (rank) => (a, b) => rank(b) - rank(a) || impactOf(b) - impactOf(a) || a.id.localeCompare(b.id);
