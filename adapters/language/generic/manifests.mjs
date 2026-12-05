@@ -233,8 +233,34 @@ function readSln(path, text) {
   return { ecosystem: 'dotnet', type: 'workspace', name: basename(path).replace(/\.sln$/, ''), deps: [], local: [], members: [], attrs: { member_files: uniq(files) } };
 }
 
-/** Resolve directory properties against the mapped manifests without evaluating MSBuild. */
-export function dotnetReferences(packages) {
+/**
+ * The properties a Directory.Build.props or .targets sets to `$(MSBuildThisFileDirectory)` plus a literal suffix
+ * (`<RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>`, the Arcade convention), as lower-case name → suffix with `/`;
+ * null when it sets none. A property's Condition is ignored; one also set to another value is left out.
+ */
+export function directoryProperties(text) {
+  const values = new Map();
+  for (const m of xmlStrip(text).matchAll(/<([A-Za-z_][\w.-]*)(?:\s[^<>]*)?>([^<]*)<\/\1\s*>/g)) {
+    const key = m[1].toLowerCase();
+    if (!values.has(key)) values.set(key, new Set());
+    values.get(key).add(m[2].trim());
+  }
+  const out = {};
+  for (const [key, set] of [...values].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const suffix = set.size === 1 && /^\$\(MSBuildThisFileDirectory\)([^$@%*?;]*)$/i.exec([...set][0])?.[1];
+    if (typeof suffix === 'string') out[key] = suffix.replaceAll('\\', '/');
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+const BUILTIN_DIRECTORY = /^(?:solutiondir|msbuildthisfiledirectory|msbuildprojectdirectory)$/;
+
+/**
+ * Resolve directory properties against the mapped manifests without evaluating MSBuild. `directories` maps a
+ * directory to the properties its Directory.Build.props or .targets sets (directoryProperties): a project reads
+ * the nearest one above it that sets the property.
+ */
+export function dotnetReferences(packages, directories = new Map()) {
   const projects = packages.filter((p) => p.type === 'package' && p.attrs.ecosystem === 'dotnet');
   const withProperties = projects.filter((p) => p.attrs.references_unresolved);
   if (!withProperties.length) return { resolved: new Map(), blocked: [] };
@@ -260,12 +286,14 @@ export function dotnetReferences(packages) {
     const extra = [];
     let unresolved = false;
     for (const ref of p.attrs.dotnet_project.project_references.filter(unevaluatedReference)) {
-      const property = /^\$\((SolutionDir|MSBuildThisFileDirectory|MSBuildProjectDirectory)\)(.*)$/i.exec(ref);
+      const property = /^\$\(([\w.-]+)\)(.*)$/.exec(ref);
       const hits = new Set();
       if (property && !/[$@%*?]/.test(property[2])) {
         const key = property[1].toLowerCase();
-        const suffix = property[2].replaceAll('\\', '/');
-        for (const root of key === 'solutiondir' ? roots : [dir]) {
+        const builtin = BUILTIN_DIRECTORY.test(key);
+        const set = builtin ? null : definedAbove(directories, dir, key);
+        const suffix = `${set?.suffix ?? ''}${property[2]}`.replaceAll('\\', '/');
+        for (const root of key === 'solutiondir' ? roots : builtin ? [dir] : set ? [set.dir] : []) {
           if (key === 'msbuildprojectdirectory' && !suffix.startsWith('/')) continue;
           const rel = posix.normalize(`${root || '.'}/${suffix}`);
           const hit = paths.has(rel) ? rel : folded.get(rel.toLowerCase());
@@ -285,6 +313,15 @@ export function dotnetReferences(packages) {
     }
   }
   return { resolved, blocked: [...blocked].sort() };
+}
+
+/** The nearest directory at or above `dir` whose Directory.Build files set property `key`, with its suffix; null when none does. */
+function definedAbove(directories, dir, key) {
+  for (let d = dir; ; d = dirname(d)) {
+    const set = directories.get(d);
+    if (set && Object.hasOwn(set, key)) return { dir: d, suffix: set[key] };
+    if (!d) return null;
+  }
 }
 
 function readGemfile(path, text) {
