@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
 import { sha256 } from '../core/canonical.mjs';
+import { unparsable } from './pool.mjs';
 
 const adapter = (await import(workerData.moduleURL)).default;
 
@@ -18,7 +19,7 @@ parentPort.on('message', ({ id, root, items, commit, options }) => {
       const facts = adapter.extract({ ...file, blob }, buf.toString('utf8'), { commit, options });
       results.push({ path: file.path, blob, bytes: buf.length, facts });
     } catch (err) {
-      results.push({ path: file.path, error: String(err?.message ?? err) });
+      results.push({ path: file.path, error: String(err?.message ?? err), ...(unparsable(err) && { unparsed: true }) });
     }
   }
   parentPort.postMessage({ id, results });
