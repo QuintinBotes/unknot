@@ -15,19 +15,34 @@ export function isFrontendModule(graph, node) {
   return frontendDirectoryLanguageIds().includes(node.attrs.language) && FRONTEND_DIR.test(path) && !/(^|\/)(server|api|backend)\//.test(path);
 }
 
-/** FSD layer and slice of a path, or null when the project does not use FSD names. */
-export function fsdOf(path) {
+/** FSD roots among the given paths: directories with at least three of the seven layer folders as direct children. */
+export function fsdRoots(paths) {
+  const layers = new Map();
+  for (const path of paths) {
+    const segs = path.split('/');
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (!FSD_LAYERS.includes(segs[i])) continue;
+      const dir = segs.slice(0, i).join('/');
+      if (!layers.has(dir)) layers.set(dir, new Set());
+      layers.get(dir).add(segs[i]);
+    }
+  }
+  return new Set([...layers].filter(([, s]) => s.size >= 3).map(([dir]) => dir));
+}
+
+/** FSD root, layer and slice of a path, or null when it is not under one of `roots` (see fsdRoots). */
+export function fsdOf(path, roots) {
   const segs = path.split('/');
-  const i = segs.findIndex((s) => FSD_LAYERS.includes(s));
+  const i = segs.findIndex((s, j) => FSD_LAYERS.includes(s) && j < segs.length - 1 && roots.has(segs.slice(0, j).join('/')));
   if (i === -1) return null;
   // A slice is a folder: a file directly in the layer folder (`entities/index.ts`) belongs to no slice.
   const slice = ['app', 'shared'].includes(segs[i]) || i + 2 >= segs.length ? null : segs[i + 1];
-  return { layer: segs[i], rank: FSD_LAYERS.indexOf(segs[i]), slice };
+  return { root: segs.slice(0, i).join('/'), layer: segs[i], rank: FSD_LAYERS.indexOf(segs[i]), slice };
 }
 
 /** Feature folder of a path: FSD slice, else `features|modules|domains/<x>`, else null. */
-export function featureOf(path) {
-  const f = fsdOf(path);
+export function featureOf(path, roots) {
+  const f = fsdOf(path, roots);
   if (f?.slice) return `${f.layer}/${f.slice}`;
   const m = /(?:^|\/)(features|modules|domains|feature)\/([^/]+)\//.exec(path);
   return m ? `${m[1]}/${m[2]}` : null;
@@ -40,6 +55,8 @@ export function featureOf(path) {
 export function analyzeFrontend(graph, { scopeFilter = () => true, routeGraph = graph } = {}) {
   const modules = graph.nodes('module').filter((n) => isFrontendModule(graph, n) && scopeFilter(n)).map((n) => n.id);
   const set = new Set(modules);
+  // Roots come from every mapped module, so a layer folder holding only non-frontend files still counts.
+  const roots = fsdRoots(graph.nodes('module').map((n) => n.path ?? n.id.slice(7)));
   const gaps = [];
   // Feature imports and FSD layer violations.
   const violations = [];
@@ -49,17 +66,17 @@ export function analyzeFrontend(graph, { scopeFilter = () => true, routeGraph = 
     for (const e of graph.out(id, 'IMPORTS')) {
       if (!set.has(e.to)) continue;
       const to = graph.node(e.to).path ?? e.to.slice(7);
-      const fa = featureOf(from);
-      const fb = featureOf(to);
+      const fa = featureOf(from, roots);
+      const fb = featureOf(to, roots);
+      // Layers compare only within one FSD root: `pages` in one package says nothing about `app` in another.
+      const la = fsdOf(from, roots);
+      const lb = fsdOf(to, roots);
+      const sameRoot = la && lb && la.root === lb.root;
       if (fa && fb && fa !== fb) {
         crossFeature++;
-        const la = fsdOf(from);
-        const lb = fsdOf(to);
-        if (la && lb && la.rank === lb.rank) violations.push({ kind: 'same-layer-cross-slice', from, to });
+        if (sameRoot && la.rank === lb.rank) violations.push({ kind: 'same-layer-cross-slice', from, to });
       }
-      const la = fsdOf(from);
-      const lb = fsdOf(to);
-      if (la && lb && lb.rank < la.rank) violations.push({ kind: 'upward-layer-import', from, to, from_layer: la.layer, to_layer: lb.layer });
+      if (sameRoot && lb.rank < la.rank) violations.push({ kind: 'upward-layer-import', from, to, from_layer: la.layer, to_layer: lb.layer });
     }
   }
   // Route closures: modules reachable from each route's rendered module.
@@ -116,5 +133,5 @@ export function analyzeFrontend(graph, { scopeFilter = () => true, routeGraph = 
     'layer.violations': violations.length,
   };
   if (owners.size) signals['frontend.teams'] = owners.size;
-  return { modules, groups: groupList, shared: [...shared].sort(), signals, violations, gaps };
+  return { modules, groups: groupList, shared: [...shared].sort(), signals, violations, gaps, fsdRoots: roots };
 }
