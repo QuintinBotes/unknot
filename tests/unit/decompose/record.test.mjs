@@ -308,9 +308,16 @@ describe('decompose command', () => {
     assert.deepEqual(recordFiles(), files);
     const dry = await decompose(r.ctx, { config: r.config, scope: ['shop/**'], dryRun: true });
     assert.deepEqual(dry.recommendations.map((x) => x.id), ids);
-    // A different driver set is a different recommendation and takes a new id.
+    // A different driver set is a different recommendation and takes a new id, except a
+    // retained candidate whose selection did not change: it keeps its record (#597).
     const driven = await decompose(r.ctx, { config: r.config, scope: ['shop/**'], drivers: ['build_time'] });
-    assert.ok(driven.recommendations.every((x) => !ids.includes(x.id)));
+    const was = new Map(first.recommendations.map((x) => [x.name, x]));
+    for (const x of driven.recommendations) assert.equal(ids.includes(x.id), x.treatment === 'T0' && was.get(x.name)?.treatment === 'T0', x.name);
+    assert.ok(driven.recommendations.some((x) => ids.includes(x.id)), 'the fixture must retain a candidate');
+    assert.equal(recordFiles().length, files.length + driven.recommendations.filter((x) => !ids.includes(x.id)).length);
+    // Back to no driver: the retained records are found again, so no third set is written.
+    const again = await decompose(r.ctx, { config: r.config, scope: ['shop/**'] });
+    assert.deepEqual(again.recommendations.filter((x) => x.treatment === 'T0').map((x) => x.id).sort(), first.recommendations.filter((x) => x.treatment === 'T0').map((x) => x.id).sort());
   });
 
   test('the record carries fingerprint, graph generation, scope, names, metrics and evidence', async () => {

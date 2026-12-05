@@ -148,9 +148,10 @@ export function requiresDataFirst(treatment, signals, stale) {
  * @param {object} p.signals measured signals for the candidate (vocabulary names)
  * @param {string[]} p.drivers recorded driver ids
  * @param {Set<string>} [p.stale] signals measured on expired evidence: never enough on their own to favour a treatment
+ * @param {Set<string>} [p.lowSupport] signals measured on too few files: never enough on their own to favour a treatment
  * @returns recommendation core (treatment, evaluations, rejected, gaps, confidence)
  */
-export function selectTreatment({ target, signals: given, drivers, thresholds = {}, relative = {}, stale = new Set(), retainBecause = null }) {
+export function selectTreatment({ target, signals: given, drivers, thresholds = {}, relative = {}, stale = new Set(), lowSupport = new Set(), retainBecause = null }) {
   const signals = given;
   const cards = new Map([...treatmentCards(target)].map(([t, c]) => [t, withThresholds(c, thresholds, relative)]));
   // Missing tests do not rule out a behaviour-preserving treatment; they put a
@@ -171,11 +172,13 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
     evaluations.push({ treatment: t, card: c.id, ...actual });
   }
   // A treatment favoured only by stale signals is not shown to fit: expired evidence alone decides nothing (#239).
+  // Nor does a signal measured on too few files (#597).
   for (const e of evaluations) {
     const favour = e.checked.filter((x) => x.kind === 'applicability' && x.result === 'true').map((x) => x.predicate.metric);
-    if (e.fit === 'fits' && favour.every((m) => stale.has(m))) {
+    if (e.fit === 'fits' && favour.every((m) => stale.has(m) || lowSupport.has(m))) {
       e.fit = 'insufficient_evidence';
-      e.stale_only = `favoured only by expired evidence: ${favour.join(', ')}`;
+      e.stale_only = favour.every((m) => stale.has(m)) ? `favoured only by expired evidence: ${favour.join(', ')}`
+        : `favoured only by low-support or expired signals (low-support: measured on fewer files than decomposition.min_candidate_files): ${favour.join(', ')}`;
       e.reasons = [...e.reasons.filter((r) => !r.startsWith('favouring signals')), e.stale_only];
     }
   }
@@ -263,7 +266,7 @@ export function selectTreatment({ target, signals: given, drivers, thresholds = 
     card: (dataFirst ? t6 : chosen)?.card ?? retain?.card ?? 'decomposition.retain',
     serves: chosen?.serves ?? [],
     drivers_not_served,
-    favoring_signals: favouring.map((c) => ({ signal: c.predicate.metric, value: c.value, source: `measured (${c.id})`, ...(stale.has(c.predicate.metric) ? { stale: true } : {}) })),
+    favoring_signals: favouring.map((c) => ({ signal: c.predicate.metric, value: c.value, source: `measured (${c.id})`, ...(stale.has(c.predicate.metric) ? { stale: true } : {}), ...(lowSupport.has(c.predicate.metric) ? { low_support: true } : {}) })),
     contraindications_checked: (dataFirst ? t6 : chosen ?? retain)?.checked.filter((c) => c.kind === 'contraindication').map((c) => ({ id: c.id, result: c.result === 'true' ? 'fail' : c.result === 'false' ? 'pass' : 'unknown', value: c.value })) ?? [],
     rejected_treatments: rejected,
     evidence_gaps: gaps,

@@ -1,5 +1,5 @@
 // /unknot:decompose [scope] [--target backend|frontend|auto] [--driver id]... (spec §15A.11)
-//   decompose list                 saved records: stale when the graph was rebuilt since, superseded when replaced
+//   decompose list [--treatment T] saved records: stale when the graph was rebuilt since, superseded when replaced
 //   decompose show <DEC-id>        one record, with its readiness table
 //   decompose prune [--dry-run]    remove superseded records (never one a campaign or slice references)
 //   --summary                      one line per candidate
@@ -23,7 +23,7 @@ import { open } from './_shared.mjs';
 
 const DRIVER_IDS = recommendationSchema.$defs.driver.enum;
 const DRIVER_LIST = DRIVER_IDS.join(', ');
-export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | compare --context-map <file> [--json] | workflows <manifest.json> | list | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
+export const USAGE = `usage: unknot decompose [scope] [--target backend|frontend|auto] [--driver id]... [--driver-source id=url]... [--driver-quote id=text]... [--drivers-file json] [--summary] | compare <scenario.json> | compare --context-map <file> [--json] | workflows <manifest.json> | list [--treatment T0..T9] | show <DEC-id> [--json] | prune [--dry-run]\n  --driver IDs: ${DRIVER_LIST}`;
 
 // The share of a candidate's files its name stands for (#393), so a name never overstates its content.
 const shareOf = (r) => (r.name_share !== undefined && r.name_share < 1 ? ` (name covers ${Math.round(r.name_share * 100)}% of files)` : '');
@@ -33,6 +33,9 @@ const BOOLEAN_FLAGS = ['json', 'full', 'summary', 'dry_run'];
 
 const cell = (v) => (v === null || v === undefined ? 'unmeasured' : String(v));
 const counted = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+
+/** Text output lists actionable records; retained ones are a count with the command that lists them (#597). */
+const retainedLine = (n, dryRun) => `${counted(n, 'candidate')} retained (no change recommended): ${dryRun ? 'listed in --json (a dry run saves no records)' : 'unknot decompose list --treatment T0'}`;
 
 function unitCounts(units) {
   const files = units.filter((id) => id.startsWith('module:')).length;
@@ -247,7 +250,8 @@ export async function run({ positional, flags }) {
   }
   const sub = ['list', 'show', 'prune'].includes(rest[0]) ? rest.shift() : null;
   if (sub === 'list') {
-    const rows = listRecords(ctx);
+    const rows = listRecords(ctx, { minFiles: config.decomposition.min_candidate_files })
+      .filter((r) => typeof flags.treatment !== 'string' || r.treatment === flags.treatment);
     if (flags.json) return output(rows, { json: true });
     return output(table(rows.map((r) => ({ ...r, name: `${r.name}${shareOf(r)}${layerShare(r)}`, files: r.size, stale: r.stale === null ? '?' : r.stale ? 'stale' : '', superseded: r.superseded ? 'superseded' : '', replaces: r.supersedes ?? '', why: r.superseded ?? '' })), ['id', 'name', 'target', 'treatment', 'confidence', 'readiness', 'files', 'stale', 'superseded', 'replaces', 'why']));
   }
@@ -275,11 +279,12 @@ export async function run({ positional, flags }) {
       for (const n of notices) process.stderr.write(`unknot: ${n}\n`);
       return output(lines, { json: true });
     }
-    const out = lines.map((l) => `${l.id}  ${l.name}${shareOf(l)}${layerShare(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}  readiness ${l.readiness}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
-    const sequence = res.sequence.map((s) => s.step === 'enable'
+    const retained = lines.filter((l) => l.treatment === 'T0').length;
+    const out = lines.filter((l) => l.treatment !== 'T0').map((l) => `${l.id}  ${l.name}${shareOf(l)}${layerShare(l)}  ${counted(l.size, 'file')}  ${l.treatment}  ${l.confidence}  readiness ${l.readiness}${l.next_rejected ? `  | ${l.next_rejected}` : ''}`);
+    const sequence = res.sequence.filter((s) => s.step === 'enable' || s.treatment !== 'T0').map((s) => s.step === 'enable'
       ? `  Wave 0  ${s.id}  ${s.name}  enable ${s.enable.join(' and ')}`
       : `  Wave ${s.wave}  ${s.id}  ${s.name}  ${s.treatment}  pain ${s.pain}${s.depends_on.length ? `  depends on ${s.depends_on.join(', ')}` : ''}${s.cycle ? '  coordinate cycle members' : ''}`);
-    return output([...notices, ...(provenanceNotice(res) ? [provenanceNotice(res)] : []), ...(res.warning ? [res.warning] : []), ...(out.length ? out : ['(no candidates)']), '', 'Sequence:', ...(sequence.length ? sequence : ['  (no candidates)'])].join('\n'));
+    return output([...notices, ...(provenanceNotice(res) ? [provenanceNotice(res)] : []), ...(res.warning ? [res.warning] : []), ...(out.length ? out : [lines.length ? '(no actionable candidates)' : '(no candidates)']), ...(retained ? [retainedLine(retained, res.dry_run)] : []), '', 'Sequence:', ...(sequence.length ? sequence : ['  (no candidates)'])].join('\n'));
   }
   if (flags.json) return output({ ...(flags.full ? res : { ...res, details: undefined }), notices }, { json: true });
   const lines = [...notices, ...(notices.length ? [''] : [])];
@@ -296,7 +301,9 @@ export async function run({ positional, flags }) {
       for (const { a, b, shared, degree } of pairs.slice(0, 10)) lines.push(`    ${names.get(a) ?? a} ↔ ${names.get(b) ?? b}  ${shared} shared commits, degree ${degree.toFixed(3)}`);
     }
   }
-  lines.push('', table(res.recommendations.map((r) => ({ ...r, candidate: r.candidate + layerShare(r), files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'readiness', 'sequence', 'confidence']));
+  const retained = res.recommendations.filter((r) => r.treatment === 'T0').length;
+  lines.push('', table(res.recommendations.filter((r) => r.treatment !== 'T0').map((r) => ({ ...r, candidate: r.candidate + layerShare(r), files: r.size, sequence: r.sequence.join('→') })), ['id', 'target', 'candidate', 'files', 'treatment', 'readiness', 'sequence', 'confidence']));
+  if (retained) lines.push(retainedLine(retained, res.dry_run));
   lines.push('', res.dry_run ? 'Dry run: ids shown are the records a real run would overwrite; "new" gets an id when written.' : 'Details: unknot decompose show <DEC-id> · .unknot/decompositions/<DEC-id>.json · Next: /unknot:plan "<objective>" to turn a recommendation into a campaign.');
   output(lines.join('\n'));
 }

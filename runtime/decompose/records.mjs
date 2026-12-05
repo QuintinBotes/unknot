@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { UnknotError } from '../core/errors.mjs';
 import { upgradeDecomposition } from '../state/upgrade.mjs';
-import { compareReadiness } from './readiness.mjs';
+import { rankBy } from './readiness.mjs';
 import { INVASIVENESS } from './select.mjs';
 
 const ID = /^DEC-\d{4,}$/;
@@ -146,10 +146,10 @@ export function referencedIds(ctx) {
 }
 
 /** One row per saved record; `stale` when the graph was rebuilt since it was written. */
-export function listRecords(ctx) {
+export function listRecords(ctx, { minFiles } = {}) {
   const all = loadRecords(ctx);
   const gen = currentGeneration(ctx);
-  return all.sort(compareReadiness).map((r) => ({
+  return all.sort(rankBy(minFiles)).map((r) => ({
     id: r.id,
     name: r.candidate.name ?? '',
     ...(r.candidate.name_share !== undefined && { name_share: r.candidate.name_share }),
