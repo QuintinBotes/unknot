@@ -310,7 +310,7 @@ export function memberAttrs(r) {
 
 /** The link-only attributes of memberAttrs; `public_members` stays (the derived public surface reads it). */
 export function dropMemberAttrs(a) {
-  for (const k of ['refs', 'decl_only', 'decl_public', 'decl_wired', 'words', 'acc', 'member_calls', 'type_bases', 'public_owners']) delete a[k];
+  for (const k of ['refs', 'attr_refs', 'decl_only', 'decl_public', 'decl_wired', 'words', 'acc', 'member_calls', 'type_bases', 'public_owners']) delete a[k];
 }
 
 /**
