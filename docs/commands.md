@@ -237,7 +237,7 @@ For C#, Java and Kotlin dependency cycles, advice focuses on type and build boun
 
 ### `unknot decompose [scope...]`, `decompose list`, `decompose show <DEC-id>`, `decompose prune`
 
-See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<namespace>` or `seed:<module or type>~N`, as for every command; a scope that matches nothing writes no records and says so. A candidate that comes back unchanged (same target, drivers and members) keeps its DEC id. `list` shows the saved records (stale when the graph changed since; superseded, with the reason, when an older version wrote it or a later run replaced it); `prune [--dry-run]` removes the superseded records and says which, keeping any that a campaign or slice references; `show` prints one with its metrics, evidence, rejections and readiness table. Sizes in `list`, `show` and `--summary` count files. The run summary reports top-level recommendation counts and lists drill-down counts separately.
+See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<namespace>` or `seed:<module or type>~N`, as for every command; a scope that matches nothing writes no records and says so. A candidate that comes back unchanged (same target, drivers and members) keeps its DEC id. Text output lists actionable records and counts the retained (T0) ones; `--json` lists all. `list [--treatment <T>]` shows the saved records, or those with one treatment (stale when the graph changed since; superseded, with the reason, when an older version wrote it or a later run replaced it); `prune [--dry-run]` removes the superseded records and says which, keeping any that a campaign or slice references; `show` prints one with its metrics, evidence, rejections and readiness table. Sizes in `list`, `show` and `--summary` count files. The run summary reports top-level recommendation counts and lists drill-down counts separately.
 
 | Flag | Meaning |
 |---|---|
@@ -245,7 +245,7 @@ See [decomposition.md](decomposition.md). Scope entries are paths, globs, `ns:<n
 | `--driver <id>` | Record a driver for this run. Repeatable. Drivers in `decomposition.drivers` are always included. Run `unknot decompose --help` for the valid IDs. An unknown ID fails with `UK_USAGE` before analysis. |
 | `--driver-source <id>=<url or document>`, `--driver-quote <id>="<sentence>"` | Where the person's driver comes from, recorded as `driver_provenance`. Repeatable, one per driver; without `<id>=` the value applies to every `--driver` on the command line. A rerun carries a source and driver-specific quote forward for the same driver, noted as `carried_from`. A quote repeated across drivers is flagged as unspecific. |
 | `--drivers-file <json>` | Drivers with their `source` and `quote` in a small file: `[{"driver": "<id>", "source": "...", "quote": "..."}]` or `{"<id>": {...}}`. Flags override the file. |
-| `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. |
+| `--summary` | One line per candidate: id, name, size, treatment, confidence, and why the next more invasive treatment was rejected. The text shows actionable candidates and a count of retained ones; `--summary --json` lists all. |
 | `--dry-run` | Compute and print; write no records and allocate no ids. |
 | `--json`, `--full` | JSON summary, including pairwise co-change when measured. `--full` adds per-recommendation details and candidate IDs. |
 
