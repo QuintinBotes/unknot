@@ -836,6 +836,7 @@ export function analyze(lx, lang) {
       const bodyFrom = f.bodyStart;
       const body = code.slice(bodyFrom, f.end + 1);
       const nestFrom = code[bodyFrom] === '{' ? bodyFrom + 1 : bodyFrom;
+      const prefix = f.prefix ?? code.slice(startLineOff, f.nameOff);
       funcs.push({
         name: f.name,
         owner: f.owner ?? null,
@@ -846,7 +847,8 @@ export function analyze(lx, lang) {
         valueParams: valueParams(f.params, lang),
         cyclomatic: cyclomatic(body, lang),
         maxNesting: braceNesting(code, pm, nestFrom, f.end),
-        exported: exportedFor(lang, f.name, f.prefix ?? code.slice(startLineOff, f.nameOff)),
+        exported: exportedFor(lang, f.name, prefix),
+        static: /\bstatic\b/.test(prefix),
         body,
       });
     };
