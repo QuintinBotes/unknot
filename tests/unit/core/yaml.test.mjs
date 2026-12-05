@@ -371,11 +371,27 @@ test('alias expansion budget and billion laughs', () => {
   const t0 = performance.now();
   rejects(bomb, {}, /alias expansion/);
   assert.ok(performance.now() - t0 < 100, 'bomb must be rejected quickly');
-  const flatBomb = `base: &b [${Array(100).fill('0').join(',')}]\n${Array.from({ length: 200 }, (_, i) => `k${i}: *b`).join('\n')}\n`;
+  // Linear reuse within 100 times the nodes written parses (#598); beyond that it is refused.
+  const flat = (size) => `base: &b [${Array(size).fill('0').join(',')}]\n${Array.from({ length: 200 }, (_, i) => `k${i}: *b`).join('\n')}\n`;
+  assert.equal(Object.keys(parseYAML(flat(100))).length, 201);
+  rejects(flat(100), { maxAliasExpansion: 10000 }, /alias expansion exceeds the budget of 10000 nodes/);
+  const flatBomb = flat(1000);
   rejects(flatBomb, {}, /alias expansion/);
-  assert.equal(Object.keys(parseYAML(flatBomb, { maxAliasExpansion: 100000 })).length, 201);
+  assert.equal(Object.keys(parseYAML(flatBomb, { maxAliasExpansion: 300000 })).length, 201);
   assert.deepEqual(parseYAML('a: &a [1,2]\nb: *a', { maxAliasExpansion: 10 }), { a: [1, 2], b: [1, 2] });
   rejects('a: &a [1,2]\nb: *a\nc: *a', { maxAliasExpansion: 5 }, /alias expansion/);
+});
+
+test('linear anchor reuse in a large workflow parses within a budget scaled to the file (#598)', () => {
+  // As .github/workflows/pr-win32-test.yml in vscode: one long `steps` anchor reused by 16 jobs.
+  const step = (i) => `      - name: Step ${i}\n        if: always()\n        shell: pwsh\n        env:\n          STEP: "${i}"\n          VSCODE_ARCH: x64\n        run: |\n          echo step ${i}\n`;
+  const jobs = [`  job0:\n    runs-on: windows-latest\n    steps: &steps\n${Array.from({ length: 90 }, (_, i) => step(i)).join('')}`];
+  for (let j = 1; j <= 16; j++) jobs.push(`  job${j}:\n    runs-on: windows-latest\n    steps: *steps\n`);
+  const workflow = `name: Test\non: [pull_request]\njobs:\n${jobs.join('')}`;
+  const doc = parseYAML(workflow);
+  assert.equal(Object.keys(doc.jobs).length, 17);
+  assert.equal(doc.jobs.job16.steps.length, 90);
+  assert.equal(doc.jobs.job16.steps[89].env.STEP, '89');
 });
 
 test('rejects inconsistent indentation', () => {
