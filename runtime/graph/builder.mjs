@@ -576,7 +576,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     stats.adapters[adapter.id] = { files: fileCount, extracted, cached: fileCount - misses.length };
   }
 
-  if (staged) globalThis.gc?.();
+  globalThis.gc?.();
   lap('extraction_ms', 'all_facts');
   // Before linking, which may change facts: coverage counts them as extracted.
   const failedExtractions = new Set(failures.map((f) => f.path));
@@ -656,10 +656,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   for (let i = 0; i < linkedEnd; i++) if (inPage.has(global[i])) pageAt[i] = 1;
   // A linker that replaces or extends a file's facts (a retraction, an ORM table) changes its page.
   const mutated = perFile.mutated();
-  if (staged) {
-    ctx.store.db.exec('PRAGMA shrink_memory');
-    globalThis.gc?.();
-  }
+  if (staged) ctx.store.db.exec('PRAGMA shrink_memory');
+  globalThis.gc?.();
   lap('link_ms', 'discovery');
   const readText = evidenceReader(ctx, config);
   // Discovery is cached like extraction: keyed by everything its result can depend on
@@ -816,7 +814,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
   }
   flat = null;
   perFile.release();
-  if (staged) globalThis.gc?.();
+  globalThis.gc?.();
   lap('discovery_ms', 'history');
   let historyStats = null;
   let historyChanges;
@@ -865,7 +863,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     }
   } else if (history) historyStats = { commits: 0, co_change_pairs: null, ignored_large_commits: 0, unmeasured: 'there is no history: the directory is not a git repository' };
 
-  if (staged) globalThis.gc?.();
+  globalThis.gc?.();
   lap('history_ms', 'coverage');
   notes.push(...scopes.notes);
   const ps = parseScope(givenScope);
@@ -954,10 +952,8 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     inPage.clear();
     repack(ctx.store, byFile.repack);
     refs.save(new Set([...failures, ...unparsed.values()].map((f) => f.path)));
-    if (staged) {
-      ctx.store.db.exec('PRAGMA shrink_memory');
-      globalThis.gc?.();
-    }
+    if (staged) ctx.store.db.exec('PRAGMA shrink_memory');
+    globalThis.gc?.();
     lap('projection_ms', 'derived');
     ctx.store.meta('mapped_scopes', JSON.stringify(scopes.record));
     // Decompose reads it: co-change that could not be measured is unmeasured, not zero (#78).
@@ -978,7 +974,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
         else writeDerived(ctx, Graph.fromStore(ctx.store, { edgeTypes: DERIVED_EDGE_TYPES }), projection.generation, layers);
       }
     }
-    if (staged) globalThis.gc?.();
+    globalThis.gc?.();
     lap('derived_ms', 'publish');
     const summary = {
       mode,

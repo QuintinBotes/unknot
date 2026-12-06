@@ -3,7 +3,6 @@ import { totalmem } from 'node:os';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { UnknotError } from '../core/errors.mjs';
-import { usesMapStaging } from '../state/map-staging.mjs';
 import { withSpan } from '../telemetry/otel.mjs';
 import { MAP_PHASES, SAMPLE_INTERVAL_MS } from './map-memory.mjs';
 
@@ -60,8 +59,8 @@ function runWorker({ root, paths, projectId, store }, { onProgress, ...options }
   const heapMb = budgeted && !hasHeapLimit(execArgv, process.env.NODE_OPTIONS ?? '')
     ? Math.max(512, Math.floor(budget - 1024)) : null; // ~1 GiB of the budget stays for SQLite, buffers and native memory
   if (heapMb !== null) execArgv.push(`--max-old-space-size=${heapMb}`);
-  // The actual staging decision needs the census, which runs in the worker.
-  if (usesMapStaging(store, options) && !execArgv.includes('--expose-gc')) execArgv.push('--expose-gc');
+  // Every map collects between phases: under a heap limit of half the RAM, V8 otherwise carries linking's garbage into projection (#622).
+  if (!execArgv.includes('--expose-gc')) execArgv.push('--expose-gc');
   const child = fork(new URL('./map-worker.mjs', import.meta.url), {
     detached: true,
     execArgv,
