@@ -160,22 +160,33 @@ test('an edge an edited page states is merged again from every page stating it, 
   }
 });
 
-test('a change of every page merges without narrowing, and a small one narrows (#145 memory guard)', () => {
+test('a change of most facts is projected again whole, and a small one narrows (#145 memory guard, #622)', () => {
   // Narrowing looks up each touched edge and keeps an id per fact of the changed pages: on a change of every page of a
-  // large repository (an adapter release) that held gigabytes. Past SMALL_CHANGE facts the projection merges as before.
+  // large repository (an adapter release) that held gigabytes. Past SMALL_CHANGE facts and a quarter of all facts, the
+  // projection sorts and merges every fact again (projectBulk), and keeps the rows and payloads of unchanged pages.
   const opts = { commit: 'c', observedAt: '2026-01-01T00:00:00Z' };
   const at = prov({ source_type: 'ast', source_ref: 'x:1', extractor: 'test' });
   const page = (path, v, n) => ({ sig: `${v}`, facts: () => [nodeFact('module', path, { path, attrs: { v } }, at),
     ...Array.from({ length: n }, (_, i) => edgeFact('IMPORTS', `module:${path}`, `module:dep${i}`, { v }, at))] });
-  const inp = (v, n) => ({ epoch: 'e', sections: [{ id: '', pages: new Map(['src/a.x', 'src/b.x'].map((p) => [p, page(p, p === 'src/a.x' || n > 100 ? v : 0, n)])), rest: [] }] });
-  for (const [n, narrowed] of [[10, true], [12000, false]]) {
-    const ctx = openProject(mkTmp(join(tmpdir(), 'uk-pages-big-')), { create: true });
-    project(ctx, inp(0, n), opts);
-    assert.equal(project(ctx, inp(1, n), opts).narrowed, narrowed, `${n} edges a page`);
+  const inp = (n, versions) => ({ epoch: 'e', sections: [{ id: '', pages: new Map(['src/a.x', 'src/b.x', 'src/c.x'].map((p, i) => [p, page(p, versions[i], n)])),
+    rest: [nodeFact('package', 'pkg', {}, at)] }] });
+  const same = (ctx, input, label) => {
     const cold = openProject(mkTmp(join(tmpdir(), 'uk-pages-big-cold-')), { create: true });
-    project(cold, inp(1, n), opts);
-    assert.deepEqual(rows(ctx), rows(cold));
-    ctx.store.close();
+    project(cold, input, opts);
+    assert.deepEqual(rows(ctx), rows(cold), label);
     cold.store.close();
+  };
+  // [edges a page, the pages' versions, narrowed, projected whole]
+  for (const steps of [[[10, [1, 0, 0], true, false]], [[12000, [1, 1, 0], undefined, true], [12000, [1, 1, 1], false, false], [12000, [1, 1, 1], undefined, false]]]) {
+    const ctx = openProject(mkTmp(join(tmpdir(), 'uk-pages-big-')), { create: true });
+    project(ctx, inp(steps[0][0], [0, 0, 0]), opts);
+    for (const [n, versions, narrowed, whole] of steps) {
+      const got = project(ctx, inp(n, versions), opts);
+      const label = `${n} edges a page, versions ${versions}`;
+      assert.equal(got.narrowed, narrowed, label);
+      assert.equal(got.matched, whole ? 'store' : 'runs', label);
+      same(ctx, inp(n, versions), label);
+    }
+    ctx.store.close();
   }
 });

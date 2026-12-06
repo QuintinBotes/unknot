@@ -1510,6 +1510,12 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
 
 // The most facts a projection's change adds, drops or recounts for it to narrow what it merges again (prepareProjection).
 const SMALL_CHANGE = 20000;
+// A change to more than 1/BULK_SHARE of the facts (and more than SMALL_CHANGE) is projected again whole (projectBulk).
+// At 538k edges, a change to 56% of the facts took half the time it took incrementally.
+const BULK_SHARE = 4;
+// SQLite's page caches in a bulk projection (KiB): larger ones were no faster, and raised its peak above linking's.
+const BULK_CACHE_KIB = 32 * 1024;
+const BULK_TEMP_CACHE_KIB = 16 * 1024;
 // SQLite's page cache while a projection writes (KiB): at 538k edges 64 MiB halved the system time of
 // projection and took a third off its wall time; 256 MiB did no better (#622).
 const PROJECTION_CACHE_KIB = 64 * 1024;
@@ -1544,20 +1550,7 @@ export function project(ctx, input, options) {
   const rebind = Boolean(options.staged && prior !== null && store.meta(FACT_REBIND));
   if (rebind || (options.staged && prior === null
       && !store.get('SELECT 1 FROM fact_lookup UNION ALL SELECT 1 FROM node_rows UNION ALL SELECT 1 FROM edge_rows LIMIT 1'))) {
-    const next = Number(prior) + 1;
-    options.commitEvidence?.();
-    const projected = projectCold(store, input, {
-      generation: next, labelOf, placeholderType: PLACEHOLDER_TYPE, rebind,
-      payloads: factPageWriter(store, { ...options, generation: next, stagedRebind: rebind }),
-    });
-    const changed = projected.changed ?? true;
-    const generation = changed ? next : Number(prior);
-    const counts = { generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n };
-    store.meta('generation', generation);
-    store.meta(COUNTS, JSON.stringify(counts));
-    store.meta('mapped_commit', options.commit ?? '');
-    store.meta('mapped_at', options.observedAt);
-    return { ...projected, ...counts, from: prior === null ? null : Number(prior), changed };
+    return projectWhole(store, input, options, rebind);
   }
   compactPriorRuns(store);
   // A large change updates rows all over the fact and graph tables, one statement each. In the
@@ -1569,12 +1562,50 @@ export function project(ctx, input, options) {
     // Run IDs, duplicate counts and digests must all describe one generation.
     // Plan under a read snapshot; another map can publish while we are planning.
     const plan = store.tx(prepare, { deferred: true });
+    const current = () => (store.meta('generation') !== plan.gen0 || store.meta(KEYS_STAMP) !== plan.stamp ? prepare() : plan);
+    if (plan.bulk) return projectBulk(store, () => projectWhole(store, input, options, true, current().known));
     return store.tx(() => {
-      if (store.meta('generation') !== plan.gen0 || store.meta(KEYS_STAMP) !== plan.stamp) return prepare().publish();
-      return plan.publish();
+      const now = current();
+      return now.bulk ? projectWhole(store, input, options, true, now.known) : now.publish();
     });
   } finally {
     store.db.exec(`PRAGMA main.cache_size=${cacheSize}`);
+  }
+}
+
+/** Every fact merged again in sorted order (cold-projection.mjs); `rebind` compares each row with the stored one. */
+function projectWhole(store, input, options, rebind, known = null) {
+  const prior = store.meta('generation');
+  const next = Number(prior) + 1;
+  options.commitEvidence?.();
+  const sections = Array.isArray(input) ? { epoch: '', sections: [{ id: '', pages: null, rest: input }] } : input;
+  const projected = projectCold(store, sections, {
+    generation: next, labelOf, placeholderType: PLACEHOLDER_TYPE, rebind, known,
+    payloads: factPageWriter(store, { ...options, generation: next, stagedRebind: rebind }),
+  });
+  const changed = projected.changed ?? true;
+  const generation = changed ? next : Number(prior);
+  const counts = { generation, nodes: store.get('SELECT COUNT(*) AS n FROM nodes').n, edges: store.get('SELECT COUNT(*) AS n FROM edge_rows').n };
+  store.meta('generation', generation);
+  store.meta(COUNTS, JSON.stringify(counts));
+  store.meta('mapped_commit', options.commit ?? '');
+  store.meta('mapped_at', options.observedAt);
+  return { ...projected, ...counts, from: prior === null ? null : Number(prior), changed };
+}
+
+// A change to most facts is merged again whole: sorted on disk and compared set-based, in bounded memory (#622).
+// Its temporary tables go to a file (SQLite switches that only outside a transaction; a staged map's already do).
+function projectBulk(store, write) {
+  const outside = !store.depth;
+  const temp = store.get('PRAGMA temp_store').temp_store;
+  const tempCache = store.get('PRAGMA temp.cache_size').cache_size;
+  if (outside) store.db.exec('PRAGMA temp_store=FILE');
+  store.db.exec(`PRAGMA main.cache_size=-${BULK_CACHE_KIB}; PRAGMA temp.cache_size=-${BULK_TEMP_CACHE_KIB}`);
+  try {
+    return store.tx(write);
+  } finally {
+    if (outside) store.db.exec(`PRAGMA temp_store=${temp}`);
+    store.db.exec(`PRAGMA temp.cache_size=${tempCache}`);
   }
 }
 
@@ -1582,7 +1613,8 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const stamp = store.meta(KEYS_STAMP);
   const gen0 = store.meta('generation');
   const generation0 = Number(gen0 ?? 0);
-  const runs = projectionChanges(store, input, gen0, stamp);
+  const runs = projectionChanges(store, input, gen0, stamp, (changed, count) => changed > SMALL_CHANGE && changed * BULK_SHARE > count);
+  if (runs.bulk) return { gen0, stamp, bulk: true, known: runs.known };
   const { fresh, staleIds, recount, matched } = runs;
   const touchedNodes = new Set();
   const touchedEdges = new Map(); // edge id → [type, from, to]
@@ -1600,7 +1632,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     const r = getStale.get(factIdKey(id));
     if (r) touch(r.kind, r.subject, r.predicate, r.object);
   }
-  const changed = !!(fresh.length || staleIds.length || recount.length) || gen0 == null;
+  const changed = Boolean(fresh.length || staleIds.length || recount.length);
   // Counted again when the kept counts are not this generation's (another release wrote it).
   let counts = null;
   try { counts = JSON.parse(store.meta(COUNTS) ?? 'null'); } catch { /* counted below */ }
@@ -1622,14 +1654,14 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
   const stale = new Set(staleIds);
   // An edge into a touched node of that kind comes and goes with it: its evidence on unread pages is found by target.
   const into = store.db.prepare(`SELECT id, subject, predicate FROM facts_by_key WHERE object_key=${edgeNameId} AND kind = 'edge'`);
-  // The narrowing below (#145) spares a small change reading every page of a project; a large one (a release that
-  // changes every page) merges as before, without its lookups per node and edge or what they hold in memory.
-  const small = !runs.full && fresh.length + staleIds.length + recount.length <= SMALL_CHANGE;
+  // The narrowing below (#145) spares a small change reading every page of a project; a larger one (short of a bulk
+  // projection) merges as before, without its lookups per node and edge or what they hold in memory.
+  const small = fresh.length + staleIds.length + recount.length <= SMALL_CHANGE;
   // A node that was real and stays so (a fresh fact states it) keeps the edges into it: reading them again would read
   // every page holding such an edge's source, every file of a project for its CONTAINS edge.
   const stated = new Set(small ? fresh.filter(({ f }) => f.kind === 'node').map(({ f }) => f.id) : []);
   const real = store.db.prepare(`SELECT 1 AS ok FROM nodes WHERE ${textBind('id')}`);
-  if (!runs.full) for (const id of [...touchedNodes]) if (invalidEnd(id) && !(stated.has(id) && real.get(id))) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
+  for (const id of [...touchedNodes]) if (invalidEnd(id) && !(stated.has(id) && real.get(id))) for (const r of into.all(id)) if (!stale.has(r.id)) touch('edge', r.subject, r.predicate, id);
   // Pass 2: merge the facts of every touched node and edge, in fact order (the merge depends on it).
   const nodes = new Map();
   const edges = new Map();
@@ -1648,7 +1680,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
       if (!recheck.has(from) && list.length <= 64 && list.every(([type, , to]) => edgeFacts.all(to, from, type).every((r) => runs.lone(r.id)))) near.add(from);
     }
   }
-  runs.each(runs.full ? null : new Set([...recheck, ...touchedFrom]), (f, key) => {
+  runs.each(new Set([...recheck, ...touchedFrom]), (f, key) => {
     if (f.kind === 'node') {
       if (!recheck.has(f.id)) return;
       let n = nodes.get(f.id);
@@ -1672,11 +1704,9 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     }
   }, near);
   // An edge into a node from a page not read names it in the facts table.
-  if (!runs.full) {
-    for (const id of recheck) {
-      if (nodes.has(id) || referenced.has(id) || !PLACEHOLDER_TYPE(id)) continue;
-      for (const r of into.all(id)) if (!stale.has(r.id)) { referenced.add(id); break; }
-    }
+  for (const id of recheck) {
+    if (nodes.has(id) || referenced.has(id) || !PLACEHOLDER_TYPE(id)) continue;
+    for (const r of into.all(id)) if (!stale.has(r.id)) { referenced.add(id); break; }
   }
   const db = store.db;
   const getNode = db.prepare(`SELECT * FROM nodes WHERE ${textBind('id')}`);
@@ -1737,7 +1767,7 @@ function prepareProjection(store, input, { commit, observedAt, commitEvidence })
     store.meta(COUNTS, JSON.stringify(counts));
     store.meta('mapped_commit', commit ?? '');
     store.meta('mapped_at', observedAt);
-    return { generation, from: gen0 == null ? null : generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, metadataChunks: runs.metadataChunks, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
+    return { generation, from: generation0, delta, changed: true, narrowed: small, hashed: runs.hashed, matched, metadataChunks: runs.metadataChunks, pages: runs.pages, facts: runs.count, nodes: counts.nodes, edges: counts.edges };
   } };
 }
 
