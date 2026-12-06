@@ -1510,6 +1510,9 @@ function historyFacts(ctx, config, sourcePaths, shallow, cached, head, inputs, p
 
 // The most facts a projection's change adds, drops or recounts for it to narrow what it merges again (prepareProjection).
 const SMALL_CHANGE = 20000;
+// SQLite's page cache while a projection writes (KiB): at 538k edges 64 MiB halved the system time of
+// projection and took a third off its wall time; 256 MiB did no better (#622).
+const PROJECTION_CACHE_KIB = 64 * 1024;
 const PLACEHOLDER_TYPE = (id) => {
   const t = id.slice(0, id.indexOf(':'));
   return t !== 'constant' && NODE_TYPES.has(t) ? t : null; // a constant exists only if its adapter kept it (the cap)
@@ -1557,14 +1560,22 @@ export function project(ctx, input, options) {
     return { ...projected, ...counts, from: prior === null ? null : Number(prior), changed };
   }
   compactPriorRuns(store);
-  const prepare = () => prepareProjection(store, input, options);
-  // Run IDs, duplicate counts and digests must all describe one generation.
-  // Plan under a read snapshot; another map can publish while we are planning.
-  const plan = store.tx(prepare, { deferred: true });
-  return store.tx(() => {
-    if (store.meta('generation') !== plan.gen0 || store.meta(KEYS_STAMP) !== plan.stamp) return prepare().publish();
-    return plan.publish();
-  });
+  // A large change updates rows all over the fact and graph tables, one statement each. In the
+  // default 2 MiB page cache each of them evicts, spills and reads again pages the next one needs (#622).
+  const cacheSize = store.get('PRAGMA main.cache_size').cache_size;
+  store.db.exec(`PRAGMA main.cache_size=-${PROJECTION_CACHE_KIB}`);
+  try {
+    const prepare = () => prepareProjection(store, input, options);
+    // Run IDs, duplicate counts and digests must all describe one generation.
+    // Plan under a read snapshot; another map can publish while we are planning.
+    const plan = store.tx(prepare, { deferred: true });
+    return store.tx(() => {
+      if (store.meta('generation') !== plan.gen0 || store.meta(KEYS_STAMP) !== plan.stamp) return prepare().publish();
+      return plan.publish();
+    });
+  } finally {
+    store.db.exec(`PRAGMA main.cache_size=${cacheSize}`);
+  }
 }
 
 function prepareProjection(store, input, { commit, observedAt, commitEvidence }) {
