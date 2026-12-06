@@ -275,15 +275,17 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   const affected = new Map();
   const entry = (id) => {
     let e = affected.get(id);
-    if (!e) affected.set(id, e = { removed: 0, at: [], sig: null });
+    // `stored`: a row with this id is in the fact lookup, with its `digest` and `copies`.
+    if (!e) affected.set(id, e = { removed: 0, at: [], sig: null, stored: false, digest: null, copies: null, changed: false });
     return e;
   };
-  const removed = new Map(removedPages);
   const removedRest = new Map();
   for (const [h, old] of runs.before) {
     if (runs.copies.get(h) === old.count) continue;
     addPrefixes(removedRest, runs.prefixesOf(h), old.count);
   }
+  // Copied only when facts outside pages went too: a release that changes every page removes one entry per fact.
+  const removed = removedRest.size ? new Map(removedPages) : removedPages;
   for (const [p, n] of removedRest) removed.set(p, (removed.get(p) ?? 0) + n);
   const addedRest = new Map();
   for (const r of runs.runs) {
@@ -305,12 +307,20 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   const staleIds = [];
   const recount = [];
   const duplicates = new Map();
-  const prefixes = new Set(removed.keys());
-  for (const id of affected.keys()) prefixes.add(prefixOf(id));
-  const wanted = [...prefixes];
-  const previous = new Map();
+  // The removed prefixes, then those of the other affected ids, in batches. Each removed prefix is
+  // read once; another may be read twice, which reads the same rows again (#622: no set of them all).
+  function* batches() {
+    let batch = [];
+    for (const p of removed.keys()) if (batch.push(p) === 512) { yield batch; batch = []; }
+    for (const id of affected.keys()) {
+      const p = prefixOf(id);
+      if (!removed.has(p) && batch.push(p) === 512) { yield batch; batch = []; }
+    }
+    if (batch.length) yield batch;
+  }
+  // A stored row is kept on its id's entry, and only for an affected id (#622).
   const located = new Set();
-  for (let i = 0; i < wanted.length; i += 512) {
+  for (const wanted of batches()) {
     // A six-byte prefix bounds a range of packed 12-byte IDs in the fact lookup.
     const matches = store.all(`SELECT p.value AS prefix, f.id, ${factDigestSQL('f.digest')} AS digest, d.blob AS copies
       FROM json_each(?) p CROSS JOIN fact_lookup f
@@ -318,7 +328,7 @@ function delta(store, runs, { removedPages, added, pageIds }) {
       LEFT JOIN file_rows d ON d.path=path.id AND d.adapter=(SELECT id FROM store_keys WHERE key=?)
         AND d.config=(SELECT id FROM store_keys WHERE key=?)
       WHERE f.id_key >= unhex(substr(p.value,3)) AND f.id_key < unhex(substr(p.value,3)||'ffffffffffff00')`,
-      JSON.stringify(wanted.slice(i, i + 512)), DUPLICATES, RUN_FORMAT);
+      JSON.stringify(wanted), DUPLICATES, RUN_FORMAT);
     for (const row of matches) {
       if (removed.has(row.prefix)) {
         if (located.has(row.prefix)) return null;
@@ -326,13 +336,13 @@ function delta(store, runs, { removedPages, added, pageIds }) {
         entry(row.id).removed = removed.get(row.prefix);
         if (removedPages.has(row.prefix)) pageIds.add(row.id);
       }
-      previous.set(row.id, row);
+      const e = affected.get(row.id);
+      if (e) Object.assign(e, { stored: true, digest: row.digest, copies: row.copies });
     }
   }
   if (located.size !== removed.size) return null;
-  const changedIds = new Set();
   for (const [id, e] of affected) {
-    const prev = previous.get(id);
+    const prev = e.stored ? e : null;
     const old = prev ? Number(prev.copies ?? 1) : 0;
     const kept = old - e.removed;
     // The surviving occurrences came from identical runs, so their signatures
@@ -341,14 +351,14 @@ function delta(store, runs, { removedPages, added, pageIds }) {
     const count = kept + e.at.length;
     const sig = e.sig ?? (kept ? prev.digest : null);
     if (count === old && sig === (prev?.digest ?? null)) continue;
-    changedIds.add(id);
+    e.changed = true;
     if (count !== old && (old > 1 || count > 1)) duplicates.set(id, count);
     if (prev && sig !== prev.digest) staleIds.push(id);
     else if (!e.at.length) recount.push(id);
     for (const at of e.at) fresh.push(at);
   }
   fresh.sort((a, b) => a.seq - b.seq);
-  for (const id of pageIds) if (!changedIds.has(id)) recount.push(id);
+  for (const id of pageIds) if (!affected.get(id)?.changed) recount.push(id);
   if (!sameSurvivorOrder(runs, removedRest, addedRest)) {
     // A reordered pair of conflicting signatures can also change the fact
     // row itself. The full comparison writes those observations in order.
@@ -359,7 +369,7 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   }
   // A fact whose one stored copy is on a page projected again: any new copy is on such a page or outside pages, read too.
   // Kept only for a small change: it holds an id per fact of the pages projected again.
-  const lone = pageIds.size <= MAX_LONE ? new Set([...pageIds].filter((id) => Number(previous.get(id)?.copies ?? 1) === 1)) : null;
+  const lone = pageIds.size <= MAX_LONE ? new Set([...pageIds].filter((id) => Number(affected.get(id)?.copies ?? 1) === 1)) : null;
   return { fresh, staleIds, recount, duplicates, lone };
 }
 

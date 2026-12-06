@@ -4,13 +4,14 @@
 // running this script on a stated machine; docs/benchmarks.md records one such run and how to
 // reproduce it.
 //
-//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
+//   node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip|--dense] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--gate] [--release-gate] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]
 //
 // Each map has its own process, so its OS high-water mark excludes fixture setup and other maps.
 // Fixtures are generated under --work (default: the system temp directory) and removed
 // afterwards unless --keep is given.
 // 1m (a million files) runs only when named in --sizes.
 // --csharp-scip uses a C#-heavy fixture with a synthetic SCIP index and working-tree edits.
+// --dense is that fixture with about 40 edges per file: more calls between classes, each resolved by the index (#622).
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -25,6 +26,8 @@ import { document, KIND, ROLE, sym, writeIndex } from '../tests/helpers/scip.mjs
 const here = dirname(fileURLToPath(import.meta.url));
 const SHAPE = JSON.parse(readFileSync(join(here, '..', 'tests', 'fixtures', 'bench', 'shape.json'), 'utf8'));
 const SCIP_SHAPE = { ...SHAPE, languageMix: { cs: 0.9, ts: 0.1 }, incrementalTouchedFiles: 1 };
+// About 40 edges per file, as a C# monolith with a SCIP index has (#622): many calls between classes, each resolved by the index.
+export const DENSE_SHAPE = { ...SCIP_SHAPE, importsPerFile: [12, 18], scipReferences: true };
 
 /** mulberry32: a small seeded PRNG so every machine generates identical repositories. */
 export function prng(seed) {
@@ -175,7 +178,7 @@ export function generateFixture(dir, count, shape = SHAPE) {
       dirs.add(d);
     }
     let source = body(f, rnd, deps);
-    if (shape === SCIP_SHAPE && f.lang === 'cs') {
+    if ((shape === SCIP_SHAPE || shape === DENSE_SHAPE) && f.lang === 'cs') {
       const metric = `Module${f.m}Metric`;
       if (f.idx === 0) source = source.replace('{\n', `{\n    public const string ${metric} = "bench.module.${f.m}";\n`);
       if (f.idx === 1) source = source.replace('{\n', `{\n    public static string MetricName() { return ${peers[0].lay.cls}.${metric}; }\n`);
@@ -187,7 +190,8 @@ export function generateFixture(dir, count, shape = SHAPE) {
   return meta.map((f) => f.rel);
 }
 
-function writeCsharpIndex(dir, paths) {
+/** `references`: the index also resolves each `Cls.Fn0(` call, to the class and to its method. */
+export function writeCsharpIndex(dir, paths, { references = false } = {}) {
   const documents = paths.filter((p) => p.endsWith('.cs')).map((path) => {
     const [, mod, sub, cls] = /^mod(\d+)\/sub(\d+)\/(\w+)\.cs$/.exec(path);
     const lines = readFileSync(join(dir, path), 'utf8').split('\n');
@@ -198,9 +202,17 @@ function writeCsharpIndex(dir, paths) {
       const start = lines[line].indexOf(name);
       return { range: [line, start, start + name.length], symbol, roles: ROLE.Definition };
     };
+    const uses = [];
+    if (references) lines.forEach((l, line) => {
+      for (const m of l.matchAll(/\b(C(\d+)x(\d+)x(\d+))\.Fn0\(/g)) {
+        const target = sym(`Bench.Mod${m[2]}.Sub${m[3]}`, m[1]);
+        const at = m.index + m[1].length + 1;
+        uses.push({ range: [line, m.index, at - 1], symbol: target, roles: ROLE.ReadAccess }, { range: [line, at, at + 3], symbol: target + 'Fn0().' });
+      }
+    });
     return document({
       path,
-      occurrences: [declaration('class ', cls, symbol), declaration('int ', 'Fn0', method)],
+      occurrences: [declaration('class ', cls, symbol), declaration('int ', 'Fn0', method), ...uses],
       symbols: [
         { symbol, kind: KIND.Class, displayName: cls },
         { symbol: method, kind: KIND.Method, displayName: 'Fn0', enclosing: symbol },
@@ -391,7 +403,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
   let failed = false;
   try {
     const t0 = Date.now();
-    const shape = csharpScip ? SCIP_SHAPE : SHAPE;
+    const shape = csharpScip ?? SHAPE;
     const paths = generateFixture(dir, count, shape);
     const generateMs = Date.now() - t0;
     log(`generated ${count} files in ${(generateMs / 1000).toFixed(0)} s`);
@@ -408,7 +420,7 @@ async function runOne(label, count, work, vacuum, budget, staged, verify, verify
     g(dir, 'add', '-A');
     g(dir, 'commit', '-qm', 'config');
     const cfg = loadConfig(ctx);
-    const covered = csharpScip ? writeCsharpIndex(dir, paths) : 0;
+    const covered = csharpScip ? writeCsharpIndex(dir, paths, { references: csharpScip.scipReferences }) : 0;
     const setupMs = Date.now() - t0;
     log(`setup (generate, git) ${(setupMs / 1000).toFixed(0)} s`);
 
@@ -564,6 +576,8 @@ export function toMarkdown(machine, results) {
 async function main() {
   const args = process.argv.slice(2);
   const flag = (k) => args.includes(k);
+  // --dense: the C# SCIP fixture at about 40 edges per file (#622); never in the default tiers.
+  const scipShape = flag('--dense') ? DENSE_SHAPE : flag('--csharp-scip') ? SCIP_SHAPE : null;
   const opt = (k) => (args.includes(k) ? args[args.indexOf(k) + 1] : null);
   const work = opt('--work') ?? os.tmpdir();
   const budget = flag('--max-map-rss-mb') ? Number(opt('--max-map-rss-mb')) : null;
@@ -578,7 +592,7 @@ async function main() {
   if (flag('--keep')) process.env.UNKNOT_BENCH_KEEP = '1';
   if (flag('--child')) {
     const label = opt('--child');
-    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), flag('--csharp-scip'), touchFiles, flag('--full'), repeat))}\n`);
+    process.stdout.write(`${JSON.stringify(await runOne(label, SHAPE.sizes[label], work, flag('--vacuum'), budget, staged, flag('--verify'), flag('--verify-incremental'), scipShape, touchFiles, flag('--full'), repeat))}\n`);
     return;
   }
   let labels = opt('--sizes') ? opt('--sizes').split(',') : ['1k', '10k'];
@@ -597,7 +611,7 @@ async function main() {
     const childArgs = [
       ...(heap ? [`--max-old-space-size=${Number(heap)}`] : []),
       fileURLToPath(import.meta.url), '--child', label, '--work', work,
-      ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip', '--full'].filter(flag),
+      ...['--keep', '--vacuum', '--staged', '--ordinary', '--verify', '--verify-incremental', '--csharp-scip', '--dense', '--full'].filter(flag),
       ...(touchFiles !== null ? ['--touch-files', String(touchFiles)] : []),
       '--repeat', String(repeat),
       ...(budget !== null ? ['--max-map-rss-mb', String(budget)] : []),
@@ -612,7 +626,7 @@ async function main() {
     if (flag('--release-gate')) result.release_gate = gate(result, RELEASE_GATES);
     results.push(result);
     // Keep completed tiers available even if a later tier exceeds its budget.
-    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: flag('--csharp-scip') ? SCIP_SHAPE : SHAPE, gates: { small_tiers: SMALL_TIER_GATES, from_50k: SYNTHETIC_GATES }, results }, null, 2)}\n`);
+    writeFileSync(join(out, 'results.json'), `${JSON.stringify({ machine, shape: scipShape ?? SHAPE, gates: { small_tiers: SMALL_TIER_GATES, from_50k: SYNTHETIC_GATES }, results }, null, 2)}\n`);
     md = toMarkdown(machine, results);
     writeFileSync(join(out, 'results.md'), md);
   }
