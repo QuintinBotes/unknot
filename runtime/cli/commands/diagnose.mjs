@@ -90,6 +90,7 @@ export async function run({ positional, flags }) {
   const lines = [
     `${res.stats.open} open finding(s) from ${res.stats.detectors} detector(s)${res.stats.objective ? ` · objective: ${res.stats.objective}` : ''}; ${res.stats.suppressed} suppressed by decisions, ${res.stats.accepted} accepted.`,
   ];
+  if (res.stats.test_input_skipped) lines.push(`${res.stats.test_input_skipped} infrastructure file(s) skipped as test input (fixtures, testdata, test paths).`);
   if (base) lines.push(`${found.length} new compared with ${ref} (${commit.slice(0, 12)}, which has ${base.findings}).`);
   if (base && (tree.failure_count || base.failures)) lines.push(`Not every file could be read (${tree.failure_count ?? 0} in the tree, ${base.failures} in the base): a finding there may be missing or reported as new.`);
   if (failOn !== null) lines.push(`--fail-on ${failOn}: ${failed ? 'FAILED' : 'passed'}.`);
@@ -113,6 +114,7 @@ export async function run({ positional, flags }) {
   if (gaps.length) lines.push('', 'Analysis coverage gaps:', ...gaps);
   if (res.analysis?.contributor_gap && !res.analysis.history_gap) lines.push('', `Contributor counts unmeasured: ${res.analysis.contributor_gap}.`);
   if (res.analysis?.history_gap) lines.push('', `Change frequency and contributor counts unmeasured: ${res.analysis.history_gap}.`);
+  if (res.analysis?.generated_functions) lines.push('', `${res.analysis.generated_functions} generated function(s) skipped by the size and complexity detectors.`);
   if (res.analysis?.held_open) lines.push('', `${res.analysis.held_open.findings.length} history-dependent finding(s) left open (${res.analysis.held_open.reason}).`);
   if (res.errors.length) lines.push('', `Detector problems (reported, not hidden): ${res.errors.map((e) => `${e.detector}: ${e.error}`).join('; ')}`);
   lines.push('', 'Next: unknot explain <F-id> for evidence, uncertainty, alternatives and pattern fit.');

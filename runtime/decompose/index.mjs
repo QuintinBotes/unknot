@@ -26,7 +26,7 @@ import { typeAffinity } from './drill-down.mjs';
 import { analyzeFrontend, isFrontendModule } from './frontend.mjs';
 import { fingerprintIndex, fingerprintOf, currentGeneration, flagUnspecificQuotes, loadRecords, predecessorOf } from './records.mjs';
 import { capConfidence, daysBetween, runtimeSummary } from './runtime-evidence.mjs';
-import { compareReadiness, extractionReadiness } from './readiness.mjs';
+import { extractionReadiness, rankBy } from './readiness.mjs';
 import { sequenceCandidates, valueTierMatcher } from './sequence.mjs';
 import { EXPOSE_EVENTS_CARD, readinessFor, relativeLimits, selectTreatment } from './select.mjs';
 import { toolingPackages } from './tooling.mjs';
@@ -350,6 +350,9 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
   disambiguate(work.map((w) => w.cand));
   const known = fingerprintIndex(ctx);
   const prior = loadRecords(ctx);
+  // A retained boundary keeps its record when only the drivers changed (#597): same target and members, no driver in the key.
+  const memberKey = (target, modules) => fingerprintOf({ target, drivers: [], modules });
+  const retainedRecord = new Map(prior.filter((r) => r.treatment === 'T0' && r.candidate?.modules).map((r) => [memberKey(r.target, r.candidate.modules), r.id]));
   // Records this run writes again are nobody's predecessor.
   const claimed = new Set(work.map((w) => known.get(fingerprintOf({ target: w.t, drivers: allDrivers, modules: w.cand.modules }))).filter(Boolean));
   const cohorts = new Map();
@@ -377,7 +380,10 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     const stale = Object.entries(freshness).filter(([, f]) => f.stale);
     const relative = cohorts.get(cohortOf(t, cand)) ?? {};
     const valueTier = valueTierFor(cand.modules);
-    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, relative, stale: new Set(stale.map(([k]) => k)), retainBecause: cand.retain_because });
+    // A share of commits measured on a candidate under min_candidate_files files is low-support (#597).
+    // Counted facts (cycle edges, violations, foreign keys) are not samples, so they keep their weight.
+    const lowSupport = new Set(cand.modules.length < d.min_candidate_files ? ['module.co_change_leak'] : []);
+    const sel = selectTreatment({ target: t, signals, drivers: allDrivers, thresholds: d.thresholds, relative, stale: new Set(stale.map(([k]) => k)), lowSupport, retainBecause: cand.retain_because });
     const cap = capConfidence(cand.robust ? sel.confidence : 'low', sel.treatment, cand.details?.runtime);
     // heuristic: a boundary resting mostly on name-matched edges is one step less sure.
     // heuristic: nothing crosses an isolated boundary, so perturbing its edges never tested it; its stability earns no confidence (#161).
@@ -392,7 +398,9 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
       expiredText && named !== confidence ? `confidence lowered from ${named} to ${confidence}: ${expiredText}` : null,
     ].filter(Boolean).join('; ') || null;
     const fingerprint = fingerprintOf({ target: t, drivers: allDrivers, modules: cand.modules });
-    const existing = known.get(fingerprint) ?? null;
+    const retainedId = sel.treatment === 'T0' ? retainedRecord.get(memberKey(t, cand.modules)) : undefined;
+    const existing = known.get(fingerprint) ?? (retainedId && !claimed.has(retainedId) ? retainedId : null);
+    if (existing) claimed.add(existing);
     // A rerun overwrites its own record; only a new boundary takes a new id (never on a dry run).
     const id = existing ?? (dryRun ? 'new' : ctx.store.nextId('DEC', 4));
     // A boundary whose members changed gets a new id; it names the record it replaces. A record
@@ -476,7 +484,7 @@ export async function decompose(ctx, { config, run = null, scope = [], target = 
     recommendations.push({ ...rec, id, reused: Boolean(existing), evaluations: sel.evaluations, sequence: sel.sequence, serves: sel.serves });
   }
   const sequence = sequenceCandidates(graph, recommendations);
-  recommendations.sort(compareReadiness);
+  recommendations.sort(rankBy(d.min_candidate_files));
   const bodies = recommendations.map(({ reused, ...body }) => {
     assertArtifact('decomposition-recommendation', body.id === 'new' ? { ...body, id: 'DEC-0000' } : body);
     return body;

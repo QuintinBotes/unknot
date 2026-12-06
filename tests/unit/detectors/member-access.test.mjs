@@ -147,6 +147,22 @@ export function resolveImage(root, _info, size, rounding, format) { return [size
   assert.deepEqual(run('local.data-clump', facts, { params: 4, functions: 2 }).map((g) => g.key), ['data-clump:lat,lng,radius,unit']);
 });
 
+test('data-clump: implementations of a hook defined in many files are not a clump (#614)', () => {
+  const files = {};
+  for (const x of ['hue', 'deconz', 'zha', 'tplink', 'shelly', 'tuya']) files[`integrations/${x}/light.ts`] = 'export async function setupEntry(hass, entry, addEntities) { return [hass, entry, addEntities]; }\n';
+  const helpers = (names) => names.map((h) => `export function ${h}(hass, entry, addEntities) { return [hass, entry, addEntities]; }\n`).join('');
+  assert.deepEqual(run('local.data-clump', ts({ ...files, 'src/helpers.ts': helpers(['setupA', 'setupB', 'setupC']) })), []);
+  const out = run('local.data-clump', ts({ ...files, 'src/helpers.ts': helpers(['setupA', 'setupB', 'setupC', 'setupD', 'setupE', 'setupF', 'setupG']) }));
+  assert.deepEqual(out.map((f) => [f.key, f.measurements['clump.functions']]), [['data-clump:addEntities,entry,hass', 7]]);
+});
+
+test('data-clump: a cancellation token or abort signal is conventional, not part of a clump (#620)', () => {
+  const fns = (params) => ['load', 'save', 'sync', 'audit'].map((f) => `export async function ${f}(${params.join(', ')}) { return [${params.join(', ')}]; }\n`).join('');
+  assert.deepEqual(run('local.data-clump', ts({ 'src/a.ts': fns(['client', 'enterprise', 'cancellationToken']) })), []);
+  assert.deepEqual(run('local.data-clump', ts({ 'src/a.ts': fns(['client', 'enterprise', 'signal']) })), []);
+  assert.deepEqual(run('local.data-clump', ts({ 'src/a.ts': fns(['client', 'enterprise', 'region', 'cancellationToken']) })).map((f) => f.key), ['data-clump:client,enterprise,region']);
+});
+
 test('feature-envy: a data carrier target (DTO, input, payload) is not where behaviour belongs', () => {
   const facts = imports(ts({
     'src/input.ts': 'export class CreateOrderInput { amount = 0; tax = 0; discount = 0; currency = "EUR"; }\n',
