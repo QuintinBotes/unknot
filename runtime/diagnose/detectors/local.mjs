@@ -625,7 +625,7 @@ const featureEnvy = define({
 });
 
 // Parameters a framework or a convention supplies: travelling together is not a choice.
-const CONVENTIONAL_PARAM = /^(self|cls|this|_.*|\*.*|\{\}|\[\]|req|res|next|request|response|ctx|context|info|root|parent|args|kwargs|event|e|err|error|props|state|dispatch|t|i|j|k|n|x|y|key|value|index|callback|cb|done|scope|receive|send)$/;
+const CONVENTIONAL_PARAM = /^(self|cls|this|_.*|\*.*|\{\}|\[\]|req|res|next|cancellationToken|cancellation|ct|signal|request|response|ctx|context|info|root|parent|args|kwargs|event|e|err|error|props|state|dispatch|t|i|j|k|n|x|y|key|value|index|callback|cb|done|scope|receive|send)$/;
 // `(root, info, …)`: a GraphQL resolver, whose remaining parameters are the field's arguments.
 const graphqlResolver = (n) => /^_?(root|parent|obj)$/.test(n.attrs.param_names[0] ?? '') && /^_?info$/.test(n.attrs.param_names[1] ?? '');
 const MAX_CLUMP_PARAMS = 8; // C(8,3) = 56 triples per function at most
