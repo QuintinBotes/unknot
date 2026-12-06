@@ -9,7 +9,7 @@ import * as K from '../../../helpers/kernel.mjs';
 import { mapRepository } from '../../../../runtime/graph/builder.mjs';
 import { Graph } from '../../../../runtime/graph/graph.mjs';
 import { searchText } from '../../../../runtime/graph/search.mjs';
-import adapter, { isIdentifierLike, subkindOf } from '../../../../adapters/literals/index.mjs';
+import adapter, { isIdentifierLike, stringCalls, subkindOf } from '../../../../adapters/literals/index.mjs';
 import { run as runStatus } from '../../../../runtime/cli/commands/status.mjs';
 import { TOOLS } from '../../../../runtime/mcp/tools.mjs';
 
@@ -156,4 +156,13 @@ test('unknot graph nodes constant --name lists constants by prefix', async () =>
   const r = spawnSync(process.execPath, [bin, 'graph', 'nodes', 'constant', '--name', 'Invoices:', '--json', '--cwd', p.dir], { encoding: 'utf8', env: process.env });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(JSON.parse(r.stdout).nodes.map((n) => n.id), ['constant:Invoices:RetryCount']);
+});
+
+test('an unclosed quote before many escapes is read in linear time, and escaped quotes still end no string (#616)', () => {
+  const escapes = Array.from({ length: 40 }, (_, i) => `\\${String.fromCharCode(97 + (i % 26))}`).join('');
+  const line = `const p = /[\\\`${escapes}\\s]+/;`;
+  const started = Date.now();
+  assert.deepEqual(stringCalls([line]), []);
+  assert.ok(Date.now() - started < 100, `${Date.now() - started} ms`);
+  assert.deepEqual(stringCalls(['el.setAttribute("onclick", "doAdd(\\"" + id + "\\"); initTabs(\'x\')");']), ['doAdd', 'initTabs']);
 });
