@@ -184,13 +184,16 @@ function sinatraRoutes(lx, endpoints) {
   }
 }
 
-const SQL_RE = /^\s*(?:SELECT\s+(?:[\s\S]*?\bFROM\b|\d+|\*)|INSERT\s+INTO\b|UPDATE\s+\S+[\s\S]*?\bSET\b|DELETE\s+FROM\b|WITH\s+\S+[\s\S]*?\bAS\s*\(|CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|SEQUENCE|FUNCTION|TRIGGER|EXTENSION|TYPE|SCHEMA)\b|ALTER\s+TABLE\b)/i;
+const SQL_RE = /^\s*(?:SELECT\s+(?:[\s\S]*?\bFROM\b|\d+|\*)|INSERT\s+INTO\b|UPDATE\s+[^\s;,()]+(?:\s+(?:AS\s+)?\w+)?\s+SET\b|DELETE\s+FROM\s+[^\s;,()]+(?:\s+(?:AS\s+)?\w+)?\s*(?:$|;|\b(?:WHERE|USING|RETURNING)\b)|WITH\s+\S+[\s\S]*?\bAS\s*\(|CREATE\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW|SEQUENCE|FUNCTION|TRIGGER|EXTENSION|TYPE|SCHEMA)\b|ALTER\s+TABLE\b)/i;
+
+// A literal that is the first argument of describe/it/test (RSpec, Kotest, ...) is a test name, never SQL.
+const TEST_NAME = /(?:^|[^.\w])(?:describe|it|test)(?:\.\w+)*\s*\(?\s*$/;
 
 function sqlLiterals(lx) {
   const out = [];
   for (const l of lx.literals) {
     if (l.kind === 'backtick' && l.value.length < 8) continue;
-    if (l.value.length < 8 || !SQL_RE.test(l.value)) continue;
+    if (l.value.length < 8 || !SQL_RE.test(l.value) || TEST_NAME.test(lx.plain.slice(Math.max(0, l.start - 40), l.start))) continue;
     out.push({ text: l.value.trim().replace(/\s+/g, ' ').slice(0, 500), line: l.line });
     if (out.length >= 200) break;
   }

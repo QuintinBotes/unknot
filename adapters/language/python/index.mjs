@@ -110,7 +110,7 @@ async function runPart(items, ctx, timeoutMs) {
 
 export default {
   id: LANGUAGE_IDS.PYTHON,
-  version: '0.1.19',
+  version: '0.1.20',
   kind: 'language',
   capabilities: {
     statement_flow: true,

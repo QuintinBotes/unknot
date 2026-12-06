@@ -55,3 +55,16 @@ test('a treatment favoured only by stale signals is not chosen, and the rejectio
   assert.equal(mixed.treatment, 'T1');
   assert.deepEqual(mixed.favoring_signals.map((f) => [f.signal, f.stale ?? false]), [['cycle.boundary_edges', false], ['layer.violations', true]]);
 });
+
+test('a co-change leak measured on too few files does not by itself select T1 over T0 (#597)', () => {
+  const signals = { ...base, 'driver.any': 0, 'layer.violations': 0, 'module.co_change_leak': 0.5 };
+  assert.equal(selectTreatment({ target: 'backend', signals, drivers: [] }).treatment, 'T1');
+  const lowSupport = new Set(['module.co_change_leak']);
+  const small = selectTreatment({ target: 'backend', signals, drivers: [], lowSupport });
+  assert.equal(small.treatment, 'T0');
+  assert.match(small.rejected_treatments.find((x) => x.treatment === 'T1').reason, /low-support.*min_candidate_files.*module\.co_change_leak/);
+  // Beside a counted signal it still counts, marked low-support.
+  const mixed = selectTreatment({ target: 'backend', signals: { ...signals, 'cycle.boundary_edges': 2 }, drivers: [], lowSupport });
+  assert.equal(mixed.treatment, 'T1');
+  assert.deepEqual(mixed.favoring_signals.map((f) => [f.signal, f.low_support ?? false]), [['cycle.boundary_edges', false], ['module.co_change_leak', true]]);
+});

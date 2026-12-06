@@ -22,7 +22,8 @@ MAX_ITEMS = 300       # sql / env / security entries kept per file
 MAX_STR = 500
 
 SQL_RE = re.compile(
-    r'^\s*(?:SELECT\b.*?\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\b.*?\bSET\b|DELETE\s+FROM\b'
+    r'^\s*(?:SELECT\b.*?\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+[^\s;,()]+(?:\s+(?:AS\s+)?\w+)?\s+SET\b'
+    r'|DELETE\s+FROM\s+[^\s;,()]+(?:\s+(?:AS\s+)?\w+)?\s*(?:$|;|\b(?:WHERE|USING|RETURNING)\b)'
     r'|WITH\b.*?\bAS\s*\(|(?:CREATE|ALTER)\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+)?(?:TEMP(?:ORARY)?\s+)?'
     r'(?:TABLE|INDEX|VIEW|SEQUENCE|TRIGGER|FUNCTION|SCHEMA|EXTENSION|TYPE|DATABASE)\b)',
     re.I | re.S)

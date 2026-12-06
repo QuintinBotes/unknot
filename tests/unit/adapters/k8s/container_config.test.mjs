@@ -34,6 +34,15 @@ test('Dockerfile with non-root USER and HEALTHCHECK is clean', () => {
   assert.deepEqual(extractDockerfile('Dockerfile', '# nothing here\n'), []);
 });
 
+test('FROM scratch is neither floating nor unpinned, and is no external image (#609)', () => {
+  const facts = extractDockerfile('Dockerfile', 'FROM golang:latest AS build\nFROM scratch\nCOPY --from=build /app /app\n');
+  const img = node(facts, 'image:Dockerfile');
+  assert.deepEqual(img.attrs.latest_bases, ['golang:latest']);
+  assert.equal(img.attrs.unpinned_bases, 1);
+  assert.equal(img.attrs.stages[1].base_latest, false);
+  assert.ok(!facts.some((f) => f.id === 'image:scratch' || f.to === 'image:scratch'));
+});
+
 test('Compose services are deployables with ports, dependencies and risk flags', () => {
   const facts = extractFile('docker/docker-compose.yml');
   const web = node(facts, 'service:compose/web');
