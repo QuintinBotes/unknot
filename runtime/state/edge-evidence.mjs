@@ -100,12 +100,12 @@ export function packEdgeEvidence(store) {
 
 const singleFact = /^\["f-([0-9a-f]{24})"\]$/;
 
-export function edgeEvidenceWriter(db, attributeKeys) {
+export function edgeEvidenceWriter(db, attributeKeys, table = 'edge_records') {
   const compact = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='edge_types'").get();
   const types = new Map();
   const lookup = compact && db.prepare('SELECT id FROM edge_types WHERE name=?');
   const add = compact && db.prepare('INSERT INTO edge_types(name) VALUES(?)');
-  const put = db.prepare(`INSERT OR REPLACE INTO edge_records(${columns},fact_ids,single_id${attributeKeys ? ',attr_key' : ''})
+  const put = db.prepare(`INSERT OR REPLACE INTO ${table}(${columns},fact_ids,single_id${attributeKeys ? ',attr_key' : ''})
     VALUES(?,?,?,?,?,?,?${attributeKeys ? ',?' : ''})`);
   return (src, dst, edge) => {
     const json = edge.fact_ids;

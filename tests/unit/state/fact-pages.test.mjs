@@ -48,9 +48,11 @@ test('full and incremental matching compare digests without decoding payloads', 
   const stamped = projectionChanges(store, [first, added], generation, store.meta(KEYS_STAMP));
   assert.equal(stamped.matched, 'runs');
   assert.deepEqual(stamped.fresh.map(({ f }) => f), [added]);
-  const unstamped = projectionChanges(store, [first, added], generation, null);
-  assert.equal(unstamped.matched, 'store');
-  assert.deepEqual(unstamped.fresh.map(({ f }) => f), [added]);
+  // Without a stamp every fact is merged again (builder projectBulk), and digests are compared in SQL.
+  assert.deepEqual(projectionChanges(store, [first, added], generation, null), { bulk: true, known: null });
+  store.run('DELETE FROM meta WHERE key=?', KEYS_STAMP);
+  assert.equal(project({ store }, [first, added], { observedAt: 'now' }).matched, 'store');
+  assert.deepEqual(store.all('SELECT object FROM facts WHERE kind=?', 'edge').map((r) => r.object), ['module:two.js']);
 });
 
 test('a dictionary hash collision still resolves exact names and paths', (t) => {

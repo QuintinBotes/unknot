@@ -337,8 +337,13 @@ export function factPageWriter(store, { generation, observedAt, commit, stagedRe
   };
   const pending = new Map();
   const wanted = new Set();
-  function writePage(origin, path, facts, keyOf, sources, { cold = false } = {}) {
+  function writePage(origin, path, facts, keyOf, sources, { cold = false, keep = false } = {}) {
     const old = previous.get(origin)?.id;
+    if (keep && old !== undefined && facts.length) {
+      // The page's facts are the ones its block holds, in its order (writeColdRuns `dirty`).
+      for (const [slot, f] of facts.entries()) put(f, keyOf(f), old, slot);
+      return;
+    }
     if (old !== undefined) retire.run(old);
     if (!facts.length) return;
     const refs = [], candidates = [], entries = [];
@@ -445,7 +450,7 @@ export function factPageWriter(store, { generation, observedAt, commit, stagedRe
       // final digest before relocating its payload or recording a new observation.
       store.run(`UPDATE fact_lookup AS old SET block=next.block,slot=next.slot
         FROM temp.map_rebind_facts AS next WHERE old.id_key=next.id_key
-          AND old.digest IS next.digest AND old.block<=? AND old.path IS NULL`, legacyEnd);
+          AND old.digest IS next.digest AND old.block IS NOT next.block AND old.path IS NULL`);
       const changed = store.run(`INSERT INTO fact_lookup (${columns})
         SELECT ${columns.split(',').map((column) => `next.${column}`).join(',')}
         FROM temp.map_rebind_facts next LEFT JOIN fact_lookup old ON old.id_key=next.id_key

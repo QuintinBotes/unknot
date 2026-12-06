@@ -163,7 +163,7 @@ function factRuns(store, facts, keyOf) {
   }
   const put = store.db.prepare("INSERT OR REPLACE INTO file_index(path,adapter,adapter_version,config_digest,blob,facts) VALUES(?,?,'1',?,?,?)");
   const drop = store.db.prepare(`DELETE FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=?`);
-  function rows(duplicates, full) {
+  function rows(duplicates) {
     for (const [h, n] of copies) {
       const old = before.get(h);
       if (!old || n !== old.count || (buffers.has(h) && buffers.get(h).length !== old.bytes)) {
@@ -172,53 +172,18 @@ function factRuns(store, facts, keyOf) {
     }
     for (const h of before.keys()) if (!copies.has(h)) drop.run(h, KEYS_STAMP);
     store.run('DELETE FROM file_index WHERE adapter=? AND config_digest!=?', KEYS_STAMP, RUN_FORMAT);
-    if (full || priorOrder?.blob !== order) {
+    if (priorOrder?.blob !== order) {
       const positions = new Map([...copies.keys()].sort().map((h, i) => [h, i]));
       const bytes = Buffer.allocUnsafe(hashes.length * 4);
       for (const [i, h] of hashes.entries()) bytes.writeUInt32LE(positions.get(h), i * 4);
       put.run('', ORDER, RUN_FORMAT, order, bytes);
     }
-    if (full) store.run('DELETE FROM file_index WHERE adapter=?', DUPLICATES);
     for (const [id, n] of duplicates) {
       if (Math.abs(n) > 1) put.run(id, DUPLICATES, RUN_FORMAT, String(n), '');
       else drop.run(id, DUPLICATES);
     }
   }
   return { key, runs, copies, before, priorOccurrences, hashes, oldHashes, order, priorOrder: priorOrder?.blob ?? 'legacy', prefixesOf, rows };
-}
-
-// Reconcile against the fact table when prior run membership is unavailable
-// or an ID or prefix is ambiguous. `all` is every fact with its key, in order.
-function matchStore(store, all, recoverCounts) {
-  const stored = new Map();
-  for (const r of store.iterate(`SELECT id, ${factDigestSQL('f.digest')} AS digest FROM fact_lookup f`)) stored.set(r.id, r.digest);
-  const last = new Map();
-  const duplicates = new Map();
-  for (let i = 0; i < all.length; i++) {
-    const key = all[i].key;
-    const id = key.slice(0, ID_LEN);
-    const prior = last.get(id);
-    if (prior !== undefined) addCopies(duplicates, id, all[prior].key.slice(ID_LEN), key.slice(ID_LEN), 1);
-    last.set(id, i);
-  }
-  // Nodes and edges merge every observation. The fact table has one row per
-  // ID and a cold projection leaves the last observation in that row.
-  const fresh = [];
-  const staleIds = [];
-  for (const [id, index] of last) {
-    if (stored.get(id) !== all[index].key.slice(ID_LEN)) {
-      fresh.push(index);
-      if (stored.has(id)) staleIds.push(id);
-    }
-  }
-  for (const id of stored.keys()) if (!last.has(id)) staleIds.push(id);
-  fresh.sort((a, b) => a - b);
-  // A store without a usable run stamp can still contain a node or edge
-  // merged from a different number of identical observations.
-  const recount = new Set(duplicates.keys());
-  for (const r of store.iterate('SELECT path FROM file_index WHERE adapter=?', DUPLICATES)) recount.add(r.path);
-  if (recoverCounts) includeMerged(store, recount);
-  return { fresh: fresh.map((i) => all[i]), staleIds, recount: [...recount], duplicates };
 }
 
 // The first supporting fact identifies the aggregate. Its contributor list
@@ -233,7 +198,7 @@ function includeMerged(store, recount) {
 // Compare the order of surviving observations. An identical run is one token;
 // only changed runs expand into prefixes. IDs whose counts differ already
 // have their aggregates replayed by the delta. Ambiguous removed prefixes
-// take the full comparison before this check.
+// send the change to a bulk projection before this check.
 function sameSurvivorOrder(runs, removed, added) {
   if (runs.priorOrder === runs.order) return true;
   const old = runs.oldHashes();
@@ -361,7 +326,7 @@ function delta(store, runs, { removedPages, added, pageIds }) {
   for (const id of pageIds) if (!affected.get(id)?.changed) recount.push(id);
   if (!sameSurvivorOrder(runs, removedRest, addedRest)) {
     // A reordered pair of conflicting signatures can also change the fact
-    // row itself. The full comparison writes those observations in order.
+    // row itself. A bulk projection writes those observations in order.
     if (store.get("SELECT 1 FROM file_index WHERE adapter=? AND CAST(blob AS INTEGER)<0 LIMIT 1", DUPLICATES)) return null;
     const merged = new Set(recount);
     includeMerged(store, merged);
@@ -392,11 +357,20 @@ function writePage(path, k, facts, keyOf, { putPage, dropPage, putAt }) {
   for (const a of new Set(facts.map(anchorOf))) if (homeOf(a) !== path) putAt.run(a, k);
 }
 
-/** Write the same incremental cache format as ordinary projection, one cold page at a time. */
-export function writeColdRuns(store, { sections, epoch }, add, duplicates, payloads) {
+/**
+ * Write the same incremental cache format as ordinary projection, one cold page at a time. `known`, from
+ * projectionChanges: the pages written again or gone since the last projection (`dirty`), and the content hashes
+ * worked out; any other page holds what the last projection wrote for it and keeps its rows and payload block.
+ */
+export function writeColdRuns(store, { sections, epoch }, add, duplicates, payloads, known = null) {
   const cache = pageStatements(store);
-  store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
-  store.run('DELETE FROM fact_pages');
+  if (known) {
+    const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
+    for (const k of known.dirty) { cache.dropPage.run(...pageRow(k)); dropAt.run(k); }
+  } else {
+    store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
+    store.run('DELETE FROM fact_pages');
+  }
   store.db.exec('CREATE TEMP TABLE map_projection_pages(chunk INTEGER,key TEXT,value TEXT,PRIMARY KEY(chunk,key)) WITHOUT ROWID');
   const stage = store.db.prepare('INSERT INTO temp.map_projection_pages VALUES (?,?,?)');
   const keyOf = (f) => factId(f) + factSignature(f);
@@ -430,10 +404,11 @@ export function writeColdRuns(store, { sections, epoch }, add, duplicates, paylo
         keys.set(f, key);
       }
       const k = `${s.id}:${path}`;
-      writePage(path, k, facts, (f) => keys.get(f), cache);
+      const keep = Boolean(known && !known.dirty.has(k));
+      if (!keep) writePage(path, k, facts, (f) => keys.get(f), cache);
       payloads.flush();
-      payloads.writePage(k, path, facts, (f) => keys.get(f), s.pages.get(path).sources, { cold: true });
-      const hash = createHash('sha256').update(JSON.stringify(facts)).digest('base64').slice(0, 12);
+      payloads.writePage(k, path, facts, (f) => keys.get(f), s.pages.get(path).sources, { cold: true, keep });
+      const hash = known?.hashes.get(k) ?? createHash('sha256').update(JSON.stringify(facts)).digest('base64').slice(0, 12);
       stage.run(chunkOf(k), k, JSON.stringify([sig, facts.length, hash]));
       pages++;
       count += facts.length;
@@ -444,10 +419,9 @@ export function writeColdRuns(store, { sections, epoch }, add, duplicates, paylo
       const key = keyOf(f);
       prefixes.write(key.slice(2, 2 + PREFIX_BYTES * 2), runSize * PREFIX_BYTES, 'hex');
       restHash = runSize ? restHash.update(',') : createHash('sha256').update('[');
-      const json = JSON.stringify(f);
-      restHash.update(json);
+      restHash.update(JSON.stringify(f));
       runSize++;
-      add(f, key, json);
+      add(f, key);
       payloads.add(f, key);
       prev = anchor;
       restCount++;
@@ -532,7 +506,7 @@ function readPages(store, sections, generation, epoch, currentRuns) {
  * is not the `stamp.now` the last projection saw; any other page is read only when a node or edge
  * it holds evidence for is merged again (`each`).
  */
-export function projectionChanges(store, input, generation, stamp) {
+export function projectionChanges(store, input, generation, stamp, bulk = () => false) {
   const sections = Array.isArray(input) ? [{ id: '', pages: null, rest: input }] : input.sections;
   const epoch = Array.isArray(input) ? '' : input.epoch;
   let hashed = 0;
@@ -556,7 +530,10 @@ export function projectionChanges(store, input, generation, stamp) {
   const currentRuns = generation !== null && stamp === stampOf(generation, runs.before.size, runs.priorOccurrences, runs.priorOrder);
   const snap = readPages(store, sections, generation, epoch, currentRuns);
   const hasPages = sections.some((s) => s.pages?.size);
-  const stamped = currentRuns && (snap ? snap.g === generation : !hasPages);
+  // `bulk`: what changed is not worked out when the last projection's runs and pages do not describe the store,
+  // or when `bulk(changed facts, all facts)` holds; the caller merges every fact again (builder `projectBulk`).
+  // `known` then lists the pages whose rows and payloads change (`dirty`, with those gone), and the hashes worked out.
+  if (!(currentRuns && (snap ? snap.g === generation : !hasPages))) return { bulk: true, known: null };
   const sectionOf = new Map(sections.map((s) => [s.id, s]));
   const pageKey = (s, path) => `${s.id}:${path}`;
   const memo = new Map();
@@ -585,7 +562,7 @@ export function projectionChanges(store, input, generation, stamp) {
   let kept = 0; // pages the last projection also had
   for (const s of sections) {
     if (!s.pages || (!snap?.sparse && !s.pages.size)) continue;
-    const stale = !stamped || snap?.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
+    const stale = snap?.epoch !== epoch || (s.stamp && snap.stamps?.[s.id] !== s.stamp.was);
     const candidates = snap?.sparse ? s.changed : s.pages.keys();
     for (const path of candidates) {
       const k = pageKey(s, path);
@@ -602,9 +579,9 @@ export function projectionChanges(store, input, generation, stamp) {
       let size = was?.[1] ?? 0;
       if (stale || p.dirty || was?.[0] !== p.sig) {
         const page = { s, path, p, k };
-        const changed = !stamped || was?.[2] !== hashOf(s, path);
+        const changed = was?.[2] !== hashOf(s, path);
         if (changed) dirty.push(page);
-        if (stamped && snap?.chunks && (changed || was?.[0] !== p.sig)) revised.push(page);
+        if (snap?.chunks && (changed || was?.[0] !== p.sig)) revised.push(page);
         size = memo.get(k)?.length ?? size;
       }
       count += size;
@@ -617,52 +594,40 @@ export function projectionChanges(store, input, generation, stamp) {
     }
   }
 
-  let changes = null;
+  let changed = 0;
+  for (const d of dirty) changed += memo.get(d.k).length;
+  for (const k of gone) changed += seen.get(k)?.[1] ?? 0;
+  for (const r of runs.runs) if (runs.copies.get(r.h) !== runs.before.get(r.h)?.count) changed += r.end - r.start;
+  if (bulk(changed, count)) return { bulk: true, known: { dirty: new Set([...dirty.map((d) => d.k), ...gone]), hashes } };
   const readPage = store.db.prepare(`SELECT facts FROM file_index_by_path WHERE path_id=${storePathId} AND adapter=? AND config_digest=?`);
-  if (stamped) {
-    const removedPages = new Map();
-    let complete = true;
-    for (const k of [...dirty.map((d) => d.k), ...gone]) {
-      const bytes = readPage.get(...pageRow(k), RUN_FORMAT)?.facts;
-      if (bytes) addPrefixes(removedPages, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length), 1);
-      else if (seen.get(k)?.[1]) complete = false;
-    }
-    if (complete) {
-      const added = [];
-      const pageIds = new Set();
-      let seq = 0;
-      const dirtyOf = Map.groupBy(dirty, (d) => d.s);
-      const changedRest = new Set();
-      for (const r of runs.runs) if (runs.copies.get(r.h) !== runs.before.get(r.h)?.count) for (let i = r.start; i < r.end; i++) changedRest.add(i);
-      sections.forEach((s, si) => {
-        for (const d of (dirtyOf.get(s) ?? []).sort((a, b) => cmp(a.path, b.path))) {
-          for (const f of factsOf(s, d.path)) {
-            const key = keyOf(f);
-            pageIds.add(key.slice(0, ID_LEN));
-            added.push({ f, key, seq: seq++ });
-          }
-        }
-        for (let i = bounds[si][0]; i < bounds[si][1]; i++) if (changedRest.has(i)) added.push({ f: rest[i], key: runs.key(i), seq: seq++ });
-      });
-      changes = delta(store, runs, { removedPages, added, pageIds });
-    }
+  const removedPages = new Map();
+  for (const k of [...dirty.map((d) => d.k), ...gone]) {
+    const bytes = readPage.get(...pageRow(k), RUN_FORMAT)?.facts;
+    if (bytes) addPrefixes(removedPages, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length), 1);
+    else if (seen.get(k)?.[1]) return { bulk: true, known: null };
   }
-  const full = !changes;
-  if (full) {
-    const all = [];
-    sections.forEach((s, si) => {
-      if (s.pages) for (const path of [...s.pages.keys()].sort(cmp)) {
-        for (const f of factsOf(s, path)) all.push({ f, key: keyOf(f) });
+  const added = [];
+  const pageIds = new Set();
+  let seq = 0;
+  const dirtyOf = Map.groupBy(dirty, (d) => d.s);
+  const changedRest = new Set();
+  for (const r of runs.runs) if (runs.copies.get(r.h) !== runs.before.get(r.h)?.count) for (let i = r.start; i < r.end; i++) changedRest.add(i);
+  sections.forEach((s, si) => {
+    for (const d of (dirtyOf.get(s) ?? []).sort((a, b) => cmp(a.path, b.path))) {
+      for (const f of factsOf(s, d.path)) {
+        const key = keyOf(f);
+        pageIds.add(key.slice(0, ID_LEN));
+        added.push({ f, key, seq: seq++ });
       }
-      for (let i = bounds[si][0]; i < bounds[si][1]; i++) all.push({ f: rest[i], key: runs.key(i) });
-    });
-    changes = matchStore(store, all, generation !== null);
-    count = all.length;
-  }
+    }
+    for (let i = bounds[si][0]; i < bounds[si][1]; i++) if (changedRest.has(i)) added.push({ f: rest[i], key: runs.key(i), seq: seq++ });
+  });
+  const changes = delta(store, runs, { removedPages, added, pageIds });
+  if (!changes) return { bulk: true, known: null };
   const { fresh, staleIds, recount, duplicates, lone } = changes;
   const at = store.db.prepare('SELECT page FROM fact_pages WHERE anchor=?');
   return {
-    fresh, staleIds, recount, matched: full ? 'store' : 'runs', full, count,
+    fresh, staleIds, recount, matched: 'runs', count,
     /** Whether fact `id` is one copy on a page `each` reads anyway (see delta). */
     lone: (id) => Boolean(lone?.has(id)),
     get hashed() { return hashed; },
@@ -672,24 +637,20 @@ export function projectionChanges(store, input, generation, stamp) {
      * Calls `fn(fact, key)` for every fact that can bear on the nodes and edges anchored at
      * `anchors` (a node id, or an edge's source), in merge order: the pages that hold such a fact
      * (the anchor's own path, and those `fact_pages` lists), every dirty page and every fact
-     * outside pages. `anchors` null: every fact.
+     * outside pages.
      */
     each(anchors, fn, near = new Set()) {
       const want = new Map(sections.map((s) => [s, new Set()]));
-      if (full || anchors === null) {
-        for (const s of sections) if (s.pages) for (const path of s.pages.keys()) want.get(s).add(path);
-      } else {
-        for (const d of dirty) want.get(d.s).add(d.path);
-        for (const a of anchors) {
-          const home = homeOf(a);
-          for (const s of sections) if (s.pages?.has(home)) want.get(s).add(home);
-          // `near`: an anchor whose facts to merge are all on pages read anyway (a project's CONTAINS edge to one file, #145).
-          for (const r of near.has(a) ? [] : at.all(a)) {
-            const c = r.page.indexOf(':');
-            const s = sectionOf.get(r.page.slice(0, c));
-            const path = r.page.slice(c + 1);
-            if (s?.pages?.has(path)) want.get(s).add(path);
-          }
+      for (const d of dirty) want.get(d.s).add(d.path);
+      for (const a of anchors) {
+        const home = homeOf(a);
+        for (const s of sections) if (s.pages?.has(home)) want.get(s).add(home);
+        // `near`: an anchor whose facts to merge are all on pages read anyway (a project's CONTAINS edge to one file, #145).
+        for (const r of near.has(a) ? [] : at.all(a)) {
+          const c = r.page.indexOf(':');
+          const s = sectionOf.get(r.page.slice(0, c));
+          const path = r.page.slice(c + 1);
+          if (s?.pages?.has(path)) want.get(s).add(path);
         }
       }
       sections.forEach((s, si) => {
@@ -698,18 +659,13 @@ export function projectionChanges(store, input, generation, stamp) {
       });
     },
     save(nextGeneration, payloads) {
-      runs.rows(duplicates, full);
+      runs.rows(duplicates);
       const cache = pageStatements(store);
       const { putPage, dropPage } = cache;
       const dropAt = store.db.prepare('DELETE FROM fact_pages WHERE page=?');
-      if (full) {
-        store.run('DELETE FROM file_index WHERE adapter=? OR adapter LIKE ?', PAGE, `${PAGE}:%`);
-        store.run('DELETE FROM fact_pages');
-      } else {
-        for (const k of gone) { dropPage.run(...pageRow(k)); dropAt.run(k); }
-      }
-      // Each page's entry; a chunk is written again only when an entry in it changed (all of them after a full match).
-      const whole = full || !snap?.chunks;
+      for (const k of gone) { dropPage.run(...pageRow(k)); dropAt.run(k); }
+      // Each page's entry; a chunk is written again only when an entry in it changed (all of them without chunks).
+      const whole = !snap?.chunks;
       const chunks = new Map();
       const chunk = (k) => {
         const c = chunkOf(k);
@@ -718,18 +674,18 @@ export function projectionChanges(store, input, generation, stamp) {
       if (whole) for (let c = 0; c < PAGE_CHUNKS; c++) chunks.set(c, {});
       for (const { s, path, p, k } of whole ? pages() : revised) {
         const was = seen.get(k);
-        const e = [p.sig, memo.get(k)?.length ?? was[1], hashes.has(k) || full || !was ? hashOf(s, path) : was[2]];
+        const e = [p.sig, memo.get(k)?.length ?? was[1], hashes.has(k) || !was ? hashOf(s, path) : was[2]];
         if (whole || !was || was[0] !== e[0] || was[1] !== e[1] || was[2] !== e[2]) chunk(k)[k] = e;
       }
       if (!whole) for (const k of gone) delete chunk(k)[k];
-      for (const { s, path, k } of full ? pages() : dirty) {
+      for (const { s, path, k } of dirty) {
         const facts = factsOf(s, path);
-        if (!full) dropAt.run(k);
+        dropAt.run(k);
         writePage(path, k, facts, keyOf, cache);
       }
       for (const k of gone) payloads.retire(k);
       payloads.locate(fresh);
-      for (const { path, p, k } of full || payloads.rebindAll ? pages() : dirty) {
+      for (const { path, p, k } of payloads.rebindAll ? pages() : dirty) {
         const facts = memo.get(k);
         if (!facts) rebindReads++;
         payloads.writePage(k, path, facts ?? p.facts(), keyOf, p.sources);

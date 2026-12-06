@@ -167,6 +167,32 @@ On this machine some runs stalled for minutes in SQLite file writes while other 
 disk (one projection took 937 s at the default cache, against 16 s for the same map minutes before);
 the figures above are from runs without such a stall.
 
+A change to more than a quarter of the facts (and more than 20,000) is now projected again whole
+(`projectBulk` in `runtime/graph/builder.mjs`), as a cold map projects: every fact goes into a
+temporary table on disk, SQLite sorts it, and each node and edge is merged from its run of facts.
+The merged edges and the facts' lookup rows go into temporary tables too, and two or three
+statements each compare them with the stored rows and write what differs. A page whose content did
+not change keeps its payload block, runs and anchors. The temporary tables live in a file, and the
+sort and the page caches are bounded (8, 16 and 32 MiB). The derived rows are recomputed, as after a
+cold map. The same fixture and bump, both builds alternating on one store, `NODE_OPTIONS` unset or
+`--max-old-space-size=4096`:
+
+| 8,000 files, after a SCIP version bump | before | bulk projection |
+| --- | ---: | ---: |
+| Projection, default heap | 21.1, 29.2 s | 12.7, 13.9, 15.9 s |
+| Projection, 4 GiB heap | 24.5, 24.7 s | 14.0, 14.4 s |
+| Peak RSS in projection, default heap | 1,606, 1,682 MiB | 1,230, 1,294, 1,295 MiB |
+| Peak RSS in projection, 4 GiB heap | 1,588, 1,592 MiB | 1,257, 1,286 MiB |
+| Peak RSS in linking (default; 4 GiB) | 1,174, 1,187; 1,185, 1,185 MiB | 1,192–1,197; 1,190, 1,216 MiB |
+| Derived rows | 0.3 s (updated) | 1.2–1.3 s (recomputed) |
+
+Projection is about 1.8 times faster, and peaks 40 to 100 MiB above linking rather than about
+400 MiB. What remains is SQLite's own work on rows that really change: a version bump changes every
+SCIP fact's id, so 312,000 fact rows are deleted and as many inserted (about 3 s with their indexes
+and reference counts), and every edge's `fact_ids` changes (0.7 s); hashing the 593,000 facts,
+sorting them and merging take most of the rest. After the bulk projection, `verifyIncremental`
+reported the store identical to a cold map of the same tree and versions.
+
 ## Measured run
 
 The first table is the earlier, three-language fixture (45% TypeScript, 30% Python, 25% Go,
