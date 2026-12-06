@@ -526,7 +526,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
     };
     if (staged && !adapter.extractBatch && misses.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
       await extractParallel({
-        moduleURL: adapter.moduleURL, root: ctx.root, files: misses, commit, options,
+        moduleURL: adapter.moduleURL, adapter: adapter.id, root: ctx.root, files: misses, commit, options,
         workers: Math.min(workers, Math.ceil(COMMIT_CHUNK / EXTRACTION_BATCH)),
         batch: EXTRACTION_BATCH, consume: writeResults,
       });
@@ -559,7 +559,7 @@ async function mapRepositoryInner(ctx, { config, configDigest, run = null, scope
           degradedAny ||= degraded;
           results = chunk.map((f) => (out.has(f.path) ? { path: f.path, blob: f.blob, facts: out.get(f.path) } : { path: f.path, error: 'no output from batch extractor' }));
         } else if (chunk.length >= PARALLEL_THRESHOLD && workers > 1 && adapter.moduleURL) {
-          results = await extractParallel({ moduleURL: adapter.moduleURL, root: ctx.root, files: chunk, commit, options, workers });
+          results = await extractParallel({ moduleURL: adapter.moduleURL, adapter: adapter.id, root: ctx.root, files: chunk, commit, options, workers });
         } else {
           for (const f of chunk) {
             try {
