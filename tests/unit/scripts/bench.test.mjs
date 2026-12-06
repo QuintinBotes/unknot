@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { GATES, RELEASE_GATES, SMALL_TIER_GATES, SYNTHETIC_GATES, gate, generateFixture, syntheticGates, touch } from '../../../scripts/bench.mjs';
+import { DENSE_SHAPE, GATES, RELEASE_GATES, SMALL_TIER_GATES, SYNTHETIC_GATES, gate, generateFixture, syntheticGates, touch, writeCsharpIndex } from '../../../scripts/bench.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const listing = (dir) => {
@@ -33,6 +33,23 @@ test('the multi-language fixture is deterministic and covers five languages with
   } finally {
     rmSync(a, { recursive: true, force: true });
     rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('the dense fixture has a dozen or more calls per C# file, each resolved by its SCIP index (#622)', () => {
+  const dir = mkTmp(join(tmpdir(), 'uk-bench-dense-'));
+  try {
+    const paths = generateFixture(dir, 300, DENSE_SHAPE);
+    const cs = paths.filter((p) => p.endsWith('.cs'));
+    const calls = cs.reduce((n, p) => n + (readFileSync(join(dir, p), 'utf8').match(/\.Fn0\(input\)/g)?.length ?? 0), 0);
+    assert.ok(calls / cs.length >= 10, `${calls} calls in ${cs.length} files`);
+    const methods = () => readFileSync(join(dir, 'index.scip'), 'latin1').split('#Fn0().').length - 1;
+    writeCsharpIndex(dir, paths);
+    const declared = methods();
+    writeCsharpIndex(dir, paths, { references: true });
+    assert.equal(methods() - declared, calls);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -7,7 +7,7 @@ adapters, history length) will move them.
 
 ## Method
 
-`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
+`node scripts/bench.mjs [--quick] [--large] [--sizes 1k,50k,250k,1m] [--csharp-scip|--dense] [--touch-files <n>] [--repeat <n>] [--full] [--staged|--ordinary] [--heap-mb <MiB>] [--verify] [--verify-incremental] [--vacuum] [--max-map-rss-mb <MiB>] [--out <dir>] [--work <dir>] [--keep]`
 
 - **Fixtures** are generated deterministically from a seed (`tests/fixtures/bench/shape.json`,
   PRNG mulberry32), so every machine builds the same repository. Files are grouped into modules of
@@ -129,6 +129,43 @@ mapped file instead (#467).
 ### Opt-in SCIP indexer benchmark
 
 `npm run bench:scip` creates a temporary TypeScript repository with 3,000 files and maps it twice, once with `adapters.scip.run` off and once on. Each map is in its own child process, so the JSON report gives wall time and peak RSS for each. It never installs an indexer or enables network. When `scip-typescript` is unavailable on `PATH`, it returns a JSON skip with that exact reason instead of inventing a measurement.
+
+### Dense C# tier (#622)
+
+`--dense` replaces `--csharp-scip`'s fixture with a denser one: each file calls 12 to 18 other
+classes (`DENSE_SHAPE` in `scripts/bench.mjs`), and the synthetic SCIP index resolves every call
+to its class and method. That gives about 44 edges per file (43,950 edges at 1k), close to a C#
+monolith with a SCIP index (about 40 per file), where the standard tiers have about 9. It is
+opt-in, for example `node scripts/bench.mjs --dense --sizes 10k`, and not among the default tiers.
+
+What made #622 slow was a re-map after an adapter version bump: every SCIP fact changes, all linkers
+link again, and extraction is served from the cache. The bench cannot bump an adapter's version, so
+this was measured with a script that maps the same kind of dense fixture (80% C#, 20% TypeScript,
+24 to 34 calls per file, 538k edges at 8,000 files), changes the SCIP adapter's version in the
+runtime under test, and maps again. On an Apple M5 Max with Node 26.13.1, two alternating rounds of
+`main` and the change, with other work running on the machine:
+
+| 8,000 files, after a SCIP version bump | `main` | This change |
+| --- | ---: | ---: |
+| Projection | 30.0–30.8 s | 22.3–25.1 s |
+| System CPU time of the map | 15.3–15.9 s | 8.0–10.9 s |
+| Peak RSS in projection | 1,633–1,863 MiB | 1,606–1,623 MiB |
+| Peak RSS in linking | 1,035–1,208 MiB | 1,189–1,230 MiB |
+
+The projection writes one statement per changed fact, node and edge, all over the fact and graph
+tables. In SQLite's default 2 MiB page cache those statements kept spilling and reading back the
+pages the next one needed: with SQLite's minimum page cache the same 4,000-file re-map took 937 s,
+with 64 MiB 10 s. Projection now runs with a 64 MiB page cache, which took deleting the stale facts
+from 10.3 s to 1.1 s at 8,000 files; 256 MiB did no better. Working out which facts changed held
+every affected fact's stored row in a second map, and every prefix in a set; those are gone, which
+took the heap peak of that step at 4,000 files from 717 to 631 MiB. On this fixture projection still
+peaks about 400 MiB above linking: what a change replaces (each changed fact with its key, an entry
+per affected id, and the merged nodes and edges) is held in memory at once, and the per-row SQLite
+writes remain about 40 µs per changed fact.
+
+On this machine some runs stalled for minutes in SQLite file writes while other processes used the
+disk (one projection took 937 s at the default cache, against 16 s for the same map minutes before);
+the figures above are from runs without such a stall.
 
 ## Measured run
 
