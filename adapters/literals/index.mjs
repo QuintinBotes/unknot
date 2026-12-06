@@ -97,7 +97,7 @@ export function stringCalls(lines) {
   const out = new Set();
   for (const l of lines) {
     if (l.length > MAX_LINE || COMMENT.test(l)) continue;
-    for (const [, , s] of l.matchAll(/(["'`])((?:\\.|(?!\1).)*)\1/g)) {
+    for (const [, , s] of l.matchAll(/(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g)) {
       for (const [, name] of s.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) out.add(name);
     }
   }
