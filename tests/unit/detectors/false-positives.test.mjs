@@ -192,3 +192,17 @@ test('#522: a function or script named only from a Razor, HTML or Jinja template
   assert.ok(named.includes('neverNamed') && named.includes('orphanHelper'), titles);
   assert.deepEqual(dead.filter((f) => /imported by nothing/.test(f.title)).map((f) => f.scope[0]), ['web/wwwroot/js/orphan.js']);
 });
+
+test('long-parameter-list: private, protected and static helpers of classes implementing one interface keep their own findings (#593)', async () => {
+  const seven = 'int a, int b, int c, int d, int e, int f, int g';
+  const exporter = (name) => cs('Shop.Export', `    public sealed class ${name} : IExporter\n    {\n        public string Name => "${name}";\n        public object Run() => BuildRow(1, 2, 3, 4, 5, 6, 7);\n        private object BuildRow(${seven}) { return a + b + c + d + e + f + g; }\n        protected object Guard(${seven}) { return a; }\n        public static object Make(${seven}) { return a; }\n        public object Export(${seven}) { return a; }\n    }`);
+  const { findings } = await analyse('equivalent-csharp', {
+    extra: {
+      'src/Export/IExporter.cs': cs('Shop.Export', '    public interface IExporter\n    {\n        string Name { get; }\n    }'),
+      'src/Export/OrderExport.cs': exporter('OrderExport'),
+      'src/Export/InvoiceExport.cs': exporter('InvoiceExport'),
+    },
+  });
+  const titles = ofKind(findings, 'code.long-parameter-list').filter((f) => f.scope.some((p) => p.startsWith('src/Export/'))).map((f) => f.title.replace(/ takes.*/, '')).sort();
+  assert.deepEqual(titles, ['IExporter.Export', 'InvoiceExport.BuildRow', 'InvoiceExport.Guard', 'InvoiceExport.Make', 'OrderExport.BuildRow', 'OrderExport.Guard', 'OrderExport.Make']);
+});

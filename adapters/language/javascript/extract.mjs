@@ -9,6 +9,7 @@ import { conventionRoutes, detectFrameworks, ormMappings } from './frameworks.mj
 import { tableFacts } from '../orm-maps.mjs';
 import { analyze } from './structure.mjs';
 import { statementFlow } from './statement-flow.mjs';
+import { isDecisionTree } from './decision-tree.mjs';
 import { extractionRegion } from '../../../runtime/graph/extraction-region.mjs';
 import { tokenize } from './tokenizer.mjs';
 import { detectMicroFrontends } from './mfe.mjs';
@@ -186,6 +187,7 @@ function codeFacts(file, text, as = {}) {
         cyclomatic: f.cyclomatic, cognitive: f.cognitive, max_nesting: f.max_nesting, exported: f.exported, async: f.async,
         kind: f.kind, returns: f.returns, return_type: f.return_type, calls: f.calls, class: f.cls,
         decorators: f.decorators.map((d) => d.name), visibility: f.visibility ?? null,
+        ...(!degraded && isDecisionTree(tokens, match, f) && { generated: true }),
         ...(!degraded && f.lines >= 4 && { extraction_region: extractionRegion(statementFlow(tokens, match, f)) }),
         unreachable: unreachable.get(f) ?? [],
         ...(access && { member_access: access }),

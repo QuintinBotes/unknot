@@ -22,6 +22,38 @@ export function csharpRefs(lx, an) {
 }
 
 /**
+ * The simple names a C# file writes in attribute lists (`[Tags]`, `[Tags("x"), Other]`, `[assembly: Tags]`):
+ * only there may `Tags` name a class `TagsAttribute`. `pm` maps each `(` to its `)` (structure.mjs).
+ */
+export function attributeNames(lx, pm) {
+  const code = lx.code;
+  const out = new Set();
+  const name = /\s*(?:global::)?([A-Za-z_][\w.]*)\s*(?:<[\w\s.,<>?]*>\s*)?/y;
+  for (const m of code.matchAll(/\[\s*(?:[a-z]+\s*:(?!:))?/g)) {
+    let before = m.index - 1;
+    while (before >= 0 && /\s/.test(code[before])) before--;
+    if (before >= 0 && /[\w)]/.test(code[before])) continue; // an indexer, not an attribute list
+    const names = [];
+    let at = m.index + m[0].length;
+    for (;;) {
+      name.lastIndex = at;
+      const n = name.exec(code);
+      if (!n) break;
+      names.push(n[1]);
+      at = name.lastIndex;
+      if (code[at] === '(' && pm[at] >= 0) {
+        at = pm[at] + 1;
+        while (/\s/.test(code[at] ?? '')) at++;
+      }
+      if (code[at] !== ',') break;
+      at++;
+    }
+    if (code[at] === ']') for (const n of names) if (!n.includes('.')) out.add(n);
+  }
+  return [...out].sort();
+}
+
+/**
  * The namespaces C# file attributes `a` (namespaces, imports) make visible: its own namespaces with their
  * ancestors (`ownNs`), what it imports by `using` after the `globals` (`usings`: spec to line), its aliases
  * and its `using static`s.
@@ -153,6 +185,7 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
     const hits = new Map();
     const declPublic = a.decl_public ?? {};
     const declWired = a.decl_wired ?? {};
+    const attrNames = new Set(a.attr_refs ?? []);
     const sem = semantic?.get(path) ?? null;
     const hit = (to, spec, line, decl, member, pub = [], by = null) => {
       if (to === path) return;
@@ -181,7 +214,8 @@ export function csharpLinker(mods, sortedMods, semantic = null, allowed = () => 
       }
       let name = ref;
       let es = lookup(name);
-      if (!es.length) es = lookup((name = `${ref}Attribute`));
+      // `[Tags]` may name `TagsAttribute`; `Tags` anywhere else is a property, a variable or a type `Tags`.
+      if (!es.length && attrNames.has(ref)) es = lookup((name = `${ref}Attribute`));
       // A public settable property is an injected member only where a registration injects it.
       const by = es.length && ref in declWired ? injectedBy(path, declWired[ref]) : null;
       const decl = ref in declOnly && (!(ref in declWired) || by !== null);
