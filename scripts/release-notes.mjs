@@ -48,6 +48,24 @@ export function accuracySection(report, md) {
   return L.join('\n');
 }
 
+// GitHub refuses a release body over 125,000 characters (0.5.0's notes were 138k); keep a margin.
+export const MAX_NOTES = 120_000;
+
+/**
+ * The release body: the changelog notes, then `extra` (the accuracy section) whole. Notes that
+ * would push the body over `max` are cut at a line and end with a link to the full section.
+ */
+export function fitNotes(notes, extra, { version, repo = 'QuintinBotes/unknot', max = MAX_NOTES } = {}) {
+  const join = (n) => (extra ? `${n}\n\n${extra}` : n);
+  if (join(notes).length <= max) return join(notes);
+  const v = version.replace(/^v/, '');
+  const more = `\n\n_The rest of this version's changes are in [CHANGELOG.md](https://github.com/${repo}/blob/v${v}/CHANGELOG.md), cut here to fit GitHub's limit on release notes._`;
+  const room = max - join(more).length;
+  if (room <= 0) throw new Error(`the accuracy section alone is over ${max} characters`);
+  const cut = notes.lastIndexOf('\n', room);
+  return join(`${notes.slice(0, cut > 0 ? cut : room).trimEnd()}${more}`);
+}
+
 export function readAccuracy(dir) {
   const json = join(dir, 'accuracy.json');
   const md = join(dir, 'accuracy.md');
@@ -64,7 +82,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     const [version, file = 'CHANGELOG.md'] = args;
     if (!version) throw new Error('usage: release-notes.mjs <version> [changelog] [--accuracy DIR]');
     const notes = releaseNotes(readFileSync(file, 'utf8'), version);
-    process.stdout.write(`${dir ? `${notes}\n\n${readAccuracy(dir)}` : notes}\n`);
+    process.stdout.write(`${fitNotes(notes, dir ? readAccuracy(dir) : '', { version, repo: process.env.GITHUB_REPOSITORY || undefined })}\n`);
   } catch (e) {
     console.error(e.message);
     process.exit(1);

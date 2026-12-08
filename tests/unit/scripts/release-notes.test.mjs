@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { accuracySection, releaseNotes } from '../../../scripts/release-notes.mjs';
+import { accuracySection, fitNotes, releaseNotes } from '../../../scripts/release-notes.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/release-notes.mjs', import.meta.url));
@@ -41,6 +41,18 @@ test('release notes: a version with no section fails', () => {
 
 test('release notes: an empty section fails', () => {
   assert.throws(() => releaseNotes('## [1.0.0] - x\n\n## [0.9.0]\n- a\n', '1.0.0'), /empty/);
+});
+
+test('release notes: a body over the limit keeps the accuracy section whole and cuts the notes at a line, linking the full changelog', () => {
+  const notes = Array.from({ length: 50 }, (_, i) => `- change ${i} ${'x'.repeat(80)}`).join('\n');
+  const extra = '## Accuracy\n\n| a | b |';
+  assert.equal(fitNotes('- one', extra, { version: 'v1.0.0' }), `- one\n\n${extra}`, 'a body that fits is unchanged');
+  const body = fitNotes(notes, extra, { version: 'v1.0.0', repo: 'o/r', max: 2000 });
+  assert.ok(body.length <= 2000, `${body.length} characters`);
+  assert.ok(body.endsWith(`\n\n${extra}`), 'the accuracy section is whole');
+  assert.match(body, /- change 0 x+\n/);
+  assert.match(body, /x\n\n_The rest of this version's changes are in \[CHANGELOG\.md\]\(https:\/\/github\.com\/o\/r\/blob\/v1\.0\.0\/CHANGELOG\.md\)/, 'cut after a whole line, with the link');
+  assert.throws(() => fitNotes(notes, 'y'.repeat(3000), { version: '1.0.0', max: 2000 }), /accuracy section alone/);
 });
 
 test('changelog: every version that was never tagged says so', () => {
