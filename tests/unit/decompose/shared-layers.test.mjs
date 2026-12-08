@@ -257,3 +257,25 @@ test('structural affinity skips a type that over 40 other types use, such as an 
   graph.addEdge('IMPORTS', files[41], files[0]);
   assert.deepEqual(edges(), [{ a: 'class:Entity1.cs', b: 'class:Entity2.cs', w: 1 }]);
 });
+
+test('in a unit of 500 or more used types the hub bar is 1.25 times its 99th percentile, so a central entity keeps its links (#635)', () => {
+  const graph = new Graph();
+  const files = Array.from({ length: 700 }, (_, i) => id(`T${i}.cs`));
+  const cls = (i) => files[i].replace('module:', 'class:');
+  for (const file of files) {
+    graph.addNode(file, 'module');
+    graph.addNode(file.replace('module:', 'class:'), 'class');
+    graph.addEdge('CONTAINS', file, file.replace('module:', 'class:'));
+  }
+  const use = (user, target) => graph.addEdge('IMPORTS', files[user], files[target]);
+  // 600 used types: T0 has 45 users, T1 51, T2-T7 40 each, the rest one each, so the 99th percentile is 40 and the bar 50.
+  for (let u = 600; u < 645; u++) use(u, 0);
+  for (let u = 600; u < 651; u++) use(u, 1);
+  for (let t = 2; t < 8; t++) for (let u = 600; u < 640; u++) use(u, t);
+  for (let t = 8; t < 600; t++) use(600 + (t % 100), t);
+  const edges = typeAffinity(graph, files, { structural: 1 }).affinity.edges;
+  const touching = (c) => edges.filter((e) => e.a === c || e.b === c).length;
+  assert.equal(touching(cls(0)), 45, 'the central entity, at 45 users, is under the bar');
+  assert.equal(touching(cls(1)), 0, 'a type over the bar is still a hub');
+  assert.equal(touching(cls(2)), 40);
+});

@@ -4,6 +4,8 @@ import { MAX_TABLE_AFFINITY_USERS, moduleOf } from './affinity.mjs';
 const tableEdges = ['QUERIES', 'MUTATES', 'OWNS_DATA', 'READS', 'WRITES'];
 const codeEdges = ['CALLS', 'REFERENCES', 'IMPORTS', 'CO_CHANGES', ...tableEdges];
 const pair = (a, b) => [a, b].sort().join('\0');
+const HUB_SAMPLE = 500;
+const HUB_FACTOR = 1.25;
 const add = (component, key, w) => component.set(key, (component.get(key) ?? 0) + w);
 
 function isType(node) {
@@ -72,7 +74,11 @@ export function typeAffinity(graph, modules, weights) {
     if (!fanIn.has(b)) fanIn.set(b, new Set());
     fanIn.get(b).add(a);
   }
-  const hub = (id) => (fanIn.get(representative(id))?.size ?? 0) > MAX_TABLE_AFFINITY_USERS;
+  // Compiler-resolved references see more users of every type, and a fixed 40 then cuts a unit's central
+  // entities out of their contexts (#635): over 500 used types, the bar is 1.25 times the 99th percentile.
+  const counts = [...fanIn.values()].map((users) => users.size).sort((a, b) => a - b);
+  const cap = counts.length >= HUB_SAMPLE ? Math.max(MAX_TABLE_AFFINITY_USERS, HUB_FACTOR * counts[Math.floor(0.99 * counts.length)]) : MAX_TABLE_AFFINITY_USERS;
+  const hub = (id) => (fanIn.get(representative(id))?.size ?? 0) > cap;
   for (const key of structural) if (!key.split('\0').some(hub)) add(components.structural, lift(key), 1);
   for (const [key, w] of evolution) add(components.evolutionary, lift(key), w);
   for (const [table, owners] of mapped) {
