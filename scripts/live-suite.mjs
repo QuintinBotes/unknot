@@ -23,6 +23,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { analyze, CRASH, exitReason } from './lib/live-session.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '');
 const args = process.argv.slice(2);
@@ -88,41 +89,12 @@ function unknotBin() {
 const BIN = unknotBin();
 log(`install: ${install}; unknot: ${BIN}; report: ${out}`);
 
-// --- Transcript checks ----------------------------------------------------------------------
-const CRASH = /node:internal|Unhandled 'error' event|\b(TypeError|RangeError|ReferenceError|SyntaxError): |Traceback \(most recent call last\)|UK_INTERNAL/;
-// A map notice, or the fallback notice itself. Not "read lexically" alone: languages without
-// a full parser (Rust, Go) are always read lexically, and their findings say so.
-const DEGRADED = /"notices"\s*:|were read lexically, with lower confidence/;
-
-function analyze(stdout) {
-  const a = { result: null, cost: 0, turns: 0, failures: [], warnings: [] };
-  for (const line of String(stdout ?? '').split('\n')) {
-    let e;
-    try {
-      e = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (e.type === 'result') Object.assign(a, { result: e.subtype, cost: e.total_cost_usd ?? 0, turns: e.num_turns ?? 0 });
-    if (e.type !== 'user') continue;
-    for (const c of e.message?.content ?? []) {
-      if (c?.type !== 'tool_result') continue;
-      const text = typeof c.content === 'string' ? c.content : (c.content ?? []).map((x) => x?.text ?? '').join(' ');
-      const short = text.replace(/\s+/g, ' ').slice(0, 200);
-      if (CRASH.test(text)) a.failures.push(`crash: ${short}`);
-      else if (DEGRADED.test(text)) a.failures.push(`degraded analysis: ${short}`);
-      else if (c.is_error) a.warnings.push(/hook error/.test(text) ? `hook denial: ${short}` : `tool error: ${short}`);
-    }
-  }
-  return a;
-}
-
 function session(work, home, prompt) {
   const r = sh('claude', ['-p', prompt, ...pluginArgs, '--model', model, '--allowedTools', 'Bash(unknot *)', 'Bash(unknot:*)', 'Read', 'Grep', 'Glob', 'mcp__plugin_unknot_unknot', '--output-format', 'stream-json', '--verbose'], {
     cwd: work, env: { ...env, UNKNOT_HOME: home }, input: '', timeout: 20 * 60_000,
   });
   const a = analyze(r.stdout);
-  if (r.status !== 0) a.failures.unshift(`exit ${r.status ?? r.signal}: ${(r.stderr ?? '').slice(-200)}`);
+  if (r.status !== 0) a.failures.unshift(exitReason(r.status ?? r.signal, r.stderr, a));
   else if (a.result !== 'success') a.failures.unshift(`no successful result (${a.result ?? 'none'})`);
   return { a, stdout: r.stdout ?? '' };
 }
