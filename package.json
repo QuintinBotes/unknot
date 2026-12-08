@@ -1,6 +1,6 @@
 {
   "name": "unknot",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Architecture-aware incremental codebase simplification with verification and recovery.",
   "type": "module",
   "private": true,

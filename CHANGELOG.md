@@ -6,6 +6,10 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+Live session: not run. The workflow's API key had no credit, so every session stopped before its first turn (https://github.com/QuintinBotes/unknot/actions/runs/48148271119). The five release gates passed on the release commit, and the read-only commands were run by hand from a clean install on a 31k-file C# monolith and a 51k-file TypeScript monorepo, all without errors.
+
 ### Removed
 
 - GitLab forge approvals: `approvals.forge.gitlab_host`, `approvals.forge.glab` and `approvers.<name>.gitlab_id` are gone, as are the `glab` merge request and approval paths in `unknot pr`, `approvals` and `doctor`. A config that still sets one now fails validation naming the key. Forge approvals are GitHub only (#243, #327).
