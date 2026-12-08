@@ -85,6 +85,17 @@ export function prov({ source_type, source_ref, extractor, confidence = 'high', 
   return { source_type, source_ref: source_ref ?? null, extractor, confidence, scope, contradicts };
 }
 
+// An extractor is named `name@version`. The store keeps a fact under `name@`, and each name's version once
+// (`extractor_versions`), so a release that emits the same facts changes none of them (#622).
+const EXTRACTOR_VERSION = /@\d+(?:\.\d+)*(?:[-+][\w.+-]*)?$/;
+export const bareExtractor = (extractor) => extractor.replace(EXTRACTOR_VERSION, '@');
+
+/** The fact as the store keeps it: its extractor without the version. */
+export function bareFact(f) {
+  const extractor = bareExtractor(f.provenance.extractor);
+  return extractor === f.provenance.extractor ? f : { ...f, provenance: { ...f.provenance, extractor } };
+}
+
 /** A node fact. `id` is `<type>:<stable key>`, e.g. `module:src/a.ts`, `table:public.orders`. */
 export function nodeFact(type, key, { name, path, attrs = {} } = {}, provenance) {
   if (!NODE_TYPES.has(type)) throw new TypeError(`unknown node type ${type}`);
@@ -110,7 +121,7 @@ export function edgeId(type, from, to) {
 /** Content-derived fact id: the same observation from the same place is the same fact. */
 export function factId(fact) {
   const key = fact.kind === 'node' ? fact.id : edgeId(fact.type, fact.from, fact.to);
-  return `f-${digest({ key, ref: fact.provenance.source_ref, ex: fact.provenance.extractor, attrs: fact.attrs }).slice(7, 31)}`;
+  return `f-${digest({ key, ref: fact.provenance.source_ref, ex: bareExtractor(fact.provenance.extractor), attrs: fact.attrs }).slice(7, 31)}`;
 }
 
 /** Throws on a malformed fact so a buggy adapter fails loudly, not silently partially. */

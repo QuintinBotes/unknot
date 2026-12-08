@@ -161,3 +161,23 @@ test('fact block reads use bounded decoded data and allow querying only one fiel
   assert.equal(store.get('SELECT unknot_page_fact(?,0,0) AS kind', block).kind, 'node');
   assert.equal(blockReads, 2, 'the oversized decoded block cannot remain cached');
 });
+
+test('a new extractor version that states the same facts changes no fact, and the facts view shows the new version (#622)', (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const facts = (version) => {
+    const at = prov({ source_type: 'ast', source_ref: 'src/code.js:2', extractor: `fixture@${version}` });
+    return [nodeFact('module', 'src/code.js', {}, at), edgeFact('IMPORTS', 'module:src/code.js', 'module:src/dep.js', {}, at),
+      nodeFact('module', 'src/dep.js', {}, catalog)];
+  };
+  const first = project({ store }, facts('1.0.0'), { observedAt: 'then', commit: 'a' });
+  const ids = store.all('SELECT id, extractor FROM facts ORDER BY id');
+  assert.deepEqual(ids.map((r) => r.extractor).sort(), ['fixture', 'fixture@1.0.0', 'fixture@1.0.0']);
+  assert.equal(factId(facts('1.0.0')[0]), factId(facts('2.0.0-rc.1')[0]));
+  const second = project({ store }, facts('1.1.0'), { observedAt: 'now', commit: 'b' });
+  assert.equal(second.changed, false);
+  assert.equal(second.generation, first.generation);
+  assert.deepEqual(store.all('SELECT id, extractor FROM facts ORDER BY id').map((r) => [r.id, r.extractor]),
+    ids.map((r) => [r.id, r.extractor.replace('1.0.0', '1.1.0')]));
+  assert.deepEqual(store.all('SELECT name, version FROM extractor_versions').map((r) => [r.name, r.version]), [['fixture@', '1.1.0']]);
+});
