@@ -6,6 +6,16 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-08
+
+_0.5.0 was tagged, but its GitHub release was never published: its notes were over GitHub's 125,000-character limit for a release body. 0.5.1 is the same code with the fix below, and its changes are the ones listed under 0.5.0 in [CHANGELOG.md](https://github.com/QuintinBotes/unknot/blob/v0.5.1/CHANGELOG.md)._
+
+Live session: not run, as for 0.5.0: the workflow's API key had no credit.
+
+### Fixed
+
+- Release notes that would be over GitHub's limit for a release body are cut at a line, end with a link to the version's full section in `CHANGELOG.md`, and keep the accuracy section whole (`scripts/release-notes.mjs`). The 0.5.0 notes were 138k characters, and publishing failed.
+
 ## [0.5.0] - 2026-12-08
 
 Live session: not run. The workflow's API key had no credit, so every session stopped before its first turn (https://github.com/QuintinBotes/unknot/actions/runs/48148271119). The five release gates passed on the release commit, and the read-only commands were run by hand from a clean install on a 31k-file C# monolith and a 51k-file TypeScript monorepo, all without errors.
