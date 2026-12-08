@@ -20,7 +20,7 @@ Every fact behind a node or edge carries provenance:
 |---|---|
 | `source_type` | `ast`, `lsp`, `trace`, `config`, `catalog`, `human`, `inference` or `vcs` |
 | `source_ref` | Where it was seen, as `path:line` |
-| `extractor` | The adapter and version, for example `javascript@0.1.0` |
+| `extractor` | The adapter and version, for example `javascript@0.1.0`. The store keeps each extractor's version once, with the version of its latest map, so a release that states the same facts leaves them and their ids unchanged |
 | `commit` | The commit it was observed at |
 | `observed_at` | When |
 | `confidence` | `high`, `medium` or `low` |

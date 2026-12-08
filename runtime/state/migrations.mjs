@@ -25,7 +25,7 @@ import { compactGraphFields, migrateCompactGraph, migrateFactKeysAndAttrs } from
 import { migrateLinkPayloads, migrateSharedPostings } from './link-payloads.mjs';
 import { migrateSingleLinkPages } from './link-pages.mjs';
 import { migrateLinkRefs } from './link-refs.mjs';
-import { forgetFactPages, migrateFactPages } from './fact-pages.mjs';
+import { forgetFactPages, migrateExtractorVersions, migrateFactPages } from './fact-pages.mjs';
 import { compactFindings } from './finding-payloads.mjs';
 import { migrateFileRows, migrateStoreKeys } from './store-keys.mjs';
 import { UnknotError } from '../core/errors.mjs';
@@ -162,6 +162,9 @@ export const MIGRATIONS = [
     },
   },
   { id: 23, name: 'paged-facts', breaks: true, up: migrateFactPages },
+  // Facts keep their extractor's bare name, and the facts views add the version from `extractor_versions` (#622).
+  // Older releases read the views as before; their fact ids differ, so their next map projects every fact again.
+  { id: 24, name: 'extractor-versions', breaks: false, up: migrateExtractorVersions },
 ];
 
 export const PENDING_VACUUM = 'store:pending-vacuum';

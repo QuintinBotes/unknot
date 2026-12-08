@@ -1,6 +1,6 @@
 import { fileIndex } from './store-keys.mjs';
 import { compactDictionaries, registerDictionaryKeys, storePathId, textBind, textKey } from './dictionary-keys.mjs';
-import { CONFIDENCE, EDGE_TYPES, factSignature, ID_LEN } from '../graph/facts.mjs';
+import { bareFact, CONFIDENCE, EDGE_TYPES, factSignature, ID_LEN } from '../graph/facts.mjs';
 import { brotliCompressSync, brotliDecompressSync, constants, inflateRawSync } from 'node:zlib';
 import { canonicalJSON } from '../core/canonical.mjs';
 import { factIdKey, detachFactRows, legacyFactBatch } from './compact-graph.mjs';
@@ -134,11 +134,15 @@ function lookupSchema(db) {
 }
 
 function factViews(db) {
+  // A fact keeps its extractor as `name@`; the view shows the version that name was last mapped with (#622),
+  // also for a fact a page still reads from an older version's source page, or stored before store 24.
   db.exec(`
+    CREATE TABLE IF NOT EXISTS extractor_versions(name TEXT PRIMARY KEY, version TEXT NOT NULL) WITHOUT ROWID;
     CREATE VIEW facts_by_key AS
       SELECT f.id_key, f.subject_key, f.object_key, f.id, f.generation, ${valueSQL('kind')}, s.name AS subject, ${valueSQL('predicate')},
         o.name AS object, ${valueSQL('attrs')}, ${sourceSQL} AS source_type, ${valueSQL('source_ref')},
-        ${valueSQL('extractor')},
+        (SELECT coalesce((SELECT v.name || v.version FROM extractor_versions v WHERE substr(x.e, 1, length(v.name))=v.name), x.e)
+          FROM (SELECT unknot_page_fact(f.block, f.slot, ${fields.indexOf('extractor')}) AS e) x) AS extractor,
         (SELECT observed_at FROM fact_observations WHERE id=f.observation_id) AS observed_at,
         (SELECT commit_sha FROM fact_observations WHERE id=f.observation_id) AS commit_sha,
         ${valueSQL('confidence')}, ${valueSQL('scope')}, ${valueSQL('contradicts')},
@@ -203,6 +207,21 @@ export function registerFactPages(db) {
     for (const key of v[0]) delete attrs[key];
     return canonicalJSON(attrs);
   });
+}
+
+/** Store 24: the facts views read each extractor's version from `extractor_versions` (#622). */
+export function migrateExtractorVersions(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='fact_lookup'").get()) return;
+  db.exec('DROP VIEW IF EXISTS facts; DROP VIEW IF EXISTS facts_by_key');
+  factViews(db);
+}
+
+/** Notes the version each bare extractor name was mapped with. */
+export function saveExtractorVersions(store, versions) {
+  if (!versions.size) return;
+  const put = store.db.prepare(`INSERT INTO extractor_versions(name,version) VALUES(?,?)
+    ON CONFLICT(name) DO UPDATE SET version=excluded.version WHERE version IS NOT excluded.version`);
+  store.tx(() => { for (const [name, version] of versions) put.run(name, version); });
 }
 
 export function forgetFactPages(db) { readers.get(db)?.clear(); }
@@ -352,7 +371,8 @@ export function factPageWriter(store, { generation, observedAt, commit, stagedRe
       const data = readSource(path, source);
       if (!data) continue;
       refs.push(data.ref);
-      candidates.push(data.facts);
+      // The page holds bare facts: compare them with the sources' facts as the store keeps them.
+      candidates.push(data.facts.map(bareFact));
     }
     function indexSources() {
       exact = new Map();

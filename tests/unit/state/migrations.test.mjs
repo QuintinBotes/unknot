@@ -1169,7 +1169,7 @@ test('an interrupted schema 23 migration rolls back and the schema 22 store migr
     SELECT printf('legacy-%d',i),1,0,1,'{}',1,'digest' FROM seq`);
   const facts = 'SELECT * FROM facts ORDER BY id';
   const before = old.all(facts);
-  const v23 = MIGRATIONS.at(-1);
+  const v23 = MIGRATIONS.find((m) => m.id === 23);
   assert.throws(() => runMigrations(old.db, { ddl: DDL_V1, migrations: [...SCHEMA_22, {
     ...v23,
     up(db, ctx) {

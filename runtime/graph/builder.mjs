@@ -34,7 +34,7 @@ import { charge, evidenceByteLimit } from '../policy/budget.mjs';
 import { graphAttributeKeys } from '../state/graph-attributes.mjs';
 import { factIdKey } from '../state/compact-graph.mjs';
 import { edgeWriter } from '../state/edge-endpoints.mjs';
-import { FACT_REBIND, factPageWriter, pagedGraphName } from '../state/fact-pages.mjs';
+import { FACT_REBIND, factPageWriter, pagedGraphName, saveExtractorVersions } from '../state/fact-pages.mjs';
 import { extractionBatch, extractionJSON, extractionRows, lazyExtractions } from '../state/extraction-cache.mjs';
 import { pageReader } from '../state/extraction-pages.mjs';
 import { mapStaging, usesMapStaging } from '../state/map-staging.mjs';
@@ -42,7 +42,7 @@ import { appendEvent } from '../state/ledger.mjs';
 import { analysisCoverage, coveredSource, fileAnalysis } from '../diagnose/analysis-coverage.mjs';
 import { analysable, census, readEntry } from './census.mjs';
 import { language, templateLanguageIds } from './languages.mjs';
-import { assertFact, edgeFact, edgeId, ID_LEN, NODE_TYPES, nodeFact, prov } from './facts.mjs';
+import { assertFact, bareFact, edgeFact, edgeId, ID_LEN, NODE_TYPES, nodeFact, prov } from './facts.mjs';
 import { configuredLayers, DERIVED_EDGE_TYPES, derivedDone, updateDerived, writeDerived, writeStagedDerived } from './derived.mjs';
 import { emptyExtractions } from './empty-extractions.mjs';
 import { linkInputs, linkStates } from './link-state.mjs';
@@ -1541,6 +1541,40 @@ const labelOf = (sources) => {
  * is inference, contradicted when any fact declares a contradiction.
  */
 export function project(ctx, input, options) {
+  const versions = new Map();
+  const result = projectFacts(ctx, bareInput(input, versions), options);
+  saveExtractorVersions(ctx.store, versions);
+  return result;
+}
+
+/**
+ * The projection input with each fact's extractor version taken off and noted in `versions` (#622).
+ * Each fact maps to one bare copy, so the projection's maps keyed by fact still see one object per fact.
+ */
+function bareInput(input, versions) {
+  const copies = new WeakMap();
+  const bare = (f) => {
+    let b = copies.get(f);
+    if (b) return b;
+    b = bareFact(f);
+    if (b !== f) versions.set(b.provenance.extractor, f.provenance.extractor.slice(b.provenance.extractor.length));
+    copies.set(f, b);
+    return b;
+  };
+  const each = (facts) => ({ *[Symbol.iterator]() { for (const f of facts) yield bare(f); } });
+  if (Array.isArray(input)) return input.map(bare);
+  const page = (p) => p && { ...p, facts: () => p.facts().map(bare) };
+  const pages = (all) => all && {
+    size: all.size,
+    has: (path) => all.has(path),
+    keys: () => all.keys(),
+    get: (path) => page(all.get(path)),
+    *[Symbol.iterator]() { for (const [path, p] of all) yield [path, page(p)]; },
+  };
+  return { ...input, sections: input.sections.map((s) => ({ ...s, pages: pages(s.pages), rest: s.rest && each(s.rest) })) };
+}
+
+function projectFacts(ctx, input, options) {
   const { store } = ctx;
   const prior = store.meta('generation');
   const rebind = Boolean(options.staged && prior !== null && store.meta(FACT_REBIND));
