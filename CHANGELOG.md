@@ -6,6 +6,10 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A type-level drill-down in a unit where 500 or more types have users puts the hub bar at 1.25 times the unit's 99th-percentile fan-in when that is above 40 (#635). With a SCIP index, a large C# entities project had its most-used entities over the fixed 40, so they lost every structural link and their contexts split. Against an independent expert context map on a 31k-file C# monolith, pairwise recall rose from 0.247 to 0.405 and F1 from 0.191 to 0.231 with the index, and stayed level without it (F1 0.244 to 0.241). Units under 500 used types keep the fixed 40.
+
 ## [0.5.1] - 2026-12-08
 
 _0.5.0 was tagged, but its GitHub release was never published: its notes were over GitHub's 125,000-character limit for a release body. 0.5.1 is the same code with the fix below, and its changes are the ones listed under 0.5.0 in [CHANGELOG.md](https://github.com/QuintinBotes/unknot/blob/v0.5.1/CHANGELOG.md)._
