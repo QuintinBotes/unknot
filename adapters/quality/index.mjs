@@ -405,15 +405,14 @@ function cloneFact(path, entries, ctx) {
 function linkStaged(ctx) {
   const { db, store } = ctx.staging;
   const rows = ctx.staging.records('quality:rows');
-  db.exec(`CREATE TEMP TABLE map_quality_counts(hash INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+  // Every fingerprint is appended in file order, then counted and sorted once (#627). Counting each one as it came,
+  // in a bounded cache of the table, cost a random read and write per fingerprint: 44 s of a 31k-file repository's map.
+  db.exec(`CREATE TEMP TABLE map_quality_fingerprints(hash INTEGER, mi INTEGER, fi INTEGER, start INTEGER, end INTEGER);
+    CREATE TEMP TABLE map_quality_counts(hash INTEGER PRIMARY KEY, n INTEGER NOT NULL);
     CREATE TEMP TABLE map_quality_postings(hash INTEGER, mi INTEGER, fi INTEGER, start INTEGER, end INTEGER,
       PRIMARY KEY(hash,mi,fi)) WITHOUT ROWID`);
   try {
-    const getCount = db.prepare('SELECT n FROM temp.map_quality_counts WHERE hash=?');
-    const setCount = db.prepare('INSERT OR REPLACE INTO temp.map_quality_counts VALUES(?,?)');
-    const put = db.prepare('INSERT INTO temp.map_quality_postings VALUES(?,?,?,?,?)');
-    const drop = db.prepare('DELETE FROM temp.map_quality_postings WHERE hash=?');
-    const counts = new Map();
+    const put = db.prepare('INSERT INTO temp.map_quality_fingerprints VALUES(?,?,?,?,?)');
     const mods = [];
     const processFile = (path, facts) => {
       const m = moduleOf(ctx, path, facts);
@@ -423,18 +422,7 @@ function linkStaged(ctx) {
       const hashes = [];
       for (const [fi, [hash, start, end]] of fps.entries()) {
         hashes.push(hash);
-        let n = counts.get(hash);
-        if (n === undefined) {
-          n = getCount.get(hash)?.n ?? 0;
-          if (counts.size === 4096) {
-            const [old, count] = counts.entries().next().value;
-            setCount.run(old, count);
-            counts.delete(old);
-          }
-        }
-        counts.set(hash, ++n);
-        if (n <= MAX_POSTINGS) put.run(hash, mi, fi, start, end);
-        else if (n === MAX_POSTINGS + 1) drop.run(hash);
+        put.run(hash, mi, fi, start, end);
       }
       rows.set(path, hashes);
     };
@@ -445,11 +433,16 @@ function linkStaged(ctx) {
         for (let i = 0; i < POSTING_BATCH_FILES && !next.done; i++, next = files.next()) processFile(...next.value);
       });
     } finally { files.return?.(); }
+    // A hash in more than MAX_POSTINGS places is boilerplate: it keeps a count and no postings.
     store.tx(() => {
-      for (const [hash, count] of counts) setCount.run(hash, count);
+      store.run(`INSERT INTO temp.map_quality_counts SELECT hash,count(*) FROM temp.map_quality_fingerprints
+        GROUP BY hash HAVING count(*)>?`, MAX_POSTINGS);
+      store.run(`INSERT INTO temp.map_quality_postings SELECT hash,mi,fi,start,end FROM temp.map_quality_fingerprints f
+        WHERE NOT EXISTS (SELECT 1 FROM temp.map_quality_counts c WHERE c.hash=f.hash) ORDER BY hash,mi,fi`);
     });
+    db.exec('DROP TABLE temp.map_quality_fingerprints');
     const common = new Map();
-    for (const { hash, n } of store.iterate('SELECT hash,n FROM temp.map_quality_counts WHERE n>?', MAX_POSTINGS)) common.set(hash, n);
+    for (const { hash, n } of store.iterate('SELECT hash,n FROM temp.map_quality_counts')) common.set(hash, n);
     db.exec('CREATE INDEX temp.map_quality_module ON map_quality_postings(mi,hash)');
     const kept = ctx.staging.records('quality:clones');
     const peers = db.prepare(`SELECT b.mi AS peer,a.start AS sa,a.end AS ea,b.start AS sb,b.end AS eb
@@ -505,7 +498,7 @@ function linkStaged(ctx) {
     rows.set(POSTINGS, 1);
     return { out: { [Symbol.iterator]: () => kept.values() }, kept, common, rows, relinked: mods.length, modules: mods.length };
   } finally {
-    db.exec('DROP TABLE temp.map_quality_postings; DROP TABLE temp.map_quality_counts');
+    db.exec('DROP TABLE IF EXISTS temp.map_quality_fingerprints; DROP TABLE temp.map_quality_postings; DROP TABLE temp.map_quality_counts');
   }
 }
 

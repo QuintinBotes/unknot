@@ -102,6 +102,29 @@ test('staged publication matches the ordinary graph across build units, cycles a
   }
 });
 
+test('a staged map finds the clones an ordinary one does, and drops hashes past the posting limit (#627)', async () => {
+  // 25 copies put every hash of the copied file in more files than MAX_POSTINGS (20): boilerplate, not a clone signal.
+  const copies = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`copies/c${String(i).padStart(2, '0')}.js`, clone('unrelated')]));
+  const p = K.makeProject({ files: { ...copies, 'src/orders.js': clone('orders'), 'src/invoices.js': clone('invoices') } });
+  const ordinary = K.cfg({ mode: 'observe', map: { staged: false } });
+  const staged = { ...ordinary, map: { staged: true } };
+  const extraStore = K.store.openStore(join(p.ctx.paths.base, 'staged.sqlite'));
+  const candidate = { ...p.ctx, store: extraStore, paths: { ...p.ctx.paths, cas: join(p.ctx.paths.base, 'staged-cas') } };
+  const clones = (ctx) => ctx.store.all("SELECT id, attrs FROM nodes WHERE type='module' ORDER BY id")
+    .map((n) => [n.id, JSON.parse(n.attrs).clones ?? null]).filter(([, c]) => c);
+  try {
+    assert.deepEqual((await mapRepository(p.ctx, { config: ordinary, configDigest: 'test', history: false })).failures, []);
+    const result = await mapRepository(candidate, { config: staged, configDigest: 'test', history: false });
+    assert.deepEqual(result.failures, []);
+    assert.ok(result.staging_bytes > 0);
+    const found = clones(candidate);
+    assert.deepEqual(found, clones(p.ctx));
+    assert.deepEqual(found.map(([id]) => id), ['module:src/invoices.js', 'module:src/orders.js']);
+  } finally {
+    extraStore.close();
+  }
+});
+
 test('default staging applies to large cold or full maps and preserves the explicit override', () => {
   const { ctx: { store } } = K.makeProject();
   assert.equal(usesMapStaging(store, { config: {} }, 999), false);
