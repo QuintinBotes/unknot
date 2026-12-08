@@ -154,6 +154,11 @@ test('nodes: --name and --path filter, and a cut-off list says how many there ar
   assert.deepEqual(byName.nodes.map((n) => n.id).sort(), ['module:src/ord/X.cs', 'module:src/ord/Y.cs']);
   assert.equal(byName.total, 2);
   assert.deepEqual(json('nodes', 'module', '--path', 'src/dec/**').nodes.map((n) => n.id).sort(), ['module:src/dec/P.cs', 'module:src/dec/Q.cs']);
+  // --type selects node types too, alone or with a positional type; it used to be accepted and ignored.
+  const modules = json('nodes', 'module', '--limit', '1000').total;
+  assert.equal(json('nodes', '--type', 'module', '--limit', '1000').total, modules);
+  assert.equal(json('nodes', '--type', 'table', '--limit', '1000').total, 0);
+  assert.equal(json('nodes', 'table', '--type', 'module', '--limit', '1000').total, modules);
   const cut = graph('nodes', 'module', '--limit', '2');
   assert.match(cut.out, /\(2 of \d+ nodes; raise --limit or narrow with a type, --name or --path\)/);
 });
