@@ -17,7 +17,7 @@ import { ENTRY_TYPES, HUB_FAN_IN, MAX_SLICE_DEPTH, SLICE_DEPTH, SLICE_EDGE_TYPES
 import { output, table } from '../util.mjs';
 import { open } from './_shared.mjs';
 
-export const USAGE = 'usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)';
+export const USAGE = 'usage: unknot graph stats|nodes [type] [--type T,..] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X] [--evidence] [--workspace]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)';
 
 const usage = (message) => new UnknotError('UK_SCHEMA_INVALID', message);
 
@@ -105,9 +105,11 @@ export async function run({ positional, flags }) {
   if (sub === 'nodes') {
     const where = [];
     const params = [];
-    if (arg) {
-      where.push('type = ?');
-      params.push(arg);
+    // `--type T,..` selects node types as it selects edge types elsewhere; a positional type is one more.
+    const types = [...(arg ? [arg] : []), ...listFlag(flags, 'type')];
+    if (types.length) {
+      where.push(`type IN (${types.map(() => '?').join(',')})`);
+      params.push(...types);
     }
     if (flags.name !== undefined) {
       if (flags.name === true) throw usage('--name needs text to look for');
@@ -361,6 +363,6 @@ export async function run({ positional, flags }) {
       ...(s.tables.length > limit ? [`(${limit} of ${s.tables.length} tables; raise --limit)`] : []),
     ].join('\n'));
   }
-  output('usage: unknot graph stats|nodes [type] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)');
+  output('usage: unknot graph stats|nodes [type] [--type T,..] [--name text] [--path glob]|node <id>|edges [TYPE|node [--direction in|out|both]] [--type T,..] [--from X] [--to X]|cycles [EDGE] [--max-cycles N|all] [--no-tests] [scope...]|hubs [EDGE] [--type T,..] [--within] [--no-tests] [scope...]|neighbourhood <id|path|Type> [--depth N] [--type T,..]|export [--format graphml|dot|csv] [--level module|component] [--type T,..] [--out file] [scope...]|slice [<route|job|handler>] [--depth N]  (--limit N)');
   return 2;
 }
