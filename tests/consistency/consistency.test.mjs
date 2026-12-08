@@ -95,6 +95,16 @@ test('a component too large for one MCP result is cut there, which is no disagre
   assert.equal(r.counts.components, 1);
 });
 
+test('a component whose members MCP shortens to fit is no cycles disagreement, its kept members a prefix of the stored ones', async () => {
+  const a = await analyse('cycle-injection', { skipDiagnose: true });
+  const filler = Array.from({ length: 3000 }, (_, i) => `module:src/generated/part-${i}.js`);
+  a.ctx.store.run("UPDATE derived SET body = json_set(body, '$.members', json(?)) WHERE kind = 'scc'", JSON.stringify(filler));
+  const mcp = TOOLS.graph_query.run(a.ctx, { derived: 'scc', limit: 200 });
+  assert.ok(mcp.facts[0].fields_cut?.members > mcp.facts[0].members.length, 'MCP shortened the member list');
+  const r = await checkConsistency(a.ctx, { config: a.config });
+  assert.deepEqual(r.disagreements.filter((d) => d.check === 'cycles'), []);
+});
+
 test('readDerived fills a store mapped before the table existed, and the facts survive a re-read', async () => {
   const a = await analyse('cycle-injection', { skipDiagnose: true });
   a.ctx.store.run('DELETE FROM derived');

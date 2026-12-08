@@ -41,7 +41,11 @@ export async function checkConsistency(ctx, { config = loadConfig(ctx).config } 
   const cliKeys = cli.map((c) => keyOf(c.members));
   if (!same(cliKeys, scc.toSorted(compareComponentSize).map((c) => keyOf(c.members)))) bad('cycles', `graph cycles lists ${cli.length} components, the derived store ${scc.length}`);
   // A result over the MCP byte cap is cut (`truncated`, #244): its total and the rows it kept must still agree.
-  if (mcpResult.total !== scc.length || (!mcpResult.truncated && mcp.length !== Math.min(200, scc.length)) || mcp.some((c, i) => keyOf(c.members) !== stored[i])) bad('cycles', 'the MCP graph_query derived scc differs from the derived store');
+  // A kept row may have its members shortened to fit (`fields_cut`, #261): they must start the stored list.
+  const sameRow = (c, i) => (c.fields_cut?.members
+    ? c.fields_cut.members === scc[i].members.length && keyOf(c.members) === keyOf(scc[i].members.slice(0, c.members.length))
+    : keyOf(c.members) === stored[i]);
+  if (mcpResult.total !== scc.length || (!mcpResult.truncated && mcp.length !== Math.min(200, scc.length)) || mcp.some((c, i) => !sameRow(c, i))) bad('cycles', 'the MCP graph_query derived scc differs from the derived store');
 
   // Every component has a cycle finding, or the store records why diagnose does not report it.
   const diag = await diagnose(ctx, { config });
