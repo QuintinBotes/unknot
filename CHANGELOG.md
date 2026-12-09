@@ -11,6 +11,7 @@ All notable changes are documented here. The format follows
 - The live-session suite (`scripts/live-suite.mjs`) names why a session exited when it wrote nothing to stderr: the transcript's end reason and last message, such as `exit 1: api_error: Credit balance is too low`. It used to print `exit 1:` alone, and the reason was only in the uploaded transcripts (#637).
 - A type-level drill-down in a unit where 500 or more types have users puts the hub bar at 1.25 times the unit's 99th-percentile fan-in when that is above 40 (#635). With a SCIP index, a large C# entities project had its most-used entities over the fixed 40, so they lost every structural link and their contexts split. Against an independent expert context map on a 31k-file C# monolith, pairwise recall rose from 0.247 to 0.405 and F1 from 0.191 to 0.231 with the index, and stayed level without it (F1 0.244 to 0.241). Units under 500 used types keep the fixed 40.
 - The README and `docs/learning.md` name the first campaign `CMP-1`, the id `unknot plan` creates; they said `CMP-0001`, which no command finds (#639).
+- Raw SQL whose table name is a format placeholder (`INSERT INTO `%s`.`%s``, `UPDATE {table}`) names no table: it made a table `%s.%s` with a writer on grafana (#642).
 
 ## [0.5.1] - 2026-12-08
 

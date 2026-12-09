@@ -209,6 +209,20 @@ test('link: raw SQL on module nodes becomes QUERIES / MUTATES / JOINS_WITH', () 
   assert.ok(edges(facts, 'MUTATES').some((e) => e.from === 'module:app/models.py' && e.to === 'table:public.audit_log'));
 });
 
+test('link: a table name built at runtime (printf or brace placeholder) is no table', () => {
+  const sql = [
+    { text: 'INSERT INTO `%s`.`%s` SELECT * FROM `%s`.`%s`', line: 1 },
+    { text: 'DELETE FROM %s WHERE id = 1', line: 2 },
+    { text: 'UPDATE {table} SET x = 1', line: 3 },
+    { text: 'DELETE FROM orders WHERE id = 1', line: 4 },
+  ];
+  const fact = nodeFact('module', 'pkg/store.go', { path: 'pkg/store.go', attrs: { sql } }, prov({ source_type: 'ast', source_ref: 'pkg/store.go:1', extractor: 'generic@0.1.0' }));
+  const facts = adapter.link({ files: new Map(), factsByFile: new Map([['pkg/store.go', [fact]]]), options: {} });
+  const tables = [...new Set(facts.filter((f) => f.kind === 'edge' && ['MUTATES', 'QUERIES'].includes(f.type)).map((e) => e.to))];
+  assert.deepEqual(tables, ['table:public.orders']);
+  assert.ok(!facts.some((f) => f.kind === 'node' && f.type === 'table' && /[%{]/.test(f.id)), 'no placeholder table node');
+});
+
 test('canonicalId: language-adapter table ids get the engine schema; link adds no second table', () => {
   const py = 'python@0.1.0';
   const pp = (l) => prov({ source_type: 'ast', source_ref: `app/models.py:${l}`, extractor: py });

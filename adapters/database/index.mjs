@@ -291,6 +291,8 @@ function emitDdl(F, parsed, { engine, p, migrationId, path }) {
 
 // ---------------------------------------------------------------- Prisma
 
+// A table name built at runtime (`INSERT INTO `%s`.`%s``, `FROM {table}`, `${t}`) names no table.
+const PLACEHOLDER = /%(?:\([^)]*\))?[-+ #0-9.]*[sdvqif]|\{\w*\}|\$\{/;
 const PRISMA_TYPES = { Int: 'integer', String: 'text', BigInt: 'bigint', Boolean: 'boolean', DateTime: 'timestamp(3)', Json: 'jsonb', Float: 'double precision', Decimal: 'decimal(65,30)', Bytes: 'bytea' };
 
 const PRISMA_PROVIDER = /datasource\s+\w+\s*\{[^}]*provider\s*=\s*"(\w+)"/s;
@@ -537,7 +539,7 @@ function link(ctx) {
             // An entity query (JPQL, HQL, DQL) names classes: a mapped entity resolves to its
             // table and anything else written that way is not a table at all.
             const ref = (t) => {
-              if (!t?.name) return null;
+              if (!t?.name || PLACEHOLDER.test(t.name) || PLACEHOLDER.test(t.schema ?? '')) return null;
               if (!t.schema) {
                 const written = [...q.names].find((n) => n.toLowerCase() === t.name && /^[A-Z]/.test(n));
                 const hit = written ? entityTables.get(written) : null;
