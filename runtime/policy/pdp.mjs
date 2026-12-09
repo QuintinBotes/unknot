@@ -194,6 +194,13 @@ function forgeApprovalTool(op) {
 }
 
 /**
+ * `unknot approve <slice> ... --passkey` (#647): the person proves themselves with their passkey on
+ * Unknot's page, which an agent cannot satisfy, so the agent may start it and the person confirms.
+ * Only a command read exactly; a lane approval still takes a terminal.
+ */
+const passkeyApproval = (args) => args[0] === 'approve' && args.includes('--passkey') && !args.some((a) => a === '--lane' || a.startsWith('--lane='));
+
+/**
  * Does this command run a human-only unknot subcommand? Judged on the commands that would run
  * (wrappers such as `bash -c`, `eval`, `env` and `sudo` unwrapped), so a heredoc body or a quoted
  * argument that only mentions one is data. When the text mentions one and the command cannot be
@@ -209,7 +216,9 @@ function humanOnlyCommand(cmd) {
     if (!word || word.dynamic) return true;
     const name = basenameOf(word);
     if (name === 'unknot') {
-      if (HUMAN_ONLY_TEXT.test(`unknot ${c.argv.slice(1).map((w) => w.value).join(' ')}`)) return true;
+      const args = c.argv.slice(1).map((w) => w.value);
+      if (passkeyApproval(args)) continue;
+      if (HUMAN_ONLY_TEXT.test(`unknot ${args.join(' ')}`)) return true;
       continue;
     }
     if (!DATA_ONLY.has(name)) return true;

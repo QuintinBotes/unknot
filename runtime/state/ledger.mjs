@@ -11,6 +11,7 @@ import { nowISO } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { approvalStatement, delegationStatement, laneStatement } from '../core/statements.mjs';
 import { auditPrivateKey, auditPublicKeyPem, keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { verifyApprover } from '../core/webauthn.mjs';
 
 export const EVENT_SCHEMA_VERSION = '1.0';
 export const GENESIS = 'sha256:genesis';
@@ -208,10 +209,7 @@ export function humanAnchorProblems(store, config) {
   }
   // Only rows a registered approver's key signed: a row that does not verify approves nothing, and
   // must not be able to block everything else with a junk head either.
-  const signed = (approver, text, signature) => {
-    const key = config?.approvers?.[approver]?.public_key;
-    return Boolean(key && typeof signature === 'string' && verifyText(key, text, signature));
-  };
+  const signed = (approver, text, signature) => verifyApprover(config?.approvers?.[approver], text, signature);
   for (const r of store.all('SELECT id, role, approver, binding, signature FROM approvals')) {
     const binding = JSON.parse(r.binding);
     if (binding.ledger_head && signed(r.approver, approvalStatement(binding, r.role, r.approver), r.signature)) check(`approval ${r.id}`, binding.ledger_head);

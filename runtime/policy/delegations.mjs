@@ -17,7 +17,8 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { delegationStatement } from '../core/statements.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
-import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { keyFingerprint, publicKeyOf, signText } from '../core/keys.mjs';
+import { verifyApprover } from '../core/webauthn.mjs';
 import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { appendEvent, ledgerHead, ledgerProblems, signCheckpoint } from '../state/ledger.mjs';
@@ -96,7 +97,7 @@ export function recordDelegation(ctx, { config, delegation, approver, privateKey
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
   if (!holdsRole(reg, delegation.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${delegation.role}`);
   const pub = publicKeyOf(privateKey);
-  if (keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+  if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
   delegation.ledger_head = ledgerHead(ctx.store); // signed with the delegation (#506)
   const row = {
     id: `DG-${randomId(5)}`,
@@ -143,7 +144,7 @@ export function delegationValidity(d, cfg, ctx) {
   const reg = cfg.config.approvers?.[d.approver];
   if (!reg) reasons.push('approver no longer registered');
   else if (!holdsRole(reg, d.body.role)) reasons.push('approver no longer holds the role');
-  else if (!verifyText(reg.public_key, statement(d.body, d.approver), d.signature)) reasons.push('signature does not verify');
+  else if (!verifyApprover(reg, statement(d.body, d.approver), d.signature)) reasons.push('signature does not verify');
   return reasons;
 }
 

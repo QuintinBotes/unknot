@@ -525,6 +525,13 @@ describe('alwaysOn protections (no active run required)', () => {
     }
   });
 
+  test('only an exactly read `unknot approve <slice> ... --passkey` passes the human-only rule (#647)', () => {
+    for (const c of ['unknot approve UK-0001 --role code-owner --as alice --passkey', 'bash -c "unknot approve UK-0001 --as alice --passkey"']) assert.equal(on('Bash', { command: c }), null, c);
+    for (const c of ['unknot approve --lane LN-1 --as alice --passkey', 'unknot approve UK-0001 --passkey; unknot keys generate me', 'unknot keys passkey alice', 'unknot approve UK-0001 --as alice --passkeyx', 'unknot lane approve CMP-1 --as alice --passkey']) {
+      assert.equal(policy(on('Bash', { command: c })), 'approval.human_only', c);
+    }
+  });
+
   test('Bash direct access to state or key material is denied', () => {
     for (const c of ['sqlite3 .unknot/state/unknot.db .dump', 'python3 -c "import sqlite3" .unknot/state/unknot.db', 'cat ~/.config/unknot/projects/x/audit.pem', 'UNKNOT_HOME=/tmp/x unknot status']) {
       assert.equal(policy(on('Bash', { command: c })), 'state.protected', c);

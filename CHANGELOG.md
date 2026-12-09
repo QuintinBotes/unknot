@@ -6,6 +6,10 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Approve with a passkey, from a terminal or inside the agent harness (#647). `unknot keys passkey <name>` registers Touch ID, Windows Hello or a security key as an approver's credential (in a terminal, once). `unknot approve <slice> ... --passkey` opens a local page that shows the exact statement, and the person confirms with their passkey. The WebAuthn assertion (registered credential, user verification, the statement's digest as challenge, Unknot's localhost page) is verified before anything is recorded. The shell rules let an agent start exactly this command, and `unknot status` lists it under `harness_commands` when the approver has a passkey. Lane, delegation, attestation and configuration approvals by passkey come next.
+
 ### Fixed
 
 - The live-session suite (`scripts/live-suite.mjs`) names why a session exited when it wrote nothing to stderr: the transcript's end reason and last message, such as `exit 1: api_error: Credit balance is too low`. It used to print `exit 1:` alone, and the reason was only in the uploaded transcripts (#637).

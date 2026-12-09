@@ -37,6 +37,10 @@ the evidence shows. Missing evidence is "unknown".
 - Attestations pending: list them; the slice cannot advance until a person records them.
 - REVIEW_READY: point to the proof bundle path in the output and give the change-approval
   command for a person: `unknot approve <slice> --stage change --role <role> --as <approver>`.
+  If the approver has a passkey (`harness_commands` in `unknot status --json` `for_you`), you may
+  instead start that command with `--passkey`, in the background or with a 10-minute timeout, and
+  tell the person to confirm on the page it opens. Never complete the page yourself; the slice is
+  approved only when the command prints `Recorded AP-...`.
   To review it as a pull request instead, a person runs `unknot pr <slice>` in their own
   terminal: it pushes the slice branch and opens a draft with the review summary. Never run
   it yourself. Merging is a human decision; Unknot never merges.
