@@ -24,7 +24,7 @@ test('a waiting proposal, no approver and a slice awaiting approval list their c
   assert.equal(cmds[0], 'unknot config diff');
   assert.equal(cmds[1], 'unknot config accept');
   assert.match(cmds[2], /^unknot setup --as \S+$/);
-  assert.match(cmds[3], /^unknot approve UK-9001 --role code-owner --as \S+$/);
+  assert.match(cmds[3], /^unknot approve UK-9001 --role code-owner --as \S+ --through-change$/, 'a low-risk plan is approved through to its change by default');
   assert.ok(r.text.startsWith(HUMAN_BLOCK_HEADING));
 });
 

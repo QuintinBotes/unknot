@@ -27,6 +27,12 @@ Read the slice state:
 
 - AWAITING_APPROVAL: say which roles must approve, and tell the person to copy the
   block headed "For you, in your own terminal:" from `unknot status` into a separate terminal window (not `!`).
+  If that step has `harness_commands` in `unknot status --json` (the approver has a passkey),
+  say they can approve without leaving Claude Code: on their word, start that exact command
+  (it includes `--through-change` for a low-risk plan, so one approval covers the slice). When
+  several low-risk slices of the campaign wait, mention that one `unknot delegate approve
+  --scope ... --campaign <CMP-id> --as <approver> --passkey` covers them all (see
+  `/unknot:plan`). Never complete the passkey page yourself.
 - approved and ready: suggest `/unknot:apply <slice>`.
 - VERIFYING or VERIFICATION_FAILED: suggest `/unknot:verify <slice>`.
 

@@ -404,7 +404,9 @@ A pane beside the chat with the mode, each campaign's slices by state, blockers,
 
 ## Approving, applying, verifying
 
-### `unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback] [--passkey [--timeout <minutes>]]` (human)
+### `unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback] [--through-change] [--passkey [--timeout <minutes>]]` (human)
+
+With `--through-change` (#647), at the plan stage, one approval covers the whole slice: it signs a delegation that names only this slice, as planned (its digest), inside its own scope, for low risk, deletion, refactor or test changes within the delegation caps. Claude applies it, and `unknot verify` accepts the change against that signature when every proof obligation passes by machine verdict. Anything a person must attest, a failing or missing proof, or a patch outside those bounds stops at `REVIEW_READY` for a normal change approval. A replanned slice is no longer covered. When the slice does not qualify (higher risk, more than one role, protected paths, delegations disabled), it approves the plan only and says why. `unknot status` suggests it for low-risk plans.
 
 With `--passkey` (#647) the person proves themselves with their registered passkey instead of a terminal and passphrase, so the command also runs from the agent harness. An agent may start it, and the person confirms. It prints the same summary, opens a one-shot page on `http://localhost:<port>` that shows the summary and the exact signed statement, and waits (default 10 minutes, `--timeout` up to 60) for the person to confirm with Touch ID, Windows Hello or a security key. The assertion is verified before anything is recorded: it must come from the registered credential, with user presence and user verification, over this statement's digest, on Unknot's page. Declining on the page, a timeout or an answer that does not verify records nothing. `--passkey` works the same way for `approve --lane`, `lane approve` and `delegate approve`.
 
