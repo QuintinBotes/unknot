@@ -1,6 +1,7 @@
 // The passkey page (#647): it shows what is signed, takes back exactly one valid answer, and
 // refuses everything else (another host, a forged or replayed assertion, a declined request).
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { request } from 'node:http';
 import { test } from 'node:test';
 import { passkeyCeremony } from '../../../runtime/approve/passkey-page.mjs';
@@ -76,5 +77,22 @@ test('registration takes a well-formed ES256 or Ed25519 credential only', async 
   assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: pk.passkey.public_key, alg: -8 } })).status, 400, 'key type does not match alg');
   assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: pk.passkey.public_key, alg: -257 } })).status, 400, 'RSA');
   assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: pk.passkey.public_key, alg: -7 } })).status, 200);
+  assert.deepEqual(await done, { passkey: { credential_id: 'abc', public_key: pk.passkey.public_key, alg: -7 } });
+});
+
+test('registration takes the algorithm from the key when the browser reports none', async () => {
+  const pk = makePasskey();
+  const spki = (k) => k.export({ type: 'spki', format: 'der' }).toString('base64url');
+  const p384 = spki(generateKeyPairSync('ec', { namedCurve: 'P-384' }).publicKey);
+  const ed = spki(generateKeyPairSync('ed25519').publicKey);
+  let url;
+  const done = passkeyCeremony({ mode: 'create', title: 'Register', user: 'alice', timeoutMs: 5000, onUrl: (u) => (url = u) });
+  await new Promise((r) => setImmediate(function w() { url ? r() : setImmediate(w); }));
+  const missing = await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: null, alg: null } });
+  assert.equal(missing.status, 400);
+  assert.match(missing.text, /did not report a public key.*setup --key/);
+  assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: p384, alg: null } })).status, 400, 'P-384 is not ES256');
+  assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: ed, alg: -7 } })).status, 400, 'a reported alg must match');
+  assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: pk.passkey.public_key, alg: null } })).status, 200);
   assert.deepEqual(await done, { passkey: { credential_id: 'abc', public_key: pk.passkey.public_key, alg: -7 } });
 });

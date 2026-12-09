@@ -42,8 +42,9 @@ document.getElementById('ok').onclick = async () => {
       body = { authenticatorData: s(c.response.authenticatorData), clientDataJSON: s(c.response.clientDataJSON), signature: s(c.response.signature) };
     } else {
       const c = await navigator.credentials.create({ publicKey: { ...opts, challenge: b(opts.challenge), user: { ...opts.user, id: b(opts.user.id) } } });
-      if (!c.response.getPublicKey) throw new Error('this browser cannot report the public key; use a current Chrome, Safari, Edge or Firefox');
-      body = { credentialId: s(c.rawId), publicKey: s(c.response.getPublicKey()), alg: c.response.getPublicKeyAlgorithm() };
+      const key = c.response.getPublicKey?.();
+      if (!key) throw new Error('this passkey provider did not report its public key; use the browser or system passkey (Touch ID, Windows Hello), or run unknot setup --key');
+      body = { credentialId: s(c.rawId), publicKey: s(key), alg: c.response.getPublicKeyAlgorithm?.() ?? null };
     }
     const [ok, text] = await send(body);
     done();
@@ -136,16 +137,22 @@ export function passkeyCeremony({ mode, title, lines = [], text, texts, passkey,
   });
 }
 
-/** The credential a registration answer describes, or why it is refused. */
+/**
+ * The credential a registration answer describes, or why it is refused. The algorithm comes from the
+ * key itself: some browsers and password managers report no algorithm, and a reported one must agree.
+ */
 function registration(body) {
-  if (![-7, -8].includes(body?.alg)) return `algorithm ${body?.alg} is not ES256 (-7) or Ed25519 (-8)`;
-  if (typeof body.credentialId !== 'string' || !/^[A-Za-z0-9_-]{1,1024}$/.test(body.credentialId)) return 'bad credential id';
+  if (typeof body?.credentialId !== 'string' || !/^[A-Za-z0-9_-]{1,1024}$/.test(body.credentialId)) return 'bad credential id';
+  if (!body.publicKey) return 'the passkey provider did not report a public key; use the browser or system passkey (Touch ID, Windows Hello), or run unknot setup --key';
   if (typeof body.publicKey !== 'string' || !/^[A-Za-z0-9_-]{40,2048}$/.test(body.publicKey)) return 'bad public key';
+  let key;
   try {
-    const type = createPublicKey({ key: Buffer.from(body.publicKey, 'base64url'), format: 'der', type: 'spki' }).asymmetricKeyType;
-    if ((body.alg === -7) !== (type === 'ec') || (body.alg === -8) !== (type === 'ed25519')) return `the key (${type}) does not match algorithm ${body.alg}`;
+    key = createPublicKey({ key: Buffer.from(body.publicKey, 'base64url'), format: 'der', type: 'spki' });
   } catch {
     return 'the public key does not parse';
   }
-  return { credential_id: body.credentialId, public_key: body.publicKey, alg: body.alg };
+  const alg = key.asymmetricKeyType === 'ed25519' ? -8 : key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails?.namedCurve === 'prime256v1' ? -7 : null;
+  if (alg === null) return `the key (${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` ${key.asymmetricKeyDetails.namedCurve}` : ''}) is not ES256 (P-256) or Ed25519`;
+  if (body.alg != null && body.alg !== alg) return `the key does not match algorithm ${body.alg}`;
+  return { credential_id: body.credentialId, public_key: body.publicKey, alg };
 }
