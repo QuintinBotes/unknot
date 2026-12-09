@@ -66,4 +66,4 @@ Ship a signed organization policy bundle (`org-policy.yaml` plus a detached Ed25
 
 ### Why does `unknot doctor` warn that no approvers are registered?
 
-Because no slice can be approved until at least one approver is in the accepted config. Run `unknot keys generate <name>`, paste the block it prints into `.unknot/config.yaml` (or the proposal), and `unknot config accept`.
+Because no slice can be approved until at least one approver is in the accepted config. Run `unknot setup` in a terminal: it registers a passkey (or a passphrase key with `--key`), adds you as an approver and accepts the config. By hand: `unknot keys generate <name>`, paste the block it prints into `.unknot/config.yaml` (or the proposal), and `unknot config accept`.

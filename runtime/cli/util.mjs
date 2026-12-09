@@ -29,7 +29,7 @@ const VALUED = new Map(Object.entries({
   max_nodes: '<n>', history: '<n>', max_risk: 'low|medium', campaign: '<CMP-id>', base: '<branch>', expires: '<time>', stage: 'plan|change|rollback', target: '<target>', treatment: '<treatment>', category: '<category>',
   drivers_file: '<file>', passphrase_file: '<file>', direction: 'in|out|both', level: 'module|component', budget_seconds: '<n>', port: '<port>',
   signals: '<json>', container: '<id>', outcome: '<outcome>', after: '<seq>', path: '<glob>',
-  package_metadata: '<file>', context_map: '<file>', from_ci: '<pull request url or number>', in_ci: '<evidence file>', timeout: '<minutes>',
+  package_metadata: '<file>', context_map: '<file>', from_ci: '<pull request url or number>', in_ci: '<evidence file>', timeout: '<minutes>', roles: '<role>[,<role>...]',
 }));
 
 // Every other flag a command reads: bare or with a value.

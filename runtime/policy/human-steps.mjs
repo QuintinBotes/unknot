@@ -32,7 +32,7 @@ export function loginShellHasUnknot({ shell = process.env.SHELL, timeoutMs = 300
   }
 }
 
-function defaultName() {
+export function defaultName() {
   try {
     return userInfo().username.replace(/[^A-Za-z0-9._-]/g, '_') || '<your-name>';
   } catch {
@@ -81,7 +81,7 @@ export function humanSteps(ctx, cfg, { unknotOnPath, checkCli = false } = {}) {
   const approvers = cfg.config.approvers ?? {};
   const name = defaultName();
   if (!Object.keys(approvers).length) {
-    steps.push({ step: 'register_approver', commands: [`unknot keys generate ${name}`], note: 'paste the printed block under approvers: in .unknot/config.yaml, then accept the configuration again' });
+    steps.push({ step: 'register_approver', commands: [`unknot setup --as ${name}`], note: 'registers a passkey (or --key for a passphrase key), adds you as an approver and accepts the configuration, in one step' });
   }
   const held = [];
   for (const s of ctx.store.all("SELECT id, campaign_id, state, body FROM slices WHERE state IN ('AWAITING_APPROVAL', 'REVIEW_READY') ORDER BY id")) {
