@@ -431,7 +431,7 @@ approvers:
       -----END PUBLIC KEY-----
 ```
 
-`unknot keys generate <name>` prints this block. `roles` and `public_key` are required; names match `^[A-Za-z0-9._-]{1,64}$`. `teams` and `paths` are recorded but not used in approval checks in this version. `github_id: <numeric id>` links an approver to a GitHub account: a review by a listed agent account counts only together with the local signature of the approver linked to it, and only for the roles that signature holds.
+`unknot keys generate <name>` prints this block. `roles` is required, with `public_key`, `passkey` or both. `passkey` (`credential_id`, `public_key` as base64url SPKI, `alg` -7 or -8) is what `unknot keys passkey <name>` prints: the approver then approves with Touch ID, Windows Hello or a security key, also from the agent harness (`unknot approve ... --passkey`, #647); names match `^[A-Za-z0-9._-]{1,64}$`. `teams` and `paths` are recorded but not used in approval checks in this version. `github_id: <numeric id>` links an approver to a GitHub account: a review by a listed agent account counts only together with the local signature of the approver linked to it, and only for the roles that signature holds.
 
 ```yaml
 approvals:

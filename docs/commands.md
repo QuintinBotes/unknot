@@ -99,6 +99,10 @@ Run `unknot init` in a terminal or `/unknot:init` in Claude Code before the firs
 
 Prompts for a passphrase twice (minimum 8 characters), writes an Ed25519 key pair under `$UNKNOT_HOME/approvers/` (private key encrypted, mode 0600), and prints the `approvers:` block to paste into the config. The name must match `^[A-Za-z0-9._-]{1,64}$`.
 
+### `unknot keys passkey <name>` (human)
+
+Registers a passkey (Touch ID, Windows Hello or a security key) as approver `<name>`'s credential (#647). It opens a one-shot page on `http://localhost:<port>`, where the browser creates an ES256 or Ed25519 credential with user verification required. It then prints the `approvers:` block (`passkey: { credential_id, public_key, alg }`) to add to the config, and keeps a copy under `$UNKNOT_HOME/approvers/<name>.passkey.json`. Registration takes an interactive terminal: a credential an agent registered (a virtual authenticator in a browser it drives) would let it approve. An approver may have a key, a passkey or both.
+
 ### `unknot policy keygen <name> | sign <file> --key <name> | trust <dir> --key <name> | verify <dir> | effective`
 
 Organization policy bundles. `keygen` and `sign` are human-only (passphrase at least 12 characters). `verify` exits 1 if the signature or content is invalid. `effective` prints the effective config and what org policy changed; accepts `--json`. See [configuration.md](configuration.md#organization-policy).
@@ -395,7 +399,9 @@ A pane beside the chat with the mode, each campaign's slices by state, blockers,
 
 ## Approving, applying, verifying
 
-### `unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback]` (human)
+### `unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback] [--passkey [--timeout <minutes>]]` (human)
+
+With `--passkey` (#647) the person proves themselves with their registered passkey instead of a terminal and passphrase, so the command also runs from the agent harness. An agent may start it, and the person confirms. It prints the same summary, opens a one-shot page on `http://localhost:<port>` that shows the summary and the exact signed statement, and waits (default 10 minutes, `--timeout` up to 60) for the person to confirm with Touch ID, Windows Hello or a security key. The assertion is verified before anything is recorded: it must come from the registered credential, with user presence and user verification, over this statement's digest, on Unknot's page. Declining on the page, a timeout or an answer that does not verify records nothing. `--passkey` is not available for `--lane` yet.
 
 Shows the objective, risk, required roles, scope, commit or diff hash, policy digest and expiry. You type the slice id to confirm, then the approver key's passphrase. Records an Ed25519 signature over that binding. Stage defaults from the slice state: `plan` while awaiting approval, `change` when `REVIEW_READY`, `rollback` when `ACCEPTED`. With forge approvals it also shows, before the passphrase, the pull request reviews the change approval would accept on. When the `change` stage is fully approved the slice becomes `ACCEPTED`; in `governed` or `campaign` mode Unknot also commits in the slice worktree. It never pushes or merges. A high or critical slice cannot be approved by the person who proposed it.
 

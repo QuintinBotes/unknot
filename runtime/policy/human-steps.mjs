@@ -82,10 +82,14 @@ export function humanSteps(ctx, cfg, { unknotOnPath, checkCli = false } = {}) {
     }
     let roles = body?.approvals ?? [];
     if (!roles.length) roles = ['<role>'];
+    const who = roles.map((role) => [role, Object.keys(approvers).find((a) => approvers[a].roles?.includes(role)) ?? name]);
+    // An approver with a passkey can confirm inside the agent harness (#647): the agent starts it, the person taps.
+    const harness = who.filter(([, a]) => approvers[a]?.passkey).map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a} --passkey`);
     steps.push({
       step: 'approve_slice',
       slice: s.id,
-      commands: roles.map((role) => `unknot approve ${s.id} --role ${role} --as ${Object.keys(approvers).find((a) => approvers[a].roles?.includes(role)) ?? name}`),
+      commands: who.map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a}`),
+      ...(harness.length && { harness_commands: harness, note: 'or Claude starts it with --passkey and you confirm with your passkey on the page it opens' }),
     });
   }
   const run = activeRun(ctx.store);

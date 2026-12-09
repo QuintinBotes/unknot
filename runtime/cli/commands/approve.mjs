@@ -1,7 +1,8 @@
 // `unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback]`
 // `unknot approve --lane <LN-id> --as <approver>`: the changes of a lane's reviewed slices.
 // Human only: an interactive terminal, the slice id typed back, and the approver key's
-// passphrase. The signature binds the exact plan or diff (spec §20).
+// passphrase; or, with --passkey, the person's passkey on Unknot's local page, which works from the
+// agent harness too (#647). The signature binds the exact plan or diff (spec §20).
 
 import { approvalStatus, assertPatchKinds, currentBinding, loadSlice, neededApprovals } from '../../apply/apply.mjs';
 import { assertArchitectureEvidence, assertTransformEvidence } from '../../verify/verify.mjs';
@@ -9,11 +10,14 @@ import { head } from '../../apply/git.mjs';
 import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
 import { modeRank } from '../../policy/defaults.mjs';
-import { recordApproval } from '../../policy/approvals.mjs';
+import { approvalText, recordApproval } from '../../policy/approvals.mjs';
 import { appendEvent } from '../../state/ledger.mjs';
 import { transitionSlice } from '../../state/machine.mjs';
 import { output, prompt, requireHumanTTY } from '../util.mjs';
 import { open } from './_shared.mjs';
+
+/** How long a passkey page waits for the person: --timeout minutes, default 10, at most 60. */
+const passkeyTimeout = (flags) => Math.min(60, Math.max(1, Number(flags.timeout) || 10)) * 60_000;
 
 /** With forge approvals, the reviews a change approval would accept on, shown before the passphrase. */
 async function forgeLines(ctx, cfg, slice) {
@@ -123,8 +127,13 @@ export async function approveLaneSlices(ctx, cfg, { ready, role, approver, key }
 }
 
 export async function run({ positional, flags }) {
-  requireHumanTTY('approving a slice');
-  if (flags.lane) return approveLane(flags);
+  // With --passkey the proof of a person is their passkey's user verification on Unknot's page (#647),
+  // so it works from the agent harness too; otherwise an interactive terminal and the key's passphrase.
+  if (!flags.passkey) requireHumanTTY('approving a slice');
+  if (flags.lane) {
+    if (flags.passkey) throw new UnknotError('UK_USAGE', 'approve --lane takes a passphrase in a terminal; passkey lane approvals come next (#647)');
+    return approveLane(flags);
+  }
   const sliceId = positional[0];
   const approver = flags.as;
   if (!sliceId || !approver) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot approve <slice> --role <role> --as <approver> [--stage plan|change|rollback]');
@@ -138,7 +147,7 @@ export async function run({ positional, flags }) {
   const stage = flags.stage ?? (slice.state === 'REVIEW_READY' ? 'change' : slice.state === 'ACCEPTED' ? 'rollback' : 'plan');
   const commit = stage === 'plan' ? head(ctx.root) : slice.baseline_commit;
   const binding = currentBinding(ctx, slice, stage, { cfg, commit, diffHash: stage === 'plan' ? null : slice.diff_hash, allowTransformRebase: flags.allow_transform_rebase === true });
-  output([
+  const summary = [
     `Approving ${sliceId} (${stage} stage) as ${approver} / ${role}`,
     `Objective: ${slice.body.objective}`,
     `Risk: ${slice.risk}; required roles: ${needed.roles.join(', ')}${needed.roles.includes('any-approver') ? ' (a proven deletion: any registered approver)' : ''}`,
@@ -153,11 +162,23 @@ export async function run({ positional, flags }) {
     `Policy digest: ${cfg.digest}`,
     `Expires: ${binding.expires_at}`,
     ...(stage === 'change' ? await forgeLines(ctx, cfg, slice) : []),
-  ].join('\n'));
-  if (prompt(`Type ${sliceId} to approve: `).trim() !== sliceId) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
-  const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
-  process.stderr.write(`key unlocked for ${approver}\n`);
-  const row = recordApproval(ctx, { config: cfg.config, slice, binding, role, approver, privateKey: key, actor: `human:${approver}` });
+  ];
+  output(summary.join('\n'));
+  let row;
+  if (flags.passkey) {
+    const reg = cfg.config.approvers?.[approver];
+    if (!reg?.passkey) throw new UnknotError('UK_POLICY_DENIED', `${approver} has no registered passkey in an accepted .unknot/config.yaml; register one once in a terminal with: unknot keys passkey ${approver}`);
+    const text = approvalText(ctx, { binding, role, approver });
+    const { passkeyCeremony } = await import('../../approve/passkey-page.mjs');
+    const lines = [...summary, `Approver: ${approver} / ${role}`, '', 'Signed statement:', text];
+    const { signature } = await passkeyCeremony({ mode: 'get', title: `Approve ${sliceId} (${stage} stage)`, lines, text, passkey: reg.passkey, timeoutMs: passkeyTimeout(flags) });
+    row = recordApproval(ctx, { config: cfg.config, slice, binding, role, approver, signature, actor: `human:${approver}` });
+  } else {
+    if (prompt(`Type ${sliceId} to approve: `).trim() !== sliceId) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
+    const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+    process.stderr.write(`key unlocked for ${approver}\n`);
+    row = recordApproval(ctx, { config: cfg.config, slice, binding, role, approver, privateKey: key, actor: `human:${approver}` });
+  }
   const status = approvalStatus(ctx, slice, stage, { cfg, commit, diffHash: binding.diff_hash });
   const lines = [`Recorded ${row.id}. ${status.satisfied ? 'All required approvals are present.' : `Still needed: roles ${status.missing_roles.join(', ') || '—'}; approvers ${status.approvers}/${status.needed.min_approvers}.`}`];
   if (stage === 'change' && status.satisfied) lines.push(await accept(ctx, cfg, slice, status, approver));

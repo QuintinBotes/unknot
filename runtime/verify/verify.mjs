@@ -253,7 +253,7 @@ export function attest(ctx, { cfg, run, obligationId, result, note, approver, pr
   if (!o) throw new UnknotError('UK_NOT_FOUND', `no obligation ${obligationId}`);
   if (!o.requires_human) throw new UnknotError('UK_POLICY_DENIED', `${obligationId} is an executed obligation; only its command can pass it`);
   const reg = cfg.config.approvers?.[approver];
-  if (!reg || keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver with this key`);
+  if (!reg?.public_key || keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver with this key`);
   const slice = loadSlice(ctx, o.slice_id);
   if (!slice.diff_hash) throw new UnknotError('UK_STATE_CONFLICT', `slice ${slice.id} has no staged diff to attest against`);
   const statement = canonicalJSON({ obligation: o.id, slice: slice.id, diff_hash: slice.diff_hash, result, note, approver, purpose: 'unknot-attestation-v1' });

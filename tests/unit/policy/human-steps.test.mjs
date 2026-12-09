@@ -65,3 +65,15 @@ test('the human-only refusal points to the status block', () => {
   assert.match(text, /unknot status/);
   assert.ok(text.includes(HUMAN_BLOCK_HEADING));
 });
+
+test('an approver with a passkey gets the --passkey command an agent may start (#647); one without does not', async () => {
+  const { makePasskey } = await import('../../helpers/passkey.mjs');
+  const { stringifyYAML } = await import('../../../runtime/core/yaml.mjs');
+  const pk = makePasskey().passkey;
+  const p = K.makeProject({ config: stringifyYAML({ version: 1, mode: 'plan', approvers: { alice: { roles: ['code-owner'], passkey: pk }, bob: { roles: ['data-owner'], public_key: '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAF6BARGmxlp54e/TstKfgbSix/uezqC8mXFHqMW5nuhw=\n-----END PUBLIC KEY-----\n' } } }) });
+  K.insertSlice(p.ctx, { id: 'UK-9002', state: 'AWAITING_APPROVAL', body: { approvals: ['code-owner', 'data-owner'] } });
+  const cfg = { ...K.configMod.loadConfig(p.ctx), config: { ...K.configMod.loadConfig(p.ctx).config, approvers: { alice: { roles: ['code-owner'], passkey: pk }, bob: { roles: ['data-owner'], public_key: 'x' } } } };
+  const step = humanSteps(p.ctx, cfg, { unknotOnPath: true }).steps.find((s) => s.step === 'approve_slice');
+  assert.deepEqual(step.commands, ['unknot approve UK-9002 --role code-owner --as alice', 'unknot approve UK-9002 --role data-owner --as bob']);
+  assert.deepEqual(step.harness_commands, ['unknot approve UK-9002 --role code-owner --as alice --passkey']);
+});

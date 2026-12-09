@@ -162,7 +162,19 @@ A run is bound to at most one slice at a time. Only a run started for slice work
 
 An approval is a signature, not a flag in a database.
 
-**Registration.** Approvers are registered in the accepted configuration with a name, roles and an Ed25519 public key (`unknot keys generate`). Org policy can add approvers and, with `approvers_locked`, replace the repository's.
+**Registration.** Approvers are registered in the accepted configuration with a name, roles and an Ed25519 public key (`unknot keys generate`), a passkey (`unknot keys passkey`), or both. Org policy can add approvers and, with `approvers_locked`, replace the repository's.
+
+**Passkeys (#647).** A passkey approval is a WebAuthn assertion instead of an Ed25519 signature. The challenge is the SHA-256 of the same statement a key would sign. It counts only when all of these hold:
+- the assertion is a `webauthn.get` for relying party `localhost` from an `http://localhost:<port>` origin, and not cross-origin;
+- the user presence and user verification flags are set;
+- the signature over authenticatorData ‖ SHA-256(clientDataJSON) verifies against the approver's registered passkey.
+
+`unknot approve --passkey` may be started by an agent, since the shell rules let exactly that form through. The proof of a person is the user verification (a biometric or PIN on hardware the agent does not control), not the terminal:
+- a virtual authenticator holds a different key from the registered one;
+- the challenge binds the statement, so an assertion cannot be replayed onto another approval;
+- the page answers only its own random path, on the host it was opened on, once.
+
+Registering a passkey takes an interactive terminal, and adding one to the config takes a configuration acceptance, as for keys. A passkey approval records no separate `ledger.checkpoint`. Its binding's `ledger_head` (#506) anchors the ledger, and `audit verify` checks it.
 
 **Binding.** When you approve, Unknot builds this binding and signs a canonical form of it together with your role and name:
 

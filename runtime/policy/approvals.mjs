@@ -6,9 +6,10 @@
 import { canonicalJSON, digest, randomId } from '../core/canonical.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
-import { keyFingerprint, publicKeyOf, signText, verifyText } from '../core/keys.mjs';
+import { keyFingerprint, publicKeyOf, signText } from '../core/keys.mjs';
+import { passkeyFingerprint, verifyApprover } from '../core/webauthn.mjs';
 import { approvalStatement } from '../core/statements.mjs';
-import { appendEvent, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
+import { appendEvent, GENESIS, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
 
 /** The role a proven deletion needs by default: satisfied by any registered approver. */
 export const ANY_APPROVER = 'any-approver';
@@ -50,34 +51,62 @@ const statement = approvalStatement;
 export function assertRegisteredKey(config, approver, privateKey) {
   const reg = config?.approvers?.[approver];
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
-  if (keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+  if (!reg.public_key || keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
 }
 
 /**
- * Record an approval. The private key comes from an approver key unlocked with a
- * passphrase on a TTY (see cli/approve); the runtime never sees the passphrase.
+ * The statement a passkey approval signs (#647), with the ledger head it is signed at fixed now:
+ * the person's passkey signs this text on Unknot's page, and recordApproval checks it is still current.
  */
-export function recordApproval(ctx, { config, slice, binding, role, approver, privateKey, actor }) {
+export function approvalText(ctx, { binding, role, approver }) {
+  binding.ledger_head = ledgerHead(ctx.store);
+  return statement(binding, role, approver);
+}
+
+/**
+ * Record an approval. Either the private key comes from an approver key unlocked with a passphrase
+ * on a TTY (see cli/approve), and the runtime never sees the passphrase; or `signature` is the
+ * passkey assertion a person made over approvalText (#647), verified here before anything is kept.
+ */
+export function recordApproval(ctx, { config, slice, binding, role, approver, privateKey, signature: passkeySig, actor }) {
   const reg = config.approvers?.[approver];
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
   if (!holdsRole(reg, role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${role}`);
-  const pub = publicKeyOf(privateKey);
-  if (keyFingerprint(pub) !== keyFingerprint(reg.public_key)) {
-    throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
-  }
   if (slice.body.proposed_by && slice.body.proposed_by === `human:${approver}` && ['high', 'critical'].includes(slice.risk)) {
     throw new UnknotError('UK_POLICY_DENIED', `${approver} proposed ${slice.id}; a ${slice.risk}-risk slice needs a different approver`);
   }
-  // The ledger head the person signs at (#506): a later rewrite of the chain up to it no longer matches.
-  binding.ledger_head = ledgerHead(ctx.store);
-  const signature = signText(privateKey, statement(binding, role, approver));
+  let signature;
+  let fingerprint;
+  if (privateKey) {
+    const pub = publicKeyOf(privateKey);
+    if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) {
+      throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+    }
+    // The ledger head the person signs at (#506): a later rewrite of the chain up to it no longer matches.
+    binding.ledger_head = ledgerHead(ctx.store);
+    signature = signText(privateKey, statement(binding, role, approver));
+    fingerprint = keyFingerprint(pub);
+  } else {
+    if (!reg.passkey) throw new UnknotError('UK_POLICY_DENIED', `${approver} has no registered passkey`);
+    // Events may be added while the person confirms; the head they signed must still be in the chain.
+    const at = binding.ledger_head;
+    const hash = at?.seq === 0 ? GENESIS : ctx.store.get('SELECT hash FROM events WHERE seq = ?', at?.seq ?? -1)?.hash;
+    if (!at || hash !== at.hash) {
+      throw new UnknotError('UK_STATE_CONFLICT', `the ledger ${approver} signed at is no longer in the chain; nothing recorded, approve again`, { slice_id: slice.id });
+    }
+    if (!verifyApprover(reg, statement(binding, role, approver), passkeySig)) {
+      throw new UnknotError('UK_POLICY_DENIED', `the passkey signature is not ${approver}'s over this approval; nothing recorded`, { slice_id: slice.id });
+    }
+    signature = passkeySig;
+    fingerprint = passkeyFingerprint(reg.passkey);
+  }
   const row = {
     id: `AP-${randomId(5)}`,
     slice_id: slice.id,
     stage: binding.stage,
     role,
     approver,
-    key_fingerprint: keyFingerprint(pub),
+    key_fingerprint: fingerprint,
     binding,
     binding_hash: digest(binding),
     signature,
@@ -94,7 +123,8 @@ export function recordApproval(ctx, { config, slice, binding, role, approver, pr
       payload: { approval_id: row.id, stage: binding.stage, role, binding_hash: row.binding_hash },
     });
   });
-  signCheckpoint(ctx, { approver, privateKey, actor });
+  // A passkey approval is one tap: its binding already anchors the ledger head (#506).
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor });
   return row;
 }
 
@@ -137,7 +167,7 @@ export function evaluateApprovals(ctx, { config, slice, current, needed, inherit
     if (binding.delegation_id) reasons.push(...(delegated ? delegated(r, binding) : ['a delegated approval is not checked here']));
     else if (!reg) reasons.push('approver no longer registered');
     else if (!holdsRole(reg, r.role)) reasons.push('approver no longer holds the role');
-    else if (!verifyText(reg.public_key, statement(binding, r.role, r.approver), r.signature)) reasons.push('signature does not verify');
+    else if (!verifyApprover(reg, statement(binding, r.role, r.approver), r.signature)) reasons.push('signature does not verify');
     const carried = r.slice_id !== slice.id;
     if ((carried || requiredGrant) && binding.transform_rebase !== (carried ? inherited.grant : requiredGrant)) reasons.push('approval covers only the original base');
     reasons.push(...bindingStaleReasons(binding, carried ? inherited.binding : current));

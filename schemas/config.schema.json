@@ -644,11 +644,39 @@
             "description": "This approver's numeric GitHub user id. A review by an agent account (approvals.forge.agent_accounts) counts only with a local signature by the approver linked to that id.",
             "type": "integer",
             "minimum": 1
+          },
+          "passkey": {
+            "description": "A WebAuthn passkey (Touch ID, Windows Hello, a security key) this approver signs with on Unknot's local page, from a terminal or inside the agent harness (#647). Written by `unknot keys passkey <name>`.",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "credential_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,1024}$"
+              },
+              "public_key": {
+                "description": "The credential's public key, SPKI, base64url.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{40,2048}$"
+              },
+              "alg": {
+                "description": "COSE algorithm: -7 (ES256) or -8 (Ed25519).",
+                "enum": [-7, -8]
+              }
+            },
+            "required": [
+              "credential_id",
+              "public_key",
+              "alg"
+            ]
           }
         },
         "required": [
-          "roles",
-          "public_key"
+          "roles"
+        ],
+        "anyOf": [
+          { "required": ["public_key"] },
+          { "required": ["passkey"] }
         ]
       }
     },
