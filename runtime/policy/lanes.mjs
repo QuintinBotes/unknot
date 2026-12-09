@@ -15,12 +15,11 @@ import { laneStatement } from '../core/statements.mjs';
 import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { matchAny, scopeReachesAny } from '../core/glob.mjs';
-import { keyFingerprint, publicKeyOf, signText } from '../core/keys.mjs';
 import { verifyApprover } from '../core/webauthn.mjs';
 import { isTestCode } from '../graph/census.mjs';
 import { signedBaseBranch } from '../apply/anchors.mjs';
-import { appendEvent, ledgerHead, signCheckpoint } from '../state/ledger.mjs';
-import { assertRegisteredKey, conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
+import { appendEvent, signCheckpoint } from '../state/ledger.mjs';
+import { approverSignature, assertRegisteredKey, conventionChanges, holdsRole, sliceDigest } from './approvals.mjs';
 import { riskRank } from './defaults.mjs';
 import { modulePaths, weakEvidenceLine } from './evidence.mjs';
 import { planOnlyReason } from './kinds.mjs';
@@ -132,21 +131,19 @@ export function draftLane(ctx, { cfg, campaignId, baseBranch = null, kinds = LAN
 const statement = laneStatement;
 
 /** Sign and store a lane. The private key was unlocked with a passphrase on a TTY. */
-export function recordLane(ctx, { config, lane, approver, privateKey, actor }) {
+export function recordLane(ctx, { config, lane, approver, privateKey, signature: passkeySig, actor }) {
   if (!Object.keys(lane.slices).length) throw new UnknotError('UK_POLICY_DENIED', `no slice of ${lane.campaign_id} fits a lane`);
   const reg = config.approvers?.[approver];
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
   if (!holdsRole(reg, lane.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${lane.role}, which these slices need`);
-  const pub = publicKeyOf(privateKey);
-  if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
-  lane.ledger_head = ledgerHead(ctx.store); // signed with the lane (#506)
+  const { signature, fingerprint } = approverSignature(ctx, { reg, approver, body: lane, textOf: () => statement(lane, approver), privateKey, signature: passkeySig });
   const row = {
     id: `LN-${randomId(5)}`,
     campaign_id: lane.campaign_id,
     body: lane,
     approver,
-    key_fingerprint: keyFingerprint(pub),
-    signature: signText(privateKey, statement(lane, approver)),
+    key_fingerprint: fingerprint,
+    signature,
     expires_at: lane.expires_at,
     created_at: nowISO(),
   };
@@ -154,7 +151,7 @@ export function recordLane(ctx, { config, lane, approver, privateKey, actor }) {
     ctx.store.insert('lanes', row);
     appendEvent(ctx, { type: 'lane.approved', campaign_id: lane.campaign_id, actor: actor ?? `human:${approver}`, payload: { lane_id: row.id, slices: Object.keys(lane.slices), kinds: lane.kinds, caps: [lane.max_changed_files, lane.max_diff_lines], lane_hash: digest(lane) } });
   });
-  signCheckpoint(ctx, { approver, privateKey, actor });
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor }); // a passkey's anchor is the signed ledger_head
   return row;
 }
 

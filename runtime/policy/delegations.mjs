@@ -17,12 +17,11 @@ import { addMs, now, nowISO, parseDuration } from '../core/clock.mjs';
 import { UnknotError } from '../core/errors.mjs';
 import { delegationStatement } from '../core/statements.mjs';
 import { matchAny, scopeReachesOnly } from '../core/glob.mjs';
-import { keyFingerprint, publicKeyOf, signText } from '../core/keys.mjs';
 import { verifyApprover } from '../core/webauthn.mjs';
 import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
-import { appendEvent, ledgerHead, ledgerProblems, signCheckpoint } from '../state/ledger.mjs';
-import { assertRegisteredKey, holdsRole } from './approvals.mjs';
+import { appendEvent, ledgerProblems, signCheckpoint } from '../state/ledger.mjs';
+import { approverSignature, assertRegisteredKey, holdsRole } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
 import { riskRank } from './defaults.mjs';
@@ -91,20 +90,18 @@ export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId
 const statement = delegationStatement;
 
 /** Sign and store a delegation. The private key was unlocked with a passphrase on a TTY. */
-export function recordDelegation(ctx, { config, delegation, approver, privateKey, actor }) {
+export function recordDelegation(ctx, { config, delegation, approver, privateKey, signature: passkeySig, actor }) {
   if (forbidden(config)) throw new UnknotError('UK_POLICY_DENIED', 'approvals.delegation is false: delegations are not allowed');
   const reg = config.approvers?.[approver];
   if (!reg) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
   if (!holdsRole(reg, delegation.role)) throw new UnknotError('UK_POLICY_DENIED', `${approver} does not hold role ${delegation.role}`);
-  const pub = publicKeyOf(privateKey);
-  if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
-  delegation.ledger_head = ledgerHead(ctx.store); // signed with the delegation (#506)
+  const { signature, fingerprint } = approverSignature(ctx, { reg, approver, body: delegation, textOf: () => statement(delegation, approver), privateKey, signature: passkeySig });
   const row = {
     id: `DG-${randomId(5)}`,
     body: delegation,
     approver,
-    key_fingerprint: keyFingerprint(pub),
-    signature: signText(privateKey, statement(delegation, approver)),
+    key_fingerprint: fingerprint,
+    signature,
     expires_at: delegation.expires_at,
     created_at: nowISO(),
   };
@@ -112,7 +109,7 @@ export function recordDelegation(ctx, { config, delegation, approver, privateKey
     ctx.store.insert('delegations', row);
     appendEvent(ctx, { type: 'delegation.approved', campaign_id: delegation.campaign_id, actor: actor ?? `human:${approver}`, payload: { delegation_id: row.id, delegation_hash: digest(delegation), scope: delegation.scope, kinds: delegation.kinds, max_risk: delegation.max_risk, caps: [delegation.max_changed_files, delegation.max_diff_lines] } });
   });
-  signCheckpoint(ctx, { approver, privateKey, actor });
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor }); // a passkey's anchor is the signed ledger_head
   return row;
 }
 

@@ -9,6 +9,7 @@ All notable changes are documented here. The format follows
 ### Added
 
 - Approve with a passkey, from a terminal or inside the agent harness (#647). `unknot keys passkey <name>` registers Touch ID, Windows Hello or a security key as an approver's credential (in a terminal, once). `unknot approve <slice> ... --passkey` opens a local page that shows the exact statement, and the person confirms with their passkey. The WebAuthn assertion (registered credential, user verification, the statement's digest as challenge, Unknot's localhost page) is verified before anything is recorded. The shell rules let an agent start exactly this command, and `unknot status` lists it under `harness_commands` when the approver has a passkey. Lane, delegation, attestation and configuration approvals by passkey come next.
+- Passkeys for lanes and delegations (#647). `unknot lane approve ... --passkey`, `unknot delegate approve ... --passkey` and `unknot approve --lane <LN-id> ... --passkey` run from the agent harness too. `approve --lane` signs every ready slice's change binding with one confirmation: the stored assertion lists each statement's digest, and each approval still verifies on its own. Attestation and configuration approvals by passkey come next.
 
 ### Fixed
 

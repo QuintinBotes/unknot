@@ -50,3 +50,19 @@ test('verifyApprover takes a passkey signature only against the passkey, an Ed25
   assert.equal(verifyApprover({ roles: ['code-owner'], passkey: pk.passkey }, TEXT, 'c2lnbmF0dXJl'), false, 'not an Ed25519 key');
   assert.match(passkeyFingerprint(pk.passkey), /^sha256:[0-9a-f]{32}$/);
 });
+
+test('one confirmation over several statements verifies for each of them and for nothing else', () => {
+  const pk = makePasskey();
+  const [a, b, c] = ['statement a', 'statement b', 'statement c'];
+  const sig = pk.assert([a, b]);
+  assert.equal(verifyAssertion(pk.passkey, a, sig), true);
+  assert.equal(verifyAssertion(pk.passkey, b, sig), true);
+  assert.equal(verifyAssertion(pk.passkey, c, sig), false, 'a statement outside the batch');
+  // Listing another statement than was signed breaks the challenge.
+  assert.match(assertionProblems(pk.passkey, c, pk.assert([a, b], { listed: [a, c] })).join(), /not this statement/);
+  // A single-statement assertion cannot be relabelled as a batch, nor a batch as a single one.
+  assert.equal(verifyAssertion(pk.passkey, a, pk.assert(a, { listed: [a] })), false);
+  const f = pk.fields([a, b]);
+  assert.equal(verifyAssertion(pk.passkey, a, encodeAssertion({ authenticatorData: f.a, clientDataJSON: f.c, signature: f.s })), false);
+  assert.match(assertionProblems(pk.passkey, a, `webauthn:${Buffer.from(JSON.stringify({ ...f, b: 'x' })).toString('base64url')}`).join(), /malformed/);
+});

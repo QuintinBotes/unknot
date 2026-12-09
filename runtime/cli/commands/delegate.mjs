@@ -8,7 +8,8 @@ import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
 import { DELEGATION_DEFAULTS, allDelegations, coverageProblems, delegatedSlices, delegationRole, delegationValidity, draftDelegation, getDelegation, recordDelegation, revokeDelegation } from '../../policy/delegations.mjs';
 import { output, prompt, requireHumanTTY, table } from '../util.mjs';
-import { open } from './_shared.mjs';
+import { delegationStatement } from '../../core/statements.mjs';
+import { open, passkeySignature } from './_shared.mjs';
 
 export const USAGE = 'usage: unknot delegate approve --scope <glob> --as <approver> [--role <role>] [--base <branch>] [--campaign <CMP-id>] [--kinds deletion,refactor,tests] [--max-risk low|medium] [--max-files N] [--max-lines N] [--expires 72h] | status [DG-id] | revoke <DG-id> --as <approver> [--reason "..."]';
 
@@ -21,7 +22,7 @@ const int = (v, name) => {
 const list = (v) => (v === undefined ? undefined : [v].flat().flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean));
 
 async function approve(flags) {
-  requireHumanTTY('signing a delegation');
+  if (!flags.passkey) requireHumanTTY('signing a delegation');
   const approver = flags.as;
   const scope = list(flags.scope);
   if (!approver || !scope?.length) throw new UnknotError('UK_CONFIG_INVALID', USAGE);
@@ -44,7 +45,7 @@ async function approve(flags) {
   // The open slices these bounds would cover today; later slices inside them are covered too.
   const open_ = ctx.store.all("SELECT * FROM slices WHERE state = 'AWAITING_APPROVAL' ORDER BY id").map((r) => ({ ...r, body: JSON.parse(r.body) }));
   const covered = open_.filter((s) => !coverageProblems(ctx, { body: delegation }, s, cfg.config).length);
-  output([
+  const summary = [
     `Delegation as ${approver} / ${role}`,
     `Scope: ${delegation.scope.join(', ')}${delegation.campaign_id ? ` (campaign ${delegation.campaign_id} only)` : ''}`,
     `Base branch: ${delegation.base_branch} (a slice's baseline must be in its history)`,
@@ -56,11 +57,17 @@ async function approve(flags) {
     covered.length ? `Open slices it covers now: ${covered.map((s) => s.id).join(', ')}` : 'No open slice is inside these bounds yet.',
     `Policy digest: ${delegation.policy_digest}`,
     `Expires: ${delegation.expires_at}`,
-  ].join('\n'));
-  if (prompt('Type delegate to sign this delegation: ').trim() !== 'delegate') throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
-  const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
-  process.stderr.write(`key unlocked for ${approver}\n`);
-  const row = recordDelegation(ctx, { config: cfg.config, delegation, approver, privateKey: key, actor: `human:${approver}` });
+  ];
+  output(summary.join('\n'));
+  let key;
+  let signature;
+  if (flags.passkey) signature = await passkeySignature(ctx, cfg, approver, { title: `Sign a delegation as ${approver}`, lines: summary, statements: [{ body: delegation, textOf: () => delegationStatement(delegation, approver) }], flags });
+  else {
+    if (prompt('Type delegate to sign this delegation: ').trim() !== 'delegate') throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
+    key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+    process.stderr.write(`key unlocked for ${approver}\n`);
+  }
+  const row = recordDelegation(ctx, { config: cfg.config, delegation, approver, privateKey: key, signature, actor: `human:${approver}` });
   output(`Recorded ${row.id}. Revoke it any time with: unknot delegate revoke ${row.id} --as ${approver} --reason "..."`);
 }
 

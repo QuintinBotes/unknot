@@ -20,8 +20,14 @@ const fromB64u = (s) => Buffer.from(String(s), 'base64url');
 /** The WebAuthn challenge for a statement: its SHA-256, base64url as clientDataJSON records it. */
 export const challengeFor = (text) => b64u(sha256(Buffer.from(String(text), 'utf8')));
 
-/** A stored passkey signature from the browser's assertion fields (each base64url). */
-export const encodeAssertion = ({ authenticatorData, clientDataJSON, signature }) => `${PASSKEY_PREFIX}${b64u(JSON.stringify({ a: authenticatorData, c: clientDataJSON, s: signature }))}`;
+/**
+ * The challenge for several statements signed with one tap: the digest of their challenges, one per
+ * line. The stored signature lists them, so each statement verifies on its own.
+ */
+export const batchChallenge = (texts) => challengeFor(texts.map(challengeFor).join('\n'));
+
+/** A stored passkey signature from the browser's assertion fields (each base64url), and the batch it signed. */
+export const encodeAssertion = ({ authenticatorData, clientDataJSON, signature }, texts) => `${PASSKEY_PREFIX}${b64u(JSON.stringify({ a: authenticatorData, c: clientDataJSON, s: signature, ...(texts && { b: texts.map(challengeFor) }) }))}`;
 
 /** Whether `sig` is a passkey signature (as opposed to an Ed25519 one). */
 export const isPasskeySignature = (sig) => typeof sig === 'string' && sig.startsWith(PASSKEY_PREFIX);
@@ -47,6 +53,8 @@ export function assertionProblems(passkey, text, sig, { origin } = {}) {
     return ['the passkey signature is malformed'];
   }
   if (typeof parts?.a !== 'string' || typeof parts?.c !== 'string' || typeof parts?.s !== 'string') return ['the passkey signature is malformed'];
+  const batch = parts.b;
+  if (batch !== undefined && !(Array.isArray(batch) && batch.length && batch.every((x) => typeof x === 'string'))) return ['the passkey signature is malformed'];
   const authData = fromB64u(parts.a);
   const clientJSON = fromB64u(parts.c);
   let client;
@@ -57,7 +65,8 @@ export function assertionProblems(passkey, text, sig, { origin } = {}) {
   }
   const problems = [];
   if (client.type !== 'webauthn.get') problems.push(`clientData type is ${client.type}, not webauthn.get`);
-  if (client.challenge !== challengeFor(text)) problems.push('the challenge is not this statement');
+  const own = challengeFor(text);
+  if (batch ? !batch.includes(own) || client.challenge !== challengeFor(batch.join('\n')) : client.challenge !== own) problems.push('the challenge is not this statement');
   if (origin ? client.origin !== origin : !ORIGIN.test(String(client.origin))) problems.push(`origin ${client.origin} is not Unknot's local page`);
   if (client.crossOrigin === true) problems.push('the assertion was made cross-origin');
   if (authData.length < 37) return [...problems, 'authenticatorData is too short'];
