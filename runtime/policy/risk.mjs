@@ -4,7 +4,7 @@
 import { matcher, matchAny, scopeReachesAny } from '../core/glob.mjs';
 import { contributorAnalysisEnabled, hasKnowledgeRisk } from '../graph/history.mjs';
 import { CONTAINER_PATHS, RISKS, riskRank } from './defaults.mjs';
-import { weakEvidenceReasons } from './evidence.mjs';
+import { modulesWhere, weakEvidenceReasons } from './evidence.mjs';
 
 export { CONTAINER_PATHS };
 
@@ -21,29 +21,19 @@ const raise = (state, risk, reason) => {
   state.reasons.push(`${risk}: ${reason}`);
 };
 
-// Reuse the map's module aggregates across slices in a campaign. Re-mapping invalidates them.
-const contributorCache = new WeakMap();
-
 export function touchesKnowledgeRisk(ctx, slice, config) {
   if (!ctx?.store || !contributorAnalysisEnabled(config)) return false;
-  const generation = ctx.store.meta('generation');
-  let cached = contributorCache.get(ctx.store);
-  if (!cached || generation !== cached.generation) {
-    const rows = ctx.store.all(`SELECT path, json_extract(attrs, '$.window_commits') AS window_commits,
-      json_extract(attrs, '$.effective_contributors') AS effective_contributors,
-      json_extract(attrs, '$.inactive_contributors') AS inactive_contributors
-      FROM nodes WHERE type = 'module' AND path IS NOT NULL AND coalesce(json_extract(attrs, '$.is_test'), 0) = 0
-      AND (effective_contributors IS NOT NULL OR inactive_contributors IS NOT NULL)`);
-    cached = { generation, rows };
-    contributorCache.set(ctx.store, cached);
-  }
   const changes = new Set((slice.changes ?? []).map((c) => c.path));
   const include = slice.scope?.include ?? [];
   const included = matcher(include);
   const excluded = matcher(slice.scope?.exclude);
   const options = config?.detectors?.['module.knowledge-concentration'];
-  return cached.rows.some((m) => hasKnowledgeRisk(m, options)
-    && (changes.has(m.path) || ((!include.length || included(m.path)) && !excluded(m.path))));
+  // Only the slice's modules have their contributor attributes read (see modulesWhere).
+  const rows = modulesWhere(ctx, (p) => changes.has(p) || ((!include.length || included(p)) && !excluded(p)), `json_extract(attrs, '$.window_commits') AS window_commits,
+      json_extract(attrs, '$.effective_contributors') AS effective_contributors,
+      json_extract(attrs, '$.inactive_contributors') AS inactive_contributors,
+      coalesce(json_extract(attrs, '$.is_test'), 0) AS is_test`);
+  return rows.some((m) => !m.is_test && (m.effective_contributors !== null || m.inactive_contributors !== null) && hasKnowledgeRisk(m, options));
 }
 
 /** Whether acting on a finding of this kind moves a module boundary or changes what modules offer each other. */
