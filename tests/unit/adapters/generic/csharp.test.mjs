@@ -308,6 +308,24 @@ test('Entity Framework: a receiver-qualified Add resolves through the receiver\'
   assert.deepEqual(writes('S/Arity.cs'), []);
 });
 
+test('Entity Framework: a set of T adds a T, so Add(new OtherType ...) on a member of the same name is no table write', () => {
+  const svc = (name, body) => cls('Shop.Services', name, `        public void Post(Message m) { ${body}; }`);
+  const g = build({
+    'D/Message.cs': cls('Shop.Data', 'Message'),
+    'D/Urgent.cs': 'namespace Shop.Data\n{\n    public class Urgent : Message\n    {\n    }\n}\n',
+    'D/Ctx.cs': 'namespace Shop.Data\n{\n    public class Ctx : DbContext\n    {\n        public DbSet<Message> Messages { get; set; }\n    }\n}\n',
+    'S/Doc.cs': svc('Doc', 'document.Messages.Add(new ApiMessage { Name = "x" })'),
+    'S/Pair.cs': svc('Pair', 'if (f is { } tags) tags.Messages.Add(new KeyValuePair<string, object?>("a", 1))'),
+    'S/Entity.cs': svc('Entity', 'Run(context => context.Messages.Add(new Message { Text = "x" }))'),
+    'S/Derived.cs': svc('Derived', 'Run(context => context.Messages.Add(new Urgent()))'),
+  });
+  const writes = (from) => g.edges('MUTATES', from).filter((e) => e.to === 'table:messages').map((e) => e.provenance.confidence);
+  assert.deepEqual(writes('S/Doc.cs'), []);
+  assert.deepEqual(writes('S/Pair.cs'), []);
+  assert.deepEqual(writes('S/Entity.cs'), ['low']);
+  assert.deepEqual(writes('S/Derived.cs'), ['low'], 'an entity derived from the set\'s type is still a write');
+});
+
 test('Entity Framework: commas inside generic arguments, initializers and literals are not extra arguments (#212)', () => {
   const svc = (name, call) => cls('Shop.Services', name, `        private readonly Ctx _db;\n        public void Post() { ${call}; }`);
   const g = build({
