@@ -44,11 +44,10 @@ CLI install step when `unknot` is not on their PATH. You cannot do them: they ne
 and the runtime denies them to you. The steps it covers, for your understanding:
 
 1. Review the proposal: `unknot config diff`
-2. Accept it: `unknot config accept`
-3. Create an approver key: `unknot keys generate <name>`, then paste the printed block into
-   the `approvers` section of `.unknot/config.yaml`
-4. Accept again: `unknot config accept` (an approver added after acceptance is not honoured
-   until a person accepts it)
+2. Set up, once: `unknot setup`. It registers a passkey (or a passphrase key with `--key`),
+   adds the person as an approver for every role and accepts the configuration in one step.
+   With a passkey, later approvals can be confirmed inside Claude Code: you start the
+   `--passkey` command and they confirm on the page it opens.
 
 Mention what `.unknot/` is for, from the init output: config, decisions and records are meant
 to be committed; local state is already ignored. To keep Unknot out of a shared repository,

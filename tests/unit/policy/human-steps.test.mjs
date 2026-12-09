@@ -23,7 +23,7 @@ test('a waiting proposal, no approver and a slice awaiting approval list their c
   const cmds = r.steps.flatMap((s) => s.commands);
   assert.equal(cmds[0], 'unknot config diff');
   assert.equal(cmds[1], 'unknot config accept');
-  assert.match(cmds[2], /^unknot keys generate \S+$/);
+  assert.match(cmds[2], /^unknot setup --as \S+$/);
   assert.match(cmds[3], /^unknot approve UK-9001 --role code-owner --as \S+$/);
   assert.ok(r.text.startsWith(HUMAN_BLOCK_HEADING));
 });

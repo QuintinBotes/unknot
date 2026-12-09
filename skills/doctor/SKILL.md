@@ -23,8 +23,8 @@ cases:
   block headed "For you, in your own terminal:" into a separate terminal window (not `!`).
 - Configuration not accepted or changed since acceptance: a person runs `unknot config diff`
   then `unknot config accept` in a separate terminal window (not `!`). The `unknot cli` check prints the CLI path and how to install the `unknot` command.
-- No approver registered: a person runs `unknot keys generate <name>`, pastes the printed
-  block into `approvers` in `.unknot/config.yaml`, then accepts the config again.
+- No approver registered: a person runs `unknot setup` in a separate terminal window: it
+  registers a passkey (or `--key`), adds them as an approver and accepts the config.
 - Adapter unavailable: name the missing tool and what is lost (for example "no migrations
   parsed, so database findings are unknown"); suggest installing it, and `/unknot:map` to
   retry.
