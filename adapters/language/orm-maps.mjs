@@ -480,6 +480,7 @@ for (const row of ORM_SYNTAX) {
 const SEP = /\s*(?:\?\.|\.|::|->)\s*/;
 const CHAIN = /([A-Za-z_$][\w$]*(?:\s*(?:\?\.|\.|::|->)\s*[A-Za-z_$][\w$]*[!?]?)+)(\s*\()?/g;
 const ARG = /^\s*(?:&|new\s+)?(?:\(\s*)?([A-Z]\w*)(?=\s*[({),]|\.class\b|::class\b|\s*$)/;
+const NEW_ARG = /^\s*new\s+([A-Z][\w.]*)\s*[<({[]/; // `Add(new OpenApiTag { ... })`: the type the call adds
 const MAX_ACCESS = 400;
 const NOT_TYPE = new Set(['default', 'return', 'await', 'yield', 'throw', 'new', 'in', 'is', 'as', 'case', 'else', 'out', 'ref', 'var', 'params', 'using']);
 
@@ -515,11 +516,11 @@ export function accessCandidates(text, lang, lineOf) {
   const types = new Map(); // member name -> its declared type here, read once per name
   const out = [];
   const seen = new Set();
-  const add = (n, v, via, off, u, rt) => {
-    const k = `${n}|${v}|${via}|${u ? 1 : 0}|${rt ?? ''}`;
+  const add = (n, v, via, off, u, rt, at) => {
+    const k = `${n}|${v}|${via}|${u ? 1 : 0}|${rt ?? ''}|${at ?? ''}`;
     if (seen.has(k) || out.length >= MAX_ACCESS) return;
     seen.add(k);
-    out.push({ n, v, via, l: lineOf(off), ...(u && { u: 1 }), ...(rt && { rt }) });
+    out.push({ n, v, via, l: lineOf(off), ...(u && { u: 1 }), ...(rt && { rt }), ...(at && { at }) });
   };
   CHAIN.lastIndex = 0;
   for (const m of text.matchAll(CHAIN)) {
@@ -530,16 +531,17 @@ export function accessCandidates(text, lang, lineOf) {
     if (/^[A-Z]/.test(segs[0])) add(segs[0], v, segs.slice(1, -1).join('.'), m.index);
     if (segs.length >= 2 && /^[A-Z]/.test(segs[segs.length - 2])) {
       const name = segs[segs.length - 2];
+      const at = m[2] ? NEW_ARG.exec(text.slice(m.index + m[0].length, m.index + m[0].length + 120))?.[1].split('.').pop() : undefined;
       const own = setTypes.length && (segs.length === 2 || (segs.length === 3 && /^(?:this|base)$/.test(segs[0])));
       if (own && !types.has(name)) types.set(name, declaredType(text, name.replace(/[!?]$/, '')));
       const type = own ? types.get(name) : null;
       if (arity[v] && m[2] && argCount(text, m.index + m[0].length) > arity[v]) { /* another type's method */ } else if (own && type) {
-        if (setTypes.some((t) => t.test(type))) add(name, v, '@member', m.index);
+        if (setTypes.some((t) => t.test(type))) add(name, v, '@member', m.index, undefined, undefined, at);
       } else if (setTypes.length && !own) {
         if (!types.has(`@${segs[0]}`)) types.set(`@${segs[0]}`, segs.length === 3 ? declaredType(text, segs[0]) : null);
         const rt = types.get(`@${segs[0]}`);
-        add(name, v, '@member', m.index, !rt, rt);
-      } else add(name, v, '@member', m.index, own);
+        add(name, v, '@member', m.index, !rt, rt, at);
+      } else add(name, v, '@member', m.index, own, undefined, at);
     }
     if (m[2]) {
       const arg = ARG.exec(text.slice(m.index + m[0].length, m.index + m[0].length + 120));
@@ -762,6 +764,13 @@ export function resolveAccess(idx, path, access, pv) {
     seen.add(t);
     return navs.get(n)?.find((x) => x.c === t)?.e ?? (typeBases.get(t) ?? []).reduce((e, b) => e ?? navOf(b, n, seen), null);
   };
+  // Whether type `t` is entity `e` or inherits from it.
+  const isA = (t, e, seen = new Set()) => {
+    if (t === e) return true;
+    if (seen.has(t)) return false;
+    seen.add(t);
+    return (typeBases.get(t) ?? []).some((b) => isA(lastName(norm(b)), e, seen));
+  };
   const out = [];
   const done = new Set();
   // A resolved call first, so a file's edge to a table keeps the better confidence.
@@ -787,7 +796,8 @@ export function resolveAccess(idx, path, access, pv) {
     } else if (c.via === '@member') {
       const names = [...new Set(members.get(c.n) ?? [])];
       const entity = names.length === 1 ? pick(names[0]) : null;
-      if (entity) { hit = entity; shape = 'member'; }
+      // A set of T adds a T: `document.Tags.Add(new OpenApiTag { ... })` is another collection named Tags.
+      if (entity && !(c.at && !isA(c.at, names[0]))) { hit = entity; shape = 'member'; }
     } else {
       hit = pick(c.n);
       shape = c.via === '@arg' ? 'arg' : 'static';
