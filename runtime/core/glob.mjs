@@ -126,8 +126,15 @@ export function matcher(patterns, opts) {
   if (!patterns?.length) return () => false;
   const paths = [];
   const alternatives = [];
+  // A pattern with no glob syntax matches only itself (patterns are anchored): a set lookup, not
+  // one regex per pattern, which made a 687-path scope cost a second over 29k module paths.
+  const literals = new Set();
   for (const pattern of patterns) {
     const re = globToRegExp(pattern, opts);
+    if (!opts?.nocase && !/[*?[\]{}\\]/.test(pattern)) {
+      literals.add(pattern.replace(/^\.\//, ''));
+      continue;
+    }
     // Only a filename glob after **/ is independent of its directories.
     // A character class can include the separator through a range.
     const name = /^(?:\.\/)?\*\*\/([a-zA-Z0-9_.*+{},?-]+)$/.exec(pattern)?.[1];
@@ -142,6 +149,7 @@ export function matcher(patterns, opts) {
   }
   return (path) => {
     const p = path.startsWith('./') ? path.slice(2) : path;
+    if (literals.has(p)) return true;
     if (names.length) {
       const name = p.slice(p.lastIndexOf('/') + 1);
       if (names.some((re) => re.test(name))) return true;

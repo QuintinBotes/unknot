@@ -11,12 +11,34 @@ import { isTestFile, languageOf } from '../graph/census.mjs';
 const WEAK_LABELS = new Set(['inferred', 'unknown', 'contradicted']);
 const CONFIDENCE = ['low', 'medium', 'high'];
 
+const modulePathCache = new WeakMap();
+
+/**
+ * Module nodes whose path `keep` accepts, with `columns` (SQL over `attrs`) read for those alone.
+ * Paths come first because reading attributes decodes each row: on a 114k-module repository that
+ * is 1.8 s for every module against 0.15 s for the paths. The path list is kept per map generation.
+ */
+export function modulesWhere(ctx, keep, columns) {
+  const generation = ctx.store.meta('generation');
+  let cached = modulePathCache.get(ctx.store);
+  if (!cached || cached.generation !== generation) {
+    cached = { generation, rows: ctx.store.all("SELECT id, path FROM nodes WHERE type = 'module' AND path IS NOT NULL") };
+    modulePathCache.set(ctx.store, cached);
+  }
+  const ids = cached.rows.filter((r) => keep(r.path)).map((r) => r.id);
+  const out = [];
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    out.push(...ctx.store.all(`SELECT path, ${columns} FROM nodes WHERE id IN (${chunk.map(() => '?').join(',')})`, ...chunk));
+  }
+  return out;
+}
+
 /** Module nodes inside a slice scope, with their parse quality. */
 function scopeModules(ctx, scope = {}) {
   const inc = matcher(scope.include ?? []);
   const exc = matcher(scope.exclude ?? []);
-  return ctx.store.all("SELECT path, json_extract(attrs, '$.parse_quality') AS quality FROM nodes WHERE type = 'module' AND path IS NOT NULL")
-    .filter((m) => inc(m.path) && !exc(m.path));
+  return modulesWhere(ctx, (p) => inc(p) && !exc(p), "json_extract(attrs, '$.parse_quality') AS quality");
 }
 
 const resolutionDescription = (lex) => lex.external ? 'source-level resolution is incomplete' : 'imports and calls are matched by name, not resolved';

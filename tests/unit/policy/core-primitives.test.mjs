@@ -128,10 +128,16 @@ describe('glob', () => {
   });
 
   test('matcher answers as matchAny does', () => {
-    const lists = [undefined, [], ['src/*.js'], ['./src/*.js', '**/*.{ts,cs}'], ['*.md']];
+    const lists = [undefined, [], ['src/*.js'], ['./src/*.js', '**/*.{ts,cs}'], ['*.md'],
+      // Literal paths take a set lookup: still anchored, exact, and only without glob syntax.
+      ['src/a.js', './README.md', 'lib/x', 'src/a.j?', 'docs/[a].md', 'a\\b', 'src/a.js/'], ['src/A.JS']];
     for (const list of lists) {
-      const m = matcher(list);
-      for (const p of ['src/a.js', './src/a.js', 'lib/x/y.cs', 'README.md', 'docs/a.md']) assert.equal(m(p), matchAny(p, list), `${p} ${JSON.stringify(list)}`);
+      for (const nocase of [false, true]) {
+        const m = matcher(list, { nocase });
+        for (const p of ['src/a.js', './src/a.js', 'lib/x/y.cs', 'lib/x', 'README.md', 'docs/a.md', 'docs/[a].md', 'src/a.jsx', 'x/src/a.js', 'a\\b', 'src/a.js/', 'SRC/a.js']) {
+          assert.equal(m(p), matchAny(p, list, { nocase }), `${p} ${JSON.stringify(list)} ${nocase}`);
+        }
+      }
     }
   });
 
