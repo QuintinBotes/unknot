@@ -135,6 +135,48 @@ export async function approveLaneSlices(ctx, cfg, { ready, role, approver, key, 
   return lines;
 }
 
+/** The one-slice delegation `approve --through-change` would sign, or why it cannot. */
+async function throughChange(ctx, cfg, slice, role, flags) {
+  const { DELEGATION_DEFAULTS, coverageProblems, draftDelegation } = await import('../../policy/delegations.mjs');
+  const { sliceDigest } = await import('../../policy/approvals.mjs');
+  try {
+    const delegation = draftDelegation(ctx, {
+      cfg, role, campaignId: slice.campaign_id, scope: slice.body.scope?.include ?? [], slices: { [slice.id]: sliceDigest(slice.body) }, maxRisk: 'low',
+      maxFiles: Math.min(DELEGATION_DEFAULTS.max_changed_files, cfg.config.limits.max_changed_files),
+      maxLines: Math.min(DELEGATION_DEFAULTS.max_diff_lines, cfg.config.limits.max_diff_lines),
+      expiry: flags.expires ?? cfg.config.approvals.expiry ?? DELEGATION_DEFAULTS.expiry,
+    });
+    const why = coverageProblems(ctx, { body: delegation }, slice, cfg.config);
+    return why.length ? { why } : { delegation };
+  } catch (e) {
+    if (e instanceof UnknotError) return { why: [e.message] };
+    throw e;
+  }
+}
+
+/** Sign the one-slice delegation: the plan is approved, and the change is accepted on machine proof. */
+async function approveThrough(ctx, cfg, { slice, approver, delegation, summary, flags }) {
+  const { recordDelegation } = await import('../../policy/delegations.mjs');
+  const { delegationStatement } = await import('../../core/statements.mjs');
+  // What the delegation signs, not the plan binding's commit and expiry.
+  const lines = [...summary.filter((l) => !/^(Baseline commit|Expires):/.test(l)),
+    `Base branch: ${delegation.base_branch} (the slice must start from a commit in its history)`,
+    `Expires: ${delegation.expires_at}`,
+    `Through to the change: Claude applies ${slice.id}, and Unknot accepts its change without asking you again when every proof obligation passes by a machine verdict, within ${delegation.max_changed_files} files and ${delegation.max_diff_lines} lines of ${delegation.kinds.join(', ')} inside ${delegation.scope.join(', ')}.`,
+    'Anything a person must attest, a failing or missing proof, or a patch outside those bounds comes back to you for the change approval.'];
+  output(lines.join('\n'));
+  let key;
+  let signature;
+  if (flags.passkey) signature = await passkeySignature(ctx, cfg, approver, { title: `Approve ${slice.id} through to its change`, lines, statements: [{ body: delegation, textOf: () => delegationStatement(delegation, approver) }], flags });
+  else {
+    if (prompt(`Type ${slice.id} to approve: `).trim() !== slice.id) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
+    key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+    process.stderr.write(`key unlocked for ${approver}\n`);
+  }
+  const row = recordDelegation(ctx, { config: cfg.config, delegation, approver, privateKey: key, signature, actor: `human:${approver}` });
+  output(`Recorded ${row.id}: ${slice.id}'s plan is approved through to its change. Claude can apply and verify it now.`);
+}
+
 export async function run({ positional, flags }) {
   // With --passkey the proof of a person is their passkey's user verification on Unknot's page (#647),
   // so it works from the agent harness too; otherwise an interactive terminal and the key's passphrase.
@@ -169,6 +211,11 @@ export async function run({ positional, flags }) {
     `Expires: ${binding.expires_at}`,
     ...(stage === 'change' ? await forgeLines(ctx, cfg, slice) : []),
   ];
+  // One approval per slice (#647): a delegation that names only this slice, as planned, so its
+  // change is accepted on machine proof inside the caps; anything else comes back as usual.
+  const through = flags.through_change && stage === 'plan' ? await throughChange(ctx, cfg, slice, role, flags) : null;
+  if (through?.delegation) return approveThrough(ctx, cfg, { slice, approver, delegation: through.delegation, summary, flags });
+  if (through) summary.push(`--through-change does not apply (${through.why.join('; ')}); this approves the plan only, and the change comes back to you.`);
   output(summary.join('\n'));
   let row;
   if (flags.passkey) {

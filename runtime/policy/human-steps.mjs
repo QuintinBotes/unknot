@@ -84,7 +84,7 @@ export function humanSteps(ctx, cfg, { unknotOnPath, checkCli = false } = {}) {
     steps.push({ step: 'register_approver', commands: [`unknot setup --as ${name}`], note: 'registers a passkey (or --key for a passphrase key), adds you as an approver and accepts the configuration, in one step' });
   }
   const held = [];
-  for (const s of ctx.store.all("SELECT id, campaign_id, state, body FROM slices WHERE state IN ('AWAITING_APPROVAL', 'REVIEW_READY') ORDER BY id")) {
+  for (const s of ctx.store.all("SELECT id, campaign_id, state, risk, body FROM slices WHERE state IN ('AWAITING_APPROVAL', 'REVIEW_READY') ORDER BY id")) {
     let body = null;
     try {
       body = JSON.parse(s.body);
@@ -101,11 +101,14 @@ export function humanSteps(ctx, cfg, { unknotOnPath, checkCli = false } = {}) {
     if (!roles.length) roles = ['<role>'];
     const who = roles.map((role) => [role, Object.keys(approvers).find((a) => approvers[a].roles?.includes(role)) ?? name]);
     // An approver with a passkey can confirm inside the agent harness (#647): the agent starts it, the person taps.
-    const harness = who.filter(([, a]) => approvers[a]?.passkey).map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a} --passkey`);
+    // A low-risk plan is approved through to its change by default (#647): one approval per slice;
+    // the command falls back to the plan alone, and says why, when the slice does not qualify.
+    const through = s.state === 'AWAITING_APPROVAL' && s.risk === 'low' && who.length === 1 ? ' --through-change' : '';
+    const harness = who.filter(([, a]) => approvers[a]?.passkey).map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a}${through} --passkey`);
     steps.push({
       step: 'approve_slice',
       slice: s.id,
-      commands: who.map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a}`),
+      commands: who.map(([role, a]) => `unknot approve ${s.id} --role ${role} --as ${a}${through}`),
       ...(harness.length && { harness_commands: harness, note: 'or Claude starts it with --passkey and you confirm with your passkey on the page it opens' }),
     });
   }

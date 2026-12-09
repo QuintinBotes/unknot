@@ -195,6 +195,26 @@ test('config accept --passkey: only an approver of the configuration already acc
   assert.match(JSON.parse(ev.payload).passkey.signature, /^webauthn:/);
 });
 
+test('approve --through-change --passkey signs a delegation for that slice alone (#647)', { timeout: 120_000 }, async () => {
+  const pk = makePasskey();
+  const { dir, ctx, cfg, sliceId } = await project(pk);
+  const r = await withPasskey(dir, ['approve', sliceId, '--role', 'code-owner', '--as', 'alice', '--through-change'], async (url) => {
+    const html = await get(url);
+    assert.match(html, /Through to the change/);
+    assert.match(html, /Base branch: \S+/);
+    assert.doesNotMatch(html, /Baseline commit:/, 'the delegation binds a base branch, not the plan commit');
+    const res = await browser(pk, url);
+    assert.equal(res.status, 200, res.text);
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Recorded DG-\w+: .* approved through to its change/);
+  const { allDelegations, delegationFor } = await import('../../runtime/policy/delegations.mjs');
+  const [dg] = allDelegations(ctx);
+  assert.deepEqual(Object.keys(dg.body.slices), [sliceId]);
+  assert.equal(delegationFor(ctx, { cfg, slice: loadSlice(ctx, sliceId) }).delegation?.id, dg.id);
+  assert.equal(ctx.store.get('SELECT count(*) AS n FROM approvals').n, 0, 'no separate plan approval');
+});
+
 test('without --passkey an agent shell still cannot approve', async () => {
   const pk = makePasskey();
   const { dir, sliceId } = await project(pk);

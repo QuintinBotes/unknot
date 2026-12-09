@@ -21,7 +21,7 @@ import { verifyApprover } from '../core/webauthn.mjs';
 import { anchorProblems, signedBaseBranch } from '../apply/anchors.mjs';
 import { stagePatch, stagedStat } from '../apply/worktree.mjs';
 import { appendEvent, ledgerProblems, signCheckpoint } from '../state/ledger.mjs';
-import { approverSignature, assertRegisteredKey, holdsRole } from './approvals.mjs';
+import { approverSignature, assertRegisteredKey, holdsRole, sliceDigest } from './approvals.mjs';
 import { modulePaths } from './evidence.mjs';
 import { forgeVia } from './forge.mjs';
 import { riskRank } from './defaults.mjs';
@@ -57,7 +57,7 @@ export function delegationRole(config, held, { role = null, maxRisk = DELEGATION
 }
 
 /** The delegation a person would sign, checked against the config; throws on bad bounds. */
-export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId = null, kinds = DELEGATION_DEFAULTS.kinds, maxRisk = DELEGATION_DEFAULTS.max_risk, maxFiles = DELEGATION_DEFAULTS.max_changed_files, maxLines = DELEGATION_DEFAULTS.max_diff_lines, expiry = DELEGATION_DEFAULTS.expiry, role }) {
+export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId = null, kinds = DELEGATION_DEFAULTS.kinds, maxRisk = DELEGATION_DEFAULTS.max_risk, maxFiles = DELEGATION_DEFAULTS.max_changed_files, maxLines = DELEGATION_DEFAULTS.max_diff_lines, expiry = DELEGATION_DEFAULTS.expiry, role, slices = null }) {
   const config = cfg.config;
   if (forbidden(config)) throw new UnknotError('UK_POLICY_DENIED', 'approvals.delegation is false in this configuration (or the organization policy): delegations are not allowed');
   if (!Array.isArray(scope) || !scope.length || scope.some((g) => typeof g !== 'string' || !g.trim())) throw new UnknotError('UK_CONFIG_INVALID', 'a delegation needs at least one scope glob (--scope "src/**")');
@@ -84,6 +84,8 @@ export function draftDelegation(ctx, { cfg, scope, baseBranch = null, campaignId
     role,
     policy_digest: cfg.digest,
     expires_at: addMs(nowISO(), parseDuration(expiry)),
+    // One approval per slice (#647): only these slices, as planned when signed (id -> slice digest).
+    ...(slices && { slices }),
   };
 }
 
@@ -159,6 +161,8 @@ export function plannedRisk(ctx, slice) {
 export function coverageProblems(ctx, d, slice, config) {
   const b = d.body;
   const problems = [];
+  if (b.slices && !(slice.id in b.slices)) problems.push(`${slice.id} is not a slice ${Object.keys(b.slices).join(', ')} names`);
+  else if (b.slices && b.slices[slice.id] !== sliceDigest(slice.body)) problems.push(`${slice.id} changed since it was approved`);
   if (b.campaign_id && slice.campaign_id !== b.campaign_id) problems.push(`${slice.id} is not in ${b.campaign_id}`);
   const inScope = (p) => matchAny(p, b.scope);
   const include = slice.body.scope?.include ?? [];
