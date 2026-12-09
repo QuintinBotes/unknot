@@ -77,3 +77,19 @@ test('an approver with a passkey gets the --passkey command an agent may start (
   assert.deepEqual(step.commands, ['unknot approve UK-9002 --role code-owner --as alice', 'unknot approve UK-9002 --role data-owner --as bob']);
   assert.deepEqual(step.harness_commands, ['unknot approve UK-9002 --role code-owner --as alice --passkey']);
 });
+
+test('a proposal gets the --passkey acceptance only when the configuration already accepted has an approver with a passkey (#647)', async () => {
+  const { makePasskey } = await import('../../helpers/passkey.mjs');
+  const { stringifyYAML } = await import('../../../runtime/core/yaml.mjs');
+  const pk = makePasskey().passkey;
+  const p = K.makeProject({ config: stringifyYAML({ version: 1, mode: 'plan', approvers: { alice: { roles: ['code-owner'], passkey: pk } } }) });
+  const step = (approvers) => {
+    writeFileSync(p.ctx.paths.proposedConfig, stringifyYAML({ version: 1, mode: 'assist', approvers }));
+    return humanSteps(p.ctx, K.configMod.loadConfig(p.ctx), { unknotOnPath: true }).steps.find((s) => s.step === 'accept_config');
+  };
+  assert.deepEqual(step({ alice: { roles: ['code-owner'], passkey: pk } }).harness_commands, ['unknot config accept --passkey --as alice']);
+  assert.equal(step({ alice: { roles: ['code-owner'], passkey: pk }, mallory: { roles: ['code-owner'], passkey: makePasskey().passkey } }).harness_commands, undefined, 'a change to approvers stays in a terminal');
+  // The first acceptance has no accepted approver to confirm it.
+  const first = pending();
+  assert.equal(humanSteps(first.p.ctx, first.cfg, { unknotOnPath: true }).steps[0].harness_commands, undefined);
+});

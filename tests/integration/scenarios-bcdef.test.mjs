@@ -14,7 +14,7 @@ process.env.CLAUDE_PLUGIN_ROOT = new URL('../..', import.meta.url).pathname.repl
 
 const { decompose } = await import('../../runtime/decompose/index.mjs');
 const { createCampaign } = await import('../../runtime/plan/campaign.mjs');
-const { generateApproverKey, loadApproverKey, signText, keyFingerprint, publicKeyOf } = await import('../../runtime/core/keys.mjs');
+const { generateApproverKey, loadApproverKey } = await import('../../runtime/core/keys.mjs');
 const { recordApproval, invalidateApprovals } = await import('../../runtime/policy/approvals.mjs');
 const { currentBinding, finishApply, loadSlice, startApply } = await import('../../runtime/apply/apply.mjs');
 const { attest, decide, verifySlice } = await import('../../runtime/verify/verify.mjs');
@@ -160,7 +160,7 @@ describe('Scenario C: PostgreSQL type change on a large table', async () => {
     assert.equal(v.state, 'VERIFYING', 'human obligations are still open');
     assert.ok(v.waiting_for_human.some((o) => o.kind === 'rollback-rehearsal'));
 
-    const attestOne = (o, result = 'pass') => attest(r.ctx, { cfg: r.cfg, run, obligationId: o.id, result, note: 'rehearsed', approver: 'alice', privateKey: loadApproverKey('alice', PASS), signText, keyFingerprint, publicKeyOf });
+    const attestOne = (o, result = 'pass') => attest(r.ctx, { cfg: r.cfg, run, obligationId: o.id, result, note: 'rehearsed', approver: 'alice', privateKey: loadApproverKey('alice', PASS) });
     const open = () => r.ctx.store.all("SELECT id, kind FROM proof_obligations WHERE slice_id = ? AND requires_human = 1 AND status != 'pass'", sliceId);
     for (const o of open().filter((x) => x.kind !== 'rollback-rehearsal')) attestOne(o);
 

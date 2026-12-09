@@ -194,12 +194,12 @@ function forgeApprovalTool(op) {
 }
 
 /**
- * `unknot approve ... --passkey`, `unknot lane approve ... --passkey` and `unknot delegate approve
- * ... --passkey` (#647): the person proves themselves with their passkey on Unknot's page, which an
- * agent cannot satisfy, so the agent may start it and the person confirms. Only a command read
- * exactly; revoking, keys and config acceptance still take a terminal.
+ * `unknot approve`, `lane approve`, `delegate approve` and `config accept`, each with `--passkey`
+ * (#647): the person proves themselves with their passkey on Unknot's page, which an agent cannot
+ * satisfy, so the agent may start it and the person confirms. Only a command read exactly;
+ * revoking and keys still take a terminal.
  */
-const passkeyApproval = (args) => args.includes('--passkey') && (args[0] === 'approve' || (['lane', 'delegate'].includes(args[0]) && args[1] === 'approve'));
+const passkeyApproval = (args) => args.includes('--passkey') && (args[0] === 'approve' || (['lane', 'delegate'].includes(args[0]) && args[1] === 'approve') || (args[0] === 'config' && args[1] === 'accept'));
 
 /**
  * Does this command run a human-only unknot subcommand? Judged on the commands that would run

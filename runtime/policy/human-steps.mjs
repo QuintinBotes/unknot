@@ -5,10 +5,12 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
+import { canonicalJSON } from '../core/canonical.mjs';
 import { parseYAML } from '../core/yaml.mjs';
 import { cliPath } from '../cli/util.mjs';
 import { applyHold } from '../plan/next.mjs';
 import { activeRun } from '../state/runs.mjs';
+import { acceptedConfigText } from './config.mjs';
 
 export const HUMAN_BLOCK_HEADING = 'For you, in your own terminal:';
 
@@ -59,7 +61,22 @@ export function humanSteps(ctx, cfg, { unknotOnPath, checkCli = false } = {}) {
   const proposal = existsSync(ctx.paths.proposedConfig);
   if (proposal || ['unaccepted', 'changed', 'invalid'].includes(cfg.acceptance)) {
     const workspace = proposal && !(cfg.config.workspace?.repositories ?? []).length && proposalListsRepositories(ctx);
-    steps.push({ step: 'accept_config', commands: ['unknot config diff', 'unknot config accept'], note: workspace ? 'review the proposal, then accept it: it lists workspace repositories, and `unknot workspace list` and `map` need it accepted' : proposal ? 'review the proposal, then accept it' : 'review the configuration file, then accept it' });
+    // An approver with a passkey in the configuration already accepted can accept inside the agent harness (#647).
+    // Not for a change to approvers: that is accepted in a terminal.
+    const prior = acceptedConfigText(ctx);
+    const priorApprovers = prior ? parseYAML(prior)?.approvers ?? {} : null;
+    let next = null;
+    try {
+      next = parseYAML(readFileSync(proposal ? ctx.paths.proposedConfig : ctx.paths.config, 'utf8'))?.approvers ?? {};
+    } catch {
+      // unreadable: no harness command
+    }
+    const keyed = priorApprovers && next && canonicalJSON(priorApprovers) === canonicalJSON(next) ? Object.entries(priorApprovers).filter(([, r]) => r?.passkey).map(([a]) => a) : [];
+    steps.push({
+      step: 'accept_config', commands: ['unknot config diff', 'unknot config accept'],
+      note: `${workspace ? 'review the proposal, then accept it: it lists workspace repositories, and `unknot workspace list` and `map` need it accepted' : proposal ? 'review the proposal, then accept it' : 'review the configuration file, then accept it'}${keyed.length ? '; or Claude starts it with --passkey and you confirm with your passkey on the page it opens' : ''}`,
+      ...(keyed.length && { harness_commands: [`unknot config accept --passkey --as ${keyed[0]}`] }),
+    });
   }
   const approvers = cfg.config.approvers ?? {};
   const name = defaultName();

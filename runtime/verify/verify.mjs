@@ -21,6 +21,7 @@ import { plannedRisk } from '../policy/delegations.mjs';
 import { generateObligations } from '../plan/obligations.mjs';
 import { casPut } from '../state/cas.mjs';
 import { appendEvent, signCheckpoint } from '../state/ledger.mjs';
+import { approverSignature } from '../policy/approvals.mjs';
 import { transitionSlice } from '../state/machine.mjs';
 import { CHECKS, changedPaths, contractFormatAt, graphPair } from './checks.mjs';
 import { scopedHookArgv } from '../plan/hooks.mjs';
@@ -248,15 +249,26 @@ export async function decide(ctx, { cfg, run, slice, actor, results = [], notes 
 }
 
 /** A human attests a human-review obligation, signed with their approver key. */
-export function attest(ctx, { cfg, run, obligationId, result, note, approver, privateKey, signText, keyFingerprint, publicKeyOf }) {
+/** The attested obligation, its slice and the statement an attestation by `approver` signs. */
+export function attestationBody(ctx, { cfg, obligationId, result, note, approver }) {
   const o = ctx.store.get('SELECT * FROM proof_obligations WHERE id = ?', obligationId);
   if (!o) throw new UnknotError('UK_NOT_FOUND', `no obligation ${obligationId}`);
   if (!o.requires_human) throw new UnknotError('UK_POLICY_DENIED', `${obligationId} is an executed obligation; only its command can pass it`);
-  const reg = cfg.config.approvers?.[approver];
-  if (!reg?.public_key || keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver with this key`);
+  if (!cfg.config.approvers?.[approver]) throw new UnknotError('UK_POLICY_DENIED', `${approver} is not a registered approver in .unknot/config.yaml`);
   const slice = loadSlice(ctx, o.slice_id);
   if (!slice.diff_hash) throw new UnknotError('UK_STATE_CONFLICT', `slice ${slice.id} has no staged diff to attest against`);
-  const statement = canonicalJSON({ obligation: o.id, slice: slice.id, diff_hash: slice.diff_hash, result, note, approver, purpose: 'unknot-attestation-v1' });
+  return { o, slice, body: { obligation: o.id, slice: slice.id, diff_hash: slice.diff_hash, result, note, approver, purpose: 'unknot-attestation-v1' } };
+}
+
+/**
+ * Record a person's attestation: signed with `privateKey`, or the passkey `signature` they made over
+ * attestationBody at ledger head `signedAt` (#647). Either way the statement binds the ledger head.
+ */
+export function attest(ctx, { cfg, run, obligationId, result, note, approver, privateKey, signature, signedAt }) {
+  const { o, slice, body } = attestationBody(ctx, { cfg, obligationId, result, note, approver });
+  if (!privateKey) body.ledger_head = signedAt;
+  const signed = approverSignature(ctx, { reg: cfg.config.approvers[approver], approver, body, textOf: () => canonicalJSON(body), privateKey, signature, details: { slice_id: slice.id } });
+  const statement = canonicalJSON(body);
   const record = {
     id: `at-${randomId(6)}`,
     obligation: o.id,
@@ -273,11 +285,13 @@ export function attest(ctx, { cfg, run, obligationId, result, note, approver, pr
     kind: 'human',
     approver,
     note,
-    signature: signText(privateKey, statement),
+    signature: signed.signature,
+    key_fingerprint: signed.fingerprint,
+    ledger_head: body.ledger_head,
     diff_hash: slice.diff_hash,
   };
   recordEvidence(ctx, { run, slice, obligation: { id: o.id, kind: o.kind }, record, verdict: result });
-  signCheckpoint(ctx, { approver, privateKey, actor: `human:${approver}` }); // #506
+  if (privateKey) signCheckpoint(ctx, { approver, privateKey, actor: `human:${approver}` }); // #506
   return record;
 }
 
