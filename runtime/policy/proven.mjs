@@ -12,7 +12,7 @@
 
 import { UnknotError } from '../core/errors.mjs';
 import { nowISO } from '../core/clock.mjs';
-import { readDerived } from '../graph/derived.mjs';
+import { readDerived, storedDerived } from '../graph/derived.mjs';
 import { Graph } from '../graph/graph.mjs';
 import { sliceDigest, invalidateApprovals } from './approvals.mjs';
 import { loadConfig } from './config.mjs';
@@ -39,6 +39,9 @@ const surfaceCache = new WeakMap(); // store -> {generation, rows}
 
 function publicSurface(ctx, file) {
   try {
+    // One row by key: building the graph to read it took 18 s and gigabytes on a large repository.
+    const stored = storedDerived(ctx, 'public_surface', `module:${file}`);
+    if (stored !== undefined) return stored;
     const generation = ctx.store.meta('generation');
     let hit = surfaceCache.get(ctx.store);
     if (!hit || hit.generation !== generation) {
