@@ -622,6 +622,14 @@ export function storedSccs(ctx) {
     .map((r) => loadDerived('scc', r.body));
 }
 
+/** One stored fact of `kind` by key, without building the graph: its body, null when the stored facts have no such key, or undefined when none are stored. */
+export function storedDerived(ctx, kind, key) {
+  const at = rowsGeneration(ctx, Number(ctx.store.meta('generation') ?? 0));
+  if (at == null) return undefined;
+  const r = ctx.store.get('SELECT body FROM derived WHERE generation = ? AND kind = ? AND key = ?', at, kind, key);
+  return r ? loadDerived(kind, r.body) : null;
+}
+
 /**
  * The current generation's facts of `kind`. A store mapped by an older version has no rows:
  * they are computed from the graph, stored and returned. Seeds the graph's facts so detectors

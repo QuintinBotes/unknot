@@ -175,3 +175,14 @@ test('a change to the configured layers rewrites the layers rows on the next map
   await map();
   assert.deepEqual(layersOf(), byDirectory);
 });
+
+test('storedDerived reads one stored fact by key, as readDerived over the whole graph gives it', async () => {
+  const { storedDerived } = await import('../../../runtime/graph/derived.mjs');
+  const p = K.makeProject({ files });
+  assert.equal(storedDerived(p.ctx, 'public_surface', 'module:web/a.js'), undefined, 'nothing stored before a map');
+  await mapRepository(p.ctx, { config: K.cfg({ mode: 'plan' }), configDigest: 'd', history: false });
+  const rows = stored(p.ctx).public_surface;
+  assert.ok(rows.length, 'the fixture has a public surface');
+  for (const r of rows) assert.deepEqual(storedDerived(p.ctx, 'public_surface', r.key), r.body);
+  assert.equal(storedDerived(p.ctx, 'public_surface', 'module:no/such.js'), null);
+});

@@ -13,6 +13,7 @@ All notable changes are documented here. The format follows
 - The README and `docs/learning.md` name the first campaign `CMP-1`, the id `unknot plan` creates; they said `CMP-0001`, which no command finds (#639).
 - Raw SQL whose table name is a format placeholder (`INSERT INTO `%s`.`%s``, `UPDATE {table}`) names no table: it made a table `%s.%s` with a writer on grafana (#642).
 - An Entity Framework set of `T` adds a `T`: a call like `document.Tags.Add(new OpenApiTag { ... })` on a receiver of unknown type is no longer a write to the table of a `DbSet<Tag> Tags` declared elsewhere. On aspnetcore it removed a high-risk "tags is written by 2 packages" finding naming OpenApi and Kestrel (#641).
+- `unknot slice` and MCP `slice_get` read the one public-surface fact a proven-deletion check needs by key instead of loading the whole graph: on kibana the check went from 17.8 s to under 1 ms, and `slice_get` no longer ran the MCP server out of memory (#645).
 
 ## [0.5.1] - 2026-12-08
 
