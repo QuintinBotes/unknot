@@ -220,6 +220,11 @@ export function humanAnchorProblems(store, config) {
       if (body.ledger_head && signed(r.approver, text(body, r.approver), r.signature)) check(`${what} ${r.id}`, body.ledger_head);
     }
   }
+  for (const r of store.all("SELECT slice_id, record FROM evidence WHERE json_extract(record, '$.kind') = 'human' AND json_extract(record, '$.ledger_head') IS NOT NULL")) {
+    const a = JSON.parse(r.record);
+    const statement = canonicalJSON({ obligation: a.obligation, slice: r.slice_id, diff_hash: a.diff_hash, result: a.verdict, note: a.note, approver: a.approver, purpose: 'unknot-attestation-v1', ledger_head: a.ledger_head });
+    if (signed(a.approver, statement, a.signature)) check(`attestation ${a.id}`, a.ledger_head);
+  }
   return problems;
 }
 

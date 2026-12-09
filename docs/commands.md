@@ -89,11 +89,12 @@ Codes: `UK_USAGE`, `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK
 
 Run `unknot init` in a terminal or `/unknot:init` in Claude Code before the first assessment. Init detects build, test and lint commands from `package.json`, Python, Go, Cargo, Maven, Gradle and Makefile projects by reading files. It creates `.unknot/`, writes `.unknot/config.proposed.yaml` with `mode: plan`, and records a `config.proposed` ledger event. After init, `map`, `diagnose`, `decompose` and `explain` need no approval. Init says what `.unknot/` is for and whether git already ignores it. Flag `--json` returns the proposal, detected commands, and `state_dir: { path, ignored, exclude_line }`.
 
-### `unknot config show | diff | accept`
+### `unknot config show | diff | accept [--passkey --as <approver>]`
 
 - `show`: effective configuration, digest, acceptance state, notice, sources, org policy bundles and adjustments. Always JSON.
 - `diff`: prints the current file and the proposal (or, with no proposal, the current file) for review.
 - `accept` (human): prints the proposal, asks you to type its mode, then moves `config.proposed.yaml` to `config.yaml` and records its digest and text as accepted. `--detected-only` leaves out the lines inferred from repository guidance. `diff` labels every changed line with its source (`detected: <file>:<line>`, `guidance: <file>:<line> "<sentence>"`, `default`). Run it again after any hand edit of `config.yaml`; until then only tightening edits apply. See [configuration.md](configuration.md).
+- `accept --passkey --as <approver>` (#647): instead of a terminal and the typed mode, an approver with a passkey in the configuration *already accepted* confirms on Unknot's local page, which shows the diff, the mode and the full text. The agent may start it. A proposal cannot bring the passkey that accepts it, so the first acceptance stays in a terminal. Exactly the text that was signed is written and accepted, and the `config.accepted` event carries the approver, the signature and the ledger head it was signed at.
 
 ### `unknot keys generate <name>` (human)
 
@@ -446,9 +447,9 @@ Run it again after the slice is patched again: it pushes a new commit on top of 
 
 Shows where a slice's approvals stand: the roles and number of approvers needed, the local approvals that count or are stale and why, and with `approvals.via: forge` or `both` (change stage) the pull request, its head and each reviewer's latest review with whether it counts or why not. It reads reviews and never writes them. A review counts when it is `APPROVED` on the current head, the head's diff against the baseline hashes to the bound diff, the posted binding still matches, the reviewer is not the author and holds the role; a review from the account `gh` acts as needs that person's local signature too ([forge-approvals.md](forge-approvals.md)). When the reviews complete the change stage of a `REVIEW_READY` slice, it shows the pull request, its base and head and each counted reviewer and role, and asks you to type the slice id; only then is it accepted as `approve` would, and each counted review is then recorded once as `approval.recorded` with `via: forge`, the review id, reviewer, reviewer id, head and binding. Human only, like `approve`. Stage defaults from the slice state, like `approve`. `--json` supported.
 
-### `unknot attest <PO-id> --result pass|fail --note "..." --as <approver>` (human)
+### `unknot attest <PO-id> --result pass|fail --note "..." --as <approver> [--passkey]` (human)
 
-Signs a human-review obligation (for example "data owner confirms a tested restore exists"). Then run `unknot verify <slice>` again.
+Signs a human-review obligation (for example "data owner confirms a tested restore exists"). Then run `unknot verify <slice>` again. With `--passkey` (#647) the person confirms on Unknot's local page instead of a terminal, so the agent may start it. Either way the attestation binds the ledger head it was signed at, and `audit verify` checks it.
 
 ### `unknot exec <name> [args...] [--slice <id>] [-- --flag...]`
 

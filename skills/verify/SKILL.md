@@ -34,7 +34,11 @@ the evidence shows. Missing evidence is "unknown".
 ## 3. Where it stands
 
 - VERIFICATION_FAILED: state it and offer a replan or `/unknot:rollback` (the user chooses).
-- Attestations pending: list them; the slice cannot advance until a person records them.
+- Attestations pending: list them; the slice cannot advance until a person records them. If
+  the approver has a passkey (`passkey:` under their entry in `.unknot/config.yaml`), you may
+  start `unknot attest <PO-id> --result pass|fail --note "<their words>" --as <approver>
+  --passkey` once they tell you the result and note, and they confirm on the page it opens.
+  Never choose the result yourself, and never complete the page.
 - REVIEW_READY: point to the proof bundle path in the output and give the change-approval
   command for a person: `unknot approve <slice> --stage change --role <role> --as <approver>`.
   If the approver has a passkey (`harness_commands` in `unknot status --json` `for_you`), you may

@@ -48,3 +48,28 @@ test('a lane signed with a passkey is kept without a checkpoint; another key or 
   assert.match(row.id, /^LN-/);
   assert.equal(p.ctx.store.get("SELECT count(*) AS n FROM events WHERE type = 'ledger.checkpoint'").n, 0);
 });
+
+test('an attestation signed with a passkey is recorded, anchors the ledger head, and a forged one records nothing', async () => {
+  const { attest, attestationBody } = await import('../../../runtime/verify/verify.mjs');
+  const { humanAnchorProblems } = await import('../../../runtime/state/ledger.mjs');
+  const { canonicalJSON } = await import('../../../runtime/core/canonical.mjs');
+  const { p, pk, config } = setup();
+  const slice = K.insertSlice(p.ctx, { id: 'UK-0002', state: 'REVIEW_READY' });
+  p.ctx.store.run("UPDATE slices SET diff_hash = 'sha256:d' WHERE id = ?", slice.id);
+  p.ctx.store.insert('proof_obligations', { id: 'PO-9', slice_id: slice.id, kind: 'human-review', body: { description: 'review' }, requires_human: 1, status: 'open' });
+  const { run } = K.startTestRun(p, { command: 'verify' });
+  const cfg = { config };
+  const what = { cfg, obligationId: 'PO-9', result: 'pass', note: 'read it', approver: 'alice' };
+  const { body } = attestationBody(p.ctx, what);
+  const text = anchoredText(p.ctx, body, () => canonicalJSON(body));
+  assert.throws(() => attest(p.ctx, { ...what, run, signature: makePasskey().assert(text), signedAt: body.ledger_head }), /not alice's/);
+  assert.throws(() => attest(p.ctx, { ...what, result: 'fail', run, signature: pk.assert(text), signedAt: body.ledger_head }), /not alice's/, 'the signature is over pass, not fail');
+  const rec = attest(p.ctx, { ...what, run, signature: pk.assert(text), signedAt: body.ledger_head });
+  assert.equal(rec.verdict, 'pass');
+  assert.deepEqual(humanAnchorProblems(p.ctx.store, config), []);
+  // Rewriting the event the person signed at (what an agent holding the audit key could do) is caught.
+  assert.ok(body.ledger_head.seq > 0);
+  for (const t of ['events_append_only_u', 'events_append_only_d', 'events_append_only_i']) p.ctx.store.run(`DROP TRIGGER IF EXISTS ${t}`);
+  p.ctx.store.run('UPDATE events SET hash = ? WHERE seq = ?', 'sha256:rewritten', body.ledger_head.seq);
+  assert.match(humanAnchorProblems(p.ctx.store, config).join(), new RegExp(`attestation ${rec.id}`));
+});

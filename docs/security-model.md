@@ -169,12 +169,12 @@ An approval is a signature, not a flag in a database.
 - the user presence and user verification flags are set;
 - the signature over authenticatorData ‖ SHA-256(clientDataJSON) verifies against the approver's registered passkey.
 
-`unknot approve --passkey` may be started by an agent, since the shell rules let exactly that form through. The proof of a person is the user verification (a biometric or PIN on hardware the agent does not control), not the terminal:
+`unknot approve --passkey` (also with `--lane`), `lane approve --passkey`, `delegate approve --passkey`, `attest --passkey` and `config accept --passkey` may be started by an agent, since the shell rules let exactly those forms through. The proof of a person is the user verification (a biometric or PIN on hardware the agent does not control), not the terminal:
 - a virtual authenticator holds a different key from the registered one;
 - the challenge binds the statement, so an assertion cannot be replayed onto another approval;
 - the page answers only its own random path, on the host it was opened on, once.
 
-Registering a passkey takes an interactive terminal, and adding one to the config takes a configuration acceptance, as for keys. A passkey approval records no separate `ledger.checkpoint`. Its binding's `ledger_head` (#506) anchors the ledger, and `audit verify` checks it.
+Registering a passkey takes an interactive terminal, and adding one to the config takes a configuration acceptance, as for keys. A configuration is accepted by passkey only by an approver of the configuration already accepted, so a proposal cannot bring the passkey that accepts it. A passkey approval records no separate `ledger.checkpoint`. The `ledger_head` (#506) inside what it signs anchors the ledger (approvals, lanes, delegations and attestations alike), and `audit verify` checks it. `approve --lane --passkey` signs every ready slice with one confirmation: the challenge is the digest of the list of statement digests, the stored assertion carries that list, and each approval verifies on its own only if its statement is in it.
 
 **Binding.** When you approve, Unknot builds this binding and signs a canonical form of it together with your role and name:
 

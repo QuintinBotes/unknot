@@ -23,7 +23,7 @@ const { diagnose } = await import('../../runtime/diagnose/engine.mjs');
 const { createCampaign } = await import('../../runtime/plan/campaign.mjs');
 const { approvalStatus, currentBinding, loadSlice } = await import('../../runtime/apply/apply.mjs');
 const { head } = await import('../../runtime/apply/git.mjs');
-const { stringifyYAML } = await import('../../runtime/core/yaml.mjs');
+const { parseYAML, stringifyYAML } = await import('../../runtime/core/yaml.mjs');
 const { humanAnchorProblems } = await import('../../runtime/state/ledger.mjs');
 
 const BRANCHY = `export function classify(o) {\n  let l = 'u';\n  if (o) {\n    if (o.t > 1000) {\n      if (o.v) { l = 'a'; } else { l = 'b'; }\n    } else if (o.t > 100) {\n      if (o.v) { l = 'c'; } else { l = 'd'; }\n    } else {\n      if (o.v) { l = 'e'; } else { l = 'f'; }\n    }\n  }\n  return l;\n}\n`;
@@ -154,6 +154,45 @@ test('a delegation signed with a passkey from a shell with no terminal is record
   assert.deepEqual(delegationValidity(dg, cfg, ctx), []);
   assert.deepEqual(humanAnchorProblems(ctx.store, cfg.config), []);
   assert.equal(ctx.store.get("SELECT count(*) AS n FROM events WHERE type = 'ledger.checkpoint'").n, 0, 'no separate checkpoint signature');
+});
+
+test('config accept --passkey: only an approver of the configuration already accepted, never a change to approvers, and the page diffs against what is accepted', { timeout: 120_000 }, async () => {
+  const pk = makePasskey();
+  const mallory = makePasskey();
+  const { dir, ctx } = await project(pk);
+  const base = parseYAML(readFileSync(join(dir, '.unknot/config.yaml'), 'utf8'));
+  const noPage = async () => assert.fail('no page may open');
+  // A proposal that brings its own passkey cannot use it, and an accepted approver cannot accept an approver change by passkey.
+  writeFileSync(join(dir, '.unknot/config.proposed.yaml'), stringifyYAML({ ...base, approvers: { ...base.approvers, mallory: { roles: ['code-owner'], passkey: mallory.passkey } } }));
+  const byMallory = await withPasskey(dir, ['config', 'accept', '--as', 'mallory'], noPage);
+  assert.match(byMallory.err, /no passkey in the configuration already accepted/);
+  const swapped = { ...base, approvers: { alice: { roles: ['code-owner'], passkey: mallory.passkey } } };
+  writeFileSync(join(dir, '.unknot/config.proposed.yaml'), stringifyYAML(swapped));
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML(swapped)); // the agent makes the file on disk match, so a diff against it shows nothing
+  const swap = await withPasskey(dir, ['config', 'accept', '--as', 'alice'], noPage);
+  assert.notEqual(swap.code, 0);
+  assert.match(swap.err, /changes approvers/);
+  assert.equal(ctx.store.get("SELECT count(*) AS n FROM events WHERE type = 'config.accepted'").n, 0);
+
+  // A mode change, with config.yaml on disk already rewritten to match: the page still shows it against the accepted config.
+  const governed = { ...base, mode: 'governed' };
+  writeFileSync(join(dir, '.unknot/config.proposed.yaml'), stringifyYAML(governed));
+  writeFileSync(join(dir, '.unknot/config.yaml'), stringifyYAML(governed));
+  const ok = await withPasskey(dir, ['config', 'accept', '--as', 'alice'], async (url) => {
+    const html = await get(url);
+    assert.match(html, /Changes against the configuration accepted now \(mode assist\)/);
+    assert.match(html, /\+ mode: &quot;governed&quot;/);
+    const res = await browser(pk, url);
+    assert.equal(res.status, 200, res.text);
+  });
+  assert.equal(ok.code, 0, ok.err);
+  const { loadConfig: load } = await import('../../runtime/policy/config.mjs');
+  const after = load(ctx);
+  assert.equal(after.acceptance, 'accepted');
+  assert.equal(after.config.mode, 'governed');
+  const ev = ctx.store.get("SELECT actor, payload FROM events WHERE type = 'config.accepted' ORDER BY seq DESC LIMIT 1");
+  assert.equal(ev.actor, 'human:alice');
+  assert.match(JSON.parse(ev.payload).passkey.signature, /^webauthn:/);
 });
 
 test('without --passkey an agent shell still cannot approve', async () => {
