@@ -16,6 +16,7 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- Passkey registration works in browsers that do not implement `getPublicKey()`, such as some built-in app browsers. The page also sends the attestation object, and Unknot reads the public key from it after checking that it is for `localhost`, carries user presence and verification, and names the same credential.
 - `unknot setup` registers a passkey when the browser or password manager reports no algorithm ("algorithm null is not ES256 (-7) or Ed25519 (-8)"). The algorithm now comes from the public key itself (Ed25519, or P-256 for ES256); a reported algorithm must agree with it. A provider that reports no public key gets a message naming the system passkey and `unknot setup --key`.
 - `slice_get`, `next_slice` and `status` (and `unknot slice`, `next`, `status`) are fast on large repositories: 19.6 s → 1.8 s for `slice_get` on kibana (114k modules), 3.6 s → 0.6 s on a private 31k-file monolith, with identical output. The knowledge-concentration and weak-evidence checks decoded every module's attributes before filtering by the slice's scope; they now filter by path first. `matcher` looks literal paths up in a set instead of trying one regex per pattern.
 - The live-session suite (`scripts/live-suite.mjs`) names why a session exited when it wrote nothing to stderr: the transcript's end reason and last message, such as `exit 1: api_error: Credit balance is too low`. It used to print `exit 1:` alone, and the reason was only in the uploaded transcripts (#637).

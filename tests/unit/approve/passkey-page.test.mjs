@@ -1,7 +1,7 @@
 // The passkey page (#647): it shows what is signed, takes back exactly one valid answer, and
 // refuses everything else (another host, a forged or replayed assertion, a declined request).
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { request } from 'node:http';
 import { test } from 'node:test';
 import { passkeyCeremony } from '../../../runtime/approve/passkey-page.mjs';
@@ -95,4 +95,49 @@ test('registration takes the algorithm from the key when the browser reports non
   assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: ed, alg: -7 } })).status, 400, 'a reported alg must match');
   assert.equal((await call(url, { method: 'POST', body: { credentialId: 'abc', publicKey: pk.passkey.public_key, alg: null } })).status, 200);
   assert.deepEqual(await done, { passkey: { credential_id: 'abc', public_key: pk.passkey.public_key, alg: -7 } });
+});
+
+// A minimal CBOR encoder for the attestation a browser returns; maps are arrays of [key, value].
+const head = (major, n) => (n < 24 ? Buffer.from([(major << 5) | n]) : n < 256 ? Buffer.from([(major << 5) | 24, n]) : Buffer.from([(major << 5) | 25, n >> 8, n & 255]));
+const enc = (v) => typeof v === 'number' ? (v >= 0 ? head(0, v) : head(1, -1 - v))
+  : typeof v === 'string' ? Buffer.concat([head(3, Buffer.byteLength(v)), Buffer.from(v)])
+  : Buffer.isBuffer(v) ? Buffer.concat([head(2, v.length), v])
+  : Buffer.concat([head(5, v.length), ...v.flatMap(([k, x]) => [enc(k), enc(x)])]);
+
+function attestation(type, { rpId = 'localhost', flags = 0x45, credId = Buffer.from('cred-1') } = {}) {
+  const { publicKey } = type === 'ed25519' ? generateKeyPairSync('ed25519') : generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const cose = type === 'ed25519' ? [[1, 1], [3, -8], [-1, 6], [-2, Buffer.from(jwk.x, 'base64url')]]
+    : [[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')]];
+  const len = Buffer.from([credId.length >> 8, credId.length & 255]);
+  const authData = Buffer.concat([createHash('sha256').update(rpId).digest(), Buffer.from([flags, 0, 0, 0, 0]), Buffer.alloc(16), len, credId, enc(cose)]);
+  return {
+    body: { credentialId: credId.toString('base64url'), publicKey: null, alg: null, attestationObject: enc([['fmt', 'none'], ['attStmt', []], ['authData', authData]]).toString('base64url') },
+    spki: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+  };
+}
+
+async function register() {
+  let url;
+  const done = passkeyCeremony({ mode: 'create', title: 'Register', user: 'alice', timeoutMs: 5000, onUrl: (u) => (url = u) });
+  await new Promise((r) => setImmediate(function w() { url ? r() : setImmediate(w); }));
+  return { done, post: (body) => call(url, { method: 'POST', body }) };
+}
+
+test('registration reads the key from the attestation when the provider cannot report it', async () => {
+  const r = await register();
+  const refused = async (o, why) => assert.equal((await r.post(attestation('ec', o).body)).status, 400, why);
+  await refused({ rpId: 'evil.example' }, 'another site');
+  await refused({ flags: 0x41 }, 'no user verification');
+  const other = attestation('ec');
+  assert.equal((await r.post({ ...other.body, credentialId: 'abc' })).status, 400, 'another credential');
+  assert.equal((await r.post({ ...other.body, publicKey: attestation('ec').spki })).status, 400, 'a reported key must match');
+  assert.equal((await r.post({ ...other.body, attestationObject: 'oA' })).status, 400, 'no authData');
+  assert.equal((await r.post(other.body)).status, 200);
+  assert.deepEqual(await r.done, { passkey: { credential_id: other.body.credentialId, public_key: other.spki, alg: -7 } });
+
+  const e = await register();
+  const ed = attestation('ed25519');
+  assert.equal((await e.post(ed.body)).status, 200);
+  assert.deepEqual(await e.done, { passkey: { credential_id: ed.body.credentialId, public_key: ed.spki, alg: -8 } });
 });

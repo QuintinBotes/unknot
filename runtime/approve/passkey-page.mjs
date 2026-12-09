@@ -4,7 +4,7 @@
 // the caller records anything; registration (`create`) is only reached from an interactive terminal.
 
 import { spawn } from 'node:child_process';
-import { createPublicKey, randomBytes } from 'node:crypto';
+import { createHash, createPublicKey, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { UnknotError } from '../core/errors.mjs';
 import { assertionProblems, batchChallenge, challengeFor, encodeAssertion, RP_ID } from '../core/webauthn.mjs';
@@ -43,8 +43,7 @@ document.getElementById('ok').onclick = async () => {
     } else {
       const c = await navigator.credentials.create({ publicKey: { ...opts, challenge: b(opts.challenge), user: { ...opts.user, id: b(opts.user.id) } } });
       const key = c.response.getPublicKey?.();
-      if (!key) throw new Error('this passkey provider did not report its public key; use the browser or system passkey (Touch ID, Windows Hello), or run unknot setup --key');
-      body = { credentialId: s(c.rawId), publicKey: s(key), alg: c.response.getPublicKeyAlgorithm?.() ?? null };
+      body = { credentialId: s(c.rawId), publicKey: key ? s(key) : null, alg: c.response.getPublicKeyAlgorithm?.() ?? null, attestationObject: c.response.attestationObject ? s(c.response.attestationObject) : null };
     }
     const [ok, text] = await send(body);
     done();
@@ -143,6 +142,12 @@ export function passkeyCeremony({ mode, title, lines = [], text, texts, passkey,
  */
 function registration(body) {
   if (typeof body?.credentialId !== 'string' || !/^[A-Za-z0-9_-]{1,1024}$/.test(body.credentialId)) return 'bad credential id';
+  if (body.attestationObject) {
+    const attested = attestedKey(body.attestationObject, body.credentialId);
+    if (attested.problem) return attested.problem;
+    if (body.publicKey && body.publicKey !== attested.publicKey) return 'the public key does not match the attested one';
+    body = { ...body, publicKey: attested.publicKey };
+  }
   if (!body.publicKey) return 'the passkey provider did not report a public key; use the browser or system passkey (Touch ID, Windows Hello), or run unknot setup --key';
   if (typeof body.publicKey !== 'string' || !/^[A-Za-z0-9_-]{40,2048}$/.test(body.publicKey)) return 'bad public key';
   let key;
@@ -155,4 +160,69 @@ function registration(body) {
   if (alg === null) return `the key (${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` ${key.asymmetricKeyDetails.namedCurve}` : ''}) is not ES256 (P-256) or Ed25519`;
   if (body.alg != null && body.alg !== alg) return `the key does not match algorithm ${body.alg}`;
   return { credential_id: body.credentialId, public_key: body.publicKey, alg };
+}
+
+/** One CBOR item at `i`, of the kinds WebAuthn uses: [value, next offset]. Maps decode to a Map. */
+function cbor(buf, i = 0) {
+  if (i >= buf.length) throw new Error('truncated');
+  const major = buf[i] >> 5;
+  let n = buf[i++] & 31;
+  if (n >= 24 && n <= 27) {
+    const size = 1 << (n - 24);
+    if (i + size > buf.length) throw new Error('truncated');
+    n = size === 8 ? Number(buf.readBigUInt64BE(i)) : buf.readUIntBE(i, size);
+    i += size;
+  } else if (n > 27) throw new Error('indefinite length');
+  if (major === 0) return [n, i];
+  if (major === 1) return [-1 - n, i];
+  if (major === 2 || major === 3) {
+    if (i + n > buf.length) throw new Error('truncated');
+    const v = buf.subarray(i, i + n);
+    return [major === 2 ? v : v.toString('utf8'), i + n];
+  }
+  if (major === 4 || major === 5) {
+    const out = major === 4 ? [] : new Map();
+    for (let k = 0; k < n; k++) {
+      let key;
+      let value;
+      [key, i] = cbor(buf, i);
+      if (major === 4) out.push(key);
+      else {
+        [value, i] = cbor(buf, i);
+        out.set(key, value);
+      }
+    }
+    return [out, i];
+  }
+  if (major === 7 && n >= 20 && n <= 22) return [[false, true, null][n - 20], i];
+  throw new Error('unsupported CBOR');
+}
+
+const RP_HASH = createHash('sha256').update(RP_ID).digest();
+
+/**
+ * The SPKI public key (base64url) in a registration's attestation object, for providers that do not
+ * implement getPublicKey(); `{ problem }` when it is not for this site, lacks user presence and
+ * verification, or names another credential.
+ */
+function attestedKey(attestationObject, credentialId) {
+  try {
+    const [att] = cbor(Buffer.from(String(attestationObject), 'base64url'));
+    const authData = att instanceof Map ? att.get('authData') : null;
+    if (!Buffer.isBuffer(authData) || authData.length < 55) return { problem: 'the attestation has no authenticator data' };
+    if (!authData.subarray(0, 32).equals(RP_HASH)) return { problem: `the passkey is not for ${RP_ID}` };
+    const flags = authData[32];
+    if ((flags & 0x05) !== 0x05) return { problem: 'the passkey was created without user presence and verification' };
+    if (!(flags & 0x40)) return { problem: 'the attestation carries no credential' };
+    const idLen = authData.readUInt16BE(53);
+    if (authData.subarray(55, 55 + idLen).toString('base64url') !== credentialId) return { problem: 'the attestation names another credential' };
+    const [cose] = cbor(authData, 55 + idLen);
+    const bytes = (k) => (Buffer.isBuffer(cose.get(k)) ? cose.get(k).toString('base64url') : null);
+    const jwk = cose.get(1) === 2 && cose.get(-1) === 1 ? { kty: 'EC', crv: 'P-256', x: bytes(-2), y: bytes(-3) }
+      : cose.get(1) === 1 && cose.get(-1) === 6 ? { kty: 'OKP', crv: 'Ed25519', x: bytes(-2) } : null;
+    if (!jwk) return { problem: 'the passkey is not ES256 (P-256) or Ed25519' };
+    return { publicKey: createPublicKey({ key: jwk, format: 'jwk' }).export({ type: 'spki', format: 'der' }).toString('base64url') };
+  } catch {
+    return { problem: 'the attestation does not parse' };
+  }
 }
