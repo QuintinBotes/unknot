@@ -56,9 +56,11 @@ async function project(pk) {
 }
 
 /** Run `unknot approve --passkey` with no terminal, as an agent's shell does; `answer(url)` plays the person's browser. */
-function approveWithPasskey(dir, sliceId, answer) {
+const approveWithPasskey = (dir, sliceId, answer) => withPasskey(dir, ['approve', sliceId, '--role', 'code-owner', '--as', 'alice'], answer);
+
+function withPasskey(dir, args, answer) {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [CLI, 'approve', sliceId, '--role', 'code-owner', '--as', 'alice', '--passkey', '--timeout', '1'], { cwd: dir, env: { ...process.env, UNKNOT_NO_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(process.execPath, [CLI, ...args, '--passkey', '--timeout', '1'], { cwd: dir, env: { ...process.env, UNKNOT_NO_BROWSER: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let err = '';
     let answered = false;
@@ -103,7 +105,7 @@ function get(url) {
 async function browser(pk, url) {
   const html = await get(url);
   const opts = JSON.parse(/const opts = (\{.*?\});\n/.exec(html)[1]);
-  assert.match(html, /Signed statement:/);
+  assert.match(html, /Signed statements?/);
   const f = pk.fields('', { challenge: opts.challenge, origin: `http://localhost:${new URL(url).port}` });
   return post(url, { authenticatorData: f.a, clientDataJSON: f.c, signature: f.s });
 }
@@ -135,6 +137,23 @@ test('a passkey approval from a shell with no terminal is recorded and counts; a
   assert.deepEqual(humanAnchorProblems(ctx.store, cfg.config), [], 'the passkey approval anchors the ledger head');
   const ev = ctx.store.get("SELECT actor FROM events WHERE type = 'approval.recorded' ORDER BY seq DESC LIMIT 1");
   assert.equal(ev.actor, 'human:alice');
+});
+
+test('a delegation signed with a passkey from a shell with no terminal is recorded and anchors the ledger', { timeout: 120_000 }, async () => {
+  const pk = makePasskey();
+  const { dir, ctx, cfg } = await project(pk);
+  const r = await withPasskey(dir, ['delegate', 'approve', '--scope', 'src/**', '--as', 'alice'], async (url) => {
+    const res = await browser(pk, url);
+    assert.equal(res.status, 200, res.text);
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Recorded DG-\w+/);
+  const { allDelegations, delegationValidity } = await import('../../runtime/policy/delegations.mjs');
+  const [dg] = allDelegations(ctx);
+  assert.match(dg.signature, /^webauthn:/);
+  assert.deepEqual(delegationValidity(dg, cfg, ctx), []);
+  assert.deepEqual(humanAnchorProblems(ctx.store, cfg.config), []);
+  assert.equal(ctx.store.get("SELECT count(*) AS n FROM events WHERE type = 'ledger.checkpoint'").n, 0, 'no separate checkpoint signature');
 });
 
 test('without --passkey an agent shell still cannot approve', async () => {

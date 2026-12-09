@@ -24,6 +24,10 @@ Run `unknot lane status $ARGUMENTS`.
   Claude Code's `!` prefix, which is not interactive):
   `unknot lane approve <CMP-id> --as <approver> --kinds deletion,tests`. Stop until they say it
   is done. You cannot approve a lane, and asking for one in other words does not make one.
+  If the approver registered a passkey (`passkey:` under their entry in `.unknot/config.yaml`),
+  you may instead start that exact command with `--passkey` (in the background, or with a
+  timeout of at least 10 minutes) and tell the person to confirm on the page it opens. Never
+  open, read or complete that page yourself; the lane exists only once it prints `Recorded LN-`.
 
 ## 2. Each slice in the lane
 
@@ -47,7 +51,9 @@ When the lane's slices are REVIEW_READY (or skipped, with reasons), tell the per
 separate terminal window:
 
 1. Review the combined diff: `unknot lane review <LN-id>`
-2. Accept the changes: `unknot approve --lane <LN-id> --as <approver>`
+2. Accept the changes: `unknot approve --lane <LN-id> --as <approver>`, or, for an approver
+   with a passkey, you start it with `--passkey` once they have reviewed, and they confirm on
+   the page (the same rules as above).
 
 If `unknot` is not found there, `/unknot:doctor` prints the full path and how to install it.
 

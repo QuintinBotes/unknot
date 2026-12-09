@@ -525,9 +525,9 @@ describe('alwaysOn protections (no active run required)', () => {
     }
   });
 
-  test('only an exactly read `unknot approve <slice> ... --passkey` passes the human-only rule (#647)', () => {
-    for (const c of ['unknot approve UK-0001 --role code-owner --as alice --passkey', 'bash -c "unknot approve UK-0001 --as alice --passkey"']) assert.equal(on('Bash', { command: c }), null, c);
-    for (const c of ['unknot approve --lane LN-1 --as alice --passkey', 'unknot approve UK-0001 --passkey; unknot keys generate me', 'unknot keys passkey alice', 'unknot approve UK-0001 --as alice --passkeyx', 'unknot lane approve CMP-1 --as alice --passkey']) {
+  test('only an exactly read passkey approval passes the human-only rule (#647)', () => {
+    for (const c of ['unknot approve UK-0001 --role code-owner --as alice --passkey', 'bash -c "unknot approve UK-0001 --as alice --passkey"', 'unknot approve --lane LN-1 --as alice --passkey', 'unknot lane approve CMP-1 --as alice --passkey', 'unknot delegate approve --scope "src/**" --as alice --passkey']) assert.equal(on('Bash', { command: c }), null, c);
+    for (const c of ['unknot approve UK-0001 --passkey; unknot keys generate me', 'unknot keys passkey alice', 'unknot approve UK-0001 --as alice --passkeyx', 'unknot lane revoke LN-1 --as alice --passkey', 'unknot delegate revoke DG-1 --as alice --passkey', 'unknot config accept --passkey', 'unknot lane approve CMP-1 --as alice', 'unknot lane --passkey approve CMP-1 --as alice; unknot delegate approve --as a']) {
       assert.equal(policy(on('Bash', { command: c })), 'approval.human_only', c);
     }
   });

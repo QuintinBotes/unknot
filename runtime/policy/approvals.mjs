@@ -54,19 +54,37 @@ export function assertRegisteredKey(config, approver, privateKey) {
   if (!reg.public_key || keyFingerprint(publicKeyOf(privateKey)) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
 }
 
+/** `textOf()` for `body` signed at the current ledger head (#506): the statement a person signs. */
+export function anchoredText(ctx, body, textOf) {
+  body.ledger_head = ledgerHead(ctx.store);
+  return textOf();
+}
+
 /**
- * The statement a passkey approval signs (#647), with the ledger head it is signed at fixed now:
- * the person's passkey signs this text on Unknot's page, and recordApproval checks it is still current.
+ * The signature `approver` (config entry `reg`) gives `body`, whose statement is `textOf()`, and its
+ * key fingerprint. With `privateKey` (unlocked with a passphrase on a TTY) the statement is signed
+ * here, at the current ledger head (#506). Otherwise `signature` is a passkey assertion the person
+ * made over the statement on Unknot's page (#647), at the head `body.ledger_head` names; events may
+ * be added while they confirm, but that head must still be in the chain. Throws when it does not verify.
  */
-export function approvalText(ctx, { binding, role, approver }) {
-  binding.ledger_head = ledgerHead(ctx.store);
-  return statement(binding, role, approver);
+export function approverSignature(ctx, { reg, approver, body, textOf, privateKey, signature, details }) {
+  if (privateKey) {
+    const pub = publicKeyOf(privateKey);
+    if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
+    return { signature: signText(privateKey, anchoredText(ctx, body, textOf)), fingerprint: keyFingerprint(pub) };
+  }
+  if (!reg.passkey) throw new UnknotError('UK_POLICY_DENIED', `${approver} has no registered passkey`);
+  const at = body.ledger_head;
+  const hash = at?.seq === 0 ? GENESIS : ctx.store.get('SELECT hash FROM events WHERE seq = ?', at?.seq ?? -1)?.hash;
+  if (!at || hash !== at.hash) throw new UnknotError('UK_STATE_CONFLICT', `the ledger ${approver} signed at is no longer in the chain; nothing recorded, approve again`, details);
+  if (!verifyApprover(reg, textOf(), signature)) throw new UnknotError('UK_POLICY_DENIED', `the passkey signature is not ${approver}'s over this statement; nothing recorded`, details);
+  return { signature, fingerprint: passkeyFingerprint(reg.passkey) };
 }
 
 /**
  * Record an approval. Either the private key comes from an approver key unlocked with a passphrase
  * on a TTY (see cli/approve), and the runtime never sees the passphrase; or `signature` is the
- * passkey assertion a person made over approvalText (#647), verified here before anything is kept.
+ * passkey assertion a person made over anchoredText (#647), verified here before anything is kept.
  */
 export function recordApproval(ctx, { config, slice, binding, role, approver, privateKey, signature: passkeySig, actor }) {
   const reg = config.approvers?.[approver];
@@ -75,31 +93,7 @@ export function recordApproval(ctx, { config, slice, binding, role, approver, pr
   if (slice.body.proposed_by && slice.body.proposed_by === `human:${approver}` && ['high', 'critical'].includes(slice.risk)) {
     throw new UnknotError('UK_POLICY_DENIED', `${approver} proposed ${slice.id}; a ${slice.risk}-risk slice needs a different approver`);
   }
-  let signature;
-  let fingerprint;
-  if (privateKey) {
-    const pub = publicKeyOf(privateKey);
-    if (!reg.public_key || keyFingerprint(pub) !== keyFingerprint(reg.public_key)) {
-      throw new UnknotError('UK_POLICY_DENIED', `the unlocked key is not ${approver}'s registered key`);
-    }
-    // The ledger head the person signs at (#506): a later rewrite of the chain up to it no longer matches.
-    binding.ledger_head = ledgerHead(ctx.store);
-    signature = signText(privateKey, statement(binding, role, approver));
-    fingerprint = keyFingerprint(pub);
-  } else {
-    if (!reg.passkey) throw new UnknotError('UK_POLICY_DENIED', `${approver} has no registered passkey`);
-    // Events may be added while the person confirms; the head they signed must still be in the chain.
-    const at = binding.ledger_head;
-    const hash = at?.seq === 0 ? GENESIS : ctx.store.get('SELECT hash FROM events WHERE seq = ?', at?.seq ?? -1)?.hash;
-    if (!at || hash !== at.hash) {
-      throw new UnknotError('UK_STATE_CONFLICT', `the ledger ${approver} signed at is no longer in the chain; nothing recorded, approve again`, { slice_id: slice.id });
-    }
-    if (!verifyApprover(reg, statement(binding, role, approver), passkeySig)) {
-      throw new UnknotError('UK_POLICY_DENIED', `the passkey signature is not ${approver}'s over this approval; nothing recorded`, { slice_id: slice.id });
-    }
-    signature = passkeySig;
-    fingerprint = passkeyFingerprint(reg.passkey);
-  }
+  const { signature, fingerprint } = approverSignature(ctx, { reg, approver, body: binding, textOf: () => statement(binding, role, approver), privateKey, signature: passkeySig, details: { slice_id: slice.id } });
   const row = {
     id: `AP-${randomId(5)}`,
     slice_id: slice.id,

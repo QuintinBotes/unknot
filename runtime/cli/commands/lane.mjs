@@ -9,7 +9,8 @@ import { UnknotError } from '../../core/errors.mjs';
 import { loadApproverKey } from '../../core/keys.mjs';
 import { LANE_DEFAULTS, draftLane, getLane, laneSlices, laneValidity, lanesFor, recordLane, revokeLane } from '../../policy/lanes.mjs';
 import { humanCommand, output, prompt, requireHumanTTY, table } from '../util.mjs';
-import { open } from './_shared.mjs';
+import { laneStatement } from '../../core/statements.mjs';
+import { open, passkeySignature } from './_shared.mjs';
 
 const int = (v, name) => {
   if (v === undefined) return undefined;
@@ -19,7 +20,7 @@ const int = (v, name) => {
 };
 
 async function approve(positional, flags) {
-  requireHumanTTY('approving a lane');
+  if (!flags.passkey) requireHumanTTY('approving a lane');
   const campaignId = positional[1];
   const approver = flags.as;
   if (!campaignId || !approver) throw new UnknotError('UK_CONFIG_INVALID', 'usage: unknot lane approve <CMP-id> --as <approver> [--base <branch>] [--kinds deletion,tests] [--max-files N] [--max-lines N] [--expires 72h]');
@@ -38,7 +39,7 @@ async function approve(positional, flags) {
     const body = JSON.parse(ctx.store.get('SELECT body FROM slices WHERE id = ?', id).body);
     return { id, objective: body.objective, scope: (body.scope?.include ?? []).join(', '), obligations: ctx.store.get('SELECT COUNT(*) AS n FROM proof_obligations WHERE slice_id = ?', id).n };
   });
-  output([
+  const summary = [
     `Lane for ${campaignId}, as ${approver} / ${lane.role ?? '—'}`,
     `The agent may apply and verify these slices without asking you per slice. Each patch must ${lane.kinds.map((k) => (k === 'deletion' ? 'only delete code' : 'only change tests')).join(' or ')}, within ${lane.max_changed_files} files and ${lane.max_diff_lines} lines; anything else is refused. You still approve every change before it is accepted.`,
     '',
@@ -48,15 +49,21 @@ async function approve(positional, flags) {
     `Base branch: ${lane.base_branch} (each slice must start from a commit in its history)`,
     `Policy digest: ${lane.policy_digest}`,
     `Expires: ${lane.expires_at}`,
-  ].join('\n'));
+  ];
+  output(summary.join('\n'));
   if (!covered.length) return 1;
-  if (prompt(`Type ${campaignId} to approve this lane: `).trim() !== campaignId) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
-  const key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
-  const row = recordLane(ctx, { config: cfg.config, lane, approver, privateKey: key, actor: `human:${approver}` });
+  let key;
+  let signature;
+  if (flags.passkey) signature = await passkeySignature(ctx, cfg, approver, { title: `Approve a lane for ${campaignId}`, lines: summary, statements: [{ body: lane, textOf: () => laneStatement(lane, approver) }], flags });
+  else {
+    if (prompt(`Type ${campaignId} to approve this lane: `).trim() !== campaignId) throw new UnknotError('UK_POLICY_DENIED', 'confirmation did not match; nothing recorded');
+    key = loadApproverKey(approver, prompt(`Passphrase for ${approver}: `, { secret: true }));
+  }
+  const row = recordLane(ctx, { config: cfg.config, lane, approver, privateKey: key, signature, actor: `human:${approver}` });
   output([
     `Recorded ${row.id}. Ask Claude to work through the lane (/unknot:lane ${row.id}).`,
     `When slices are ready: review them with unknot lane review ${row.id}, then accept them with`,
-    `  ${humanCommand(`approve --lane ${row.id} --as ${approver}`)}`,
+    `  ${flags.passkey ? `unknot approve --lane ${row.id} --as ${approver} --passkey` : humanCommand(`approve --lane ${row.id} --as ${approver}`)}`,
   ].join('\n'));
 }
 

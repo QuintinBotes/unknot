@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { createPublicKey, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { UnknotError } from '../core/errors.mjs';
-import { assertionProblems, challengeFor, encodeAssertion, RP_ID } from '../core/webauthn.mjs';
+import { assertionProblems, batchChallenge, challengeFor, encodeAssertion, RP_ID } from '../core/webauthn.mjs';
 
 const MAX_BODY = 64 * 1024;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -66,12 +66,14 @@ function openBrowser(url) {
 
 /**
  * Run one passkey ceremony and resolve with its result: `{ signature }` for `get` (an assertion
- * over `text` by `passkey`, verified), `{ passkey }` for `create` (the new credential).
- * Rejects when the person declines, or after `timeoutMs`.
+ * over `text` by `passkey`, verified; with `texts`, one assertion over all of them that verifies for
+ * each), `{ passkey }` for `create` (the new credential). Rejects when the person declines, or after
+ * `timeoutMs`.
  */
-export function passkeyCeremony({ mode, title, lines = [], text, passkey, user, timeoutMs = 10 * 60_000, onUrl } = {}) {
+export function passkeyCeremony({ mode, title, lines = [], text, texts, passkey, user, timeoutMs = 10 * 60_000, onUrl } = {}) {
   if (mode === 'get' && !passkey?.credential_id) throw new UnknotError('UK_POLICY_DENIED', 'no registered passkey to approve with');
   const token = randomBytes(18).toString('base64url');
+  const challenge = mode !== 'get' ? null : texts ? batchChallenge(texts) : challengeFor(text);
   return new Promise((resolve, reject) => {
     let port;
     let finished = false;
@@ -82,7 +84,7 @@ export function passkeyCeremony({ mode, title, lines = [], text, passkey, user, 
       };
       // Only this page, by its host as typed: another site's page cannot reach it through DNS rebinding.
       if (![`localhost:${port}`, `127.0.0.1:${port}`].includes(req.headers.host) || req.url !== `/${token}` || finished) return reply(404, 'not found');
-      if (req.method === 'GET') return reply(200, page({ mode, title, lines, challenge: mode === 'get' ? challengeFor(text) : null, credentialId: passkey?.credential_id, user, timeoutMs }), 'text/html; charset=utf-8');
+      if (req.method === 'GET') return reply(200, page({ mode, title, lines, challenge, credentialId: passkey?.credential_id, user, timeoutMs }), 'text/html; charset=utf-8');
       if (req.method !== 'POST' || !/^application\/json\b/.test(req.headers['content-type'] ?? '')) return reply(405, 'method not allowed');
       let raw = '';
       req.on('data', (d) => {
@@ -101,8 +103,8 @@ export function passkeyCeremony({ mode, title, lines = [], text, passkey, user, 
           return finish(new UnknotError('UK_POLICY_DENIED', `${title}: declined on the passkey page; nothing recorded`));
         }
         if (mode === 'get') {
-          const signature = encodeAssertion(body ?? {});
-          const problems = assertionProblems(passkey, text, signature, { origin: `http://localhost:${port}` });
+          const signature = encodeAssertion(body ?? {}, texts);
+          const problems = [...new Set((texts ?? [text]).flatMap((t) => assertionProblems(passkey, t, signature, { origin: `http://localhost:${port}` })))];
           if (problems.length) return reply(400, problems.join('; '));
           reply(200, 'ok');
           return finish(null, { signature });
