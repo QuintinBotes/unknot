@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cliPath, humanCommand, requireHumanTTY } from '../../../runtime/cli/util.mjs';
+import { cliPath, currentActor, humanCommand, requireHumanTTY } from '../../../runtime/cli/util.mjs';
 import { run as runCli, shimSource, SHIM_MARK } from '../../../runtime/cli/commands/cli.mjs';
 import { mkTmp } from '../../helpers/tmp.mjs';
 
@@ -14,7 +14,7 @@ const tmp = () => mkTmp(join(tmpdir(), 'uk-cli-'));
 
 function withEnv(env, tty, fn) {
   const saved = { env: { ...process.env }, in: process.stdin.isTTY, out: process.stdout.isTTY };
-  for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT']) delete process.env[k];
+  for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'TERVIN_AGENT']) delete process.env[k];
   Object.assign(process.env, env);
   process.stdin.isTTY = tty;
   process.stdout.isTTY = tty;
@@ -58,11 +58,21 @@ test('requireHumanTTY: no terminal says so and points at a separate window; same
 });
 
 test('requireHumanTTY: a terminal with agent markers is called an agent session; a plain terminal passes', () => {
-  const err = withEnv({ CLAUDECODE: '1' }, true, () => denial('approving a slice', ['approve', 'UK-1']));
-  assert.equal(err.details.policy, 'approval.human_only');
-  assert.match(err.message, /looks like an agent session/);
-  assert.doesNotMatch(err.message, /no interactive terminal/);
+  for (const env of [{ CLAUDECODE: '1' }, { CLAUDE_CODE_ENTRYPOINT: 'cli' }, { TERVIN_AGENT: 'codex' }]) {
+    const err = withEnv(env, true, () => denial('approving a slice', ['approve', 'UK-1']));
+    assert.equal(err?.details.policy, 'approval.human_only', JSON.stringify(env));
+    assert.ok(err.message.includes(`this looks like an agent session (${Object.keys(env)[0]} is set)`), err.message);
+    assert.doesNotMatch(err.message, /no interactive terminal/);
+    assert.equal(withEnv(env, true, currentActor), 'model:main', JSON.stringify(env));
+  }
   assert.equal(withEnv({}, true, () => denial('approving a slice', ['approve'])), null);
+  assert.match(withEnv({}, true, currentActor), /^human:/);
+});
+
+test('TERVIN_AGENT only takes authority away: without a terminal the actor is what it was', () => {
+  for (const CI of ['', 'true']) {
+    assert.equal(withEnv({ CI, TERVIN_AGENT: 'codex' }, false, currentActor), withEnv({ CI }, false, currentActor));
+  }
 });
 
 test('humanCommand: the full path first until the stable command is installed; install is offered once, never for itself', () => {

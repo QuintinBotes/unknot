@@ -10,7 +10,7 @@ A config file can raise Unknot's authority (mode, approvers, commands), so a fil
 
 ### Can Claude approve its own work?
 
-No. `unknot approve` needs an interactive terminal and the passphrase of your approver key, which it reads from `/dev/tty`. An agent's shell has no TTY, the command refuses when it detects Claude Code (the message says which: no terminal, or an agent session), and the hooks refuse the verb outright. An approval is an Ed25519 signature over the commit, the slice, the exact diff and the policy digest, so approving a plan does not approve a different diff. See [security-model.md](security-model.md#approvals).
+No. `unknot approve` needs an interactive terminal and the passphrase of your approver key, which it reads from `/dev/tty`. An agent's shell has no TTY, the command refuses when it detects Claude Code or an agent Tervin launched (the message says which: no terminal, or an agent session), and the hooks refuse the verb outright. An approval is an Ed25519 signature over the commit, the slice, the exact diff and the policy digest, so approving a plan does not approve a different diff. See [security-model.md](security-model.md#approvals).
 
 ### I lost my approver passphrase, or my key. What now?
 

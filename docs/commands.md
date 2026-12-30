@@ -40,7 +40,7 @@ Codes: `UK_USAGE`, `UK_CONFIG_INVALID`, `UK_SCHEMA_INVALID`, `UK_NOT_FOUND`, `UK
 
 **Human-only commands.** Two mechanisms keep commands out of an agent's hands.
 
-1. *TTY check inside the command.* `approve`, `approvals`, `pr`, `attest`, `keys generate`, `config accept`, `cli install|uninstall`, `run end`, `policy keygen`, `policy sign` and `gc --shred` refuse unless stdin and stdout are a terminal and `CLAUDECODE` and `CLAUDE_CODE_ENTRYPOINT` are unset. Secrets (passphrases, confirmations) are read from `/dev/tty`.
+1. *TTY check inside the command.* `approve`, `approvals`, `pr`, `attest`, `keys generate`, `config accept`, `cli install|uninstall`, `run end`, `policy keygen`, `policy sign` and `gc --shred` refuse unless stdin and stdout are a terminal and `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT` and `TERVIN_AGENT` are unset. Claude Code sets the first two; [Tervin](https://github.com/QuintinBotes/tervin) sets the third on every agent it launches, so an agent it gives a real terminal is not taken for you. With one of them set, a terminal is not enough for `accept` and `reject` to count as a person's decision either. Secrets (passphrases, confirmations) are read from `/dev/tty`.
 2. *Shell rule.* While Claude Code runs a command through its Bash tool, the command rules refuse the verbs `approve`, `approvals`, `pr`, `attest`, `keys`, `config` (all subcommands, including `show` and `diff`), `run`, `policy`, `gc`, `daemon`, `backup` and `audit`. Run these in your own terminal. `backup`, `audit`, `daemon`, `policy verify|effective|trust`, `gc` without `--shred` and `config show|diff` have no TTY check of their own, so a script or CI job you control can run them.
 
 ## Command summary
