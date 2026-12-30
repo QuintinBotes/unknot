@@ -1,6 +1,7 @@
 import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as K from '../../helpers/kernel.mjs';
@@ -724,9 +725,26 @@ describe('hook wiring', () => {
     for (const name of Object.keys(H.HANDLERS)) {
       const entries = cfg.hooks[name];
       assert.ok(entries?.length, `${name} not wired`);
-      for (const e of entries) for (const hook of e.hooks) assert.deepEqual(hook.args, ['${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook', name]);
+      for (const e of entries) for (const hook of e.hooks) {
+        // One shell command, no `args`: Muse refuses a plugin whose hook has them.
+        assert.equal(hook.command, `node "\${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook" ${name}`);
+        assert.equal(hook.args, undefined);
+      }
     }
     for (const name of ['PreToolUse', 'PostToolUse', 'PermissionRequest']) assert.equal(cfg.hooks[name][0].matcher, '.*', `${name} must see every tool`);
+  });
+
+  test('every hook command answers from a plugin folder with a space in its path', async () => {
+    const h = hookProject({ mode: 'assist', patching: true });
+    const root = join(mkTmp(join(tmpdir(), 'uk-space-')), 'plugin folder');
+    symlinkSync(K.REPO_ROOT, root);
+    const { hooks } = JSON.parse(readFileSync(join(K.REPO_ROOT, 'hooks/hooks.json'), 'utf8'));
+    for (const [name, entries] of Object.entries(hooks)) {
+      const input = JSON.stringify({ ...h.base, hook_event_name: name, tool_name: 'Write', tool_input: { file_path: '/etc/hosts', content: '' } });
+      const r = spawnSync('sh', ['-c', entries[0].hooks[0].command], { cwd: h.p.dir, input, encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: root } });
+      assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+      if (name === 'PreToolUse') assert.equal(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, 'deny');
+    }
   });
 
   test('every wired event has a handler', () => {
