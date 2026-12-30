@@ -9,11 +9,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "PreToolUse"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" PreToolUse",
             "timeout": 15
           }
         ]
@@ -25,11 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "PostToolUse"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" PostToolUse",
             "timeout": 15
           }
         ]
@@ -41,11 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "PermissionRequest"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" PermissionRequest",
             "timeout": 15
           }
         ]
@@ -56,11 +44,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "SubagentStart"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" SubagentStart",
             "timeout": 15
           }
         ]
@@ -71,11 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "SubagentStop"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" SubagentStop",
             "timeout": 20
           }
         ]
@@ -86,11 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "Stop"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" Stop",
             "timeout": 20
           }
         ]
@@ -101,11 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "UserPromptSubmit"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" UserPromptSubmit",
             "timeout": 15
           }
         ]
@@ -116,11 +88,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node",
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook",
-              "SessionStart"
-            ],
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/unknot-hook\" SessionStart",
             "timeout": 15
           }
         ]
