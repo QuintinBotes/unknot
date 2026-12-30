@@ -3,3 +3,5 @@
 // match CI. A test about repository hooks sets the configuration it needs explicitly.
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+// The suite may itself run inside Tervin; a test about agent sessions sets the marker it needs.
+delete process.env.TERVIN_AGENT;

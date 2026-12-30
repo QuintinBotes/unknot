@@ -357,7 +357,7 @@ test('the CI side runs only in GitHub Actions, never from an agent session: it r
   }
   assert.equal(judgeShell(`${bin} verify --from-ci 7`, { pluginRoot, projectRoot: tmpdir() }).allow, true, 'recording CI evidence is not human-only');
   const dir = mkTmp(join(tmpdir(), 'uk-inci-'));
-  for (const env of [{ GITHUB_ACTIONS: undefined }, { GITHUB_ACTIONS: 'true', CLAUDECODE: '1' }]) {
+  for (const env of [{ GITHUB_ACTIONS: undefined }, { GITHUB_ACTIONS: 'true', CLAUDECODE: '1' }, { GITHUB_ACTIONS: 'true', TERVIN_AGENT: 'codex' }]) {
     const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
     for (const [k, v] of Object.entries(env)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     try {

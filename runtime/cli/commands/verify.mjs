@@ -8,7 +8,7 @@ import { compareParity, parityText } from '../../verify/parity.mjs';
 import { findProjectRoot, projectPaths } from '../../core/project.mjs';
 import { readManifest } from '../local-evidence.mjs';
 import { verifySlice } from '../../verify/verify.mjs';
-import { output, table, withRun } from '../util.mjs';
+import { agentMarker, output, table, withRun } from '../util.mjs';
 import { open } from './_shared.mjs';
 
 export const USAGE = 'usage: unknot verify <slice> | parity <manifest.json> [--json] | --from-ci <pull request url or number> | --in-ci <evidence file> (CI only)';
@@ -31,7 +31,7 @@ export async function run({ positional, flags }) {
   }
   if (typeof flags.in_ci === 'string') {
     // It runs the head commit's commands without the broker's sandbox: only in GitHub Actions, never in an agent session.
-    if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) {
+    if (process.env.GITHUB_ACTIONS !== 'true' || agentMarker()) {
       throw new UnknotError('UK_POLICY_DENIED', '--in-ci runs the head commit\'s commands without the sandbox; it runs only in the GitHub Actions evidence workflow');
     }
     const ev = runInCi({ root: process.cwd(), out: flags.in_ci });

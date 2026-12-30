@@ -87,13 +87,20 @@ export function parseArgs(argv, { command = null } = {}) {
 }
 
 /**
+ * The variable that says an agent's session started this process, or undefined. Claude Code sets
+ * the first two; Tervin sets the third on every agent it launches, whichever agent that is. One of
+ * them set takes authority away; none set proves nothing, since a process can unset them.
+ */
+export const agentMarker = (env = process.env) => ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'TERVIN_AGENT'].find((k) => env[k]);
+
+/**
  * Who is running this command. A human is someone at an interactive terminal; an agent's
  * shell has no TTY, and environment variables are not evidence (a model can unset
  * CLAUDECODE), so only the TTY test can make an actor human.
  */
 export function currentActor() {
   const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  if (!tty || process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) return process.env.CI && !tty ? 'ci:pipeline' : 'model:main';
+  if (!tty || agentMarker()) return process.env.CI && !tty ? 'ci:pipeline' : 'model:main';
   let name = 'user';
   try {
     name = userInfo().username.replace(/[^A-Za-z0-9._-]/g, '_') || 'user';
@@ -153,12 +160,12 @@ export function shimInstalled(dir = join(process.env.HOME || homedir(), '.local'
 
 export function requireHumanTTY(what, { args = process.argv.slice(2) } = {}) {
   const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const agent = Boolean(process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT);
+  const agent = agentMarker();
   if (tty && !agent) return;
   const [cmd, ...rest] = humanCommand(args).split('\n');
   const why = !tty
     ? 'no interactive terminal detected'
-    : 'this looks like an agent session (CLAUDECODE or CLAUDE_CODE_ENTRYPOINT is set), and approvals are for a person';
+    : `this looks like an agent session (${agent} is set), and approvals are for a person`;
   const message = `${what} must be done by a human in an interactive terminal: ${why}. Run \`${cmd}\` in a separate terminal window${tty ? '' : " (Claude Code's `!` prefix is not interactive)"}.`;
   throw new UnknotError('UK_POLICY_DENIED', [message, ...rest].join('\n'), { details: { policy: 'approval.human_only' } });
 }
